@@ -1565,8 +1565,9 @@ static void LfcNewFrame(NVDispEvoPtr pDispEvo, const NvU32 apiHead,
          * when the next one is due. The frame can start late, e.g. after a
          * refresh in progress, and the next one is still due on time.
          */
-        const NvU64 nextFrameUs = pLfc->lastSubmitUs + pLfc->frameUs;
         const NvU32 minIntervalUs = minUs + LfcGuardUs(minUs, maxUs);
+        const NvU64 nextFrameUs = pLfc->lastSubmitUs + pLfc->frameUs +
+            pLfc->latchDelayUs;
         const NvU64 spanUs = (nextFrameUs > frameStartUs) ?
             (nextFrameUs - frameStartUs) : 0;
         NvU32 refreshes = pLfc->multiplier;
@@ -1643,6 +1644,36 @@ static void LfcQueueLatch(NVVrrLfcState *pLfc, const NvBool tearing,
 }
 
 /*!
+ * Keep a moving average of how long flips take to take effect.
+ *
+ * Mostly that is the wait for the acquire fence. The next frame will probably
+ * wait as long, so the repeats of the current one have to be spread until then:
+ * if they were only spread until the next submit, the last refresh of every
+ * frame would be longer than the others by this delay.
+ */
+static void LfcUpdateLatchDelay(NVDispEvoPtr pDispEvo, const NvU32 apiHead,
+                                const NvU64 submitUs, const NvU64 latchUs)
+{
+    NVVrrLfcState *pLfc = &pDispEvo->vrr.lfc[apiHead];
+    const NvU32 delayUs = (latchUs > submitUs) ?
+        (NvU32)NV_MIN(latchUs - submitUs, NVKMS_VRR_LFC_MAX_FRAME_US) : 0;
+    NvU32 minUs, maxUs;
+
+    /*
+     * Ignore a flip that may have waited for a repeat to finish. Otherwise late
+     * repeats would raise the average, which makes the next ones even later.
+     */
+    if ((pLfc->lastRepeatUs != 0) &&
+        LfcGetRefreshRange(pDispEvo, apiHead, &minUs, &maxUs) &&
+        (latchUs < (pLfc->lastRepeatUs + minUs + LfcGuardUs(minUs, maxUs)))) {
+        return;
+    }
+
+    pLfc->latchDelayUs = (pLfc->latchDelayUs == 0) ?
+        delayUs : (((pLfc->latchDelayUs * 3) + delayUs) / 4);
+}
+
+/*!
  * Update LFC for a flip with a new frame on an apiHead.
  *
  * \param[in] latchEvent  Whether nvVrrLfcNotifyFlipLatched() will be called
@@ -1665,6 +1696,7 @@ void nvVrrLfcNotifyFlip(NVDispEvoPtr pDispEvo, const NvU32 apiHead,
     if (!latchEvent) {
         // Events of earlier flips would come after this frame started.
         pLfc->latchesPending = 0;
+        pLfc->latchDelayUs = 0;
         LfcNewFrame(pDispEvo, apiHead, tearing, nowUs);
         return;
     }
@@ -1705,6 +1737,9 @@ void nvVrrLfcNotifyFlipLatched(NVDispEvoPtr pDispEvo, const NvU32 apiHead,
             pLfc->pendingLatches[0].submitUs)) {
         return;
     }
+
+    LfcUpdateLatchDelay(pDispEvo, apiHead, pLfc->pendingLatches[0].submitUs,
+                        latchUs);
 
     tearing = pLfc->pendingLatches[0].tearing;
     LfcDequeueLatch(pLfc);

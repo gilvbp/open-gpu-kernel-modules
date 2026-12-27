@@ -2175,6 +2175,8 @@ typedef struct _NVVrrLfcState {
     // The last two intervals between submits.
     NvU32 lastIntervalUs;
     NvU32 prevIntervalUs;
+    // How long flips take from their submit to take effect, on average.
+    NvU32 latchDelayUs;
     NvU32 frameUs;
     NvU32 multiplier;
     // Refreshes of the current frame, and the interval between them.
