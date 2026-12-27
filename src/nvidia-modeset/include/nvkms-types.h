@@ -2478,6 +2478,13 @@ typedef struct _NVDpyEvoRec {
     NvU32       maxSingleLinkPixelClockKHz;
 
     NVEdidRec edid;
+
+    /*
+     * The EDID override that nvidia-drm last passed in, if any; also used for
+     * queries by clients that don't know about it.
+     */
+    NVEdidRec drmEdidOverride;
+
     NVParsedEdidEvoRec parsedEdid;
 
     NVDpyAttributeRequestedDitheringConfig requestedDithering;

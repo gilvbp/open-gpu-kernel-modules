@@ -67,6 +67,10 @@ NvBool nvDpyReadAndParseEdidEvo(
 char *nvGetDpyIdListStringEvo(NVDispEvoPtr pDispEvo,
                               const NVDpyIdList dpyIdList);
 
+void nvDpySetDrmEdidOverride(
+    NVDpyEvoPtr pDpyEvo,
+    const struct NvKmsQueryDpyDynamicDataRequest *pRequest);
+
 NvBool nvDpyGetDynamicData(
     NVDpyEvoPtr pDpyEvo,
     struct NvKmsQueryDpyDynamicDataParams *pParams);

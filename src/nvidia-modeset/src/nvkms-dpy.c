@@ -2774,6 +2774,7 @@ void nvFreeDpyEvo(NVDispEvoPtr pDispEvo, NVDpyEvoPtr pDpyEvo)
 
     nvListDel(&pDpyEvo->dpyListEntry);
 
+    nvFree(pDpyEvo->drmEdidOverride.buffer);
     nvFree(pDpyEvo->dp.addressString);
     nvFree(pDpyEvo);
 }
@@ -3309,6 +3310,41 @@ char *nvGetDpyIdListStringEvo(NVDispEvoPtr pDispEvo,
     return listString;
 }
 
+/*!
+ * Remember the EDID override of a query by nvidia-drm, or forget the last one
+ * if there is none.
+ *
+ * nvidia-drm passes the override (drm.edid_firmware or debugfs edid_override)
+ * with each query, but other clients don't: their queries would replace it with
+ * the EDID of the display, which the next modeset then uses, e.g. for the VRR
+ * range.
+ */
+void nvDpySetDrmEdidOverride(
+    NVDpyEvoPtr pDpyEvo,
+    const struct NvKmsQueryDpyDynamicDataRequest *pRequest)
+{
+    NVEdidRec *pOverride = &pDpyEvo->drmEdidOverride;
+
+    nvFree(pOverride->buffer);
+    pOverride->buffer = NULL;
+    pOverride->length = 0;
+
+    if (!pRequest->overrideMetadata ||
+        (pRequest->edid.bufferSize == 0) ||
+        (pRequest->edid.bufferSize > sizeof(pRequest->edid.buffer))) {
+        return;
+    }
+
+    pOverride->buffer = nvAlloc(pRequest->edid.bufferSize);
+    if (pOverride->buffer == NULL) {
+        return;
+    }
+
+    nvkms_memcpy(pOverride->buffer, pRequest->edid.buffer,
+                 pRequest->edid.bufferSize);
+    pOverride->length = pRequest->edid.bufferSize;
+}
+
 NvBool nvDpyGetDynamicData(
     NVDpyEvoPtr pDpyEvo,
     struct NvKmsQueryDpyDynamicDataParams *pParams)
@@ -3322,6 +3358,13 @@ NvBool nvDpyGetDynamicData(
     NVDpyOverridePtr pDpyOverride = nvDpyEvoGetOverride(pDpyEvo);
 
     nvkms_memset(pReply, 0, sizeof(*pReply));
+
+    if (!pRequest->overrideMetadata && (pDpyEvo->drmEdidOverride.length != 0)) {
+        nvkms_memcpy(pRequest->edid.buffer, pDpyEvo->drmEdidOverride.buffer,
+                     pDpyEvo->drmEdidOverride.length);
+        pRequest->edid.bufferSize = pDpyEvo->drmEdidOverride.length;
+        pRequest->overrideMetadata = TRUE;
+    }
 
     if (pDpyOverride != NULL) {
         if (pDpyOverride->connected && !pRequest->forceDisconnected) {
