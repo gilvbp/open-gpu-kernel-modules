@@ -2185,6 +2185,13 @@ typedef struct _NVVrrLfcState {
     NvU32 repeatsLeft;
     NvU32 collisionScore;
     /*
+     * With vrr_lfc_hw_timer: the interval at which the hardware repeats the
+     * frame, or 0 if it only does at the display's minimum refresh rate, and
+     * whether repeatTimer runs LfcHwTimer().
+     */
+    NvU32 hwIntervalUs;
+    NvBool hwTimer;
+    /*
      * Flips that will call nvVrrLfcNotifyFlipLatched() when they take
      * effect, oldest first: when each was submitted, and whether it tears.
      */
