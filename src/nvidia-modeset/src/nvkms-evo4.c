@@ -1008,7 +1008,7 @@ static void EvoSetCursorImageC9(NVDevEvoPtr pDevEvo, const int head,
     NvU32 headSetControlCursorValue = 0;
     NvBool ret;
 
-    nvUpdateUpdateState(pDevEvo, updateState, pChannel);
+    nvCursorImageUpdateState(pDevEvo, updateState, head);
     nvAssert(pCursorCompParams->colorKeySelect ==
                 NVKMS_COMPOSITION_COLOR_KEY_SELECT_DISABLE);
     nvAssert(NVBIT(pCursorCompParams->blendingMode[1]) &

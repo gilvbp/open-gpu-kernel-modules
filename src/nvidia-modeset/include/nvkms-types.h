@@ -382,6 +382,15 @@ typedef struct {
     struct {
         NVEvoChannelMask channelMask;
         NVEvoChannelMask noCoreInterlockMask;
+
+        /*
+         * Heads whose cursor image was programmed in the core channel, and
+         * whether anything else was. Used to only release ELV on the VRR heads
+         * which show the cursor.
+         */
+        NvU32 coreCursorHeadMask;
+        NvBool coreNonCursorMethods;
+
         /* Each channel in this mask was programmed with a "flip lock
          * qualifying" flip. */
         NVEvoChannelMask flipLockQualifyingMask;

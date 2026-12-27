@@ -121,6 +121,22 @@ static inline void nvUpdateUpdateState(NVDevEvoPtr pDevEvo,
                                        const NVEvoChannel *pChannel)
 {
     updateState->subdev[0].channelMask |= pChannel->channelMask;
+
+    if (pChannel == pDevEvo->core) {
+        updateState->subdev[0].coreNonCursorMethods = TRUE;
+    }
+}
+
+/*
+ * Like nvUpdateUpdateState() for the core channel, for methods which only
+ * change the cursor image on the given head.
+ */
+static inline void nvCursorImageUpdateState(NVDevEvoPtr pDevEvo,
+                                            NVEvoUpdateState *updateState,
+                                            const NvU32 head)
+{
+    updateState->subdev[0].channelMask |= pDevEvo->core->channelMask;
+    updateState->subdev[0].coreCursorHeadMask |= NVBIT(head);
 }
 
 /*
