@@ -1202,6 +1202,7 @@ VrrUnstallTimer(void *dataPtr, NvU32 dataU32)
 #define NVKMS_VRR_LFC_MIN_HYSTERESIS_US 1000
 #define NVKMS_VRR_LFC_DRIFT_MARGIN_US 2000
 #define NVKMS_VRR_LFC_GUARD_US        1000
+#define NVKMS_VRR_LFC_MIN_GUARD_US    200
 #define NVKMS_VRR_LFC_MAX_FRAME_US    200000
 #define NVKMS_VRR_LFC_STALE_LATCH_US  1000
 /*
@@ -1228,6 +1229,24 @@ static void LfcEvent(const NVDispEvoRec *pDispEvo, const NvU32 apiHead,
                         apiHead, event);
 }
 
+/*!
+ * Get how long to leave the scanout idle after a repeat, in case the next frame
+ * is early or the timer is late.
+ *
+ * Frames right below the minimum refresh rate can't be repeated if this is more
+ * than what is left of them after two refreshes, so shrink it when the maximum
+ * refresh rate is close to twice the minimum. A frame that is late because of a
+ * repeat is still no worse off than with the hardware timer, which would repeat
+ * even later.
+ */
+static NvU32 LfcGuardUs(const NvU32 minUs, const NvU32 maxUs)
+{
+    const NvU32 slackUs = (maxUs > (minUs * 2)) ? (maxUs - (minUs * 2)) / 2 : 0;
+
+    return NV_MIN(NV_MAX(slackUs, NVKMS_VRR_LFC_MIN_GUARD_US),
+                  NVKMS_VRR_LFC_GUARD_US);
+}
+
 static NvU32 LfcMidPointDelta(const NvU32 frameUs, const NvU32 multiplier,
                               const NvU32 midPointUs)
 {
@@ -1245,7 +1264,7 @@ static NvU32 LfcMidPointMultiplier(const NvU32 frameUs, const NvU32 minUs,
                                    const NvU32 current)
 {
     const NvU32 midPointUs = (minUs + maxUs) / 2;
-    const NvU32 minIntervalUs = minUs + NVKMS_VRR_LFC_GUARD_US;
+    const NvU32 minIntervalUs = minUs + LfcGuardUs(minUs, maxUs);
     const NvU32 ceil = (frameUs + midPointUs - 1) / midPointUs;
     const NvU32 floor = frameUs / midPointUs;
     const NvU32 ceilDelta = LfcMidPointDelta(frameUs, ceil, midPointUs);
@@ -1319,7 +1338,7 @@ static NvU32 LfcChooseMultiplier(const NvU32 frameUs, const NvU32 minUs,
                                  const NvU32 maxUs, const NvU32 maxFrameUs,
                                  const NvU32 current)
 {
-    const NvU32 minIntervalUs = minUs + NVKMS_VRR_LFC_GUARD_US;
+    const NvU32 minIntervalUs = minUs + LfcGuardUs(minUs, maxUs);
     NvU32 multiplier = nvkms_vrr_lfc_lowest_multiplier() ?
         LfcLowestMultiplier(frameUs, maxFrameUs, current) :
         LfcMidPointMultiplier(frameUs, minUs, maxUs, maxFrameUs, current);
@@ -1435,7 +1454,7 @@ static void LfcRepeatTimer(void *dataPtr, NvU32 apiHead)
 
     // If this timer ran late, a repeat could collide with the next frame.
     nowUs = nvkms_get_usec();
-    if ((nowUs + minUs + NVKMS_VRR_LFC_GUARD_US) > pLfc->nextFrameUs) {
+    if ((nowUs + minUs + LfcGuardUs(minUs, maxUs)) > pLfc->nextFrameUs) {
         LfcEvent(pDispEvo, apiHead, NVKMS_VRR_LFC_EVENT_SKIP_LATE);
         return;
     }
@@ -1451,7 +1470,7 @@ static void LfcRepeatTimer(void *dataPtr, NvU32 apiHead)
 
     if (--pLfc->repeatsLeft > 0) {
         LfcScheduleRepeat(pDispEvo, apiHead, nowUs,
-                          nowUs + minUs + NVKMS_VRR_LFC_GUARD_US);
+                          nowUs + minUs + LfcGuardUs(minUs, maxUs));
     }
 }
 
@@ -1547,7 +1566,7 @@ static void LfcNewFrame(NVDispEvoPtr pDispEvo, const NvU32 apiHead,
          * refresh in progress, and the next one is still due on time.
          */
         const NvU64 nextFrameUs = pLfc->lastSubmitUs + pLfc->frameUs;
-        const NvU32 minIntervalUs = minUs + NVKMS_VRR_LFC_GUARD_US;
+        const NvU32 minIntervalUs = minUs + LfcGuardUs(minUs, maxUs);
         const NvU64 spanUs = (nextFrameUs > frameStartUs) ?
             (nextFrameUs - frameStartUs) : 0;
         NvU32 refreshes = pLfc->multiplier;
