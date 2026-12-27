@@ -990,6 +990,7 @@ typedef struct
         typeof(mutex) _mutex = (mutex);                                         \
         unsigned int _spin;                                                     \
         bool _acquired = false;                                                 \
+        uvm_assert_mutex_interrupts();                                          \
         uvm_record_lock(_mutex, UVM_LOCK_FLAGS_MODE_EXCLUSIVE);                 \
         for (_spin = 0; _spin < UVM_MUTEX_SPIN_BUDGET; _spin++) {               \
             if (mutex_trylock(&_mutex->m) != 0) {                               \

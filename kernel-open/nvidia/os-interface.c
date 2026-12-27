@@ -22,6 +22,8 @@
  */
 
 #define  __NO_VERSION__
+
+#include "conftest.h"
 #define NV_SEMA_SPIN_BUDGET 8
 #include "os-interface.h"
 #include "nv-linux.h"

@@ -3033,13 +3033,6 @@ nvidia_ioctl(
 
             nvlfp->attached_gpus = new_attached_gpus;
 
-            NV_KMALLOC(nvlfp->attached_gpus, arg_size);
-            if (nvlfp->attached_gpus == NULL)
-            {
-                up(&nvl->ldata_lock);
-                status = -ENOMEM;
-                goto done;
-            }
             memcpy(nvlfp->attached_gpus, arg_copy, arg_size);
             nvlfp->num_attached_gpus = num_arg_gpus;
 

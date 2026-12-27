@@ -108,7 +108,7 @@ NV_STATUS uvm_global_init(void)
         UVM_DBG_PRINT("nv_kthread_q_init() failed: %s\n", nvstatusToString(status));
         goto error;
     }
-    
+
     if (g_uvm_global.global_q.q_kthread != NULL) {
         sched_set_fifo_low(g_uvm_global.global_q.q_kthread);
     }
@@ -232,7 +232,7 @@ NV_STATUS uvm_global_init(void)
         UVM_DBG_PRINT("nv_kthread_q_init() failed: %s\n", nvstatusToString(status));
         goto error;
     }
-    
+
     if (g_uvm_global.deferred_release_q.q_kthread != NULL) {
         sched_set_fifo_low(g_uvm_global.deferred_release_q.q_kthread);
     }
