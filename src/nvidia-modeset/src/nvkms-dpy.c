@@ -777,6 +777,7 @@ static void ReadAndApplyEdidEvo(
         pDpyEvo->hdmi.frlRestoredAssessments = 0;
         ApplyNewEdid(pDpyEvo, &edid, pParsedEdid, TRUE /* bSendHdmiCapsToRm */,
                      &infoString);
+        nvHdmiDpRefreshEld(pDpyEvo);
     } else {
         nvFree(edid.buffer);
 
