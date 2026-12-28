@@ -756,6 +756,9 @@ namespace DisplayPort
         // Set Device DSC state based on current DSC state of all active devices on this connector
         bool setDeviceDscState(Device * dev, bool bEnableDsc);
 
+        // Read capabilities again that the first detection of a device didn't find
+        void rereadMissingCaps(DeviceImpl * dev);
+
         // Re-enable DSC on a device that rejoins an active stream after a sink reset
         void restoreDscOnReappearedDevice(DeviceImpl * dev);
 

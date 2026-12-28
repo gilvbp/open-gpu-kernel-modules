@@ -635,6 +635,31 @@ void ConnectorImpl::processNewDevice(const ProcessNewDeviceParams &params)
 
     // Complete match, make sure its marked as plugged
     existingDev->plugged = true;
+
+    //
+    // A sink that was asleep when it was first detected can report a lower
+    // DPCD revision than it supports (see the SINK_COUNT_ESI check in
+    // dp_configcaps.cpp). The device object is reused when the sink comes back,
+    // so take over the higher revision; otherwise checks such as
+    // nvDpyIsHDRCapable() see the low one until the sink is unplugged.
+    //
+    // Never lower it: the same sink can be detected again while it is asleep.
+    // Revision 0.0 marks a dongle without DPCD access, leave that alone too.
+    //
+    if ((existingDev->dpcdRevisionMajor != 0) &&
+        ((device.dpcdRevisionMajor > existingDev->dpcdRevisionMajor) ||
+         ((device.dpcdRevisionMajor == existingDev->dpcdRevisionMajor) &&
+          (device.dpcdRevisionMinor > existingDev->dpcdRevisionMinor))))
+    {
+        DP_PRINTF(DP_NOTICE, "DPCONN> DPCD revision of existing device updated: %u.%u -> %u.%u",
+                  existingDev->dpcdRevisionMajor, existingDev->dpcdRevisionMinor,
+                  device.dpcdRevisionMajor, device.dpcdRevisionMinor);
+        existingDev->dpcdRevisionMajor = device.dpcdRevisionMajor;
+        existingDev->dpcdRevisionMinor = device.dpcdRevisionMinor;
+
+        rereadMissingCaps(existingDev);
+    }
+
     if (existingDev->isActive())
     {
         restoreDscOnReappearedDevice(existingDev);
@@ -4177,6 +4202,66 @@ bool ConnectorImpl::setDeviceDscState(Device * dev, bool bEnableDsc)
             dscEnabledDevices.remove(dev);
     }
     return true;
+}
+
+//
+// The first detection of this SST sink reported a lower DPCD revision than it
+// does now, so other capabilities read at the time may be wrong as well. Read
+// those again that are kept for the lifetime of the device object. Only what
+// was found missing is looked at: a capability that is present may be in use by
+// the active stream.
+//
+// Not for MST, where DSC also depends on the branch and discovery removes a
+// device whose revision changed.
+//
+void ConnectorImpl::rereadMissingCaps(DeviceImpl * dev)
+{
+    bool bGpuDscSupported = false;
+
+    if (dev->multistream || linkUseMultistream() || linkAwaitingTransition)
+    {
+        return;
+    }
+
+    // These are read again when they are needed next.
+    if (dev->bSdpExtCapable == False)
+    {
+        dev->bSdpExtCapable = Indeterminate;
+    }
+    if (dev->bAsyncSDPCapable == False)
+    {
+        dev->bAsyncSDPCapable = Indeterminate;
+    }
+    if (!dev->bIgnoreMsaCap)
+    {
+        dev->bIgnoreMsaCapCached = false;
+    }
+
+    // DSC and FEC are deliberately off in this case, see processNewDevice().
+    if (isInternalDpTunnelTbt3Downstream())
+    {
+        return;
+    }
+
+    // DSC needs FEC, and the DSC mode check uses the cached FEC support.
+    if (!dev->isFECSupported() && this->isFECSupported())
+    {
+        dev->getFECSupport();
+    }
+
+    main->getDscCaps(&bGpuDscSupported);
+    if (bGpuDscSupported && !dev->isDSCPossible() &&
+        !dev->processedEdid.WARFlags.bIgnoreDscCap &&
+        dev->getDSCSupport() && dev->readAndParseDSCCaps())
+    {
+        dev->setDscDecompressionDevice(this->bDscCapBasedOnParent);
+
+        // The limit above which the sink requires DSC.
+        if (!dev->getMaxUncompressedPixelRateValid())
+        {
+            dev->setMaxUncompressedPixelRateValid();
+        }
+    }
 }
 
 //
