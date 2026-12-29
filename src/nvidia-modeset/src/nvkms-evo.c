@@ -1486,11 +1486,11 @@ static void DisableLockGroupFlipLock(NVLockGroup *pLockGroup)
             }
 
             /*
-             * Match EnableLockGroupFlipLock(). Both SetHeadControl and
-             * ProcessFlipLockUpdates consume the armed state. The next
-             * SyncEvoLockState() will copy it to the assembly state.
+             * scanLockState transitions (such as nvEvoLockHWStateLockHeads)
+             * will update headControlAssy values for all heads, so we should
+             * update flipLock and flipLockPin for all heads as well.
              */
-            NVEvoHeadControlPtr pHC = &pEvoSubDev->headControl[head];
+            NVEvoHeadControlPtr pHC = &pEvoSubDev->headControlAssy[head];
             /*
              * Reset the fliplock pin, if it's not in use for framelock,
              * and unregister our use of the fliplock pin
@@ -1522,7 +1522,6 @@ static void DisableLockGroupFlipLock(NVLockGroup *pLockGroup)
                                 head);
             if (headChanged) {
                 EvoUpdateHeadParams(pDispEvo, head, &updateState);
-                changed = TRUE;
             }
         }
         if (changed) {
