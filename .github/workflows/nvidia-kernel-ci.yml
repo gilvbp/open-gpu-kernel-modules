@@ -1,0 +1,104 @@
+name: NVIDIA kernel CI
+on:
+  push:
+    branches: ['*clankerpatches*']
+  pull_request:
+    branches: ['*clankerpatches*']
+  workflow_dispatch:
+    inputs:
+      driver:
+        description: Driver branch, tag or SHA in this fork
+        required: true
+        default: '621.73.07-5-clankerpatches-pr1707'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nvidia-kernel-${{ github.event.pull_request.number || inputs.driver || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  modules:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container: archlinux:base-devel
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [linux, linux-lts, linux-cachyos, linux-cachyos-rc, upstream-rc]
+    name: ${{ matrix.target }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          pacman -Syu --noconfirm --needed git clang llvm lld pahole libelf kmod bc python cpio
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.driver || github.sha }}
+          persist-credentials: false
+      - name: Enable signed CachyOS packages
+        if: startsWith(matrix.target, 'linux-cachyos')
+        run: |
+          set -euo pipefail
+          mirror=https://cdn77.cachyos.org/repo/x86_64/cachyos
+          curl -fsSL --retry 3 "$mirror/cachyos-keyring-20240331-1-any.pkg.tar.zst" -o /tmp/keyring.zst
+          echo 'a0df7a06ddd0f315b46ca9353886f786922083d0a4a4502e440473005a20d6a4  /tmp/keyring.zst' | sha256sum -c -
+          bsdtar -xf /tmp/keyring.zst -C / usr/share/pacman/keyrings
+          pacman-key --init
+          pacman-key --populate cachyos
+          printf '\n[cachyos]\nSigLevel = Required DatabaseOptional\nServer = %s\n' "$mirror" >> /etc/pacman.conf
+      - name: Install packaged headers with Module.symvers
+        if: matrix.target != 'upstream-rc'
+        run: |
+          set -euo pipefail
+          pkg="$TARGET-headers"
+          pacman -Syu --noconfirm --needed "$pkg"
+          mapfile -t trees < <(pacman -Qlq "$pkg" | sed -n 's@/include/config/kernel.release$@@p')
+          [[ ${#trees[@]} -eq 1 ]]
+          test -s "${trees[0]}/Module.symvers"
+          echo "KDIR=${trees[0]}" >> "$GITHUB_ENV"
+      - name: Prepare latest upstream RC (compile only)
+        if: matrix.target == 'upstream-rc'
+        run: |
+          set -euo pipefail
+          repo=https://github.com/torvalds/linux.git
+          tag=$(git ls-remote --refs --tags "$repo" 'v*-rc*' | awk -F/ '{print $3}' | grep -E '^v[0-9]+\.[0-9]+-rc[0-9]+$' | sort -V | tail -1)
+          test -n "$tag"
+          git clone -q --depth 1 --branch "$tag" "$repo" /tmp/linux-rc
+          cd /tmp/linux-rc
+          make defconfig
+          scripts/config -e MODULES -e DRM -e DRM_KMS_HELPER -e PCI -e I2C -e INFINIBAND -e INFINIBAND_USER_ACCESS
+          make olddefconfig
+          make -j"$(nproc)" modules_prepare
+          echo "KDIR=$PWD" >> "$GITHUB_ENV"
+          echo "Upstream $tag (compile only, no Module.symvers)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Build and check all five NVIDIA modules
+        run: |
+          set -euo pipefail
+          kver=$(cat "$KDIR/include/config/kernel.release")
+          sha=$(git -c safe.directory="$PWD" rev-parse HEAD)
+          echo "Driver $sha / $TARGET / $kver" | tee -a "$GITHUB_STEP_SUMMARY"
+          flags=()
+          if grep -q '^CONFIG_CC_IS_CLANG=y' "$KDIR/.config"; then
+            flags+=(LLVM=1 CC=clang LD=ld.lld)
+          fi
+          if [[ "$TARGET" == upstream-rc ]]; then
+            flags+=(KBUILD_MODPOST_WARN=1)
+          fi
+          make -j"$(nproc)" kernel-open/nvidia/nv-kernel.o_binary kernel-open/nvidia-modeset/nv-modeset-kernel.o_binary
+          make -C kernel-open -j"$(nproc)" KERNEL_UNAME="$kver" SYSSRC="$KDIR" SYSOUT="$KDIR" IGNORE_PREEMPT_RT_PRESENCE=1 "${flags[@]}" modules
+          expected=$(awk '$1=="NVIDIA_VERSION" {print $3; exit}' version.mk)
+          test -n "$expected"
+          for m in nvidia nvidia-uvm nvidia-modeset nvidia-drm nvidia-peermem; do
+            ko="kernel-open/$m.ko"
+            test -s "$ko"
+            [[ "$(modinfo -F version "$ko")" == "$expected" ]]
+            [[ "$(modinfo -F vermagic "$ko")" == "$kver "* ]]
+            echo "- $m.ko $expected ($kver)" >> "$GITHUB_STEP_SUMMARY"
+          done
