@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 1993-2024, NVIDIA CORPORATION. All rights reserved.
+ * Copyright (c) 1993-2026, NVIDIA CORPORATION. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -41,7 +41,7 @@
 #define ROBUST_CHANNEL_MPEG_ERROR_SW_METHOD             (20)
 #define ROBUST_CHANNEL_ME_ERROR_SW_METHOD               (21)
 #define ROBUST_CHANNEL_VP_ERROR_SW_METHOD               (22)
-#define ROBUST_CHANNEL_RC_LOGGING_ENABLED               (23)
+#define ROBUST_CHANNEL_UNUSED_ERROR_23                  (23)
 #define ROBUST_CHANNEL_VP_ERROR                         (27)
 #define ROBUST_CHANNEL_VP2_ERROR                        (28)
 #define ROBUST_CHANNEL_BSP_ERROR                        (29)
@@ -109,7 +109,7 @@
 #define ROBUST_CHANNEL_NVJPG5_ERROR                     (103)
 #define ROBUST_CHANNEL_NVJPG6_ERROR                     (104)
 #define ROBUST_CHANNEL_NVJPG7_ERROR                     (105)
-#define DESTINATION_FLA_TRANSLATION_ERROR               (108)
+#define NVLINK_REMOTE_TRANSLATION_ERROR                 (108)
 #define SEC_FAULT_ERROR                                 (110)
 #define GSP_RPC_TIMEOUT                                 (119)
 #define GSP_ERROR                                       (120)
@@ -129,12 +129,11 @@
 #define ROBUST_CHANNEL_CE18_ERROR                       (134)
 #define ROBUST_CHANNEL_CE19_ERROR                       (135)
 #define ALI_TRAINING_FAIL                               (136)
-#define NVLINK_FLA_PRIV_ERR                             (137)
+#define NVLINK_PRIV_ERR                                 (137)
 #define ROBUST_CHANNEL_DLA_ERROR                        (138)
 #define ROBUST_CHANNEL_OFA1_ERROR                       (139)
 #define UNRECOVERABLE_ECC_ERROR_ESCAPE                  (140)
 #define ROBUST_CHANNEL_FAST_PATH_ERROR                  (141)
-// Bug 4175886 - Use this new value for all chips once GB20X is released
 #define ROBUST_CHANNEL_NVENC3_ERROR                     (142)
 #define GPU_INIT_ERROR                                  (143)
 #define NVLINK_SAW_ERROR                                (144)
@@ -151,12 +150,37 @@
 #define NVLINK_SW_DEFINED_ERROR                         (155)
 #define RESOURCE_RETIREMENT_EVENT                       (156)
 #define RESOURCE_RETIREMENT_FAILURE                     (157)
-
 #define GPU_FATAL_TIMEOUT                               (158)
 #define ROBUST_CHANNEL_CHI_NON_DATA_ERROR               (159)
 #define CHANNEL_RETIREMENT_EVENT                        (160)
 #define CHANNEL_RETIREMENT_FAILURE                      (161)
-#define ROBUST_CHANNEL_LAST_ERROR                       (161)
+#define ISINK_REENGAGED                                 (162)
+#define ISINK_DISENGAGED                                (163)
+#define ISINK_LOW_LIFETIME                              (164)
+#define ISINK_ZERO_LIFETIME                             (165)
+#define NVLINK_SECURE_NVLE_ERROR                        (166)
+#define PCIE_FATAL_TIMEOUT                              (167)
+#define REDUCED_GPU_MEMORY_CAPACITY                     (168)
+#define SEC2_HALT_ERROR                                 (169)
+#define NVLINK_SECURE_ERROR                             (170)
+#define UNCORRECTABLE_DRAM_ERROR                        (171)
+#define UNCORRECTABLE_SRAM_ERROR                        (172)
+#define C2C_FATAL_LINK_FAILURE                          (173)
+#define ROBUST_CHANNEL_UNUSED_ERROR_174                 (174)
+#define MEMORY_SUBSYSTEM_ERROR                          (175)
+#define PCIE_CORRECTABLE_ERROR_FAULT                    (176)
+#define BANK_REMAPPING_EVENT                            (177)
+#define REMOTE_TRANSLATION_POISON_ERROR                 (178)
+#define GPU_CONTAINMENT_ERROR                           (179)
+#define RIST_ERROR                                      (180)
+#define C2C_TRAINING_FAILURE                            (181)
+#define PCIE_RESET_FAILURE                              (182)
+#define GSP_OOM_ERROR                                   (183)
+#define RESERVED9_ERROR                                 (184)
+#define SPARING_EVENT                                   (185)
+#define COHERENCY_ERROR                                 (186)
+
+#define ROBUST_CHANNEL_LAST_ERROR                       (186)
 
 // Indexed CE reference
 #define ROBUST_CHANNEL_CE_ERROR(x)                                        \
@@ -223,7 +247,6 @@
          (x - ROBUST_CHANNEL_NVDEC5_ERROR + 5))))
 
 // Indexed NVENC reference
-// Bug 4175886 - Use this new value for all chips once GB20X is released
 #define ROBUST_CHANNEL_NVENC_ERROR(x)                       \
     ((x == 0) ? (ROBUST_CHANNEL_NVENC0_ERROR) :             \
                 ((x == 1) ? (ROBUST_CHANNEL_NVENC1_ERROR) : \

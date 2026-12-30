@@ -24,11 +24,15 @@
 #include "kernel/gpu/fifo/kernel_channel.h"
 #include "kernel/mem_mgr/mem.h"
 #include "kernel/mem_mgr/os_desc_mem.h"
+#include "kernel/mem_mgr/video_mem.h"
+#include "kernel/mem_mgr/system_mem.h"
 #include "kernel/gpu/mmu/kern_gmmu.h"
 #include "platform/sli/sli.h"
 
 #include "published/volta/gv100/dev_pbdma.h"
 #include "rmapi/rs_utils.h"
+#include "rmapi/rmapi.h"
+#include "core/locks.h"
 
 /**
  * @brief Verify that the given userd physical address is of the correct size
@@ -194,6 +198,9 @@ kchannelCreateUserdMemDesc_GV100
 
     // Get the userd memdesc for the gpu
     pUserdMemDescForSubDev = memdescGetMemDescFromGpu(pUserdMemory->pMemDesc, pGpu);
+
+    NV_CHECK_OR_RETURN(LEVEL_ERROR, !memdescIsReadOnlyForDevice(pUserdMemDescForSubDev),
+                       NV_ERR_INSUFFICIENT_PERMISSIONS);
 
     // check that the memory is not VPR
     if (memdescGetFlag(pUserdMemDescForSubDev, MEMDESC_ALLOC_FLAGS_PROTECTED))

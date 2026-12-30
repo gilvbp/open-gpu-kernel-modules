@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -57,7 +57,8 @@ gpuBuildClassDB_IMPL(OBJGPU *pGpu)
     for (i = 0; i < pEngineOrder->numClassDescriptors; i++)
     {
         // RMCONFIG: throw out any that are not supported
-        if (pClassStatic[i].externalClassId == (NvU32)~0)
+        if (pClassStatic[i].externalClassId == (NvU32)~0 ||
+            pClassStatic[i].engDesc == ENG_INVALID)
             continue;
 
         numClasses++;
@@ -86,7 +87,8 @@ gpuBuildClassDB_IMPL(OBJGPU *pGpu)
     for (j = 0; j < pEngineOrder->numClassDescriptors; j++)
     {
         // RMCONFIG: skip over any that are not supported
-        if (pClassStatic[j].externalClassId == (NvU32)~0)
+        if (pClassStatic[j].externalClassId == (NvU32)~0 ||
+            pClassStatic[j].engDesc == ENG_INVALID)
             continue;
 
         // store info for class in class DB entry
@@ -380,7 +382,8 @@ _gpuAddClassToClassDBByEngTagClassId(OBJGPU *pGpu, ENGDESCRIPTOR *pEngDesc, NvU3
     for (i = 0; i < pEngineOrder->numClassDescriptors; i++)
     {
         // RMCONFIG: skip over any that are not supported
-        if (pClassDesc[i].externalClassId == (NvU32)~0)
+        if (pClassDesc[i].externalClassId == (NvU32)~0 ||
+            pClassDesc[i].engDesc == ENG_INVALID)
             continue;
 
         if (((NULL == pEngDesc) || (pClassDesc[i].engDesc == *pEngDesc)) &&
@@ -464,18 +467,44 @@ gpuAddClassToClassDBByEngTagClassId_IMPL(OBJGPU *pGpu, ENGDESCRIPTOR engDesc, Nv
 }
 
 /*!
- * @brief Add a class to class DB with given Engine Tag.
+ * @brief Add classes to class DB with given Engine Tag.
  *
  * @side Sets engineDB.bValid to NV_FALSE.
  *
  * @param[in] pGpu      OBJGPU pointer
- * @param[in] engDesc   Engine ID of Class to be added to Class DB
+ * @param[in] engDesc   Engine ID of Classes to be added to Class DB
  *
  * @returns NV_STATUS - NV_OK always.
  */
 NV_STATUS gpuAddClassToClassDBByEngTag_IMPL(OBJGPU *pGpu, ENGDESCRIPTOR engDesc)
 {
-    return _gpuAddClassToClassDBByEngTagClassId(pGpu, &engDesc, NULL);
+    GpuEngineOrder        *pEngineOrder = &pGpu->engineOrder;
+    const CLASSDESCRIPTOR *pClassDesc = &pEngineOrder->pClassDescriptors[0];
+    NV_STATUS              status;
+    NvU32                  i;
+
+    //
+    // Restore every static class descriptor for this engine since stubbing
+    // removes all descriptors for the engine.
+    //
+    for (i = 0; i < pEngineOrder->numClassDescriptors; i++)
+    {
+        NvU32 externalClassId;
+
+        // RMCONFIG: skip over any that are not supported
+        if (pClassDesc[i].externalClassId == (NvU32)~0 ||
+            pClassDesc[i].engDesc == ENG_INVALID)
+            continue;
+
+        if (pClassDesc[i].engDesc != engDesc)
+            continue;
+
+        externalClassId = pClassDesc[i].externalClassId;
+        status = _gpuAddClassToClassDBByEngTagClassId(pGpu, &engDesc, &externalClassId);
+        NV_CHECK_OK_OR_RETURN(LEVEL_ERROR, status);
+    }
+
+    return NV_OK;
 }
 
 /*!
@@ -509,23 +538,23 @@ static NV_STATUS
 _gpuDeleteClassFromClassDBByEngTagClassId(OBJGPU *pGpu, ENGDESCRIPTOR *pEngDesc, NvU32 *pExternalClassId)
 {
     GpuClassDb *pClassDB = &pGpu->classDB;
-    NvU32 i, j;
 
     NV_CHECK_OR_RETURN(LEVEL_INFO, (NULL != pEngDesc) || (NULL != pExternalClassId), NV_ERR_INVALID_ARGUMENT);
 
-    for (i = 0; i < pClassDB->numClasses; i++)
+    NvU32 j = 0;
+    for (NvU32 i = 0; i < pClassDB->numClasses; i++)
     {
         if (((NULL == pEngDesc) || (pClassDB->pClasses[i].engDesc == *pEngDesc)) &&
             ((NULL == pExternalClassId) || (pClassDB->pClasses[i].externalClassId == *pExternalClassId)))
         {
-            for (j = i; j < pClassDB->numClasses - 1; j++)
-            {
-                pClassDB->pClasses[j] = pClassDB->pClasses[j + 1];
-            }
-            pClassDB->numClasses--;
-            i--;    // Be sure to check the new entry at index i on the next loop.
+            // delete this index
+            continue;
         }
+
+        pClassDB->pClasses[j] = pClassDB->pClasses[i];
+        j++;
     }
+    pClassDB->numClasses = j;
 
     pGpu->engineDB.bValid = NV_FALSE;
 

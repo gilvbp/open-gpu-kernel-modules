@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2016-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2016-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -22,7 +22,7 @@
  */
 
 #include "core/locks.h"
-#include "rmapi/event.h"
+#include "rmapi/event_api.h"
 #include "rmapi/rmapi.h"
 #include "rmapi/rmapi_utils.h"
 #include "kernel/gpu/falcon/kernel_falcon.h"
@@ -99,7 +99,7 @@ chandesConstruct_IMPL
     //
     if (kfifoIsHostEngineExpansionSupported(pKernelFifo) &&
         RM_ENGINE_TYPE_IS_VALID(kchannelGetEngineType(pKernelChannel)) &&
-       ((gpuIsCCorApmFeatureEnabled(pGpu) || bMIGInUse) ||
+       ((gpuIsCCFeatureEnabled(pGpu) || bMIGInUse) ||
         kfifoIsPerRunlistChramEnabled(pKernelFifo)))
     {
         if (rmapiutilIsExternalClassIdInternalOnly(pParams->externalClassId))
@@ -245,8 +245,8 @@ chandesConstruct_IMPL
     if (status != NV_OK)
     {
         NV_PRINTF(LEVEL_ERROR,
-                  "Invalid object allocation request on channel:0x%08x\n",
-                  kchannelGetDebugTag(pKernelChannel));
+            "Invalid object allocation request on " FMT_CHANNEL_DEBUG_TAG "\n",
+            kchannelGetDebugTag(pKernelChannel));
         SLI_LOOP_RETURN(status);
     }
     SLI_LOOP_END

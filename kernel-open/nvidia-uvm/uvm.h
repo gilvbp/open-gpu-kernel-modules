@@ -1,5 +1,5 @@
 /*******************************************************************************
-    Copyright (c) 2013-2024 NVIDIA Corporation
+    Copyright (c) 2013-2026 NVIDIA Corporation
 
     Permission is hereby granted, free of charge, to any person obtaining a copy
     of this software and associated documentation files (the "Software"), to
@@ -45,20 +45,20 @@
 //     #endif
 // 3) Do the same thing for the function definition, and for any structs that
 //    are taken as arguments to these functions.
-// 4) Let this change propagate over to cuda_a and bugfix_main, so that the CUDA
+// 4) Let this change propagate over to bugfix_main, so that the CUDA
 //    and nvidia-cfg libraries can start using the new API by bumping up the API
 //    version number it's using.
 //    Places where UVM_API_REVISION is defined are:
-//      drivers/gpgpu/cuda/cuda.nvmk (cuda_a)
+//      drivers/gpgpu/cuda/cuda.nvmk (bugfix_main)
 //      drivers/setup/linux/nvidia-cfg/makefile.nvmk (bugfix_main)
-// 5) Once the bugfix_main and cuda_a changes have made it back into chips_a,
+// 5) Once the bugfix_main changes have made it back into chips_a,
 //    remove the old API declaration, definition, and any old structs that were
 //    in use.
 
 #ifndef _UVM_H_
 #define _UVM_H_
 
-#define UVM_API_LATEST_REVISION 13
+#define UVM_API_LATEST_REVISION 14
 
 #if !defined(UVM_API_REVISION)
 #error "please define UVM_API_REVISION macro to a desired version number or UVM_API_LATEST_REVISION macro"
@@ -137,10 +137,9 @@ NV_STATUS UvmSetDriverVersion(NvU32 major, NvU32 changelist);
 //     flags: (INPUT)
 //         Must be a combination of 0 or more of following flags:
 //
-//         - UVM_INIT_FLAGS_DISABLE_HMM
+//         - UVM_INIT_FLAGS_DISABLE_PAGEABLE_ACCESS
 //             Specifying this flag will only have an effect if the system
 //             allows GPUs to read/write system (CPU) pageable memory and the
-//             GPUs do not have hardware support to do it transparently, and the
 //             UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE flag is not specified.
 //             In such cases pageable access from the GPU will be disabled.
 //
@@ -149,14 +148,23 @@ NV_STATUS UvmSetDriverVersion(NvU32 major, NvU32 changelist);
 //             allocations, etc. that has not been registered for CUDA access
 //             using cudaHostRegister.
 //
+//          - UVM_INIT_FLAGS_DISABLE_PAGEABLE_MIGRATIONS
+//             Specifying this flag will only have an effect if the system
+//             allows GPUs to read/write system (CPU) pageable memory and the
+//             UVM_INIT_FLAGS_DISABLE_PAGEABLE_ACCESS and
+//             UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE flags are not
+//             specified. In such cases pageable migrations to the GPU will be
+//             disabled. Any migration attempts to the GPU will cause migrations
+//             to the CPU NUMA node closest to the GPU.
+//
 //         - UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE
 //             Specifying this flag will prevent UVM from creating any
 //             association between this process and the UVM file descriptor.
 //             Pageable memory access of any kind will be disabled (regardless
-//             of whether UVM_INIT_FLAGS_DISABLE_HMM was specified) and the GPU
-//             resources used by the UVM file descriptor will be freed when the
-//             last reference to the file is dropped rather than when this
-//             process exits.
+//             of whether UVM_INIT_FLAGS_DISABLE_PAGEABLE_ACCESS was specified)
+//             and the GPU resources used by the UVM file descriptor will be
+//             freed when the last reference to the file is dropped rather than
+//             when this process exits.
 //
 //             If this flag is not specified, calling UvmMemMap or
 //             UvmAllocSemaphorePool on the same file from a different process
@@ -225,7 +233,7 @@ NV_STATUS UvmDeinitialize(void);
 //
 // Arguments:
 //     flags: (INPUT)
-//         Must be zero.  UVM will be reinitialized with the
+//         Must be zero. UVM will be reinitialized with the
 //         Same flags that were passed to UvmInitialize() originally.
 //
 // Error codes:
@@ -335,6 +343,12 @@ NV_STATUS UvmIsPageableMemoryAccessSupportedOnGpu(const NvProcessorUuid *gpuUuid
 // NvRmControl(NVC637_CTRL_CMD_GET_UUID). Otherwise, if the GPU is not SMC
 // capable or SMC enabled, the physical GPU UUID must be used.
 //
+// GPU registration may fail if certain features, such as those required to
+// support pageable memory, could not be initialised. Registration may succeed
+// if callers retry after explicitly requesting these features be disabled when
+// calling UvmInitialize(), for example by passing
+// UVM_INIT_FLAGS_DISABLE_PAGEABLE_ACCESS.
+//
 // Arguments:
 //     gpuUuid: (INPUT)
 //         UUID of the physical GPU to register.
@@ -344,6 +358,12 @@ NV_STATUS UvmIsPageableMemoryAccessSupportedOnGpu(const NvProcessorUuid *gpuUuid
 //         This should be NULL if the GPU is not SMC capable or SMC enabled.
 //
 // Error codes:
+//
+//     NV_ERR_BUSY_RETRY:
+//         Registration of the GPU failed because not all features required
+//         to support the VA space could be enabled. Caller should retry after
+//         disabling certain features when creating the VA space.
+//
 //     NV_ERR_NO_MEMORY:
 //         Internal memory allocation failed.
 //
@@ -409,10 +429,7 @@ NV_STATUS UvmRegisterGpu(const NvProcessorUuid *gpuUuid,
 // Any GPU VA spaces or channels that were registered on this GPU using
 // UvmRegisterGpuVaSpace or UvmRegisterChannel respectively, will be
 // unregistered. Any state that was set by calling UvmSetPreferredLocation or
-// UvmSetAccessedBy for this GPU will be cleared. Any pages that were associated
-// with a non-migratable range group and had this GPU as their preferred
-// location will have their range group association changed to
-// UVM_RANGE_GROUP_ID_NONE.
+// UvmSetAccessedBy for this GPU will be cleared.
 //
 // If the Confidential Computing feature is enabled in the system, any VA
 // ranges allocated using UvmAllocSemaphorePool and owned by this GPU will be
@@ -458,17 +475,12 @@ NV_STATUS UvmUnregisterGpu(const NvProcessorUuid *gpuUuid);
 // on this GPU with the mapping and caching attributes as specified during that
 // call, or with default attributes if none were specified.
 //
-// Any VA ranges that had a preferred location set to this GPU will be mapped on
-// this GPU only if this GPU is not fault-capable and the VA range belongs to a
-// non-migratable range group. If such a mapping cannot be established, an error
-// is returned.
-//
 // Any VA ranges which have accessed-by set for this GPU will be mapped on this
 // GPU. If that VA range resides in a PCIe peer GPU's memory and P2P support
 // between the two GPUs has not been enabled via UvmEnablePeerAccess, then a
 // mapping won't be established. Also, if read duplication is enabled for this
 // VA range, or its preferred location is set to this GPU, and this GPU is a
-// fault-capable GPU, then a mapping will not be established.  If this is a
+// fault-capable GPU, then a mapping will not be established. If this is a
 // non-fault-capable GPU and a mapping cannot be established, then an error is
 // returned.
 //
@@ -905,217 +917,13 @@ NV_STATUS UvmReleaseVa(void     *base,
                        NvLength  length);
 
 //------------------------------------------------------------------------------
-// UvmCreateRangeGroup
-//
-// Creates a new range group. Virtual address ranges can be associated with
-// this range group as outlined in UvmSetRangeGroup.
-//
-// Arguments:
-//     rangeGroupId: (OUTPUT)
-//         Id of the newly created range group.
-//
-// Error codes:
-//     NV_ERR_NO_MEMORY:
-//         Internal memory allocation failed.
-//
-//     NV_ERR_INVALID_ARGUMENT:
-//         A NULL pointer was passed in the rangeGroupId argument.
-//
-//     NV_ERR_GENERIC:
-//         Unexpected error. We try hard to avoid returning this error code,
-//         because it is not very informative.
-//
-//------------------------------------------------------------------------------
-NV_STATUS UvmCreateRangeGroup(NvU64 *rangeGroupId);
-
-//------------------------------------------------------------------------------
-// UvmDestroyRangeGroup
-//
-// Destroys a previously created range group. If there are any pages associated
-// with this range group, that association is cleared. i.e. the behavior is the
-// same as associating those pages with UVM_RANGE_GROUP_ID_NONE via a call to
-// UvmSetRangeGroup.
-//
-// Arguments:
-//     rangeGroupId: (INPUT)
-//         Id of the range group to be destroyed.
-//
-// Error codes:
-//     NV_ERR_OBJECT_NOT_FOUND:
-//         rangeGroupId was not created by a previous call to
-//         UvmCreateRangeGroup.
-//
-//     NV_ERR_GENERIC:
-//         Unexpected error. We try hard to avoid returning this error code,
-//         because it is not very informative.
-//
-//------------------------------------------------------------------------------
-NV_STATUS UvmDestroyRangeGroup(NvU64 rangeGroupId);
-
-//------------------------------------------------------------------------------
-// UvmSetRangeGroup
-//
-// Associates the pages in a virtual address (VA) range with the specified
-// range group. The base address and length of the VA range must be aligned to
-// the smallest page size supported by the CPU. If any pages in that VA range
-// were associated with another range group, that association is changed to
-// this range group. The VA range must have been allocated via either UvmAlloc
-// or UvmMemMap.
-//
-// If the range group was made non-migratable by a previous call to
-// UvmPreventMigrationRangeGroups, then all pages in the VA range are migrated
-// to their preferred location if they are not already located there. If any
-// page does not have a preferred location or if the preferred location is a
-// fault-capable GPU, an error is returned.
-//
-// If rangeGroupId is UVM_RANGE_GROUP_ID_NONE, then all pages in the VA range
-// will have their range group association removed.
-//
-// Arguments:
-//     base: (INPUT)
-//         Base address of the virtual address range.
-//
-//     length: (INPUT)
-//         Length, in bytes, of the range.
-//
-//     rangeGroupId: (INPUT)
-//         Id of the range group to associate the VA range with.
-//
-// Errors:
-//     NV_ERR_NO_MEMORY:
-//         Internal memory allocation failed.
-//
-//     NV_ERR_INVALID_ADDRESS:
-//         base and length are not properly aligned or don't represent a valid
-//         address range.
-//
-//     NV_ERR_INVALID_DEVICE:
-//         The range group is non-migratable and at least one page in the VA
-//         range either does not have a preferred location or its preferred
-//         location is a fault-capable GPU.
-//
-//     NV_ERR_OBJECT_NOT_FOUND:
-//         rangeGroupId was not created by a previous call to
-//         UvmCreateRangeGroup.
-//
-//     NV_ERR_GENERIC:
-//         Unexpected error. We try hard to avoid returning this error code,
-//         because it is not very informative.
-//
-//------------------------------------------------------------------------------
-NV_STATUS UvmSetRangeGroup(void     *base,
-                           NvLength  length,
-                           NvU64     rangeGroupId);
-
-//------------------------------------------------------------------------------
-// UvmPreventMigrationRangeGroups
-//
-// Migrates all pages associated with the specified range groups to their
-// preferred location and prevents them from being migrated on faults from
-// either the CPU or the GPU. Any unpopulated pages are populated at the
-// preferred location. If any page does not have a preferred location or if the
-// preferred location is a fault-capable GPU, an error is returned. All the
-// specified range groups must be valid range groups allocated using
-// UvmCreateRangeGroup.
-//
-// All pages associated with the specified range groups are mapped at the
-// preferred location and from all the GPUs present in the accessed-by list of
-// those pages, provided establishing a mapping is possible. If any page
-// associated with any of the specified range groups has a preferred location
-// set to a non-fault-capable GPU, and another non-fault-capable GPU is in the
-// accessed-by list of the page but P2P support between both GPUs is not
-// enabled, an error is returned.
-//
-// GPUs are allowed to map any pages belonging to these range groups on faults.
-// If establishing such a mapping is not possible, the fault is fatal.
-//
-// Existing CPU mappings to any pages belonging to these range groups are
-// revoked, even if the pages are in system memory and even if the CPU is in
-// the accessed-by list of those pages. The CPU is not allowed to map these
-// pages on faults even if they are located in system memory and so, CPU faults
-// to these pages are always fatal.
-//
-// Multiple calls to UvmPreventMigrationRangeGroups are not refcounted. i.e.
-// calling UvmPreventMigrationRangeGroups on a range group on which
-// UvmPreventMigrationRangeGroups has already been called results in a no-op.
-//
-// Arguments:
-//     rangeGroupIds: (INPUT)
-//         An array of range group IDs.
-//
-//     numGroupIds: (INPUT)
-//         Number of items in the rangeGroupIds array.
-//
-// Errors:
-//     NV_ERR_NO_MEMORY:
-//         Internal memory allocation failed.
-//
-//     NV_ERR_OBJECT_NOT_FOUND:
-//         One or more rangeGroupIds was not found.
-//
-//     NV_ERR_INVALID_ARGUMENT:
-//         A NULL pointer was passed in for rangeGroupIds or numGroupIds was
-//         zero.
-//
-//     NV_ERR_INVALID_DEVICE:
-//         At least one page in one of the VA ranges associated with these range
-//         groups does not have a preferred location or its preferred location
-//         is a fault-capable GPU. Or the preferred location has been set to a
-//         non-fault-capable GPU, and another non-fault-capable GPU is present
-//         in the accessed-by list of a page but P2P support between both GPUs
-//         has not been enabled.
-//
-//     NV_ERR_GENERIC:
-//         Unexpected error. We try hard to avoid returning this error code,
-//         because it is not very informative.
-//
-//------------------------------------------------------------------------------
-NV_STATUS UvmPreventMigrationRangeGroups(const NvU64 *rangeGroupIds,
-                                         NvLength     numGroupIds);
-
-//------------------------------------------------------------------------------
-// UvmAllowMigrationRangeGroups
-//
-// Undoes the effect of UvmPreventMigrationRangeGroups. Pages associated with
-// these range groups are now allowed to migrate at any time, and CPU or GPU
-// faults to these pages are no longer fatal. All the specified range groups
-// must be valid range groups allocated using UvmCreateRangeGroup.
-//
-// Multiple calls to UvmAllowMigrationRangeGroups are not refcounted. i.e.
-// calling UvmAllowMigrationRangeGroups on a range group on which
-// UvmAllowMigrationRangeGroups has already been called results in a no-op.
-//
-// Arguments:
-//     rangeGroupIds: (INPUT)
-//         An array of range group IDs.
-//
-//     numGroupIds: (INPUT)
-//         Number of items in the rangeGroupIds array.
-//
-// Errors:
-//     NV_ERR_OBJECT_NOT_FOUND:
-//         One or more rangeGroupIds was not found.
-//
-//     NV_ERR_INVALID_ARGUMENT:
-//         A NULL pointer was passed in for rangeGroupIds or numGroupIds was
-//         zero.
-//
-//     NV_ERR_GENERIC:
-//         Unexpected error. We try hard to avoid returning this error code,
-//         because it is not very informative.
-//
-//------------------------------------------------------------------------------
-NV_STATUS UvmAllowMigrationRangeGroups(const NvU64 *rangeGroupIds,
-                                       NvLength     numGroupIds);
-
-//------------------------------------------------------------------------------
 // UvmAlloc
 //
 // Creates a new mapping in the virtual address space of the process, populates
 // it at the specified preferred location, maps it on the provided list of
-// processors if feasible and associates the range with the given range group.
-// If the preferredLocationUuid is the UUID of the CPU, preferred location is
-// set to all CPU nodes allowed by the global and thread memory policies.
+// processors if feasible. If the preferredLocationUuid is the UUID of the CPU,
+// preferred location is set to all CPU nodes allowed by the global and thread
+// memory policies.
 //
 // This API is equivalent to the following code sequence:
 //     UvmMemMap(base, length);
@@ -1123,7 +931,6 @@ NV_STATUS UvmAllowMigrationRangeGroups(const NvU64 *rangeGroupIds,
 //     for (i = 0; i < accessedByCount; i++) {
 //         UvmSetAccessedBy(base, length, &accessedByUuids[i]);
 //     }
-//     UvmSetRangeGroup(base, length, rangeGroupId);
 //     UvmMigrate(base, length, preferredLocationUuid, 0);
 //
 // Please see those APIs for further details on their behavior. If an error is
@@ -1152,9 +959,6 @@ NV_STATUS UvmAllowMigrationRangeGroups(const NvU64 *rangeGroupIds,
 //     accessedByCount: (INPUT)
 //         Number of elements in the accessedByUuids array.
 //
-//     rangeGroupId: (INPUT)
-//         ID of the range group to associate this VA range with.
-//
 // Errors:
 //     NV_ERR_UVM_ADDRESS_IN_USE:
 //         The requested address range overlaps with an existing allocation.
@@ -1168,9 +972,6 @@ NV_STATUS UvmAllowMigrationRangeGroups(const NvU64 *rangeGroupIds,
 //         accessedByUuids array was not registered or the UUID represents a GPU
 //         that has no VA space registered for it.
 //
-//     NV_ERR_OBJECT_NOT_FOUND:
-//         rangeGroupId was not found.
-//
 //     NV_ERR_NO_MEMORY:
 //         Internal memory allocation failed.
 //
@@ -1183,8 +984,7 @@ NV_STATUS UvmAlloc(void                  *base,
                    NvLength               length,
                    const NvProcessorUuid *preferredLocationUuid,
                    const NvProcessorUuid *accessedByUuids,
-                   NvLength               accessedByCount,
-                   NvU64                  rangeGroupId);
+                   NvLength               accessedByCount);
 
 //------------------------------------------------------------------------------
 // UvmFree
@@ -1281,9 +1081,8 @@ NV_STATUS UvmCleanUpZombieResources(void);
 // a GPU VA space is registered in the future for a GPU which is unable to map
 // this allocation, that GPU VA space registration will fail.
 //
-// The pages in this VA range cannot be associated with range groups, cannot be
-// the target for read duplication, cannot have a preferred location set, and
-// cannot have any accessed-by processors.
+// The pages in this VA range cannot be the target for read duplication, cannot
+// have a preferred location set, and cannot have any accessed-by processors.
 //
 // The VA range can be unmapped and freed via a call to UvmFree.
 //
@@ -1456,25 +1255,19 @@ NV_STATUS UvmAllocDeviceP2P(NvProcessorUuid gpuUuid,
 // they will not be migrated.
 //
 // If the input virtual range corresponds to system-allocated pageable memory,
-// and UvmIsPageableMemoryAccessSupported reports that pageable memory access
-// is supported, then the driver will populate any unpopulated pages at the
+// and UvmIsPageableMemoryAccessSupported reports that pageable memory access is
+// supported, then the driver will populate any unpopulated pages at the
 // destination processor and migrate the data from any source location to the
-// destination. Pages in the VA range are migrated even if their preferred
-// location is set to a processor other than the destination processor.
-// If the accessed-by list of any of the pages in the VA range is not empty,
-// then mappings to those pages from all the appropriate processors are updated
-// to refer to the new location if establishing such a mapping is possible.
-// Otherwise, those mappings are cleared.
-// Note that in this case, software managed pageable memory does not support
-// migration of MAP_SHARED, file-backed, or PROT_NONE mappings.
-//
-// If any pages in the given VA range are associated with a range group which
-// has been made non-migratable via UvmPreventMigrationRangeGroups, then those
-// pages are not migrated and the mappings on the destination processor for
-// those pages are left unmodified. If the VA range is associated with a
-// migratable range group and the destination processor is a non-fault-capable
-// GPU, then an error is returned if that GPU is in the accessed-by list of the
-// VA range but that GPU is not the preferred location.
+// destination. On coherent platforms, if the destination processor is a GPU and
+// the GPU is not a NUMA node, pages will be populated on the closest CPU NUMA
+// node if they are not already populated anywhere. Pages in the VA range are
+// migrated even if their preferred location is set to a processor other than
+// the destination processor. If the accessed-by list of any of the pages in the
+// VA range is not empty, then mappings to those pages from all the appropriate
+// processors are updated to refer to the new location if establishing such a
+// mapping is possible. Otherwise, those mappings are cleared. Note that in this
+// case, software managed pageable memory does not support migration of
+// MAP_SHARED, file-backed, or PROT_NONE mappings.
 //
 // If read duplication is enabled on any pages in the VA range, then those pages
 // are read duplicated at the destination processor, leaving the source copy, if
@@ -1492,9 +1285,7 @@ NV_STATUS UvmAllocDeviceP2P(NvProcessorUuid gpuUuid,
 // Otherwise, those mappings are cleared.
 //
 // If fewer than the number of requested pages were migrated,
-// NV_WARN_MORE_PROCESSING_REQUIRED is returned. An example scenario where this
-// could happen is when UvmPreventMigrationRangeGroups has been called on a
-// range group associated with some pages in this range. If fewer than the
+// NV_WARN_MORE_PROCESSING_REQUIRED is returned. If fewer than the
 // number of requested pages were migrated due to insufficient memory to
 // allocate physical pages or page tables, then NV_ERR_NO_MEMORY is returned.
 //
@@ -1552,10 +1343,6 @@ NV_STATUS UvmAllocDeviceP2P(NvProcessorUuid gpuUuid,
 //     NV_ERR_GENERIC:
 //         Unexpected error. We try hard to avoid returning this error code,
 //         because it is not very informative.
-//
-//     NV_WARN_MORE_PROCESSING_REQUIRED:
-//         Fewer than the number of requested pages were migrated because some
-//         pages were associated with a non-migratable range group.
 //
 //------------------------------------------------------------------------------
 NV_STATUS UvmMigrate(void                  *base,
@@ -1641,10 +1428,6 @@ NV_STATUS UvmMigrate(void                  *base,
 //         Unexpected error. We try hard to avoid returning this error code,
 //         because it is not very informative.
 //
-//     NV_WARN_MORE_PROCESSING_REQUIRED:
-//         Fewer than the number of requested pages were migrated because some
-//         pages were associated with a non-migratable range group.
-//
 //------------------------------------------------------------------------------
 NV_STATUS UvmMigrateAsync(void                  *base,
                           NvLength               length,
@@ -1654,56 +1437,97 @@ NV_STATUS UvmMigrateAsync(void                  *base,
                           NvU32                  semaphorePayload);
 
 //------------------------------------------------------------------------------
-// UvmMigrateRangeGroup
+// UvmQueryResidency
 //
-// Migrates the backing of all virtual address ranges associated with the given
-// range group to the specified destination processor. The behavior of this API
-// is equivalent to calling UvmMigrate with preferredCpuMemoryNode = -1 on each
-// VA range associated with this range group.
+// Queries the residency information for a virtual address range. This function
+// determines which processor (CPU or GPU) has the majority of pages resident
+// in the specified range.
 //
-// Any errors encountered during migration are returned immediately. No attempt
-// is made to migrate the remaining unmigrated ranges and the ranges that are
-// already migrated are not rolled back to their previous location.
+// This implementation uses move_pages() first to query page residency for
+// non-managed memory, with a fallback to UVM kernel tracking for pages not
+// found by move_pages(). The fallback is used for all UVM-managed memory and
+// for HMM pages that are GPU-resident (which move_pages() cannot locate).
 //
-// The range group id specified must have been allocated via
-// UvmCreateRangeGroup.
+// The NUMA node information is always tracked and reported. For CPU residency,
+// it reports the specific NUMA node where the majority of CPU pages are
+// resident. For GPU residency, it reports the GPU's NUMA node ID if the GPU
+// has NUMA support (coherent systems), or NUMA_NO_NODE (-1) for non-coherent
+// systems where the pages reside in GPU memory.
+//
+// Behavioral notes:
+// - Reserved but unpopulated ranges return NV_OK with zero UUID.
+// - Integrated GPUs share system RAM with the CPU. For these
+//   GPUs, residency always reports CPU UUID.
+// - The function samples pages at the specified stride interval. Larger
+//   strides provide faster queries but with reduced accuracy.
+// - In a tie (equal page counts), GPU wins over CPU. This prioritizes
+//   GPU-optimal code paths.
 //
 // Arguments:
-//     rangeGroupId: (INPUT)
-//         Id of the range group whose associated VA ranges have to be migrated.
+//     base: (INPUT)
+//         Base virtual address for querying residency. Must be aligned to the
+//         OS page size. The queried range must be homogeneous, it should
+//         consist entirely of Managed Memory or entirely of non-managed memory
+//         (system malloc, HMM, ATS, etc.). Querying a range that mixes managed
+//         and non-managed memory types will return NV_ERR_INVALID_ADDRESS.
 //
-//     destinationUuid: (INPUT)
-//         UUID of the physical GPU if the GPU is not SMC capable or SMC
-//         enabled, the GPU instance UUID of the partition, or the CPU UUID to
-//         migrate pages to.
+//     length: (INPUT)
+//         Length in bytes of the virtual address range to query. Must be a
+//         positive multiple of the OS page size.
+//
+//     sampling_stride: (INPUT)
+//         The stride (distance) between sampled addresses in the residency
+//         query. Must be a positive multiple of the OS page size. Larger
+//         values provide faster queries but with reduced accuracy.
+//
+//     resident_uuid_out: (OUTPUT)
+//         UUID of the processor where the majority of pages are resident. This
+//         will be the CPU UUID, a GPU UUID, or a zero UUID if no pages are
+//         resident.
+//
+//     resident_nid_out: (OUTPUT)
+//         NUMA node ID providing locality information based on resident_uuid_out:
+//         - If resident_uuid_out is CPU: The NUMA node where the majority of
+//           CPU pages reside
+//         - If resident_uuid_out is a coherent GPU: The GPU's NUMA node ID
+//         - If resident_uuid_out is a non-coherent GPU: NUMA_NO_NODE (-1)
+//         - If resident_uuid_out is zero UUID: NUMA_NO_NODE (-1)
+//         - If NUMA unavailable: NUMA_NO_NODE (-1)
+//
+//         Note: Integrated GPUs report CPU UUID (see behavioral notes above),
+//         so the NUMA node will follow CPU rules and report the actual CPU
+//         NUMA node where the memory resides.
 //
 // Error codes:
-//     NV_ERR_OBJECT_NOT_FOUND:
-//         Either UVM_RANGE_GROUP_ID_NONE was specified or the rangeGroupId was
-//         not found.
+//     NV_OK:
+//         Success. The residency information has been populated.
 //
-//     NV_ERR_INVALID_DEVICE:
-//         destinationUuid does not represent a valid processor such as a CPU or
-//         a GPU with a GPU VA space registered for it.
+//     NV_ERR_INVALID_ARGUMENT:
+//         base, resident_uuid_out, or resident_nid_out is NULL, or length is 0,
+//         or sampling_stride is 0, or sampling_stride is not a multiple of the
+//         OS page size, or the range is not properly aligned.
+//
+//     NV_ERR_INVALID_ADDRESS:
+//         The specified virtual address range is invalid or not accessible, or
+//         the range mixes UVM-managed and non-managed memory types.
+//
+//     NV_ERR_INVALID_STATE:
+//         UVM has not been initialized via UvmInitialize().
 //
 //     NV_ERR_NO_MEMORY:
 //         Internal memory allocation failed.
 //
-//     NV_ERR_OUT_OF_RANGE:
-//         One or more of the VA ranges exceeds the largest virtual address
-//         supported by the destination processor.
-//
 //     NV_ERR_GENERIC:
 //         Unexpected error. We try hard to avoid returning this error code,
-//         because it is not very informative.
-//
-//     NV_WARN_MORE_PROCESSING_REQUIRED:
-//         Fewer than requested pages were migrated because for example, the
-//         range group was non-migratable.
+//         because it is not very informative. This is typically returned when
+//         an unmapped errno value is encountered.
 //
 //------------------------------------------------------------------------------
-NV_STATUS UvmMigrateRangeGroup(NvU64                  rangeGroupId,
-                               const NvProcessorUuid *destinationUuid);
+NV_STATUS UvmQueryResidency(void *base,
+                            NvLength length,
+                            NvLength sampling_stride,
+                            NvProcessorUuid *resident_uuid_out,
+                            NvS32 *resident_nid_out);
 
 //------------------------------------------------------------------------------
 // UvmPopulatePageable
@@ -1813,10 +1637,9 @@ NV_STATUS UvmMemMap(void     *base,
 // previously reserved via UvmReserveVa.
 //
 // Any mappings created within this VA range are considered non-migratable.
-// Consequently, pages cannot be associated with range groups, cannot be
-// the target for read duplication, cannot have a preferred location set,
-// cannot have any accessed-by processors, and any GPU faults within this range
-// are fatal.
+// Consequently, pages cannot be the target for read duplication, cannot have a
+// preferred location set, cannot have any accessed-by processors, and any GPU
+// faults within this range are fatal.
 //
 // Mappings within this range neither create nor modify any CPU mappings, even
 // if the mappings came from a region previously reserved via UvmReserveVa.
@@ -2035,7 +1858,6 @@ NV_STATUS UvmMapExternalAllocation(void                              *base,
 //     length: (INPUT)
 //         Length, in bytes, of the range. The length must be 64K aligned.
 //
-//
 //     gpuUuid: (INPUT)
 //         UUID of the physical GPU if the GPU is not SMC capable or SMC
 //         enabled, or the GPU instance UUID of the partition to map the sparse
@@ -2124,10 +1946,224 @@ NV_STATUS UvmUnmapExternal(void                  *base,
                            NvLength               length,
                            const NvProcessorUuid *gpuUuid);
 
-// TODO: Bug 2732305: Remove this declaration when the new external APIs have
-//       been implemented.
-NV_STATUS UvmUnmapExternalAllocation(void                  *base,
-                                     const NvProcessorUuid *gpuUuid);
+//------------------------------------------------------------------------------
+// UvmIsDmaBufImportSupported
+//
+// Returns true only if the system features support for the Linux kernel
+// DMA-BUF interface.
+//
+// Arguments:
+//     dmaBufImportSupported: (OUTPUT)
+//         Returns true (non-zero) if the system has sufficient support for the
+//         Linux kernel DMA-BUF interface and false (zero) otherwise.
+//
+// Error codes:
+//     NV_ERR_INVALID_STATE:
+//         UVM was not initialized.
+//
+//     NV_ERR_GENERIC:
+//         Unexpected error. We try hard to avoid returning this error code,
+//         because it is not very informative.
+//
+//------------------------------------------------------------------------------
+NV_STATUS UvmIsDmaBufImportSupported(NvBool *dmaBufImportSupported);
+
+//------------------------------------------------------------------------------
+// UvmImportDmaBuf
+//
+// Create a VA range within the process's address space reserved for mapping
+// memory exposed through the kernel DMA-BUF interface through a handle file
+// descriptor. The VA range is not mapped to any physical allocation at the
+// time of creation. Once the DMA-BUF VA range has been created using this API,
+// the user is free to map any number of gpus to the memory referenced by the
+// DMA-BUF (see UvmMapDmaBuf for more details) provided that they are
+// actually capable of mapping that memory. Often the DMA-BUF memories are
+// expected to be PCIe peers or otherwise on self-hosted systems, the CPU must
+// be able to map the memory.
+//
+// The virtual address range, itself, does not impose any restrictions on the
+// alignment of the physical allocations mapped within it. However, both base
+// and length must be aligned to the system page size.
+//
+// The VA range must not overlap with an existing VA range, irrespective of
+// whether the existing range corresponds to a UVM allocation or an external
+// allocation.
+//
+// It is allowed (but not required) for the VA range to come from a region
+// previously reserved via UvmReserveVa.
+//
+// Any mappings created within this VA range are considered non-migratable.
+// Consequently, pages cannot be the target for read duplication, cannot have a
+// preferred location set, cannot have any accessed-by processors, and any GPU
+// faults within this range are fatal.
+//
+// Mappings within this range neither create nor modify any CPU mappings, even
+// if the mappings came from a region previously reserved via UvmReserveVa.
+// This implies that CPU accesses to any mappings within this range will cause
+// a fatal fault if it's not mapped.
+//
+// The VA range is not reclaimed until UvmFree is called on it even if it is
+// fully unmapped from all GPUs either explicitly via UvmUnmapDmaBuf or
+// implicitly via APIs such as UvmUnregisterGpu, UvmUnregisterGpuVaSpace,
+// UvmDisablePeerAccess, etc.
+//
+// Arguments:
+//     base: (INPUT)
+//         Base address of the virtual address range.
+//
+//     length: (INPUT)
+//         Length, in bytes, of the range.
+//
+// Errors:
+//     NV_ERR_INVALID_ADDRESS:
+//         base is NULL or length is zero or at least one of base and length is
+//         not aligned to the system page size, or the length is not equal to
+//         the reported size of the DMA-BUF.
+//
+//     NV_ERR_UVM_ADDRESS_IN_USE:
+//         The requested address range overlaps with an existing allocation.
+//
+//     NV_ERR_NO_MEMORY:
+//         Internal memory allocation failed.
+//
+//------------------------------------------------------------------------------
+NV_STATUS UvmImportDmaBuf(UvmDmaBufFileDescriptor handleFd,
+                          void *base,
+                          NvLength length);
+
+//------------------------------------------------------------------------------
+// UvmMapDmaBuf
+//
+// Maps a buffer exposed by file descriptor through the kernel DMA-BUF interface
+// on the specified GPU. The DMA-BUF can be unmapped from a specific GPU using
+// UvmUnmapDmaBuf or from all GPUs using UvmFree.
+//
+// The virtual address range specified by (base, length) must fall within a VA
+// range previously created with UvmImportDmaBuf. A GPU VA space must
+// have been registered for each GPU in the list. The (base, length) range must
+// lie within the largest possible virtual address supported by the specified
+// GPUs.
+//
+// The page size used for the mapping is the system page size, as the DMA-BUF
+// interface requires exporters to ensure page size alignment for the DMA
+// mapped chunks returned through the dma_buf_map_attachment() call.
+//
+// The page size used for the mapping is the largest supported page size less
+// than or equal to the alignments of base, length, offset, and the allocation
+// page size.
+//
+// If the range specified by (base, length) falls within any existing mappings,
+// the behavior is the same as if UvmUnmapDmaBuf with the range specified by
+// (base, length) had been called first.
+//
+// The underlying buffer must not reside in GPU memory.
+//
+// Arguments:
+//     base: (INPUT)
+//         Base address of the virtual address range.
+//
+//     length: (INPUT)
+//         Length, in bytes, of the range.
+//
+//     gpuUuid: (INPUT)
+//         UUID of the physical GPU if the GPU is not SMC capable or SMC
+//         enabled, or the GPU instance UUID of the partition to map the VA
+//         range.
+//
+// Errors:
+//     NV_ERR_INVALID_ADDRESS:
+//         One of the following occurred:
+//         - base is NULL.
+//         - length is zero.
+//         - either base and length are not aligned to the system page size.
+//         - The requested address range does not fall entirely within an
+//           existing external VA range created with a single call to
+//           UvmCreateExternalRange.
+//         - The mapping page size allowed by the alignments of base, length,
+//           and offset is smaller than the minimum supported page size on the
+//           GPU.
+//         - base or base + length fall within an existing mapping but are not
+//           aligned to that mapping's page size.
+//         - The DMA mappings to the memory backing this DMA-BUF have been
+//           revoked by the exporter, and so no GPU mapping is possible.
+//
+//     NV_ERR_OUT_OF_RANGE:
+//         The range specified by (base, length) exceeds the largest virtual
+//         address supported by one or more of the specified GPUs.
+//
+//     NV_ERR_INVALID_DEVICE:
+//         One of the following occurred:
+//         - The gpu UUID to be mapped was either not registered or has no GPU
+//           VA space registered for it.
+//         - The specified GPU is unable to DMA map the buffer (for example,
+//           the exporter rejected the attachment, the backing store is not
+//           reachable from this GPU, or the requested direction is not
+//           supported).
+//
+//     NV_ERR_NO_MEMORY:
+//         Internal memory allocation failed.
+//
+//     NV_ERR_GENERIC:
+//         Unexpected error. We try hard to avoid returning this error code,
+//         because it is not very informative.
+//
+//------------------------------------------------------------------------------
+NV_STATUS UvmMapDmaBuf(void *base,
+                       NvLength length,
+                       const NvProcessorUuid *gpuUuid);
+
+//------------------------------------------------------------------------------
+// UvmUnmapDmaBuf
+//
+// Unmaps a virtual address range that was mapped using UvmMapDmaBuf from the
+// specified GPU. The range specified by (base, length) must be fully contained
+// within a single DMA-BUF VA range created with UvmImportDmaBuf.
+//
+// If the range specified by (base, length) range partially overlaps existing
+// mappings, the overlapping portion of the existing mappings will be unmapped
+// provided that the split points are aligned to the mappings' respective page
+// sizes. Otherwise, the overlapping portions of the existing mappings will be
+// left in an undefined state.
+//
+// Note that the VA range is not reclaimed until UvmFree is called on it even if
+// all mappings in the created range have been unmapped from all GPUs via this
+// API.
+//
+// Arguments:
+//     base: (INPUT)
+//         Base address of the virtual address range.
+//
+//     length: (INPUT)
+//         The length of the virtual address range.
+//
+//     gpuUuid: (INPUT)
+//         UUID of the physical GPU if the GPU is not SMC capable or SMC
+//         enabled, or the GPU instance UUID of the partition to unmap the VA
+//         range from.
+//
+// Errors:
+//     NV_ERR_INVALID_ADDRESS:
+//         One of the following has occurred:
+//         - base is NULL.
+//         - The requested address range does not fall entirely within an
+//           existing external VA range created with a single call to
+//           UvmImportDmaBuf.
+//         - base or base + length fall within an existing mapping but are not
+//           aligned to that mapping's page size.
+//
+//     NV_ERR_INVALID_DEVICE:
+//         Either gpuUuid does not represent a valid registered GPU or the VA
+//         range corresponding to the given base address is not mapped on the
+//         specified GPU.
+//
+//     NV_ERR_GENERIC:
+//         Unexpected error. We try hard to avoid returning this error code,
+//         because it is not very informative.
+//
+//------------------------------------------------------------------------------
+NV_STATUS UvmUnmapDmaBuf(void *base,
+                         NvLength length,
+                         const NvProcessorUuid *gpuUuid);
 
 //------------------------------------------------------------------------------
 // UvmMapDynamicParallelismRegion
@@ -2141,11 +2177,11 @@ NV_STATUS UvmUnmapExternalAllocation(void                  *base,
 // mapping for the GPU. A GPU VA space must have been registered for the GPU and
 // the GPU must support dynamic parallelism.
 //
-// The mapping is created immediately and not modified until a call to UvmFree
-// Calling UvmFree frees the GPU page table mapping. The range cannot be
-// associated with range groups and any GPU faults within this range are fatal.
-// Also, the pages cannot be the target for read duplication, cannot have a
-// preferred location set, and cannot have any accessed-by processors.
+// The mapping is created immediately and not modified until a call to UvmFree.
+// Calling UvmFree frees the GPU page table mapping. Any GPU faults within this
+// range are fatal. Also, the pages cannot be the target for read duplication,
+// cannot have a preferred location set, and cannot have any accessed-by
+// processors.
 //
 // Note that calling UvmUnregisterGpuVaSpace will also unmap all mappings
 // created via this API on the GPU that the GPU VA space is associated with.
@@ -2222,7 +2258,7 @@ NV_STATUS UvmMapDynamicParallelismRegion(void                  *base,
 // that a write to this page from any processor will collapse the duplicated
 // copies.
 //
-// If UvmMigrate, UvmMigrateAsync or UvmMigrateRangeGroup is called on any pages
+// If UvmMigrate or UvmMigrateAsync is called on any pages
 // in this VA range, then those pages will also be read duplicated on the
 // destination processor for the migration unless the migration is between CPU
 // NUMA nodes, in which case the pages are migrated to the destination NUMA
@@ -2235,11 +2271,6 @@ NV_STATUS UvmMapDynamicParallelismRegion(void                  *base,
 // non-fault-capable GPU is registered after a page has already been
 // read-duplicated, then the copies of that page will be collapsed into a single
 // page.
-//
-// If UvmPreventMigrationRangeGroups has been called on the range group that
-// this VA range is associated with, then the migration and mapping policies
-// outlined above don't take effect until UvmAllowMigrationRangeGroups is called
-// for that range group.
 //
 // If any page in the VA range has a preferred location, then the migration and
 // mapping policies associated with this API take precedence over those related
@@ -2342,22 +2373,16 @@ NV_STATUS UvmDisableReadDuplication(void     *base,
 // a file backed shared mapping and least one GPU in the system supports
 // transparent access to pageable memory, the behavior below is not guaranteed.
 //
-// If any pages in the VA range are associated with a range group that was made
-// non-migratable via UvmPreventMigrationRangeGroups, then those pages are
-// migrated immediately to the specified preferred location and mapped according
-// to policies specified in UvmPreventMigrationRangeGroups. Otherwise, this API
-// neither migrates pages nor does it populate unpopulated pages. Note that if
-// the specified preferred location is a fault-capable GPU and at least one page
-// in the VA range is associated with a non-migratable range group, then an
-// error is returned. Additionally, if the specified preferred location is a
-// non-fault capable GPU and at least one page in the VA range is associated
-// with a non-migratable range group, an error is returned if another
-// non-fault-capable GPU is present in the accessed-by list of that page but P2P
-// support has not been enabled between both GPUs.
-//
 // When a page is in its preferred location, a fault from another processor will
 // not cause a migration if a mapping for that page from that processor can be
-// established without migrating the page.
+// established without migrating the page. Individual faulting pages will still
+// migrate to service immediate access needs, but prefetch operations will not
+// pull additional pages away from their preferred location.
+//
+// If the specified processor is a GPU and the GPU is not a NUMA node and the
+// input range is system-allocated pageable memory and the system supports
+// transparent access to pageable memory, preferred location will be set to the
+// closest CPU NUMA node.
 //
 // When a page that was allocated via either UvmAlloc or UvmMemMap migrates away
 // from its preferred location, the mapping on the preferred location's
@@ -2371,8 +2396,7 @@ NV_STATUS UvmDisableReadDuplication(void     *base,
 // VA range is only created if a GPU VA space has been registered for that GPU
 // and the page is in its preferred location.
 //
-// If read duplication has been enabled for any pages in this VA range and
-// UvmPreventMigrationRangeGroups has not been called on the range group that
+// If read duplication has been enabled for any pages in this VA range
 // those pages are associated with, then the migration and mapping policies
 // associated with UvmEnableReadDuplication override the policies outlined
 // above. Note that enabling read duplication on any pages in this VA range
@@ -2426,16 +2450,8 @@ NV_STATUS UvmDisableReadDuplication(void     *base,
 //         specified processor.
 //
 //     NV_ERR_INVALID_DEVICE:
-//         One of the following occurred:
-//         - preferredLocationUuid is neither the UUID of the CPU nor the UUID
-//           of a GPU that was registered by this process.
-//         - At least one page in VA range belongs to a non-migratable range
-//           group and the specified UUID represents a fault-capable GPU.
-//         - preferredLocationUuid is the UUID of a non-fault-capable GPU and at
-//           least one page in the VA range belongs to a non-migratable range
-//           group and another non-fault-capable GPU is in the accessed-by list
-//           of the same page but P2P support between both GPUs has not been
-//           enabled.
+//         preferredLocationUuid is neither the UUID of the CPU nor the UUID of
+//         a GPU that was registered by this process.
 //
 //      NV_ERR_INVALID_ARGUMENT:
 //         One of the following occured:
@@ -2474,10 +2490,6 @@ NV_STATUS UvmSetPreferredLocation(void                  *base,
 // system-allocated pageable memory. If the input range corresponds to a file
 // backed shared mapping and least one GPU in the system supports transparent
 // access to pageable memory, the behavior below is not guaranteed.
-//
-// If the VA range is associated with a non-migratable range group, then that
-// association is cleared. i.e. the pages in this VA range have their range
-// group association changed to UVM_RANGE_GROUP_ID_NONE.
 //
 // It is ok to call this API only on a subset of the VA range on which
 // UvmSetPreferredLocation was called or for a VA range on which
@@ -2536,9 +2548,7 @@ NV_STATUS UvmUnsetPreferredLocation(void     *base,
 // permit a mapping to be established, then no mapping is created for that page.
 // If a page in the VA range migrates to a new location, then the mapping is
 // updated to point to the new location if establishing such a mapping is
-// possible. If a page in the VA range is associated with a non-migratable range
-// group and the specified processor is a non-fault-capable GPU, then an error
-// is returned if the mapping cannot be established.
+// possible.
 //
 // If the specified processor is a GPU and no GPU VA space has been registered
 // for it or if the registered GPU VA space gets unregistered, then the policies
@@ -2597,11 +2607,7 @@ NV_STATUS UvmUnsetPreferredLocation(void     *base,
 //
 //     NV_ERR_INVALID_DEVICE:
 //         accessedByUuid is neither the UUID of the CPU nor the UUID of a GPU
-//         that was registered by this process. Or accessedByUuid is the UUID of
-//         a non-fault-capable GPU and the VA range is associated with a
-//         non-migratable range group with a preferred location set to another
-//         non-fault-capable GPU that doesn't have P2P support enabled with this
-//         GPU.
+//         that was registered by this process.
 //
 //     NV_ERR_NO_MEMORY:
 //         accessedByUuid is a non-fault-capable GPU and there was insufficient
@@ -2676,97 +2682,103 @@ NV_STATUS UvmUnsetAccessedBy(void                  *base,
                              const NvProcessorUuid *accessedByUuid);
 
 //------------------------------------------------------------------------------
-// UvmEnableSystemWideAtomics
+// UvmDiscard
 //
-// Enables software-assisted system-wide atomics support on the specified GPU.
-// Any system-wide atomic operation issued from this GPU is now guaranteed to be
-// atomic with respect to all accesses from other processors that also support
-// system-wide atomics regardless of whether that support is enabled on those
-// other processors or not.
+// Inform the UVM driver that the data in the specified virtual address range
+// is no longer needed.
 //
-// The class of atomic operations from the GPU that are considered system-wide
-// is GPU architecture dependent. All atomic operations from the CPU are always
-// considered to be system-wide and support for system-wide atomics on the CPU
-// is always considered to be enabled.
+// Both base and length must be aligned to the smallest page size supported by
+// the CPU. The VA range must lie within the largest possible virtual address
+// supported by the specified processor.
 //
-// System-wide atomics which cannot be natively supported in hardware are
-// emulated using virtual mappings and page faults. For example, assume a
-// virtual address which is resident in CPU memory and has CPU memory as its
-// preferred location. A GPU with system-wide atomics enabled but without native
-// atomics support to CPU memory will not have atomics enabled in its virtual
-// mapping of the page that contains that address. If that GPU performs an
-// atomic operation, the access will fault, all other processors' mappings to
-// that page will have their write permissions revoked, the faulting GPU will be
-// granted atomic permissions in its virtual mapping, and the faulting GPU will
-// retry its access. Further atomic accesses from that GPU will not cause page
-// faults until another processor attempts a write access to the same page.
+// The virtual address range specified by (base, length) must have been
+// allocated via a call to either UvmAlloc or UvmMemMap, or be supported
+// system-allocated pageable memory.
 //
-// Multiple calls to this API for the same GPU are not refcounted, i.e. calling
-// this API for a GPU for which software-assisted system-wide atomics support
-// has already been enabled results in a no-op.
+// If the input virtual range corresponds to system-allocated pageable memory,
+// and there is at least one GPU in the system that supports transparent access
+// to pageable memory, the behavior described in the next paragraphs does not
+// take effect.
 //
-// The GPU must have been registered using UvmRegisterGpu prior to making this
-// call. By default, software-assisted system-wide atomics support is enabled
-// when a GPU is registered.
+// When a virtual address range is discarded using this API, any
+// read-duplicated copies are collapsed. UvmDiscard will not cause the
+// immediate migration of any pages covered by the specified virtual address
+// range.
+//
+// A discard operation done without the flag UVM_DISCARD_FLAGS_UNMAP will be
+// faster than an operation with that flag, but clearing the discard status can
+// only be done with a migration API call as described below.
+//
+// After a page has been discarded, reads and writes to/from discarded memory
+// have the following behavior:
+//
+//   * Reads and writes to/from memory discarded without
+//     UVM_DISCARD_FLAGS_UNMAP have undefined behavior.
+//   * Reads and writes to/from memory discarded without
+//     UVM_DISCARD_FLAGS_UNMAP will not clear the discard status.
+//   * Reads from memory discarded with UVM_DISCARD_FLAGS_UNMAP, including
+//     back-to-back reads, return indeterminate data.
+//   * Writes to memory discarded with UVM_DISCARD_FLAGS_UNMAP
+//     - are guaranteed to land and remove the discard status of the virtual
+//       address,
+//     - any reads after a write will observe the written data,
+//     - will collapse any read-duplicated copies of the virtual address.
+//
+// UvmDiscard can happen concurrently with memory migrations.Therefore, the
+// caller is responsible for serializing page accesses and/or migrations and
+// discard operations.
+//
+// Calls to UvmMigrate or UvmMigrateAsync on a discarded virtual address range
+// will cause the collapsing of any discarded read-duplicated pages and will
+// clear the discard status of all discarded pages in the migrated VA range.
+//
+// If discarded memory is evicted, the data in the pages backing the evicted
+// virtual range is not copied to the eviction destination and the discard
+// status of the evicted pages is not cleared. Pages that have been discarded
+// will be selected for eviction before pages that require copies during
+// eviction.
+//
+// If UvmEnableReadDuplication/UvmDisableReadDuplication is called on a
+// discarded virtual address range, the discard status of the range is not
+// cleared.
+//
+// If discarded pages are in a processor's accessed-by list, mappings to those
+// pages are not guaranteed be created on the processor while the page is
+// discarded.
+//
+// If UvmSetPreferredLocation is called on a discarded virtual address range,
+// data from the pages backing the range will not be copied if those pages
+// require migration as a result of setting the preferred location.
 //
 // Arguments:
-//     gpuUuid: (INPUT)
-//         UUID of the physical GPU if the GPU is not SMC capable or SMC
-//         enabled, or the GPU instance UUID of the partition to enable
-//         software-assisted system-wide atomics on.
+//     base: (INPUT)
+//         Base address of the virtual address range.
 //
-// Error codes:
+//     length: (INPUT)
+//         Length, in bytes, of the range.
+//
+//     flags: (INPUT)
+//         UvmDiscard operation flags.
+//            UVM_DISCARD_FLAGS_UNMAP: The discarded pages will be unmapped.
+//            This allows future writes to remove the discard status.
+//
+// Errors:
+//     NV_ERR_INVALID_ADDRESS:
+//         base and length are not properly aligned, the range does not
+//         represent a valid UVM allocation, or the range is not covered by a
+//         single UVM managed VA range.
+//
+//     NV_ERR_INVALID_ARGUMENT:
+//         the flags parameter is not valid.
+//
+//     NV_ERR_INVALID_DEVICE:
+//         At least one non-fault-capable GPU has a registered VA space.
+//
 //     NV_ERR_NO_MEMORY:
 //         Internal memory allocation failed.
 //
-//     NV_ERR_INVALID_DEVICE:
-//         The GPU referred to by gpuUuid was not registered.
-//
-//     NV_ERR_NOT_SUPPORTED:
-//         The GPU does not support system-wide atomic operations, or the GPU
-//         has hardware support for scoped atomic operations.
-//
-//     NV_ERR_GENERIC:
-//         Unexpected error. We try hard to avoid returning this error code,
-//         because it is not very informative.
-//
 //------------------------------------------------------------------------------
-NV_STATUS UvmEnableSystemWideAtomics(const NvProcessorUuid *gpuUuid);
-
-//------------------------------------------------------------------------------
-// UvmDisableSystemWideAtomics
-//
-// Disables software-assisted system-wide atomics support on the specified GPU.
-// Any atomic operation from this GPU is no longer guaranteed to be atomic with
-// respect to accesses from other processors in the system, even if the
-// operation has system-wide scope at the instruction level.
-//
-// The GPU must have been registered using UvmRegisterGpu prior to making this
-// call. It is however ok to call this API for GPUs that do not have support for
-// system-wide atomic operations enabled. If the GPU is unregistered via
-// UvmUnregisterGpu and then registered again via UvmRegisterGpu, support for
-// software-assisted system-wide atomics will be enabled.
-//
-// Arguments:
-//     gpuUuid: (INPUT)
-//         UUID of the physical GPU if the GPU is not SMC capable or SMC
-//         enabled, or the GPU instance UUID of the partition to disable
-//         software-assisted system-wide atomics on.
-//
-// Error codes:
-//     NV_ERR_INVALID_DEVICE:
-//         The GPU referred to by gpuUuid was not registered.
-//
-//     NV_ERR_NOT_SUPPORTED:
-//         The GPU does not support system-wide atomic operations, or the GPU
-//         has hardware support for scoped atomic operations.
-//
-//     NV_ERR_GENERIC:
-//         Unexpected error. We try hard to avoid returning this error code,
-//         because it is not very informative.
-//
-//------------------------------------------------------------------------------
-NV_STATUS UvmDisableSystemWideAtomics(const NvProcessorUuid *gpuUuid);
+NV_STATUS UvmDiscard(void *base, NvLength length, NvU64 flags);
 
 //------------------------------------------------------------------------------
 // UvmGetFileDescriptor
@@ -2845,619 +2857,6 @@ NV_STATUS UvmIs8Supported(NvU32 *is8Supported);
 //------------------------------------------------------------------------------
 
 //------------------------------------------------------------------------------
-// UvmDebugGetVersion
-//
-// Returns the version number of the UVM debug library
-// See uvm_types.h for valid verion numbers, e.g. UVM_DEBUG_V1
-//
-//------------------------------------------------------------------------------
-unsigned UvmDebugVersion(void);
-
-//------------------------------------------------------------------------------
-// UvmDebugCreateSession
-//
-// Creates a handle for a debugging session.
-//
-// When the client initializes, it will pass in a process handle and get a
-// session ID for itself. Subsequent calls to the UVM API will take in that
-// session ID.
-//
-// There are security requirements to this call.
-// One of the following must be true:
-// 1.  The session owner must be running as an elevated user
-// 2.  The session owner and target must belong to the same user and the
-//     session owner is at least as privileged as the target.
-//
-// For CUDA 6.0 we can create at most 64 sessions per debugger process.
-//
-// Arguments:
-//     pid: (INPUT)
-//         Process id for which the debugging session will be created
-//
-//     session: (OUTPUT)
-//         Handle to the debugging session associated to that pid.
-//
-// Error codes:
-//     NV_ERR_PID_NOT_FOUND:
-//         pid is invalid/ not associated with UVM.
-//
-//     NV_ERR_INSUFFICIENT_PERMISSIONS:
-//         Function fails the security check.
-//
-//     NV_ERR_INSUFFICIENT_RESOURCES:
-//         Attempt is made to allocate more than 64 sessions per process.
-//
-//     NV_ERR_BUSY_RETRY:
-//         internal resources are blocked by other threads.
-//
-//------------------------------------------------------------------------------
-NV_STATUS UvmDebugCreateSession(unsigned         pid,
-                                UvmDebugSession *session);
-
-//------------------------------------------------------------------------------
-// UvmDebugDestroySession
-//
-// Destroys a debugging session.
-//
-// Arguments:
-//     session: (INPUT)
-//         Handle to the debugging session associated to that pid.
-//
-// Error codes:
-//     NV_ERR_INVALID_ARGUMENT:
-//         session is invalid.
-//
-//     NV_ERR_BUSY_RETRY:
-//         ebug session is in use by some other thread.
-//
-//------------------------------------------------------------------------------
-NV_STATUS UvmDebugDestroySession(UvmDebugSession session);
-
-//------------------------------------------------------------------------------
-// UvmDebugCountersEnable
-//
-// Enables the counters following the user specified configuration.
-//
-// The user must fill a list with the configuration of the counters it needs to
-// either enable or disable. It can only enable one counter per line.
-//
-// The structure (UvmCounterConfig) has several fields:
-//  - scope: Please see the UvmCounterScope  enum (above), for details.
-//  - name: Name of the counter. Please check UvmCounterName for list.
-//  - gpuid: Identifies the GPU for which the counter will be enabled/disabled
-//           This parameter is ignored in AllGpu scopes.
-//  - state: A value of 0 will disable the counter, a value of 1 will enable
-//           the counter.
-//
-//  Note: All counters are refcounted, that means that a counter will only be
-//  disable when its refcount reached zero.
-//
-// Arguments:
-//     session: (INPUT)
-//         Handle to the debugging session.
-//
-//     config: (INPUT)
-//         pointer to configuration list as per above.
-//
-//     count: (INPUT)
-//         number of entries in the config list.
-//
-// Error codes:
-//     NV_ERR_INSUFFICIENT_PERMISSIONS:
-//         Function fails the security check
-//
-//     RM_INVALID_ARGUMENT:
-//         debugging session is invalid or one of the counter lines is invalid.
-//         If call returns this value, no action specified by the config list
-//         will have taken effect.
-//
-//     NV_ERR_NOT_SUPPORTED:
-//         UvmCounterScopeGlobalSingleGpu is not supported for CUDA 6.0
-//
-//     NV_ERR_BUSY_RETRY:
-//         the debug session is in use by some other thread.
-//
-//------------------------------------------------------------------------------
-NV_STATUS UvmDebugCountersEnable(UvmDebugSession   session,
-                                 UvmCounterConfig *config,
-                                 unsigned          count);
-
-//------------------------------------------------------------------------------
-// UvmDebugGetCounterHandle
-//
-// Returns handle to a particular counter. This is an opaque handle that the
-// implementation uses in order to find your counter, later. This handle can be
-// used in subsequent calls to UvmDebugGetCounterVal().
-//
-// Arguments:
-//     session: (INPUT)
-//         Handle to the debugging session.
-//
-//     scope: (INPUT)
-//         Scope that will be mapped.
-//
-//     counterName: (INPUT)
-//         Name of the counter in that scope.
-//
-//     gpu: (INPUT)
-//         UUID of the physical GPU if the GPU is not SMC capable or SMC
-//         enabled, or the GPU instance UUID of the partition of the scoped GPU.
-//         This parameter is ignored in AllGpu scopes.
-//
-//     pCounterHandle: (OUTPUT)
-//         Handle to the counter address.
-//
-// Error codes:
-//     NV_ERR_INVALID_ARGUMENT:
-//         Specified scope/gpu pair or session id is invalid
-//
-//     NV_ERR_NOT_SUPPORTED:
-//         UvmCounterScopeGlobalSingleGpu is not supported for CUDA 6.0
-//
-//     NV_ERR_BUSY_RETRY:
-//         debug session is in use by some other thread.
-//
-//------------------------------------------------------------------------------
-NV_STATUS UvmDebugGetCounterHandle(UvmDebugSession  session,
-                                   UvmCounterScope  scope,
-                                   UvmCounterName   counterName,
-                                   NvProcessorUuid  gpu,
-                                   NvUPtr          *pCounterHandle);
-
-//------------------------------------------------------------------------------
-// UvmDebugGetCounterVal
-//
-// Returns the counter value specified by the counter name.
-//
-// Arguments:
-//     session: (INPUT)
-//         Handle to the debugging session.
-//
-//     counterHandleArray: (INPUT)
-//         Array of counter handles
-//
-//     handleCount: (INPUT)
-//         Number of handles in the pPCounterHandle array.
-//
-//     counterValArray: (OUTPUT)
-//         Array of counter values corresponding to the handles.
-//
-// Error codes:
-//     NV_ERR_INVALID_ARGUMENT:
-//         one of the specified handles is invalid.
-//
-//------------------------------------------------------------------------------
-NV_STATUS UvmDebugGetCounterVal(UvmDebugSession     session,
-                                NvUPtr             *counterHandleArray,
-                                unsigned            handleCount,
-                                unsigned long long *counterValArray);
-
-//------------------------------------------------------------------------------
-// UvmEventQueueCreate
-//
-// This call creates an event queue of the given size.
-// No events are added in the queue until they are enabled by the user.
-// Event queue data is visible to the user even after the target process dies
-// if the session is active and queue is not freed.
-//
-// User doesn't need to serialize multiple UvmEventQueueCreate calls as
-// each call creates a new queue state associated with the returned queue
-// handle.
-//
-// Arguments:
-//     sessionHandle: (INPUT)
-//         Handle to the debugging session.
-//
-//     queueHandle: (OUTPUT)
-//         Handle to created queue.
-//
-//     queueSize: (INPUT)
-//         Size of the event queue buffer in units of UvmEventEntry's.
-//         This quantity must be > 1.
-//
-//     notificationCount: (INPUT)
-//         Number of entries after which the user should be notified that
-//         there are events to fetch.
-//         User is notified when queueEntries >= notification count.
-//
-// Error codes:
-//     NV_ERR_INSUFFICIENT_PERMISSIONS:
-//         Function fails the security check.
-//
-//     NV_ERR_INVALID_ARGUMENT:
-//         One of the arguments is invalid.
-//
-//     NV_ERR_INSUFFICIENT_RESOURCES:
-//         it's not possible to allocate a queue of requested size.
-//
-//     NV_ERR_BUSY_RETRY:
-//         internal resources are blocked by other threads.
-//
-//     NV_ERR_PID_NOT_FOUND:
-//         queue create call is made on a session after the target dies.
-//
-//------------------------------------------------------------------------------
-NV_STATUS UvmEventQueueCreate(UvmDebugSession        sessionHandle,
-                              UvmEventQueueHandle   *queueHandle,
-                              NvS64                  queueSize,
-                              NvU64                  notificationCount,
-                              UvmEventTimeStampType  timeStampType);
-
-//------------------------------------------------------------------------------
-// UvmEventQueueDestroy
-//
-// This call frees all interal resources associated with the queue, including
-// unpinning of the memory associated with that queue. Freeing user buffer is
-// responsibility of a caller. Event queue might be also destroyed as a side
-// effect of destroying a session associated with this queue.
-//
-// User needs to ensure that a queue handle is not deleted while some other
-// thread is using the same queue handle.
-//
-// Arguments:
-//     sessionHandle: (INPUT)
-//         Handle to the debugging session.
-//
-//     queueHandle: (INPUT)
-//         Handle to the queue which is to be freed
-//
-// Error codes:
-//     RM_ERR_NOT_PERMITTED:
-//         Function fails the security check.
-//
-//     NV_ERR_INVALID_ARGUMENT:
-//         One of the arguments is invalid.
-//
-//     NV_ERR_BUSY_RETRY:
-//         internal resources are blocked by other threads.
-//
-//------------------------------------------------------------------------------
-NV_STATUS UvmEventQueueDestroy(UvmDebugSession     sessionHandle,
-                               UvmEventQueueHandle queueHandle);
-
-//------------------------------------------------------------------------------
-// UvmEventEnable
-//
-// This call enables a particular event type in the event queue.
-// All events are disabled by default when a queue is created.
-//
-// This API does not access the queue state maintained in the user
-// library so the user doesn't need to acquire a lock to protect the queue
-// state.
-//
-// Arguments:
-//     sessionHandle: (INPUT)
-//         Handle to the debugging session.
-//
-//     queueHandle: (INPUT)
-//         Handle to the queue where events are to be enabled
-//
-//     eventTypeFlags: (INPUT)
-//         This field specifies the event types to be enabled. For example:
-//         To enable migration events and memory violations: pass flags
-//         "UVM_EVENT_ENABLE_MEMORY_VIOLATION |UVM_EVENT_ENABLE_MIGRATION"
-//
-// Error codes:
-//     RM_ERR_NOT_PERMITTED:
-//         Function fails the security check.
-//
-//     NV_ERR_INVALID_ARGUMENT:
-//         One of the arguments is invalid.
-//
-//     NV_ERR_PID_NOT_FOUND:
-//         this call is made after the target process dies
-//
-//     NV_ERR_BUSY_RETRY:
-//         internal resources are blocked by other threads.
-//
-//------------------------------------------------------------------------------
-NV_STATUS UvmEventEnable(UvmDebugSession     sessionHandle,
-                         UvmEventQueueHandle queueHandle,
-                         unsigned            eventTypeFlags);
-
-//------------------------------------------------------------------------------
-// UvmEventDisable
-//
-// This call disables a particular event type in the queue.
-//
-// This API does not access the queue state maintained in the user
-// library so the user doesn't need to acquire a lock to protect the queue
-// state.
-//
-// Arguments:
-//     sessionHandle: (INPUT)
-//         Handle to the debugging session.
-//
-//     queueHandle: (INPUT)
-//         Handle to the queue where events are to be enabled
-//
-//     eventTypeFlags: (INPUT)
-//         This field specifies the event types to be enabled
-//         For example: To enable migration events and memory violations:
-//         pass "UVM_EVENT_ENABLE_MEMORY_VIOLATION |UVM_EVENT_ENABLE_MIGRATION"
-//         as flags
-//
-// Error codes:
-//     RM_ERR_NOT_PERMITTED:
-//         Function fails the security check.
-//
-//     NV_ERR_INVALID_ARGUMENT:
-//         One of the arguments is invalid.
-//
-//     NV_ERR_PID_NOT_FOUND:
-//         this call is made after the target process dies
-//
-//     NV_ERR_BUSY_RETRY:
-//         internal resources are blocked by other threads.
-//
-//------------------------------------------------------------------------------
-NV_STATUS UvmEventDisable(UvmDebugSession     sessionHandle,
-                          UvmEventQueueHandle queueHandle,
-                          unsigned            eventTypeFlags);
-
-//------------------------------------------------------------------------------
-// UvmEventWaitOnQueueHandles
-//
-// User is notified when queueEntries >= notification count.
-// This call does a blocking wait for this notification. It returns when
-// at least one of the queue handles has events to be fetched or if it timeouts
-//
-//     This API accesses constant data maintained in the queue state. Hence,
-//     the user doesn't need to acquire a lock to protect the queue state.
-//
-// Arguments:
-//     queueHandles: (INPUT)
-//         array of queue handles.
-//
-//     arraySize: (INPUT)
-//         number of handles in array.
-//
-//     timeout: (INPUT)
-//         timeout in msec
-//
-//     pNotificationFlags: (OUTPUT)
-//         If a particular queue handle in the input array is notified then
-//         the respective bit flag is set in pNotificationFlags.
-//
-// Error codes:
-//     NV_ERR_INVALID_ARGUMENT:
-//         one of the queueHandles is invalid.
-//
-//------------------------------------------------------------------------------
-NV_STATUS UvmEventWaitOnQueueHandles(UvmEventQueueHandle *queueHandleArray,
-                                     unsigned             arraySize,
-                                     NvU64                timeout,
-                                     unsigned            *pNotificationFlags);
-
-//------------------------------------------------------------------------------
-// UvmEventGetNotificationHandles
-//
-// User is notified when queueEntries >= notification count.
-// The user can directly get the queue notification handles rather than using
-// a UVM API to wait on queue handles. This helps the user to wait on other
-// objects (apart from queue notification) along with queue notification
-// handles in the same thread. The user can safely use this call along with the
-// library supported wait call UvmEventWaitOnQueueHandles.
-//
-// This API reads constant data maintained in the queue state. Hence,
-// the user doesn't need to acquire a lock to protect the queue state.
-//
-// Arguments:
-//     queueHandles: (INPUT)
-//         array of queue handles.
-//
-//     arraySize: (INPUT)
-//         number of handles in array.
-//
-//     notificationHandles: (OUTPUT)
-//         Windows: Output of this call contains an array of 'windows event
-//             handles' corresponding to the queue handles passes as input.
-//         Linux: All queues belonging to the same process share the same
-//             file descriptor(fd) for notification. If the user chooses to use
-//             UvmEventGetNotificationHandles then he should check all queues
-//             for new events (by calling UvmEventFetch) when notified on
-//             the fd.
-//
-// Error codes:
-//     NV_ERR_INVALID_ARGUMENT:
-//         One of the arguments is invalid.
-//
-//------------------------------------------------------------------------------
-NV_STATUS UvmEventGetNotificationHandles(UvmEventQueueHandle  *queueHandleArray,
-                                         unsigned              arraySize,
-                                         void                **notificationHandleArray);
-
-//------------------------------------------------------------------------------
-// UvmEventGetGpuUuidTable
-//
-// Each migration event entry contains the gpu index to/from where data is
-// migrated. This index maps to a corresponding physical gpu UUID in the
-// gpuUuidTable. Using indices saves on the size of each event entry. This API
-// provides the gpuIndex to gpuUuid relation to the user.
-//
-// This API does not access the queue state maintained in the user
-// library and so the user doesn't need to acquire a lock to protect the
-// queue state.
-//
-// Arguments:
-//     gpuUuidTable: (OUTPUT)
-//         The return value is an array of physical GPU UUIDs. The array index
-//         is the corresponding gpuIndex. There can be at max 32 GPUs
-//         associated with UVM, so array size is 32.
-//
-//     validCount: (OUTPUT)
-//         The system doesn't normally contain 32 GPUs. This field gives the
-//         count of entries that are valid in the returned gpuUuidTable.
-//
-// Error codes:
-//     NV_ERR_BUSY_RETRY:
-//         internal resources are blocked by other threads.
-//
-//------------------------------------------------------------------------------
-NV_STATUS UvmEventGetGpuUuidTable(NvProcessorUuid *gpuUuidTable,
-                                  unsigned        *validCount);
-
-//------------------------------------------------------------------------------
-// UvmEventFetch
-//
-// This call is used to fetch the queue entries in a user buffer.
-//
-// This API updates the queue state. Hence simultaneous calls to fetch/skip
-// events should be avoided as that might corrupt the queue state.
-//
-// Arguments:
-//     sessionHandle: (INPUT)
-//         Handle to the debugging session.
-//
-//     queueHandle: (INPUT)
-//         queue from where to fetch the events.
-//
-//     pBuffer: (OUTPUT)
-//         Pointer to the buffer where the API will copy the events. User
-//         shall ensure the size is enough.
-//
-//     nEntries: (INPUT/OUTPUT)
-//         It provides the maximum number of entries that will be fetched
-//         from the queue. If this number is larger than the size of the
-//         queue it will be internally capped to that value.
-//         As output it returns the actual number of entries copies to the
-//         buffer.
-//
-// Error codes:
-//     RM_ERR_NOT_PERMITTED:
-//         Function fails the security check.
-//
-//     NV_ERR_INVALID_ARGUMENT:
-//         One of the arguments is invalid.
-//
-//     NV_ERR_INVALID_INDEX:
-//         The indices of the queue have been corrupted.
-//
-//     NV_ERR_BUFFER_TOO_SMALL:
-//         The event queue buffer provided by the caller was too small to
-//         contain all of the events that occurred during this run.
-//         Events were therefore dropped (not recorded).
-//         Please re-run with a larger buffer.
-//
-//------------------------------------------------------------------------------
-NV_STATUS UvmEventFetch(UvmDebugSession      sessionHandle,
-                        UvmEventQueueHandle  queueHandle,
-                        UvmEventEntry       *pBuffer,
-                        NvU64               *nEntries);
-
-//------------------------------------------------------------------------------
-// UvmEventSkipAll
-//
-// This API drops all event entries from the queue.
-//
-// This API updates the queue state. Hence simultaneous calls to fetch/
-// skip events should be avoided as that might corrupt the queue state.
-//
-// Arguments:
-//     sessionHandle: (INPUT)
-//         Handle to the debugging session.
-//
-//     queueHandle: (INPUT)
-//         target queue.
-//
-// Error codes:
-//     RM_ERR_NOT_PERMITTED:
-//         Function fails the security check.
-//
-//     NV_ERR_INVALID_ARGUMENT:
-//         One of the arguments is invalid.
-//
-//------------------------------------------------------------------------------
-NV_STATUS UvmEventSkipAll(UvmDebugSession     sessionHandle,
-                          UvmEventQueueHandle queueHandle);
-
-//------------------------------------------------------------------------------
-// UvmEventQueryTimeStampType
-//
-// This API returns the type of time stamp used in an event entry for a given
-// queue.
-//
-// This API reads constant data maintained in the queue state. Hence,
-// the user doesn't need to acquire a lock to protect the queue state.
-//
-// Arguments:
-//     sessionHandle: (INPUT)
-//         Handle to the debugging session.
-//
-//     queueHandle: (INPUT)
-//         target queue.
-//
-//     timeStampType: (OUTPUT)
-//         type of time stamp used in event entry. See UvmEventTimestampType
-//         for supported types of time stamps.
-//
-// Error codes:
-//     RM_ERR_NOT_PERMITTED:
-//         Function fails the security check.
-//
-//     NV_ERR_INVALID_ARGUMENT:
-//         One of the arguments is invalid.
-//
-//------------------------------------------------------------------------------
-NV_STATUS UvmEventQueryTimeStampType(UvmDebugSession        sessionHandle,
-                                     UvmEventQueueHandle    queueHandle,
-                                     UvmEventTimeStampType *timeStampType);
-
-//------------------------------------------------------------------------------
-// UvmDebugAccessMemory
-//
-// This call can be used by the debugger to read/write memory range. UVM driver
-// may not be aware of all the pages in this range. A bit per page is set by the
-// driver if it is read/written by UVM.
-//
-// Arguments:
-//     session: (INPUT)
-//         Handle to the debugging session.
-//
-//     baseAddress: (INPUT)
-//         base address from where memory is to be accessed
-//
-//     sizeInBytes: (INPUT)
-//         Number of bytes to be accessed
-//
-//     accessType: (INPUT)
-//         Read or write access request
-//
-//     buffer: (INPUT/OUTPUT)
-//         This buffer would be read or written to by the driver.
-//         User needs to allocate a big enough buffer to fit sizeInBytes.
-//
-//     isBitmaskSet: (INPUT/OUTPUT)
-//         Set to 1, if any field in bitmask is set
-//         NULL(INPUT) if unused
-//
-//     bitmask: (INPUT/OUTPUT)
-//         One bit per page is set if UVM reads or writes to it.
-//         User should allocate a bitmask big enough to fit one bit per page
-//         covered by baseAddress + sizeInBytes:
-//         (baseAlignmentBytes + sizeInBytes + pageSize - 1)/pageSize number
-//         of bits.
-//         NULL(IN) if unused.
-//
-// Error codes:
-//     NV_ERR_INVALID_ARGUMENT:
-//         One of the arguments is invalid.
-//
-//------------------------------------------------------------------------------
-NV_STATUS UvmDebugAccessMemory(UvmDebugSession     session,
-                               void               *baseAddress,
-                               NvU64               sizeInBytes,
-                               UvmDebugAccessType  accessType,
-                               void               *buffer,
-                               NvBool             *isBitmaskSet,
-                               NvU64              *bitmask);
-
-//
-// Uvm Tools uvm API
-//
-
-
-//------------------------------------------------------------------------------
 // UvmToolsCreateSession
 //
 // Creates a handle for a tools session.
@@ -3474,7 +2873,6 @@ NV_STATUS UvmDebugAccessMemory(UvmDebugSession     session,
 // Passing non duplicated Uvm file handle results in undefined behaviour. The
 // least that you should expect is that all your session related objects will
 // become useless once target process closes Uvm file handle.
-//
 //
 // There are security requirements for this call to be successful. Fortunately,
 // after validating a file descriptor, one of the following conditions must
@@ -3648,7 +3046,6 @@ NV_STATUS UvmToolsCreateEventQueue_V2(UvmToolsSessionHandle        session,
 
 UvmToolsEventQueueDescriptor UvmToolsGetEventQueueDescriptor(UvmToolsEventQueueHandle queue);
 
-
 //------------------------------------------------------------------------------
 // UvmToolsSetNotificationThreshold
 //
@@ -3764,7 +3161,6 @@ NV_STATUS UvmToolsEventQueueEnableEvents(UvmToolsEventQueueHandle queue,
 //------------------------------------------------------------------------------
 NV_STATUS UvmToolsEventQueueDisableEvents(UvmToolsEventQueueHandle queue,
                                           NvU64                    eventTypeFlags);
-
 
 //------------------------------------------------------------------------------
 // UvmToolsCreateProcessAggregateCounters
@@ -4132,7 +3528,7 @@ NV_STATUS UvmToolsGetProcessorUuidTable_V2(UvmToolsSessionHandle     session,
 // UvmToolsFlushEvents
 //
 // Some events, like migrations, which have end timestamps are not immediately
-// submitted to queues when they are completed.  This call enqueues any
+// submitted to queues when they are completed. This call enqueues any
 // completed but unenqueued events associated with the session.
 //
 // Arguments:

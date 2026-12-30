@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2016-2020 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2016-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -47,6 +47,20 @@
 #define portUtilExGetStackTrace(_level) ((NvUPtr)0)
 
 #define portUtilGetReturnAddress() (NvUPtr)__builtin_return_address(0)
+
+#if defined(GSPRM_HWASAN_ENABLE) && !defined(__clang__)
+// GCC only permits no_sanitize attributes on functions, while NVOC uses this
+// annotation on both functions and data declarations.
+#define NVPORT_ATTRIBUTE_NO_ASAN
+#else
+#define NVPORT_ATTRIBUTE_NO_ASAN __attribute__((no_sanitize("address"), no_sanitize("hwaddress")))
+#endif
+#ifdef __clang__
+#define NVPORT_ATTRIBUTE_NO_COVSAN __attribute__((no_sanitize("coverage")))
+#else
+#define NVPORT_ATTRIBUTE_NO_COVSAN __attribute__((no_sanitize_coverage))
+#endif
+#define NVPORT_ATTRIBUTE_NO_UBSAN __attribute__((no_sanitize("undefined")))
 
 #if NVCPU_IS_X86 || NVCPU_IS_X86_64
 #define NVPORT_DUMMY_LOOP()         \
@@ -156,6 +170,15 @@ PORT_UTIL_INLINE NvU64 portUtilExReadTimestampCounter(void)
 }
 #define portUtilExReadTimestampCounter_SUPPORTED 1
 
+#elif NVCPU_IS_RISCV64 && !defined(NV_MODS) && !NVOS_IS_LIBOS
+PORT_UTIL_INLINE NvU64 portUtilExReadTimestampCounter(void)
+{
+    NvU64 ts = 0;
+    __asm__ __volatile__ ("rdcycle %0" : "=r" (ts));
+    return ts;
+}
+#define portUtilExReadTimestampCounter_SUPPORTED 1
+
 #elif NVCPU_IS_PPC64LE && !defined(NV_MODS)
 PORT_UTIL_INLINE NvU64 portUtilExReadTimestampCounter(void)
 {
@@ -183,6 +206,19 @@ PORT_UTIL_INLINE NvU64 portUtilExReadTimestampCounter(void)
 
 #else
 #define portUtilExReadTimestampCounter_SUPPORTED 0
+#endif
+
+#if NVCPU_IS_AARCH64 && !defined(NV_MODS)
+PORT_UTIL_INLINE NvU64 portUtilExReadArchTimerFreq(void)
+{
+    NvU64 freq = 0;
+    __asm__ __volatile__ ("mrs %0, cntfrq_el0" : "=r" (freq));
+    return freq;
+}
+#define portUtilExReadArchTimerFreq_SUPPORTED 1
+
+#else
+#define portUtilExReadArchTimerFreq_SUPPORTED 0
 #endif
 
 #endif // _NVPORT_UTIL_GCC_CLANG_H_

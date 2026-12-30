@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -38,14 +38,37 @@
 #include "vgpu/vgpu_events.h"
 #include "gpu/mem_mgr/mem_desc.h"
 #include "gpu/subdevice/subdevice.h"
+#include "gpu/fifo/kernel_fifo.h"
+#include "gpu/device/device.h"
+#include "kernel/gpu/rc/kernel_rc.h"
 #include "os/os.h"
 #include "rmapi/rmapi.h"
 #include "gpu/gpu.h"
 #include "nvrm_registry.h"
 #include "vgpu/rpc.h"
 #include "kernel/gpu/intr/engine_idx.h"
+#include "kernel/gpu/intr/intr.h"
+#include "nv_sriov_defines.h"
+
+#include "gpu/oob/kernel_oob.h"
+
+#include "events/gpu/mem_sys/mem_sys_events.h"
+#include "nvoc/event_bus.h"
+
+//
+// The two enumerators in each pair come from distinct anonymous enum types, so
+// compare them as integers -- GCC's -Wenum-compare rejects a bare cross-enum
+// comparison regardless of the values.
+//
+ct_assert((NvU32)MEM_SYS_MAINT_OP_ERROR_TLBI_WITHOUT_MEMBAR_FAILED ==
+          (NvU32)MEM_SUBSYS_ERROR_TYPE_TLBI_WITHOUT_MEMBAR_FAILED);
+ct_assert((NvU32)MEM_SYS_MAINT_OP_ERROR_UFLUSH_FAILED ==
+          (NvU32)MEM_SUBSYS_ERROR_TYPE_UFLUSH_FAILED);
+ct_assert((NvU32)MEM_SYS_MAINT_OP_ERROR_TLBI_WITH_MEMBAR_FAILED ==
+          (NvU32)MEM_SUBSYS_ERROR_TYPE_TLBI_WITH_MEMBAR_FAILED);
 
 #include "kernel/gpu/conf_compute/ccsl.h"
+#include "gpu/conf_compute/conf_compute.h"
 
 static void _kgmmuInitRegistryOverrides(OBJGPU *pGpu, KernelGmmu *pKernelGmmu);
 
@@ -101,7 +124,6 @@ kgmmuConstructEngine_IMPL(OBJGPU *pGpu, KernelGmmu *pKernelGmmu, ENGDESCRIPTOR e
             pKernelGmmu->pFmtFamilies[v] = NULL;
         }
     }
-
     NV_ASSERT_OK_OR_RETURN(kgmmuFmtInit(pKernelGmmu));
 
     //
@@ -128,6 +150,12 @@ kgmmuConstructEngine_IMPL(OBJGPU *pGpu, KernelGmmu *pKernelGmmu, ENGDESCRIPTOR e
     pKernelGmmu->PTEAttr = NV_MEMORY_WRITECOMBINED;
     pKernelGmmu->PTEBAR1Aperture = ADDR_FBMEM;
     pKernelGmmu->PTEBAR1Attr = NV_MEMORY_WRITECOMBINED;
+
+    // Default placement for handle PDE/PTE is vidmem (RMInstLoc4 overrides applied in _kgmmuInitRegistryOverrides).
+    pKernelGmmu->HandlePDEAperture = ADDR_FBMEM;
+    pKernelGmmu->HandlePDEAttr = NV_MEMORY_WRITECOMBINED;
+    pKernelGmmu->HandlePTEAperture = ADDR_FBMEM;
+    pKernelGmmu->HandlePTEAttr = NV_MEMORY_WRITECOMBINED;
 
     _kgmmuInitRegistryOverrides(pGpu, pKernelGmmu);
 
@@ -175,6 +203,7 @@ NV_STATUS kgmmuStateInitLocked_IMPL
 )
 {
     NV_STATUS  status;
+    NvU32 data32 = 0;
 
     status = _kgmmuInitStaticInfo(pGpu, pKernelGmmu);
     if (status != NV_OK)
@@ -196,7 +225,9 @@ NV_STATUS kgmmuStateInitLocked_IMPL
 
     if (gpuIsSelfHosted(pGpu) &&
         pGpu->getProperty(pGpu, PDB_PROP_GPU_COHERENT_CPU_MAPPING) &&
-        IsdBLACKWELL(pGpu))
+        (IsdBLACKWELL(pGpu) || 
+        ((osReadRegistryDword(pGpu, NV_REG_STR_RM_BUG_4686457_WAR, &data32) == NV_OK) && 
+        (data32 == NV_REG_STR_RM_BUG_4686457_WAR_ENABLE))))
     {
         pKernelGmmu->bBug4686457WAR = NV_TRUE;
     }
@@ -388,6 +419,7 @@ kgmmuDestruct_IMPL(KernelGmmu *pKernelGmmu)
             portMemFree(pKernelGmmu->pFmtFamilies[v]);
         }
     }
+
 }
 
 void
@@ -515,10 +547,19 @@ _kgmmuInitRegistryOverrides(OBJGPU *pGpu, KernelGmmu *pKernelGmmu)
                            &pKernelGmmu->PTEBAR1Aperture,
                            &pKernelGmmu->PTEBAR1Attr);
 
+    memdescOverrideInstLoc(DRF_VAL(_REG_STR_RM, _INST_LOC_4, _HANDLE_PDE, pGpu->instLocOverrides4),
+                           "Handle PDE",
+                           &pKernelGmmu->HandlePDEAperture,
+                           &pKernelGmmu->HandlePDEAttr);
+    memdescOverrideInstLoc(DRF_VAL(_REG_STR_RM, _INST_LOC_4, _HANDLE_PTE, pGpu->instLocOverrides4),
+                           "Handle PTE",
+                           &pKernelGmmu->HandlePTEAperture,
+                           &pKernelGmmu->HandlePTEAttr);
+
     //
     // Check if we want to disable big page size per address space
     //
-    pKernelGmmu->bEnablePerVaspaceBigPage = IsGM20X(pGpu);
+    pKernelGmmu->bEnablePerVaspaceBigPage = NV_FALSE; // TODO: MPV - Remove as nowehere used
     if (NV_OK == osReadRegistryDword(pGpu,
                    NV_REG_STR_RM_DISABLE_BIG_PAGE_PER_ADDRESS_SPACE, &data))
     {
@@ -640,6 +681,7 @@ kgmmuFmtInit_IMPL(KernelGmmu *pKernelGmmu)
                 pFam->pFmts[b]->pPdeMulti  = &pFam->pdeMulti;
                 pFam->pFmts[b]->pPde       = &pFam->pde;
                 pFam->pFmts[b]->pPte       = &pFam->pte;
+                pFam->pFmts[b]->mode       = GMMU_FMT_MODE_PTR;
 
                 kgmmuFmtInitLevels_HAL(pKernelGmmu, pLvls, numLevels, ver, bigPageShift);
                 kgmmuFmtInitCaps_HAL(pKernelGmmu, pFam->pFmts[b]);
@@ -729,19 +771,6 @@ kgmmuFmtGet_IMPL(KernelGmmu *pKernelGmmu, NvU32 version, NvU64 bigPageSize)
     }
 
     return NULL;
-}
-
-/*!
- * Check if a big page size is supported.
- */
-NvBool
-kgmmuFmtIsBigPageSizeSupported_IMPL(KernelGmmu *pKernelGmmu, NvU64 bigPageSize)
-{
-    if (kgmmuIsPerVaspaceBigPageEn(pKernelGmmu))
-    {
-        return NV_TRUE;
-    }
-    return kgmmuGetBigPageSize_HAL(pKernelGmmu) == bigPageSize;
 }
 
 /*!
@@ -1083,8 +1112,7 @@ kgmmuFaultBufferCreateMemDesc_IMPL
     // is set to UNCACHED as having a vol bit set in PTEs will ensure HUB uses L2Bypass mode and it will
     // save extra cycles to cache in L2 while MMU will write fault packets.
     //
-    if (faultBufferAddrSpace == ADDR_SYSMEM &&
-        pKernelGmmu->getProperty(pKernelGmmu, PDB_PROP_KGMMU_SYSMEM_FAULT_BUFFER_GPU_UNCACHED))
+    if (faultBufferAddrSpace == ADDR_SYSMEM)
     {
         memdescSetGpuCacheAttrib(pMemDesc, NV_MEMORY_UNCACHED);
     }
@@ -1146,7 +1174,7 @@ kgmmuFaultBufferAlloc_IMPL
         return status;
     }
 
-    memdescTagAlloc(status, NV_FB_ALLOC_RM_INTERNAL_OWNER_UNNAMED_TAG_31, 
+    memdescTagAlloc(status, NV_FB_ALLOC_RM_INTERNAL_OWNER_UNNAMED_TAG_31,
                     pMemDesc);
     if (status != NV_OK)
     {
@@ -1244,9 +1272,9 @@ kgmmuFaultBufferReplayableAllocate_IMPL
             return NV_ERR_BUFFER_TOO_SMALL;
         }
 
-        memdescGetPhysAddrs(pFaultBuffer->pFaultBufferMemDesc,
-                            AT_GPU, 0, RM_PAGE_SIZE,
-                            numBufferPages, pParams->faultBufferPteArray);
+        memdescGetPtePhysAddrs(pFaultBuffer->pFaultBufferMemDesc,
+                               AT_GPU, 0, RM_PAGE_SIZE,
+                               numBufferPages, pParams->faultBufferPteArray);
 
         pParams->hClient            = hClient;
         pParams->hObject            = hObject;
@@ -1412,20 +1440,12 @@ kgmmuEncodePhysAddrs_IMPL
 {
     NV_ASSERT(aperture != GMMU_APERTURE_INVALID);
 
-    if (aperture == GMMU_APERTURE_SYS_COH ||
-        aperture == GMMU_APERTURE_SYS_NONCOH)
-    {
-        kgmmuEncodeSysmemAddrs_HAL(pKernelGmmu, pAddresses, count);
-    }
-    else if (aperture == GMMU_APERTURE_PEER)
+    if (aperture == GMMU_APERTURE_PEER)
     {
         _kgmmuEncodePeerAddrs(pAddresses, fabricBaseAddress, count);
     }
-    else
-    {
-        return;
-    }
 }
+
 
 NvU64
 kgmmuEncodePhysAddr_IMPL
@@ -1487,8 +1507,11 @@ _kgmmuClientShadowFaultBufferQueueAllocate
     // buffers. Since GSP will be encrypting the fault packets, we don't risk
     // leaking any information
     //
-    flags |= MEMDESC_FLAGS_ALLOC_IN_UNPROTECTED_MEMORY;
 
+    if (confComputeForceUnprotAlloc(pGpu))
+    {   
+        flags |= MEMDESC_FLAGS_ALLOC_IN_UNPROTECTED_MEMORY;
+    }
     //
     // Shadow fault buffers are not implemented using circular queues when
     // Hopper CC is enabled
@@ -1507,7 +1530,7 @@ _kgmmuClientShadowFaultBufferQueueAllocate
         return status;
     }
 
-    memdescTagAlloc(status, NV_FB_ALLOC_RM_INTERNAL_OWNER_UNNAMED_TAG_32, 
+    memdescTagAlloc(status, NV_FB_ALLOC_RM_INTERNAL_OWNER_UNNAMED_TAG_32,
                     pQueueMemDesc);
     if (status != NV_OK)
     {
@@ -1590,7 +1613,10 @@ _kgmmuClientShadowFaultBufferPagesAllocate
     // buffers. Since GSP will be encrypting the fault packets, we don't risk
     // leaking any information
     //
-    flags |= MEMDESC_FLAGS_ALLOC_IN_UNPROTECTED_MEMORY;
+    if (confComputeForceUnprotAlloc(pGpu))
+    {   
+        flags |= MEMDESC_FLAGS_ALLOC_IN_UNPROTECTED_MEMORY;
+    }
 
     pClientShadowFaultBuffer = &pKernelGmmu->mmuFaultBuffer[GPU_GFID_PF].clientShadowFaultBuffer[index];
 
@@ -1606,8 +1632,17 @@ _kgmmuClientShadowFaultBufferPagesAllocate
     }
 
     memdescSetPageSize(pMemDesc, AT_GPU, RM_PAGE_SIZE_HUGE);
-    memdescTagAlloc(status, NV_FB_ALLOC_RM_INTERNAL_OWNER_UNNAMED_TAG_33, 
+    memdescTagAlloc(status, NV_FB_ALLOC_RM_INTERNAL_OWNER_UNNAMED_TAG_33,
                     pMemDesc);
+
+    // TODO: Bug 5042223
+    if (status == NV_ERR_NO_MEMORY)
+    {
+        NV_PRINTF(LEVEL_ERROR, "Allocation failed with big page size, retrying with default page size\n");
+        memdescSetPageSize(pMemDesc, AT_GPU, RM_PAGE_SIZE);
+        memdescTagAlloc(status, NV_FB_ALLOC_RM_INTERNAL_OWNER_UNNAMED_TAG_33, pMemDesc);
+    }
+
     if (status != NV_OK)
     {
         memdescDestroy(pMemDesc);
@@ -1654,7 +1689,7 @@ kgmmuClientShadowFaultBufferPagesDestroy_IMPL
     if (bFreePages)
     {
         memdescUnmap(pMemDesc,
-                     NV_TRUE, osGetCurrentProcess(),
+                     NV_TRUE,
                      pClientShadowFaultBuffer->pBufferAddress,
                      pClientShadowFaultBuffer->pBufferPriv);
 
@@ -1666,7 +1701,7 @@ kgmmuClientShadowFaultBufferPagesDestroy_IMPL
         {
             pBufferPage = &pClientShadowFaultBuffer->pBufferPages[i];
 
-            memdescUnmap(pMemDesc, NV_TRUE, osGetCurrentProcess(),
+            memdescUnmap(pMemDesc, NV_TRUE,
                          pBufferPage->pAddress, pBufferPage->pPriv);
         }
         portMemFree(pClientShadowFaultBuffer->pBufferPages);
@@ -2029,6 +2064,7 @@ kgmmuGetMinBigPageSize_IMPL(KernelGmmu *pKernelGmmu)
  * @param[in] pKernelGmmu
  * @param[in] pInstBlkDesc    Memory descriptor for the instance block of the engine
  * @param[in] pVAS            OBJVASPACE pointer of the engine
+ * @param[in] reserved        Reserved field
  * @param[in] subctxId        subctxId Value
  * @param[in] pInstBlkParams  Pointer to the structure storing the parameters passed by the caller
  *
@@ -2040,6 +2076,7 @@ kgmmuInstBlkInit_IMPL
     KernelGmmu           *pKernelGmmu,
     MEMORY_DESCRIPTOR    *pInstBlkDesc,
     OBJVASPACE           *pVAS,
+    void                 *reserved,
     NvU32                 subctxId,
     INST_BLK_INIT_PARAMS *pInstBlkParams
 )
@@ -2235,11 +2272,13 @@ kgmmuRegisterIntrService_IMPL
     static NvU16 engineIdxList[] = {
         MC_ENGINE_IDX_REPLAYABLE_FAULT,
         MC_ENGINE_IDX_REPLAYABLE_FAULT_ERROR,
+        MC_ENGINE_IDX_INFO_FAULT
     };
 
     static NvU16 engineIdxListForCC[] = {
         MC_ENGINE_IDX_REPLAYABLE_FAULT_CPU,
         MC_ENGINE_IDX_NON_REPLAYABLE_FAULT_CPU,
+        MC_ENGINE_IDX_INFO_FAULT
     };
 
     if (IS_GSP_CLIENT(pGpu) && gpuIsCCFeatureEnabled(pGpu) && gpuIsGspOwnedFaultBuffersEnabled(pGpu))
@@ -2272,8 +2311,7 @@ kgmmuRegisterIntrService_IMPL
 
         static NvU16 physicalEngineIdxList[] = {
             MC_ENGINE_IDX_NON_REPLAYABLE_FAULT,
-            MC_ENGINE_IDX_NON_REPLAYABLE_FAULT_ERROR,
-            MC_ENGINE_IDX_INFO_FAULT
+            MC_ENGINE_IDX_NON_REPLAYABLE_FAULT_ERROR
         };
 
         for (NvU32 tableIdx = 0; tableIdx < NV_ARRAY_ELEMENTS(physicalEngineIdxList); tableIdx++)
@@ -2332,10 +2370,6 @@ kgmmuServiceInterrupt_IMPL
 
     switch (pParams->engineIdx)
     {
-        case MC_ENGINE_IDX_GMMU:
-        {
-            return kgmmuService_HAL(pGpu, pKernelGmmu);
-        }
         case MC_ENGINE_IDX_NON_REPLAYABLE_FAULT:
         {
 
@@ -2416,10 +2450,22 @@ kgmmuServiceInterrupt_IMPL
         }
         case MC_ENGINE_IDX_INFO_FAULT:
         {
-            status = kgmmuServicePriFaults_HAL(pGpu, pKernelGmmu);
-            if (status != NV_OK)
+            if (IS_GSP_CLIENT(pGpu) && !IS_VIRTUAL(pGpu))
             {
-                NV_ASSERT_OK_FAILED("Failed to service PRI fault error", status);
+                // In case of PF Kernel RM, bounce the interrupt to GSP for handling.
+                status = intrTriggerPrivDoorbell_HAL(pGpu, GPU_GET_INTR(pGpu), NV_DOORBELL_NOTIFY_LEAF_SERVICE_MMU_INFO_FAULT_HANDLE);
+                if (status != NV_OK)
+                {
+                    NV_ASSERT_OK_FAILED("Failed to trigger INFO_FAULT doorbell", status);
+                }
+            }
+            else
+            {
+                status = kgmmuServicePriFaults_HAL(pGpu, pKernelGmmu);
+                if (status != NV_OK)
+                {
+                    NV_ASSERT_OK_FAILED("Failed to service PRI fault error", status);
+                }
             }
             break;
         }
@@ -2460,6 +2506,7 @@ kgmmuExtractPteInfo_IMPL
     MemoryManager      *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
     const GMMU_FMT_PTE *pFmtPte = pFmt->pPte;
     NvBool              bPteValid;
+    GMMU_APERTURE       aperture;
 
     bPteValid = nvFieldGetBool(&pFmtPte->fldValid, pPte->v8);
 
@@ -2472,7 +2519,9 @@ kgmmuExtractPteInfo_IMPL
             nvFieldGetBool(&pFmtPte->fldEncrypted, pPte->v8), pPteInfo->pteFlags);
     }
 
-    switch (gmmuFieldGetAperture(&pFmtPte->fldAperture, pPte->v8))
+
+    aperture = gmmuFieldGetAperture(&pFmtPte->fldAperture, pPte->v8);
+    switch (aperture)
     {
         case GMMU_APERTURE_VIDEO:
             pPteInfo->pteFlags = FLD_SET_DRF(0080_CTRL, _DMA_PTE_INFO, _PARAMS_FLAGS_APERTURE,
@@ -2512,28 +2561,29 @@ kgmmuExtractPteInfo_IMPL
             if (!(ptePcfSw & (1 << SW_MMU_PCF_UNCACHED_IDX)))
             {
                 pPteInfo->pteFlags = FLD_SET_DRF(0080_CTRL, _DMA_PTE_INFO,
-                        _PARAMS_FLAGS_GPU_CACHED, _TRUE, pPteInfo->pteFlags);
+                    _PARAMS_FLAGS_GPU_CACHED, _TRUE, pPteInfo->pteFlags);
             }
             if (ptePcfSw & (1 << SW_MMU_PCF_RO_IDX))
             {
                 pPteInfo->pteFlags = FLD_SET_DRF(0080_CTRL, _DMA_PTE_INFO,
-                        _PARAMS_FLAGS_READ_ONLY, _TRUE, pPteInfo->pteFlags);
+                    _PARAMS_FLAGS_READ_ONLY, _TRUE, pPteInfo->pteFlags);
             }
-            if (ptePcfSw & (1 << SW_MMU_PCF_NOATOMIC_IDX))
+            if (!(ptePcfSw & (1 << SW_MMU_PCF_NOATOMIC_IDX)))
             {
                 pPteInfo->pteFlags = FLD_SET_DRF(0080_CTRL, _DMA_PTE_INFO,
-                        _PARAMS_FLAGS_ATOMIC, _DISABLE, pPteInfo->pteFlags);
+                    _PARAMS_FLAGS_ATOMIC, _ENABLE, pPteInfo->pteFlags);
             }
-            if (ptePcfSw & (1 << SW_MMU_PCF_REGULAR_IDX))
+            if (!(ptePcfSw & (1 << SW_MMU_PCF_REGULAR_IDX)))
             {
                 pPteInfo->pteFlags = FLD_SET_DRF(0080_CTRL, _DMA_PTE_INFO,
-                        _PARAMS_FLAGS_PRIVILEGED, _FALSE, pPteInfo->pteFlags);
+                    _PARAMS_FLAGS_PRIVILEGED, _TRUE, pPteInfo->pteFlags);
             }
             if (ptePcfSw & (1 << SW_MMU_PCF_ACE_IDX))
             {
                 pPteInfo->pteFlags = FLD_SET_DRF(0080_CTRL, _DMA_PTE_INFO,
-                        _PARAMS_FLAGS_ACCESS_COUNTING, _ENABLE, pPteInfo->pteFlags);
+                    _PARAMS_FLAGS_ACCESS_COUNTING, _ENABLE, pPteInfo->pteFlags);
             }
+
         }
         else
         {
@@ -2542,12 +2592,12 @@ kgmmuExtractPteInfo_IMPL
                 if (ptePcfSw & (1 << SW_MMU_PCF_SPARSE_IDX))
                 {
                     pPteInfo->pteFlags = FLD_SET_DRF(0080_CTRL, _DMA_PTE_INFO,
-                            _PARAMS_FLAGS_GPU_CACHED, _FALSE, pPteInfo->pteFlags);
+                        _PARAMS_FLAGS_GPU_CACHED, _FALSE, pPteInfo->pteFlags);
                 }
                 else
                 {
                     pPteInfo->pteFlags = FLD_SET_DRF(0080_CTRL, _DMA_PTE_INFO,
-                            _PARAMS_FLAGS_GPU_CACHED, _TRUE, pPteInfo->pteFlags);
+                        _PARAMS_FLAGS_GPU_CACHED, _TRUE, pPteInfo->pteFlags);
                 }
             }
             else
@@ -2560,12 +2610,12 @@ kgmmuExtractPteInfo_IMPL
                 if (pdePcfSw & (1 << SW_MMU_PCF_SPARSE_IDX))
                 {
                     pPteInfo->pteFlags = FLD_SET_DRF(0080_CTRL, _DMA_PTE_INFO,
-                            _PARAMS_FLAGS_GPU_CACHED, _FALSE, pPteInfo->pteFlags);
+                        _PARAMS_FLAGS_GPU_CACHED, _FALSE, pPteInfo->pteFlags);
                 }
                 else
                 {
                     pPteInfo->pteFlags = FLD_SET_DRF(0080_CTRL, _DMA_PTE_INFO,
-                            _PARAMS_FLAGS_GPU_CACHED, _TRUE, pPteInfo->pteFlags);
+                        _PARAMS_FLAGS_GPU_CACHED, _TRUE, pPteInfo->pteFlags);
                 }
 
             }
@@ -2576,23 +2626,26 @@ kgmmuExtractPteInfo_IMPL
         pPteInfo->pteFlags = FLD_SET_DRF_NUM(0080_CTRL, _DMA_PTE_INFO, _PARAMS_FLAGS_GPU_CACHED,
             !nvFieldGetBool(&pFmtPte->fldVolatile, pPte->v8), pPteInfo->pteFlags);
 
+        pPteInfo->pteFlags = FLD_SET_DRF_NUM(0080_CTRL, _DMA_PTE_INFO, _PARAMS_FLAGS_ATOMIC,
+            !nvFieldGetBool(&pFmtPte->fldAtomicDisable, pPte->v8), pPteInfo->pteFlags);
+
         if (nvFieldIsValid32(&pFmtPte->fldReadDisable.desc) &&
             nvFieldIsValid32(&pFmtPte->fldWriteDisable.desc))
         {
             if (nvFieldGetBool(&pFmtPte->fldWriteDisable, pPte->v8))
             {
                 pPteInfo->pteFlags = FLD_SET_DRF(0080_CTRL, _DMA_PTE_INFO,
-                        _PARAMS_FLAGS_SHADER_ACCESS, _READ_ONLY, pPteInfo->pteFlags);
+                    _PARAMS_FLAGS_SHADER_ACCESS, _READ_ONLY, pPteInfo->pteFlags);
             }
             else if (nvFieldGetBool(&pFmtPte->fldReadDisable, pPte->v8))
             {
                 pPteInfo->pteFlags = FLD_SET_DRF(0080_CTRL, _DMA_PTE_INFO,
-                        _PARAMS_FLAGS_SHADER_ACCESS, _WRITE_ONLY, pPteInfo->pteFlags);
+                    _PARAMS_FLAGS_SHADER_ACCESS, _WRITE_ONLY, pPteInfo->pteFlags);
             }
             else
             {
                 pPteInfo->pteFlags = FLD_SET_DRF(0080_CTRL, _DMA_PTE_INFO,
-                        _PARAMS_FLAGS_SHADER_ACCESS, _READ_WRITE, pPteInfo->pteFlags);
+                    _PARAMS_FLAGS_SHADER_ACCESS, _READ_WRITE, pPteInfo->pteFlags);
             }
         }
         else
@@ -2633,7 +2686,7 @@ kgmmuExtractPteInfo_IMPL
     }
 }
 
-NvS32*
+PORT_ATOMIC NvS32*
 kgmmuGetFatalFaultIntrPendingState_IMPL
 (
     KernelGmmu *pKernelGmmu,
@@ -2790,7 +2843,7 @@ kgmmuFaultBufferMap_IMPL
                     {
                         pBufferPage = &pFaultBuffer->pBufferPages[j];
 
-                        memdescUnmap(pMemDesc, NV_TRUE, osGetCurrentProcess(),
+                        memdescUnmap(pMemDesc, NV_TRUE,
                                      pBufferPage->pAddress, pBufferPage->pPriv);
                     }
 
@@ -2860,7 +2913,7 @@ kgmmuFaultBufferUnmap_IMPL
             {
                 if (memdescGetContiguity(pFaultBuffer->pFaultBufferMemDesc, AT_GPU))
                 {
-                    memdescUnmap(pFaultBuffer->pFaultBufferMemDesc, NV_TRUE, osGetCurrentProcess(),
+                    memdescUnmap(pFaultBuffer->pFaultBufferMemDesc, NV_TRUE,
                                  pFaultBuffer->kernelVaddr, pFaultBuffer->hCpuFaultBuffer);
                 }
                 else
@@ -2876,7 +2929,7 @@ kgmmuFaultBufferUnmap_IMPL
 
                             pBufferPage = &pFaultBuffer->pBufferPages[i];
 
-                            memdescUnmap(pFaultBuffer->pFaultBufferMemDesc, NV_TRUE, osGetCurrentProcess(),
+                            memdescUnmap(pFaultBuffer->pFaultBufferMemDesc, NV_TRUE,
                                          pBufferPage->pAddress, pBufferPage->pPriv);
                         }
 
@@ -2942,6 +2995,144 @@ kgmmuFaultCancelTargeted_VF
     // Bug 2029506 fix will remove kgmmuFaultCancelIssueInvalidate call here
     return kgmmuFaultCancelIssueInvalidate_HAL(pGpu, pKernelGmmu, pCancelInfo,
                                                &params, NV_FALSE);
+}
+
+NV_STATUS
+kgmmuServiceMmuFault_VF
+(
+    OBJGPU                 *pGpu,
+    KernelGmmu             *pKernelGmmu,
+    NvP64                   pParsedFaultInfo,
+    FIFO_MMU_EXCEPTION_DATA *pMmuExceptionData
+)
+{
+    NV_STATUS rmStatus = NV_OK;
+    KernelFifo *pKernelFifo = GPU_GET_KERNEL_FIFO(pGpu);
+    MMU_FAULT_BUFFER_ENTRY *pParsedFaultEntry = KERNEL_POINTER_FROM_NvP64(MMU_FAULT_BUFFER_ENTRY *, pParsedFaultInfo);
+    KernelChannel *pKernelChannel = NULL;
+
+    rmStatus = kfifoConvertInstToKernelChannel_HAL(pGpu, pKernelFifo,
+                   &pParsedFaultEntry->mmuFaultInstBlock, &pKernelChannel);
+    if (rmStatus != NV_OK || pKernelChannel == NULL)
+    {
+        NV_PRINTF(LEVEL_ERROR, "Could not get chid from inst addr\n");
+        DBG_BREAKPOINT();
+        return rmStatus;
+    }
+
+    NvBool bIsMmuDebugModeEnabled = NV_FALSE;
+    RM_ENGINE_TYPE rmEngineType = kchannelGetEngineType(pKernelChannel);
+
+    if ((rmStatus == NV_OK) && RM_ENGINE_TYPE_IS_GR(rmEngineType))
+    {
+        NV0090_CTRL_GET_MMU_DEBUG_MODE_PARAMS params;
+
+        portMemSet(&params, 0, sizeof(params));
+        NV_RM_RPC_CONTROL(pGpu,
+                          RES_GET_CLIENT_HANDLE(pKernelChannel),
+                          RES_GET_HANDLE(pKernelChannel),
+                          NV0090_CTRL_CMD_GET_MMU_DEBUG_MODE,
+                          &params,
+                          sizeof(params),
+                          rmStatus);
+
+        if (rmStatus != NV_OK)
+        {
+            NV_PRINTF(LEVEL_ERROR,
+                      "RM control call to read MMU debug mode failed, rmStatus 0x%x\n",
+                      rmStatus);
+            DBG_BREAKPOINT();
+        }
+        else
+        {
+            bIsMmuDebugModeEnabled = params.bMode;
+        }
+    }
+
+    NV_PRINTF(LEVEL_INFO, "bIsMmuDebugModeEnabled: %s\n",
+              bIsMmuDebugModeEnabled ? "TRUE" : "FALSE");
+
+    if (!bIsMmuDebugModeEnabled)
+    {
+        NV906F_CTRL_CMD_RESET_CHANNEL_PARAMS resetChannelParams = {0};
+        RsClient *pClient = RES_GET_CLIENT(pKernelChannel);
+        Device *pDevice = GPU_RES_GET_DEVICE(pKernelChannel);
+        NvU32 subdeviceInstance = gpumgrGetSubDeviceInstanceFromGpu(pGpu);
+        Subdevice *pSubDevice;
+        RM_ENGINE_TYPE rmEngineType;
+
+        rmStatus = subdeviceGetByInstance(pClient, RES_GET_HANDLE(pDevice),
+                                          subdeviceInstance, &pSubDevice);
+        if (rmStatus != NV_OK)
+            return rmStatus;
+
+        GPU_RES_SET_THREAD_BC_STATE(pSubDevice);
+
+        if (kfifoIsMmuFaultEngineIdPbdma(pGpu, pKernelFifo, pParsedFaultEntry->mmuFaultEngineId))
+        {
+            rmEngineType = RM_ENGINE_TYPE_HOST;
+        }
+        else
+        {
+            rmStatus = kfifoEngineInfoXlate_HAL(pGpu, pKernelFifo,
+                                                ENGINE_INFO_TYPE_MMU_FAULT_ID, pParsedFaultEntry->mmuFaultEngineId,
+                                                ENGINE_INFO_TYPE_RM_ENGINE_TYPE, (NvU32 *)&rmEngineType);
+            NV_ASSERT(rmStatus == NV_OK);
+        }
+
+        resetChannelParams.engineID          = gpuGetNv2080EngineType(rmEngineType);
+        resetChannelParams.subdeviceInstance = pSubDevice->subDeviceInst;
+        resetChannelParams.resetReason       = NV906F_CTRL_CMD_RESET_CHANNEL_REASON_MMU_FLT;
+
+        // Update the per-channel error notifier before performing the RC
+        rmStatus = krcErrorSetNotifier(pGpu, GPU_GET_KERNEL_RC(pGpu),
+            pKernelChannel,
+            ROBUST_CHANNEL_FIFO_ERROR_MMU_ERR_FLT,
+            rmEngineType,
+            RC_NOTIFIER_SCOPE_TSG);
+        if (rmStatus != NV_OK)
+        {
+            NV_PRINTF(LEVEL_ERROR,
+                      "Failed to set error notifier, rmStatus 0x%x\n",
+                      rmStatus);
+            DBG_BREAKPOINT();
+        }
+
+        rmStatus = kfifoGuestRcRecoverChannel(pGpu, pKernelFifo, pKernelChannel, &resetChannelParams, pMmuExceptionData);
+        if (rmStatus != NV_OK)
+        {
+            NV_PRINTF(LEVEL_ERROR,
+                      "Guest MMU-fault channel RC failed, rmStatus 0x%x\n",
+                      rmStatus);
+            DBG_BREAKPOINT();
+        }
+    }
+
+    //
+    // Fill exception info.
+    // Also mark this exception as notified to prevent duplication notification
+    // in vgpuService when PF has done its RC.
+    //
+    NV_ASSERT(krcMmuExceptionCacheInsert(GPU_GET_KERNEL_RC(pGpu), &pParsedFaultEntry->mmuFaultInstBlock, pMmuExceptionData) != NULL);
+
+    if (RM_ENGINE_TYPE_IS_GR(rmEngineType) && pMmuExceptionData->bGpc)
+    {
+        KernelGraphicsContext *pKernelGraphicsContext;
+
+        NV_ASSERT_OK_OR_CAPTURE_FIRST_ERROR(rmStatus,
+                                            kgrctxFromKernelChannel(pKernelChannel,
+                                            &pKernelGraphicsContext));
+        if (rmStatus == NV_OK)
+        {
+            kgrctxRecordMmuFault(pGpu, pKernelGraphicsContext,
+                                 kgmmuGetFaultInfoFromFaultPckt_HAL(pKernelGmmu, pParsedFaultEntry),
+                                 pParsedFaultEntry->mmuFaultAddress,
+                                 pParsedFaultEntry->mmuFaultType,
+                                 pParsedFaultEntry->mmuFaultAccessType);
+        }
+    }
+
+    return rmStatus;
 }
 
 NvU32
@@ -3171,4 +3362,109 @@ subdeviceCtrlCmdGmmuCommitTlbInvalidate_IMPL
 
     return kgmmuCommitInvalidateTlbTest_HAL(pGpu, pKernelGmmu, &params);
 
+}
+
+/**
+ * @brief Check if there is a memory subsystem HW error
+ * @details Check if memory subsystem HW hit an error by issuing mem operations
+ *          through TLB invalidates and membars. More detials in function comments
+ *
+ * @return  Returns NV_ERR_MEMORY_ERROR if there is a memory HW error
+ */
+NV_STATUS
+kgmmuCheckMemSubsysError_IMPL
+(
+    OBJGPU               *pGpu,
+    KernelGmmu           *pKernelGmmu
+)
+{
+    NV_STATUS status = NV_OK;
+    MEM_SUBSYS_ERROR_TYPE error = MEM_SUBSYS_ERROR_TYPE_NONE;
+
+    KernelBus  *pKernelBus  = GPU_GET_KERNEL_BUS(pGpu);
+
+    if (!pGpu->bMemsubsysErrDetectionEnabled)
+    {
+        NV_PRINTF(LEVEL_WARNING, "Memory Subsystem Error detection disabled.\n");
+        return status;
+    }
+
+    //
+    // 1. Issue a TLB invalidate without membar. This would ensure that GMMU is not blocked.
+    //    A failure at this step indicates MMU is most likely stuck in a previously issued membar.
+    //
+    status = kgmmuInvalidateTlb_HAL(pGpu, pKernelGmmu, NULL, VASPACE_FLAGS_NONE,
+                                    PTE_DOWNGRADE, GPU_GFID_PF, NV_GMMU_INVAL_SCOPE_ALL_TLBS, NV_FALSE);
+#if defined(DEBUG) || defined(DEVELOP) || defined(NV_VERIF_FEATURES)
+    if (pKernelGmmu->bInjectMemSubsysErrorTimeout)
+    {
+        pKernelGmmu->bInjectMemSubsysErrorTimeout = NV_FALSE;
+        status = NV_ERR_TIMEOUT;
+    }
+#endif // defined(DEBUG) || defined(DEVELOP) || defined(NV_VERIF_FEATURES)
+
+    if (status == NV_ERR_TIMEOUT)
+    {
+        NV_PRINTF(LEVEL_ERROR, "Memory Subsystem Error detected. kgmmuInvalidateTlb failed.\n");
+        error = MEM_SUBSYS_ERROR_TYPE_TLBI_WITHOUT_MEMBAR_FAILED;
+        goto done;
+    }
+
+    //
+    // 2. If 1 passes, issue membar / UFLUSH. UFLUSH does a flush/membar from HUB side
+    //    A failure here would indicate an issue in FBHUB, HSHUBs, VidL2, SysL2 or NvLink
+    //
+
+    //
+    // NOTE: Step 2 is skipped on all chips where the sysmembar is routed via RPC to GSP 
+    // (Ampere and older, plus GB100 and other multidie chips). It is a tradeoff that the 
+    // mem subsystem HW team was okay with, since scenarios where kbusSendSysmembarSingle 
+    // would pass and kgmmuHandleInvalidateTlb_HAL with SYSMEMBAR would fail with a wedged
+    // memory subsystem are very narrow on Blackwell & Rubin. 
+    // However, it would be beneficial to keep this implementation on supported/raceless chips
+    // as this may help detecting those 'narrow' scenarios at least in them.
+    //
+    if (!pKernelBus->isKbusSendSysmembarSingleRoutedToGsp)
+    {
+        status = kbusSendSysmembarSingle_HAL(pGpu, pKernelBus);
+        if (status == NV_ERR_TIMEOUT)
+        {
+            NV_PRINTF(LEVEL_ERROR, "Memory Subsystem Error detected. kbusSendSysmembarSingle failed.\n");
+            error = MEM_SUBSYS_ERROR_TYPE_UFLUSH_FAILED;
+            goto done;
+        }
+    }
+
+    //
+    // 3. If 1 and 2 pass, issue another TLBI, WITH sysmembar. This involves TLBI from GMMU 
+    //    as well as FLUSH/Membar (at the completion of TLBI) for all the clients in GPU (both GPC and HUB side)
+    //    If the GPU's memory subsystem is stuck anywhere that was missed by previous 2 steps, 
+    //    it should be caught here.
+    //
+
+    status = kgmmuInvalidateTlb_HAL(pGpu, pKernelGmmu, NULL, VASPACE_FLAGS_NONE,
+                                    PTE_DOWNGRADE, GPU_GFID_PF, NV_GMMU_INVAL_SCOPE_ALL_TLBS, NV_TRUE);
+
+    if (status == NV_ERR_TIMEOUT)
+    {
+        NV_PRINTF(LEVEL_ERROR, "Memory Subsystem Error detected. kgmmuInvalidateTlb with sysmembar failed.\n");
+        error = MEM_SUBSYS_ERROR_TYPE_TLBI_WITH_MEMBAR_FAILED;
+    }
+
+done:
+
+    if (error != MEM_SUBSYS_ERROR_TYPE_NONE)
+    {
+        KernelOob *pKernelOob  = GPU_GET_KERNEL_OOB(pGpu);
+        if (pKernelOob != NULL)
+            pKernelOob->memSubsysErrorMask = NVBIT(error);
+
+        eventEmit(MemSysTimeout, pKernelGmmu, OPERATIONAL_EVENT_SEVERITY_FATAL, error);
+        eventbusFlush(pGpu->pEventBus);
+    }
+
+    // Set status to NV_ERR_MEMORY_ERROR if any of the above mem operations timed out
+    status = (status == NV_ERR_TIMEOUT) ? NV_ERR_MEMORY_ERROR : status;
+
+    return status;
 }

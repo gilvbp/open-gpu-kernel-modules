@@ -36,7 +36,7 @@
 #include "gpu/mem_mgr/mem_mgr.h"
 #include "gpu/mem_mgr/mem_desc.h"
 #include "gpu/bus/kern_bus.h"
-#include "rmapi/event.h"
+#include "rmapi/event_api.h"
 
 #include "class/clc365.h"
 #include "ctrl/ctrlc365.h"
@@ -179,7 +179,7 @@ uvmDisableAccessCntr_GV100
                 // Map another page with entries to clear
                 if (getPtr % entriesPerPage == 0)
                 {
-                    memdescUnmap(pMemDesc, NV_TRUE, osGetCurrentProcess(), pAddr, pPriv);
+                    memdescUnmap(pMemDesc, NV_TRUE, pAddr, pPriv);
                     status = memdescMap(pMemDesc, (getPtr / entriesPerPage) * RM_PAGE_SIZE, RM_PAGE_SIZE,
                                         NV_TRUE, NV_PROTECT_READ_WRITE, &pAddr, &pPriv);
                     if (status != NV_OK)
@@ -197,7 +197,7 @@ uvmDisableAccessCntr_GV100
 
             uvmWriteAccessCntrBufferGetPtr_HAL(pGpu, pUvm, accessCounterIndex, getPtr);
 
-            memdescUnmap(pMemDesc, NV_TRUE, osGetCurrentProcess(), pAddr, pPriv);
+            memdescUnmap(pMemDesc, NV_TRUE, pAddr, pPriv);
         }
     }
     else
@@ -278,7 +278,6 @@ uvmInitAccessCntrBuffer_GV100
     NvP64               pAddr;
     NvP64               pPriv;
     MemoryManager      *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
-    KernelGmmu         *pKernelGmmu    = GPU_GET_KERNEL_GMMU(pGpu);
 
     NvU32 accessCntrBufferAperture = 0;
     NvU32 accessCntrBufferAttr = 0;
@@ -308,8 +307,7 @@ uvmInitAccessCntrBuffer_GV100
     // ensure that GpuCacheAttr is set to UNCACHED as having a vol bit set in PTEs will ensure HUB
     // uses L2Bypass mode and it will save extra cycles to cache in L2 while MMU will write notification packets.
     //
-    if (accessCntrBufferAperture == ADDR_SYSMEM &&
-        pKernelGmmu->getProperty(pKernelGmmu, PDB_PROP_KGMMU_SYSMEM_FAULT_BUFFER_GPU_UNCACHED))
+    if (accessCntrBufferAperture == ADDR_SYSMEM)
     {
         memdescSetGpuCacheAttrib(pUvmAccessCntrBufferDesc, NV_MEMORY_UNCACHED);
     }
@@ -336,7 +334,7 @@ uvmInitAccessCntrBuffer_GV100
     }
     portMemSet(NvP64_VALUE(pAddr), 0, memdescGetSize(pUvmAccessCntrBufferDesc));
 
-    memdescUnmap(pUvmAccessCntrBufferDesc, NV_TRUE, osGetCurrentProcess(), pAddr, pPriv);
+    memdescUnmap(pUvmAccessCntrBufferDesc, NV_TRUE, pAddr, pPriv);
 
     pAccessCounterBuffer->pUvmAccessCntrAllocMemDesc = pUvmAccessCntrBufferDesc;
 

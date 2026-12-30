@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2004-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2004-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -39,13 +39,14 @@
 #include "gpu/bif/kernel_bif.h"
 #include "gpu/bus/kern_bus.h"
 #include "gpu/gsp/gsp_static_config.h"
+#include "gpu/gsp/kernel_gsp.h"
 #include "gpu/disp/kern_disp.h"
 #include "disp/nvfbc_session.h"
 #include "gpu/mmu/kern_gmmu.h"
 #include "kernel/gpu/intr/intr.h"
-#include "kernel/gpu/mc/kernel_mc.h"
 #include "kernel/gpu/nvlink/kernel_nvlink.h"
 #include "gpu/gpu_fabric_probe.h"
+#include "kernel/mem_mgr/fabric_vaspace.h"
 #include "gpu/timer/objtmr.h"
 #include "platform/chipset/chipset.h"
 #include "kernel/gpu/gr/kernel_graphics.h"
@@ -60,6 +61,7 @@
 #include "gpu/ce/kernel_ce.h"
 #include "rmapi/resource_fwd_decls.h"
 #include "rmapi/client.h"
+#include "os/os.h"
 
 #include "class/cl00de.h"
 #include "class/cl900e.h"
@@ -78,6 +80,9 @@
 #include "g_rpc-message-header.h"
 #undef RPC_MESSAGE_STRUCTURES
 
+#include "gpu/gsp/message_queue.h"
+#include "gpu/gsp/message_queue_priv.h"
+
 // bit to set when telling physical to fill in an info entry
 #define INDEX_FORWARD_TO_PHYSICAL 0x80000000
 ct_assert(INDEX_FORWARD_TO_PHYSICAL == DRF_NUM(2080, _CTRL_GPU_INFO_INDEX, _RESERVED, 1));
@@ -92,6 +97,7 @@ getGpuInfos(Subdevice *pSubdevice, NV2080_CTRL_GPU_GET_INFO_V2_PARAMS *pParams, 
     NvU32 data              = 0;
     NvBool bPhysicalForward = NV_FALSE;
 
+    // Note that calls using nonzero _TYPE would need to call this multiple times
     if ((pParams->gpuInfoListSize > NV2080_CTRL_GPU_INFO_MAX_LIST_SIZE) ||
         (pParams->gpuInfoListSize == 0))
     {
@@ -108,13 +114,8 @@ getGpuInfos(Subdevice *pSubdevice, NV2080_CTRL_GPU_GET_INFO_V2_PARAMS *pParams, 
             return NV_ERR_INVALID_ARGUMENT;
         }
 
-        const NvU32 groupId = DRF_VAL(2080, _CTRL_GPU_INFO_INDEX, _GROUP_ID, pParams->gpuInfoList[i].index);
-
-        if (groupId >= pGpu->gpuGroupCount)
-        {
-            NV_PRINTF(LEVEL_WARNING, "invalid groupId\n");
-            return NV_ERR_INVALID_ARGUMENT;
-        }
+        const NvU32 type = DRF_VAL(2080, _CTRL_GPU_INFO_INDEX, _TYPE, pParams->gpuInfoList[i].index);
+        const NvU32 typeSpecificId = DRF_VAL(2080, _CTRL_GPU_INFO_INDEX, _TYPE_SPECIFIC_ID, pParams->gpuInfoList[i].index);
 
         data = 0;
 
@@ -125,7 +126,15 @@ getGpuInfos(Subdevice *pSubdevice, NV2080_CTRL_GPU_GET_INFO_V2_PARAMS *pParams, 
                 if (IS_GSP_CLIENT(pGpu))
                 {
                     GspStaticConfigInfo *pGSCI = GPU_GET_GSP_STATIC_INFO(pGpu);
-                    data =  pGSCI->ecidInfo[groupId].ecidLow;
+
+                    if (type > 0 || typeSpecificId > 0)
+                    {
+                        pParams->gpuInfoList[i].index |= INDEX_FORWARD_TO_PHYSICAL;
+                        bPhysicalForward = NV_TRUE;
+                        break;
+                    }
+
+                    data =  NvU64_LO32(pGSCI->ecidInfo.info[0]);
                     break;
                 }
                 data = 0;
@@ -137,7 +146,15 @@ getGpuInfos(Subdevice *pSubdevice, NV2080_CTRL_GPU_GET_INFO_V2_PARAMS *pParams, 
                 if (IS_GSP_CLIENT(pGpu))
                 {
                     GspStaticConfigInfo *pGSCI = GPU_GET_GSP_STATIC_INFO(pGpu);
-                    data = pGSCI->ecidInfo[groupId].ecidHigh;
+
+                    if (type > 0 || typeSpecificId > 0)
+                    {
+                        pParams->gpuInfoList[i].index |= INDEX_FORWARD_TO_PHYSICAL;
+                        bPhysicalForward = NV_TRUE;
+                        break;
+                    }
+
+                    data =  NvU64_HI32(pGSCI->ecidInfo.info[0]);
                     break;
                 }
                 data = 0;
@@ -149,7 +166,15 @@ getGpuInfos(Subdevice *pSubdevice, NV2080_CTRL_GPU_GET_INFO_V2_PARAMS *pParams, 
                 if (IS_GSP_CLIENT(pGpu))
                 {
                     GspStaticConfigInfo *pGSCI = GPU_GET_GSP_STATIC_INFO(pGpu);
-                    data = pGSCI->ecidInfo[groupId].ecidExtended;
+
+                    if (type > 0 || typeSpecificId > 0)
+                    {
+                        pParams->gpuInfoList[i].index |= INDEX_FORWARD_TO_PHYSICAL;
+                        bPhysicalForward = NV_TRUE;
+                        break;
+                    }
+
+                    data = NvU64_LO32(pGSCI->ecidInfo.info[1]);
                     break;
                 }
                 data = 0;
@@ -319,6 +344,18 @@ getGpuInfos(Subdevice *pSubdevice, NV2080_CTRL_GPU_GET_INFO_V2_PARAMS *pParams, 
                 }
                 break;
             }
+            case NV2080_CTRL_GPU_INFO_INDEX_GPU_NON_PASID_ATS_CAPABILITY:
+            {
+                if (kmemsysIsNonPasidAtsSupported_HAL(pGpu, GPU_GET_KERNEL_MEMORY_SYSTEM(pGpu)))
+                {
+                    data = NV2080_CTRL_GPU_INFO_INDEX_GPU_NON_PASID_ATS_CAPABILITY_YES;
+                }
+                else
+                {
+                    data = NV2080_CTRL_GPU_INFO_INDEX_GPU_NON_PASID_ATS_CAPABILITY_NO;
+                }
+                break;
+            }
             case NV2080_CTRL_GPU_INFO_INDEX_NVENC_STATS_REPORTING_STATE:
             {
                 if (IS_VIRTUAL(pGpu))
@@ -341,18 +378,6 @@ getGpuInfos(Subdevice *pSubdevice, NV2080_CTRL_GPU_GET_INFO_V2_PARAMS *pParams, 
                 else
                 {
                     data = pGpu->encSessionStatsReportingState;
-                }
-                break;
-            }
-            case NV2080_CTRL_GPU_INFO_INDEX_4K_PAGE_ISOLATION_REQUIRED:
-            {
-                if (pGpu->bNeed4kPageIsolation)
-                {
-                    data = NV2080_CTRL_GPU_INFO_INDEX_4K_PAGE_ISOLATION_REQUIRED_YES;
-                }
-                else
-                {
-                    data = NV2080_CTRL_GPU_INFO_INDEX_4K_PAGE_ISOLATION_REQUIRED_NO;
                 }
                 break;
             }
@@ -440,12 +465,23 @@ getGpuInfos(Subdevice *pSubdevice, NV2080_CTRL_GPU_GET_INFO_V2_PARAMS *pParams, 
                 }
                 break;
             }
+            case NV2080_CTRL_GPU_INFO_INDEX_GPU_FLA_SYSMEM_CAPABILITY:
+            {
+                MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
+
+                if (memmgrIsFlaSysmemSupported_HAL(pGpu, pMemoryManager))
+                {
+                    data = NV2080_CTRL_GPU_INFO_INDEX_GPU_FLA_SYSMEM_CAPABILITY_YES;
+                }
+                else
+                {
+                    data = NV2080_CTRL_GPU_INFO_INDEX_GPU_FLA_SYSMEM_CAPABILITY_NO;
+                }
+                break;
+            }
             case NV2080_CTRL_GPU_INFO_INDEX_GPU_SELF_HOSTED_CAPABILITY:
             {
-                KernelBif *pKernelBif = GPU_GET_KERNEL_BIF(pGpu);
-
-                if (gpuIsSelfHosted(pGpu) &&
-                    pKernelBif->getProperty(pKernelBif, PDB_PROP_KBIF_IS_C2C_LINK_UP))
+                if (gpuIsSelfHosted(pGpu))
                 {
                     data = NV2080_CTRL_GPU_INFO_INDEX_GPU_SELF_HOSTED_CAPABILITY_YES;
                 }
@@ -455,9 +491,35 @@ getGpuInfos(Subdevice *pSubdevice, NV2080_CTRL_GPU_GET_INFO_V2_PARAMS *pParams, 
                 }
                 break;
             }
+            case NV2080_CTRL_GPU_INFO_INDEX_GPU_CXL_DEVICE:
+            {
+                data = osGpuIsCxlDevice(pGpu) ?
+                           NV2080_CTRL_GPU_INFO_INDEX_GPU_CXL_DEVICE_YES :
+                           NV2080_CTRL_GPU_INFO_INDEX_GPU_CXL_DEVICE_NO;
+                break;
+            }
+            case NV2080_CTRL_GPU_INFO_INDEX_COHERENT_GPU_MEMORY_MODE:
+            {
+                if (pGpu->getProperty(pGpu, PDB_PROP_GPU_COHERENT_CPU_MAPPING))
+                {
+                    if (osNumaOnliningEnabled(pGpu->pOsGpuInfo))
+                    {
+                        data = NV2080_CTRL_GPU_INFO_INDEX_COHERENT_GPU_MEMORY_MODE_NUMA;
+                    }
+                    else
+                    {
+                        data = NV2080_CTRL_GPU_INFO_INDEX_COHERENT_GPU_MEMORY_MODE_DRIVER;
+                    }
+                }
+                else
+                {
+                    data = NV2080_CTRL_GPU_INFO_INDEX_COHERENT_GPU_MEMORY_MODE_NONE;
+                }
+                break;
+            }
             case NV2080_CTRL_GPU_INFO_INDEX_CMP_SKU:
             {
-                if (gpuGetChipInfo(pGpu) && gpuGetChipInfo(pGpu)->isCmpSku)
+                if (gpuGetIsCmpSku_HAL(pGpu))
                 {
                     data = NV2080_CTRL_GPU_INFO_INDEX_CMP_SKU_YES;
                 }
@@ -471,10 +533,7 @@ getGpuInfos(Subdevice *pSubdevice, NV2080_CTRL_GPU_GET_INFO_V2_PARAMS *pParams, 
             {
                 data = NV2080_CTRL_GPU_INFO_INDEX_DMABUF_CAPABILITY_NO;
 
-                if (osDmabufIsSupported() &&
-                    (!IS_VIRTUAL(pGpu)) &&
-                    (!gpuIsApmFeatureEnabled(pGpu)) &&
-                    (!NVCPU_IS_PPC64LE))
+                if (osDmabufIsSupported() && (!NVCPU_IS_PPC64LE))
                 {
                     data = NV2080_CTRL_GPU_INFO_INDEX_DMABUF_CAPABILITY_YES;
                 }
@@ -493,6 +552,58 @@ getGpuInfos(Subdevice *pSubdevice, NV2080_CTRL_GPU_GET_INFO_V2_PARAMS *pParams, 
             case NV2080_CTRL_GPU_INFO_INDEX_IS_LOCALIZATION_SUPPORTED:
             {
                 data = GPU_GET_MEMORY_MANAGER(pGpu)->bLocalizedMemorySupported;
+                break;
+            }
+            case NV2080_CTRL_GPU_INFO_INDEX_COMPR_BIT_BACKING_COPY_TYPE:
+            {
+                MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
+                if (!IS_VIRTUAL(pGpu) && !pMemoryManager->bUseVirtualCopyOnSuspend)
+                {
+                    data = NV2080_CTRL_GPU_INFO_INDEX_COMP_BIT_BACKING_COPY_TYPE_PHYSICAL;
+                }
+                else
+                {
+                    data = NV2080_CTRL_GPU_INFO_INDEX_COMP_BIT_BACKING_COPY_TYPE_VIRTUAL;
+                }
+                break;
+            }
+            case NV2080_CTRL_GPU_INFO_INDEX_CPU_COHERENT_CACHING_GPU_MEMORY_CAPABILITY:
+            {
+                data = pGpu->getProperty(pGpu, PDB_PROP_GPU_COHERENT_CPU_MAPPING) ? 
+                           NV2080_CTRL_GPU_INFO_INDEX_CPU_COHERENT_CACHING_GPU_MEMORY_CAPABILITY_YES :
+                           NV2080_CTRL_GPU_INFO_INDEX_CPU_COHERENT_CACHING_GPU_MEMORY_CAPABILITY_NO;
+                break;
+            }
+            case NV2080_CTRL_GPU_INFO_INDEX_GPU_COHERENT_CACHING_CPU_MEMORY_CAPABILITY:
+            {
+               data = NV2080_CTRL_GPU_INFO_INDEX_GPU_COHERENT_CACHING_CPU_MEMORY_CAPABILITY_NO;
+
+                if (IS_VIRTUAL(pGpu))
+                {
+                    VGPU_STATIC_INFO *pVSI = GPU_GET_STATIC_INFO(pGpu);
+                    if (pVSI)
+                    {
+                        data = pVSI->bSysL2CacheCoherentMode ?
+                               NV2080_CTRL_GPU_INFO_INDEX_GPU_COHERENT_CACHING_CPU_MEMORY_CAPABILITY_YES :
+                               NV2080_CTRL_GPU_INFO_INDEX_GPU_COHERENT_CACHING_CPU_MEMORY_CAPABILITY_NO;
+                    }
+                }
+                else
+                {
+                    GspStaticConfigInfo *pGSCI = GPU_GET_GSP_STATIC_INFO(pGpu);
+                    if (pGSCI != NULL)
+                    {
+                        data = pGSCI->bSysL2CacheCoherentMode ?
+                               NV2080_CTRL_GPU_INFO_INDEX_GPU_COHERENT_CACHING_CPU_MEMORY_CAPABILITY_YES :
+                               NV2080_CTRL_GPU_INFO_INDEX_GPU_COHERENT_CACHING_CPU_MEMORY_CAPABILITY_NO;
+                    }
+                }
+                break;
+            }
+            case NV2080_CTRL_GPU_INFO_INDEX_GPU_UPTIME:
+            {
+                NvU64 elapsedUs = portTimeGetUptimeMicroseconds() - pGpu->gpuInitUptimeValueUs;
+                data = (NvU32)(elapsedUs / 1000000ULL);
                 break;
             }
             default:
@@ -567,6 +678,29 @@ subdeviceCtrlCmdGpuGetCachedInfo_IMPL
 )
 {
     return getGpuInfos(pSubdevice, pGpuInfoParams, NV_FALSE);
+}
+
+
+NV_STATUS
+subdeviceCtrlCmdGpuForceGspUnload_IMPL
+(
+    Subdevice *pSubdevice,
+    NV2080_CTRL_GPU_FORCE_GSP_UNLOAD_PARAMS *pGpuInfoParams
+)
+{
+    NV_STATUS  rmStatus = NV_OK;
+    OBJGPU    *pGpu = GPU_RES_GET_GPU(pSubdevice);
+    KernelGsp *pKernelGsp = GPU_GET_KERNEL_GSP(pGpu);
+
+    NV_CHECK_OR_RETURN(LEVEL_INFO, IS_VGPU_GSP_PLUGIN_OFFLOAD_ENABLED(pGpu), NV_ERR_NOT_SUPPORTED);
+
+    // Call gsp unload now.
+    rmStatus = kgspUnloadRm(pGpu, pKernelGsp, KGSP_UNLOAD_MODE_NORMAL, (GPU_STATE_FLAGS_FAST_UNLOAD|GPU_STATE_FLAGS_FORCE_GSP_UNLOAD));
+
+    pKernelGsp->bFatalError = NV_TRUE;
+    pKernelGsp->bGspRmForceUnloaded = NV_TRUE;
+
+    return rmStatus;;
 }
 
 static OBJHWBC *
@@ -1866,10 +2000,8 @@ subdeviceCtrlCmdGpuGetPesInfo_IMPL
 )
 {
     OBJGPU *pGpu = GPU_RES_GET_GPU(pSubdevice);
-    NvHandle hClient = RES_GET_CLIENT_HANDLE(pSubdevice);
     KernelGraphics *pKernelGraphics;
     const KGRAPHICS_STATIC_INFO *pKernelGraphicsStaticInfo;
-    RsClient *pRsClient;
     NvU32 gpcId = pParams->gpcId;
     NvU32 maxGpcCount;
 
@@ -1879,9 +2011,6 @@ subdeviceCtrlCmdGpuGetPesInfo_IMPL
     //
 
     NV_ASSERT_OR_RETURN(rmapiLockIsOwner() && rmGpuLockIsOwner(), NV_ERR_INVALID_LOCK_STATE);
-
-    NV_ASSERT_OK_OR_RETURN(
-        serverGetClientUnderLock(&g_resServ, hClient, &pRsClient));
 
     NV_CHECK_OR_RETURN(LEVEL_INFO, !IS_MIG_IN_USE(pGpu), NV_ERR_NOT_SUPPORTED);
     pKernelGraphics = GPU_GET_KERNEL_GRAPHICS(pGpu, 0);
@@ -1902,45 +2031,6 @@ subdeviceCtrlCmdGpuGetPesInfo_IMPL
     pParams->maxTpcPerGpcCount = pKernelGraphicsStaticInfo->pGrInfo->infoList[NV2080_CTRL_GR_INFO_INDEX_LITTER_NUM_TPC_PER_GPC].data;
     portMemCopy(pParams->tpcToPesMap, sizeof(pParams->tpcToPesMap),
                 pKernelGraphicsStaticInfo->floorsweepingMasks.tpcToPesMap, sizeof(pKernelGraphicsStaticInfo->floorsweepingMasks.tpcToPesMap));
-
-    return NV_OK;
-}
-
-//
-// subdeviceCtrlCmdGpuQueryMode_IMPL
-//
-// Lock Requirements:
-//      Assert that API and GPUs lock held on entry
-//
-NV_STATUS
-subdeviceCtrlCmdGpuQueryMode_IMPL
-(
-    Subdevice *pSubdevice,
-    NV2080_CTRL_GPU_QUERY_MODE_PARAMS *pQueryMode
-)
-{
-    OBJGPU *pGpu = GPU_RES_GET_GPU(pSubdevice);
-
-    NV_ASSERT_OR_RETURN(rmapiLockIsOwner() && rmGpuLockIsOwner(), NV_ERR_INVALID_LOCK_STATE);
-
-    switch (gpuGetMode(pGpu))
-    {
-        case NV_GPU_MODE_GRAPHICS_MODE:
-        {
-            pQueryMode->mode = NV2080_CTRL_GPU_QUERY_MODE_GRAPHICS_MODE;
-            break;
-        }
-        case NV_GPU_MODE_COMPUTE_MODE:
-        {
-            pQueryMode->mode = NV2080_CTRL_GPU_QUERY_MODE_COMPUTE_MODE;
-            break;
-        }
-        default:
-        {
-            pQueryMode->mode = NV2080_CTRL_GPU_QUERY_MODE_UNKNOWN_MODE;
-            break;
-        }
-    }
 
     return NV_OK;
 }
@@ -1974,6 +2064,8 @@ subdeviceCtrlCmdGpuSetComputeModeRules_IMPL
 )
 {
     OBJGPU           *pGpu = GPU_RES_GET_GPU(pSubdevice);
+    ComputeModeState *pCMS;
+    NV_STATUS         status;
 
     NV_ASSERT_OR_RETURN(rmapiLockIsOwner(), NV_ERR_INVALID_LOCK_STATE);
 
@@ -1995,10 +2087,15 @@ subdeviceCtrlCmdGpuSetComputeModeRules_IMPL
                                                pRmCtrlParams->paramsSize));
     }
 
-    //TODO Bug 2718406  will extend compute mode support for MIG
     if (IS_MIG_ENABLED(pGpu))
     {
         return NV_ERR_NOT_SUPPORTED;
+    }
+
+    status = subdeviceGetComputeModeState(pSubdevice, &pCMS);
+    if (status != NV_OK)
+    {
+        return status;
     }
 
     // Setting compute mode for cuda non supported vGPU profiles
@@ -2016,21 +2113,24 @@ subdeviceCtrlCmdGpuSetComputeModeRules_IMPL
         case NV2080_CTRL_GPU_COMPUTE_MODE_RULES_EXCLUSIVE_COMPUTE:
         case NV2080_CTRL_GPU_COMPUTE_MODE_RULES_COMPUTE_PROHIBITED:
         case NV2080_CTRL_GPU_COMPUTE_MODE_RULES_EXCLUSIVE_COMPUTE_PROCESS:
-            pGpu->computeModeRules = pSetRulesParams->rules;
+            pCMS->computeModeRules = pSetRulesParams->rules;
 
             //
             // Store this setting in the registry so that it persists even
             // after the last client disconnects.
             // Client RM handles this so skip on GSP.
             //
-            if (NV_OK !=
-                osWriteRegistryDword(pGpu,
-                                     NV_REG_STR_RM_COMPUTE_MODE_RULES,
-                                     pGpu->computeModeRules))
+            if (!IS_MIG_ENABLED(pGpu))
             {
-                // Non-fatal but worth reporting
-                NV_PRINTF(LEVEL_ERROR,
-                          "Could not store compute mode rule in the registry, current setting may not persist if all clients disconnect!\n");
+                if (NV_OK !=
+                    osWriteRegistryDword(pGpu,
+                                         NV_REG_STR_RM_COMPUTE_MODE_RULES,
+                                         pGpu->computeModeState.computeModeRules))
+                {
+                    // Non-fatal but worth reporting
+                    NV_PRINTF(LEVEL_ERROR,
+                              "Could not store compute mode rule in the registry, current setting may not persist if all clients disconnect!\n");
+                }
             }
             break;
 
@@ -2047,8 +2147,6 @@ subdeviceCtrlCmdGpuSetComputeModeRules_IMPL
 // Lock Requirements:
 //      Assert that API lock held on entry
 //
-// TODO Bug 2718406  will extend compute mode support for MIG
-//
 NV_STATUS
 subdeviceCtrlCmdGpuQueryComputeModeRules_IMPL
 (
@@ -2056,7 +2154,7 @@ subdeviceCtrlCmdGpuQueryComputeModeRules_IMPL
     NV2080_CTRL_GPU_QUERY_COMPUTE_MODE_RULES_PARAMS *pQueryRulesParams
 )
 {
-    OBJGPU           *pGpu = GPU_RES_GET_GPU(pSubdevice);
+    OBJGPU *pGpu = GPU_RES_GET_GPU(pSubdevice);
 
     NV_ASSERT_OR_RETURN(rmapiLockIsOwner(), NV_ERR_INVALID_LOCK_STATE);
 
@@ -2072,7 +2170,18 @@ subdeviceCtrlCmdGpuQueryComputeModeRules_IMPL
     }
     else
     {
-        pQueryRulesParams->rules = pGpu->computeModeRules;
+        ComputeModeState *pCMS;
+        NV_STATUS status = subdeviceGetComputeModeState(pSubdevice, &pCMS);
+
+        if (status != NV_OK)
+        {
+            // For MIG mode or other cases where CMS is not available, return default
+            pQueryRulesParams->rules = NV2080_CTRL_GPU_COMPUTE_MODE_RULES_NONE;
+        }
+        else
+        {
+            pQueryRulesParams->rules = pCMS->computeModeRules;
+        }
     }
 
     return NV_OK;
@@ -2084,23 +2193,29 @@ subdeviceCtrlCmdGpuAcquireComputeModeReservation_IMPL
     Subdevice *pSubdevice
 )
 {
-    OBJGPU   *pGpu = GPU_RES_GET_GPU(pSubdevice);
-    NvHandle  hClient = RES_GET_CLIENT_HANDLE(pSubdevice);
+    NvHandle hClient = RES_GET_CLIENT_HANDLE(pSubdevice);
+    OBJGPU *pGpu = GPU_RES_GET_GPU(pSubdevice);
+    ComputeModeState *pCMS;
 
     NV_ASSERT_OR_RETURN(rmapiLockIsOwner(), NV_ERR_INVALID_LOCK_STATE);
 
-    //TODO Bug 2718406  will extend compute mode support for MIG
     if (IS_MIG_ENABLED(pGpu))
     {
         return NV_ERR_NOT_SUPPORTED;
     }
 
-    switch (pGpu->computeModeRules)
+    NV_STATUS status = subdeviceGetComputeModeState(pSubdevice, &pCMS);
+    if (status != NV_OK)
+    {
+        return status;
+    }
+
+    switch (pCMS->computeModeRules)
     {
         case NV2080_CTRL_GPU_COMPUTE_MODE_RULES_NONE:
             {
                 // If a GPU is in "normal" mode, then the caller can always get the reservation:
-                pGpu->hComputeModeReservation = hClient;
+                pCMS->hComputeModeReservation = hClient;
             }
             return NV_OK;
             break; // For the Coverity code checker.
@@ -2112,9 +2227,9 @@ subdeviceCtrlCmdGpuAcquireComputeModeReservation_IMPL
                 // If a GPU is in "cuda exclusive" mode, then the caller can only get the
                 // reservation if no other client holds the reservation:
                 //
-                if (NV01_NULL_OBJECT == pGpu->hComputeModeReservation)
+                if (pCMS->hComputeModeReservation == NV01_NULL_OBJECT)
                 {
-                    pGpu->hComputeModeReservation = hClient;
+                    pCMS->hComputeModeReservation = hClient;
                     return NV_OK;
                 }
                 else
@@ -2147,29 +2262,15 @@ subdeviceCtrlCmdGpuReleaseComputeModeReservation_IMPL
     Subdevice *pSubdevice
 )
 {
-    OBJGPU   *pGpu = GPU_RES_GET_GPU(pSubdevice);
-    NvHandle  hClient = RES_GET_CLIENT_HANDLE(pSubdevice);
-
+    OBJGPU *pGpu = GPU_RES_GET_GPU(pSubdevice);
     NV_ASSERT_OR_RETURN(rmapiLockIsOwner(), NV_ERR_INVALID_LOCK_STATE);
 
-    //TODO Bug 2718406  will extend compute mode support for MIG
     if (IS_MIG_ENABLED(pGpu))
     {
         return NV_ERR_NOT_SUPPORTED;
     }
 
-    // Release the reservation ONLY IF we had the reservation to begin with. Otherwise,
-    // leave it alone, because someone else has acquired it:
-    if (pGpu->hComputeModeReservation == hClient)
-    {
-        pGpu->hComputeModeReservation = NV01_NULL_OBJECT;
-    }
-    else
-    {
-        return NV_ERR_STATE_IN_USE;
-    }
-
-    return NV_OK;
+    return subdeviceReleaseComputeModeReservation(pSubdevice);
 }
 
 //
@@ -2532,6 +2633,17 @@ subdeviceCtrlCmdGpuGetHwEngineId_IMPL
 }
 
 NV_STATUS
+subdeviceCtrlCmdGpuGetVmmuSegmentSize_IMPL
+(
+    Subdevice *pSubdevice,
+    NV2080_CTRL_GPU_GET_VMMU_SEGMENT_SIZE_PARAMS *pParams
+)
+{
+    pParams->vmmuSegmentSize = gpuGetVmmuSegmentSize(GPU_RES_GET_GPU(pSubdevice));
+    return NV_OK;
+}
+
+NV_STATUS
 subdeviceCtrlCmdGpuGetMaxSupportedPageSize_IMPL
 (
     Subdevice *pSubdevice,
@@ -2676,6 +2788,24 @@ subdeviceCtrlCmdGpuSetComputePolicyConfig_IMPL
 
             policyInfo.timeslice = pParams->config.data.timeslice;
             break;
+        case NV2080_CTRL_GPU_COMPUTE_POLICY_SCHEDULING_PRIORITY:
+            if (!kfifoIsComputePolicySchedulingPrioritySupported(pGpu))
+            {
+                NV_PRINTF(LEVEL_ERROR, "Setting the scheduling-priority policy is not supported for gpu with pci id 0x%llx\n",
+                          gpuGetDBDF(pGpu));
+                return NV_ERR_NOT_SUPPORTED;
+            }
+
+            // Cast: the enum's underlying type may be signed; compare as unsigned.
+            if ((NvU32)pParams->config.data.schedulingPriority >= NV2080_CTRL_CMD_GPU_COMPUTE_SCHEDULING_PRIORITY_MAX)
+            {
+                NV_PRINTF(LEVEL_ERROR, "Unsupported scheduling-priority value %u specified for gpu with pci id 0x%llx\n",
+                          pParams->config.data.schedulingPriority, gpuGetDBDF(pGpu));
+                return NV_ERR_INVALID_ARGUMENT;
+            }
+
+            policyInfo.schedulingPriority = pParams->config.data.schedulingPriority;
+            break;
         default:
             NV_PRINTF(LEVEL_ERROR, "Unsupported compute policy %u specified for gpu id 0x%llx\n",
                       pParams->config.type, gpuGetDBDF(pGpu));
@@ -2743,7 +2873,11 @@ subdeviceCtrlCmdGpuGetComputePolicyConfig_IMPL
     }
 
     pParams->numConfigs = 0;
-    // Loop through all compute policies and retrieve the configured settings
+    //
+    // Loop through all compute policies and retrieve the configured settings.
+    // Entries are appended at numConfigs, not indexed by policyId, so that
+    // skipped (unsupported) policies do not leave holes in the list.
+    //
     for (policyId = NV2080_CTRL_GPU_COMPUTE_POLICY_TIMESLICE;
          policyId < NV2080_CTRL_GPU_COMPUTE_POLICY_MAX;
          policyId++)
@@ -2751,8 +2885,18 @@ subdeviceCtrlCmdGpuGetComputePolicyConfig_IMPL
         switch (policyId)
         {
             case NV2080_CTRL_GPU_COMPUTE_POLICY_TIMESLICE:
-                pParams->configList[policyId].type = NV2080_CTRL_GPU_COMPUTE_POLICY_TIMESLICE;
-                pParams->configList[policyId].data.timeslice = policyInfo.timeslice;
+                pParams->configList[pParams->numConfigs].type = NV2080_CTRL_GPU_COMPUTE_POLICY_TIMESLICE;
+                pParams->configList[pParams->numConfigs].data.timeslice = policyInfo.timeslice;
+                pParams->numConfigs++;
+                break;
+            case NV2080_CTRL_GPU_COMPUTE_POLICY_SCHEDULING_PRIORITY:
+                // Do not report a policy that the SET control rejects.
+                if (!kfifoIsComputePolicySchedulingPrioritySupported(pGpu))
+                {
+                    break;
+                }
+                pParams->configList[pParams->numConfigs].type = NV2080_CTRL_GPU_COMPUTE_POLICY_SCHEDULING_PRIORITY;
+                pParams->configList[pParams->numConfigs].data.schedulingPriority = policyInfo.schedulingPriority;
                 pParams->numConfigs++;
                 break;
             default:
@@ -2762,137 +2906,6 @@ subdeviceCtrlCmdGpuGetComputePolicyConfig_IMPL
     }
 
     return status;
-}
-
-/*!
- * @brief Check if address range is within the provided limits
- *
- * @param[in]  addrStart       Staring address of address range
- * @param[in]  addrLength      Size of address range
- * @param[in]  limitStart      Staring address of limit
- * @param[in]  limitLength     Size of limit
- *
- * @return
- *     NV_TRUE, if address range is within the provided limits
- *     NV_FALSE, if address range is outside the provided limits
- *
- */
-static NvBool isAddressWithinLimits
-(
-    NvU64 addrStart,
-    NvU64 addrLength,
-    NvU64 limitStart,
-    NvU64 limitLength
-)
-{
-    NvU64 addrEnd  = 0;
-    NvU64 limitEnd = 0;
-
-    //
-    // Calculate End address of address range and limit,
-    // Return NV_FALSE in case of 64-bit addition overflow
-    //
-    if (!portSafeAddU64(addrStart, addrLength - 1, &addrEnd) ||
-        !portSafeAddU64(limitStart, limitLength - 1, &limitEnd))
-    {
-        return NV_FALSE;
-    }
-
-    return ((addrStart >= limitStart) && (addrEnd <= limitEnd));
-}
-
-/*!
- * @brief Validate the address range for Memory Map request by comparing the
- *        user supplied address range with GPU BAR0/BAR1 range.
- *
- * Lock Requirements:
- *      Assert that API and GPUs lock held on entry
- *
- * @param[in] pSubdevice
- * @param[in] pParams    pointer to control parameters
- *
- * Possible status values returned are:
- *     NV_OK
- *     NV_ERR_PROTECTION_FAULT
- *
- */
-NV_STATUS subdeviceCtrlCmdValidateMemMapRequest_IMPL
-(
-    Subdevice                                       *pSubdevice,
-    NV2080_CTRL_GPU_VALIDATE_MEM_MAP_REQUEST_PARAMS *pParams
-)
-{
-    OBJGPU       *pGpu     = GPU_RES_GET_GPU(pSubdevice);
-    NvU64         start    = pParams->addressStart;
-    NvU64         length   = pParams->addressLength;
-    NV_STATUS     rmStatus;
-    NvU32         bar0MapSize;
-    NvU64         bar0MapOffset;
-
-    NV_ASSERT_OR_RETURN(rmapiLockIsOwner() && rmDeviceGpuLockIsOwner(GPU_RES_GET_GPU(pSubdevice)->gpuInstance),
-        NV_ERR_INVALID_LOCK_STATE);
-
-    pParams->protection = NV_PROTECT_READ_WRITE;
-
-    if (isAddressWithinLimits(start, length, pGpu->busInfo.gpuPhysAddr,
-                        pGpu->deviceMappings[0].gpuNvLength))
-    {
-        start -= pGpu->busInfo.gpuPhysAddr;
-
-        OBJTMR *pTmr = GPU_GET_TIMER(pGpu);
-        rmStatus = tmrGetTimerBar0MapInfo_HAL(pGpu, pTmr,
-                                              &bar0MapOffset, &bar0MapSize);
-        if ((rmStatus == NV_OK) &&
-            isAddressWithinLimits(start, length, bar0MapOffset, bar0MapSize))
-        {
-            pParams->protection = NV_PROTECT_READABLE;
-            return NV_OK;
-        }
-
-        KernelFifo *pKernelFifo = GPU_GET_KERNEL_FIFO(pGpu);
-        rmStatus = kfifoGetUsermodeMapInfo_HAL(pGpu, pKernelFifo,
-                                               &bar0MapOffset, &bar0MapSize);
-        if ((rmStatus == NV_OK) &&
-            isAddressWithinLimits(start, length, bar0MapOffset, bar0MapSize))
-        {
-            return NV_OK;
-        }
-
-        KernelMc *pKernelMc = GPU_GET_KERNEL_MC(pGpu);
-        rmStatus = kmcGetMcBar0MapInfo_HAL(pGpu, pKernelMc,
-                &bar0MapOffset, &bar0MapSize);
-        if ((rmStatus == NV_OK) &&
-            isAddressWithinLimits(start, length, bar0MapOffset, bar0MapSize))
-        {
-            pParams->protection = NV_PROTECT_READABLE;
-            return NV_OK;
-        }
-
-        //
-        // If the kernel side does not know about the object being mapped,
-        // fall-through to GSP and see if it knows anything.
-        //
-        if (IS_GSP_CLIENT(pGpu))
-        {
-            RM_API *pRmApi = GPU_GET_PHYSICAL_RMAPI(pGpu);
-
-            return pRmApi->Control(pRmApi,
-                                   pGpu->hInternalClient,
-                                   pGpu->hInternalSubdevice,
-                                   NV2080_CTRL_CMD_GPU_VALIDATE_MEM_MAP_REQUEST,
-                                   pParams, sizeof(*pParams));
-        }
-
-        return NV_ERR_PROTECTION_FAULT;
-    }
-    // See bug 1784955
-    else if (isAddressWithinLimits(start, length, pGpu->busInfo.gpuPhysFbAddr, pGpu->fbLength)
-            || GPU_GET_KERNEL_MEMORY_SYSTEM(pGpu)->coherentCpuFbBase)
-    {
-        return NV_OK;
-    }
-
-    return NV_ERR_PROTECTION_FAULT;
 }
 
 /*!
@@ -3067,19 +3080,6 @@ subdeviceCtrlCmdUpdateGfidP2pCapability_IMPL
     return gpuUpdateGfidP2pCapability(GPU_RES_GET_GPU(pSubdevice), pParams);
 }
 
-/*
- * Set the EGM fabric base address
- */
-NV_STATUS
-subdeviceCtrlCmdGpuSetEgmGpaFabricAddr_IMPL
-(
-    Subdevice *pSubdevice,
-    NV2080_CTRL_GPU_SET_EGM_GPA_FABRIC_BASE_ADDR_PARAMS *pParams
-)
-{
-    return NV_OK;
-}
-
 /*!
  * @brief: This command returns the load time (latency) of each engine,
  *         implementing NV2080_CTRL_CMD_GPU_GET_ENGINE_LOAD_TIMES control call.
@@ -3167,7 +3167,8 @@ subdeviceCtrlCmdGpuSetFabricAddr_IMPL
 static NvU64
 _convertGpuFabricProbeInfoCaps
 (
-    NvU64 fmCaps
+    OBJGPU *pGpu,
+    NvU64   fmCaps
 )
 {
     NvU64 fabricCaps = 0;
@@ -3192,6 +3193,11 @@ _convertGpuFabricProbeInfoCaps
 #endif
                 break;
             }
+            case NVLINK_INBAND_FM_CAPS_UC_LOOPBACK_ENABLED:
+            {
+                fabricCaps |= NV2080_CTRL_GPU_FABRIC_PROBE_CAP_UC_LOOPBACK_SUPPORTED;
+                break;
+            }
             default:
             {
                 break;
@@ -3201,6 +3207,61 @@ _convertGpuFabricProbeInfoCaps
     FOR_EACH_INDEX_IN_MASK_END;
 
     return fabricCaps;
+}
+
+static NvBool
+_subdeviceCtrlGpuFabricProbeSupportsHandleUcClique
+(
+    OBJGPU *pGpu
+)
+{
+    FABRIC_VASPACE *pFabricVAS;
+
+    if (!pGpu->getProperty(pGpu, PDB_PROP_GPU_SUPPORTS_HANDLE_TRANSLATION_DEF))
+    {
+        return NV_FALSE;
+    }
+
+    if (pGpu->pFabricVAS == NULL)
+    {
+        return NV_FALSE;
+    }
+
+    pFabricVAS = dynamicCast(pGpu->pFabricVAS, FABRIC_VASPACE);
+    if (pFabricVAS == NULL)
+    {
+        return NV_FALSE;
+    }
+
+    return (fabricvaspaceGetUCEmulatedHandleFlaLimit(pFabricVAS) != 0);
+}
+
+static NvU8
+_convertGpuFabricProbeHealthSummary
+(
+    NvU8 fabricHealthSummary
+)
+{
+    switch (fabricHealthSummary)
+    {
+        case NVLINK_INBAND_FABRIC_HEALTH_SUMMARY_HEALTHY:
+        {
+            return NV2080_CTRL_GPU_FABRIC_HEALTH_SUMMARY_HEALTHY;
+        }
+        case NVLINK_INBAND_FABRIC_HEALTH_SUMMARY_UNHEALTHY:
+        {
+            return NV2080_CTRL_GPU_FABRIC_HEALTH_SUMMARY_UNHEALTHY;
+        }
+        case NVLINK_INBAND_FABRIC_HEALTH_SUMMARY_LIMITED_CAPACITY:
+        {
+            return NV2080_CTRL_GPU_FABRIC_HEALTH_SUMMARY_LIMITED_CAPACITY;
+        }
+        case NVLINK_INBAND_FABRIC_HEALTH_SUMMARY_NOT_SUPPORTED:
+        default:
+        {
+            return NV2080_CTRL_GPU_FABRIC_HEALTH_SUMMARY_NOT_SUPPORTED;
+        }
+    }
 }
 
 NV_STATUS
@@ -3215,17 +3276,18 @@ subdeviceCtrlCmdGetGpuFabricProbeInfo_IMPL
     NvU64 numProbeReqs = 0;
     NvU64 fmCaps = 0;
     NvUuid *pClusterUuid = (NvUuid*) pParams->clusterUuid;
-    NvU32 mask = 0, healthMask = 0;
+    NvU32 mask = 0, healthMask = 0, localMask = 0;
     RM_API *pRmApi;
     NvHandle hClient;
     NvHandle hSubdevice;
     NV2080_CTRL_NVLINK_GET_LOCAL_DEVICE_INFO_PARAMS localDeviceInfoParams = {0};
+    NvU8 index = 0;
 
     NV_ASSERT_OR_RETURN(rmapiLockIsOwner() &&
                            rmDeviceGpuLockIsOwner(gpuGetInstance(pGpu)),
                            NV_ERR_INVALID_LOCK_STATE);
 
-    // Probe is not supported - Ex - Direct connected etc.
+    // Probe is not supported - Ex - Direct connected or SPT
     if (!gpuFabricProbeIsSupported(pGpu))
     {
         pParams->state = NV2080_CTRL_GPU_FABRIC_PROBE_STATE_UNSUPPORTED;
@@ -3244,107 +3306,13 @@ subdeviceCtrlCmdGetGpuFabricProbeInfo_IMPL
                                            &numProbeReqs);
     if (status != NV_OK)
     {
-        NV_PRINTF(LEVEL_ERROR, "Error while retrieving numProbeReqs\n");
-        return status;
-    }
-
-    pParams->state = (numProbeReqs == 0) ?
-                     NV2080_CTRL_GPU_FABRIC_PROBE_STATE_NOT_STARTED :
-                     NV2080_CTRL_GPU_FABRIC_PROBE_STATE_IN_PROGRESS;
-
-    if (!gpuFabricProbeIsReceived(pGpu->pGpuFabricProbeInfoKernel))
-    {
+        pParams->state = NV2080_CTRL_GPU_FABRIC_PROBE_STATE_NOT_STARTED;
+        pParams->status = status;
         return NV_OK;
     }
 
-    pParams->state  = NV2080_CTRL_GPU_FABRIC_PROBE_STATE_COMPLETE;
-    pParams->status = gpuFabricProbeGetFmStatus(pGpu->pGpuFabricProbeInfoKernel);
-    if (pParams->status != NV_OK)
-    {
-        // Nothing needs to be done as probe response status is not success
-        return NV_OK;
-    }
-
-    ct_assert(NV2080_GPU_FABRIC_CLUSTER_UUID_LEN == NV_UUID_LEN);
-
-    status = gpuFabricProbeGetClusterUuid(pGpu->pGpuFabricProbeInfoKernel, pClusterUuid);
-    NV_ASSERT_OK_OR_RETURN(status);
-
-    status = gpuFabricProbeGetFabricPartitionId(pGpu->pGpuFabricProbeInfoKernel,
-                                                &pParams->fabricPartitionId);
-    NV_ASSERT_OK_OR_RETURN(status);
-
-    status = gpuFabricProbeGetfmCaps(pGpu->pGpuFabricProbeInfoKernel, &fmCaps);
-    NV_ASSERT_OK_OR_RETURN(status);
-
-    if (!gpuIsCCMultiGpuProtectedPcieModeEnabled(pGpu) && !gpuIsCCMultiGpuNvleModeEnabled(pGpu))
-    {
-        pParams->fabricCaps = _convertGpuFabricProbeInfoCaps(fmCaps);
-    }
-
-    status = gpuFabricProbeGetFabricCliqueId(pGpu->pGpuFabricProbeInfoKernel,
-                                             &pParams->fabricCliqueId);
-    NV_ASSERT_OK_OR_RETURN(status);
-
-    status = gpuFabricProbeGetFabricHealthStatus(pGpu->pGpuFabricProbeInfoKernel,
-                                                 &mask);
-    NV_ASSERT_OK_OR_RETURN(status);
-
-    if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _DEGRADED_BW, _TRUE, mask))
-    {
-        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
-                                  _DEGRADED_BW, _TRUE, healthMask);
-    }
-    else if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _DEGRADED_BW,
-                          _FALSE, mask))
-    {
-        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
-                                  _DEGRADED_BW, _FALSE, healthMask);
-    }
-    else if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _DEGRADED_BW,
-                          _NOT_SUPPORTED, mask))
-    {
-        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
-                                  _DEGRADED_BW, _NOT_SUPPORTED, healthMask);
-    }
-
-    if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _ROUTE_UPDATE,
-                     _TRUE, mask))
-    {
-        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
-                                  _ROUTE_UPDATE, _TRUE, healthMask);
-    }
-    else if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _ROUTE_UPDATE,
-                          _FALSE, mask))
-    {
-        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
-                                  _ROUTE_UPDATE, _FALSE, healthMask);
-    }
-    else if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _ROUTE_UPDATE,
-                          _NOT_SUPPORTED, mask))
-    {
-        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
-                                  _ROUTE_UPDATE, _NOT_SUPPORTED, healthMask);
-    }
-
-    if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _CONNECTION_UNHEALTHY,
-                     _TRUE, mask))
-    {
-        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
-                                  _CONNECTION_UNHEALTHY, _TRUE, healthMask);
-    }
-    else if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _CONNECTION_UNHEALTHY,
-                          _FALSE, mask))
-    {
-        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
-                                  _CONNECTION_UNHEALTHY, _FALSE, healthMask);
-    }
-    else if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _CONNECTION_UNHEALTHY,
-                          _NOT_SUPPORTED, mask))
-    {
-        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
-                                   _CONNECTION_UNHEALTHY, _NOT_SUPPORTED, healthMask);
-    }
+    pParams->state = NV2080_CTRL_GPU_FABRIC_PROBE_STATE_IN_PROGRESS;
+    pParams->numProbeReqs = numProbeReqs;
 
     if (gpuGetChipArch(pGpu) >= GPU_ARCHITECTURE_BLACKWELL_GB1XX)
     {
@@ -3367,20 +3335,313 @@ subdeviceCtrlCmdGetGpuFabricProbeInfo_IMPL
         {
             healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK, _ACCESS_TIMEOUT_RECOVERY,
                                       _TRUE, healthMask);
+            mask |= FLD_SET_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK,
+                                _ACCESS_TIMEOUT_RECOVERY, _TRUE, mask);
         }
         else
         {
             healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK, _ACCESS_TIMEOUT_RECOVERY,
                                       _FALSE, healthMask);
+            mask |= FLD_SET_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK,
+                                _ACCESS_TIMEOUT_RECOVERY, _FALSE, mask);
         }
     }
     else
     {
         healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK, _ACCESS_TIMEOUT_RECOVERY,
                                   _NOT_SUPPORTED, healthMask);
+        mask |= FLD_SET_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK,
+                                _ACCESS_TIMEOUT_RECOVERY, _NOT_SUPPORTED, mask);
+    }
+
+    if (pGpu->getProperty(pGpu, PDB_PROP_GPU_GFM_STATE_SUPPORTED))
+    {
+        healthMask |= FLD_SET_DRF_NUM(2080, _CTRL_GPU_FABRIC_HEALTH_MASK, _GFM_STATE,
+                      pGpu->gfmState, healthMask);
+        mask |= FLD_SET_DRF_NUM(LINK, _INBAND_FABRIC_HEALTH_MASK, _GFM_STATE,
+                      pGpu->gfmState, mask);
+    }
+    else
+    {
+        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK, _GFM_STATE,
+                      _NOT_SUPPORTED, healthMask);
+        mask |= FLD_SET_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _GFM_STATE,
+                      _NOT_SUPPORTED, mask);
     }
 
     pParams->fabricHealthMask = healthMask;
+    pParams->fabricHealthSummary =
+        _convertGpuFabricProbeHealthSummary(nvlinkGetFabricHealthSummary(mask));
+
+    if (!gpuFabricProbeIsReceived(pGpu->pGpuFabricProbeInfoKernel))
+    {
+        return NV_OK;
+    }
+
+    localMask = mask;
+    status = gpuFabricProbeGetFabricHealthStatus(pGpu->pGpuFabricProbeInfoKernel,
+                                                 &mask);
+    NV_ASSERT_OK_OR_RETURN(status);
+    mask |= localMask;
+
+    // Fabric Degraded Bandwidth
+    if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _DEGRADED_BW, _TRUE, mask))
+    {
+        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
+                                  _DEGRADED_BW, _TRUE, healthMask);
+    }
+    else if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _DEGRADED_BW,
+                          _FALSE, mask))
+    {
+        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
+                                  _DEGRADED_BW, _FALSE, healthMask);
+    }
+    else if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _DEGRADED_BW,
+                          _NOT_SUPPORTED, mask))
+    {
+        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
+                                  _DEGRADED_BW, _NOT_SUPPORTED, healthMask);
+    }
+
+    // Fabric Route Update
+    if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _ROUTE_UPDATE,
+                     _TRUE, mask))
+    {
+        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
+                                  _ROUTE_UPDATE, _TRUE, healthMask);
+    }
+    else if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _ROUTE_UPDATE,
+                          _FALSE, mask))
+    {
+        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
+                                  _ROUTE_UPDATE, _FALSE, healthMask);
+    }
+    else if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _ROUTE_UPDATE,
+                          _NOT_SUPPORTED, mask))
+    {
+        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
+                                  _ROUTE_UPDATE, _NOT_SUPPORTED, healthMask);
+    }
+
+    // Fabric Connection Unhealthy
+    if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _CONNECTION_UNHEALTHY,
+                     _TRUE, mask))
+    {
+        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
+                                  _CONNECTION_UNHEALTHY, _TRUE, healthMask);
+    }
+    else if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _CONNECTION_UNHEALTHY,
+                          _FALSE, mask))
+    {
+        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
+                                  _CONNECTION_UNHEALTHY, _FALSE, healthMask);
+    }
+    else if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _CONNECTION_UNHEALTHY,
+                          _NOT_SUPPORTED, mask))
+    {
+        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
+                                   _CONNECTION_UNHEALTHY, _NOT_SUPPORTED, healthMask);
+    }
+
+    // Fabric Incorrect Configuration
+    if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _INCORRECT_CONFIGURATION,
+                     _NONE, mask))
+    {
+        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
+                                   _INCORRECT_CONFIGURATION, _NONE, healthMask);
+    }
+    else if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _INCORRECT_CONFIGURATION,
+                          _INCORRECT_SYSGUID, mask))
+    {
+        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
+                                   _INCORRECT_CONFIGURATION, _INCORRECT_SYSGUID, healthMask);
+    }
+    else if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _INCORRECT_CONFIGURATION,
+                          _INCORRECT_CHASSIS_SN, mask))
+    {
+        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
+                                   _INCORRECT_CONFIGURATION, _INCORRECT_CHASSIS_SN, healthMask);
+    }
+    else if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _INCORRECT_CONFIGURATION,
+                          _NO_PARTITION, mask))
+    {
+        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
+                                   _INCORRECT_CONFIGURATION, _NO_PARTITION, healthMask);
+    }
+    else if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _INCORRECT_CONFIGURATION,
+                          _INSUFFICIENT_NVLINKS, mask))
+    {
+        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
+                                   _INCORRECT_CONFIGURATION, _INSUFFICIENT_NVLINKS, healthMask);
+    }
+    else if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _INCORRECT_CONFIGURATION,
+                          _INCOMPATIBLE_GPU_FW, mask))
+    {
+        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
+                                  _INCORRECT_CONFIGURATION, _INCOMPATIBLE_GPU_FW, healthMask);
+    }
+    else if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _INCORRECT_CONFIGURATION,
+                          _INVALID_LOCATION, mask))
+    {
+        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
+                                  _INCORRECT_CONFIGURATION, _INVALID_LOCATION, healthMask);
+    }
+    else if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _INCORRECT_CONFIGURATION,
+                          _GPU_STATE_INVALID, mask))
+    {
+        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
+                                  _INCORRECT_CONFIGURATION, _GPU_STATE_INVALID, healthMask);
+    }
+    else if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _INCORRECT_CONFIGURATION,
+                          _FABRIC_OUT_OF_SYNC, mask))
+    {
+        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
+                                  _INCORRECT_CONFIGURATION, _FABRIC_OUT_OF_SYNC, healthMask);
+    }
+    else if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _INCORRECT_CONFIGURATION,
+                          _NOT_SUPPORTED, mask))
+    {
+        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
+                                   _INCORRECT_CONFIGURATION, _NOT_SUPPORTED, healthMask);
+    }
+
+    // Fabric Partition Assigned
+    if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _PARTITION_ASSIGNED, _TRUE,
+                     mask))
+    {
+        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
+                                  _PARTITION_ASSIGNED, _TRUE, healthMask);
+    }
+    else if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _PARTITION_ASSIGNED,
+                          _FALSE, mask))
+    {
+        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
+                                  _PARTITION_ASSIGNED, _FALSE, healthMask);
+    }
+    else if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _PARTITION_ASSIGNED,
+                          _NOT_SUPPORTED, mask))
+    {
+        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
+                                  _PARTITION_ASSIGNED, _NOT_SUPPORTED, healthMask);
+    }
+
+    // Fabric Access Capacity
+    if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _ACCESS_CAPACITY,
+                     _NOT_SUPPORTED, mask))
+    {
+        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
+                                  _ACCESS_CAPACITY, _NOT_SUPPORTED, healthMask);
+    }
+    else if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _ACCESS_CAPACITY,
+                          _FULL, mask))
+    {
+        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
+                                  _ACCESS_CAPACITY, _FULL, healthMask);
+    }
+    else if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _ACCESS_CAPACITY,
+                          _LIMITED, mask))
+    {
+        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
+                                  _ACCESS_CAPACITY, _LIMITED, healthMask);
+    }
+    else if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _ACCESS_CAPACITY,
+                          _LIMITED_ADMIN_DISABLED_LINKS, mask))
+    {
+        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
+                                  _ACCESS_CAPACITY, _LIMITED_ADMIN_DISABLED_LINKS, healthMask);
+    }
+
+    pParams->fabricHealthMask = healthMask;
+    pParams->fabricHealthSummary =
+        _convertGpuFabricProbeHealthSummary(nvlinkGetFabricHealthSummary(mask));
+
+    pParams->state  = NV2080_CTRL_GPU_FABRIC_PROBE_STATE_COMPLETE;
+    pParams->status = gpuFabricProbeGetFmStatus(pGpu->pGpuFabricProbeInfoKernel);
+    if (pParams->status != NV_OK)
+    {
+        return NV_OK;
+    }
+
+    ct_assert(NV2080_GPU_FABRIC_CLUSTER_UUID_LEN == NV_UUID_LEN);
+
+    status = gpuFabricProbeGetClusterUuid(pGpu->pGpuFabricProbeInfoKernel, pClusterUuid);
+    NV_ASSERT_OK_OR_RETURN(status);
+
+    status = gpuFabricProbeGetFabricPartitionId(pGpu->pGpuFabricProbeInfoKernel,
+                                                &pParams->fabricPartitionId);
+    NV_ASSERT_OK_OR_RETURN(status);
+
+    status = gpuFabricProbeGetfmCaps(pGpu->pGpuFabricProbeInfoKernel, &fmCaps);
+    NV_ASSERT_OK_OR_RETURN(status);
+
+    if (!gpuIsCCMultiGpuProtectedPcieModeEnabled(pGpu) && !gpuIsCCMultiGpuNvleModeEnabled(pGpu))
+    {
+        pParams->fabricCaps = _convertGpuFabricProbeInfoCaps(pGpu, fmCaps);
+    }
+
+    pParams->fabricCliques[index].type = NV_FABRIC_CLIQUE_TYPE_UNICAST_POINTER;
+    status = gpuFabricProbeGetFabricCliqueIdByType(pGpu->pGpuFabricProbeInfoKernel,
+                                                   NV_FABRIC_CLIQUE_TYPE_UNICAST_POINTER,
+                                                   &pParams->fabricCliques[index].id);
+    NV_ASSERT_OK_OR_RETURN(status);
+
+    // Assign UC pointer clique ID to the existing deprecated clique ID for now, in future remove this.
+    pParams->fabricCliqueId = pParams->fabricCliques[index].id;
+    index++;
+
+    if (pParams->fabricCaps & NV2080_CTRL_GPU_FABRIC_PROBE_CAP_MC_SUPPORTED)
+    {
+        pParams->fabricCliques[index].type = NV_FABRIC_CLIQUE_TYPE_MULTICAST_POINTER;
+        status = gpuFabricProbeGetFabricCliqueIdByType(pGpu->pGpuFabricProbeInfoKernel,
+                                                       NV_FABRIC_CLIQUE_TYPE_MULTICAST_POINTER,
+                                                       &pParams->fabricCliques[index].id);
+        NV_ASSERT_OK_OR_RETURN(status);
+        index++;
+    }
+
+    if (pGpu->getProperty(pGpu, PDB_PROP_GPU_SUPPORTS_HANDLE_TRANSLATION_DEF))
+    {
+        if (_subdeviceCtrlGpuFabricProbeSupportsHandleUcClique(pGpu))
+        {
+            pParams->fabricCliques[index].type = NV_FABRIC_CLIQUE_TYPE_UNICAST_HANDLE;
+            status = gpuFabricProbeGetFabricCliqueIdByType(pGpu->pGpuFabricProbeInfoKernel,
+                                                           NV_FABRIC_CLIQUE_TYPE_UNICAST_HANDLE,
+                                                           &pParams->fabricCliques[index].id);
+            NV_ASSERT_OK_OR_RETURN(status);
+            index++;
+        }
+
+        if (pParams->fabricCaps & NV2080_CTRL_GPU_FABRIC_PROBE_CAP_MC_SUPPORTED)
+        {
+            pParams->fabricCliques[index].type = NV_FABRIC_CLIQUE_TYPE_MULTICAST_HANDLE;
+            status = gpuFabricProbeGetFabricCliqueIdByType(pGpu->pGpuFabricProbeInfoKernel,
+                                                           NV_FABRIC_CLIQUE_TYPE_MULTICAST_HANDLE,
+                                                           &pParams->fabricCliques[index].id);
+            NV_ASSERT_OK_OR_RETURN(status);
+            index++;
+        }
+    }
+
+    NV_ASSERT_OR_RETURN(index <= NV2080_CTRL_GPU_FABRIC_CLIQUE_MAX_SIZE, NV_ERR_BUFFER_TOO_SMALL);
+    pParams->fabricNumCliques = index;
+
+    return NV_OK;
+}
+
+NV_STATUS
+subdeviceCtrlCmdNvlinkGetLinkTrainingTime_IMPL
+(
+    Subdevice *pSubdevice,
+    NV2080_CTRL_NVLINK_GET_LINK_TRAINING_TIME_PARAMS *pParams
+)
+{
+    OBJGPU *pGpu = GPU_RES_GET_GPU(pSubdevice);
+    KernelNvlink *pKernelNvlink = GPU_GET_KERNEL_NVLINK(pGpu);
+
+    if (pKernelNvlink == NULL)
+        return NV_ERR_NOT_SUPPORTED;
+
+    pParams->linkStateChangeTimeMs = knvlinkGetLinkStateChangeTimeMs(pGpu, pKernelNvlink);
 
     return NV_OK;
 }
@@ -3421,9 +3682,7 @@ subdeviceCtrlCmdGpuGetNameString_IMPL
 
     NV_ASSERT_OR_RETURN(rmapiLockIsOwner() && rmGpuLockIsOwner(), NV_ERR_INVALID_LOCK_STATE);
 
-    return gpuGetNameString(pGpu,
-                            pNameStringParams->gpuNameStringFlags,
-                            (void *)&pNameStringParams->gpuNameString);
+    return gpuGetNameString(pGpu, (void *)&pNameStringParams->gpuNameString);
 }
 
 //
@@ -3461,11 +3720,23 @@ subdeviceCtrlCmdGpuGetGidInfo_IMPL
 {
     NV_STATUS rmStatus = NV_OK;
     OBJGPU   *pGpu = GPU_RES_GET_GPU(pSubdevice);
-    NvU8     *pGidString;
+    NvU8     *pGidString = NULL;
     NvU32     flags = pGidInfoParams->flags;
     NvU32     gidStrlen;
 
-    rmStatus = gpuGetGidInfo(pGpu, &pGidString, &gidStrlen, flags);
+    if (FLD_TEST_DRF(2080_GPU_CMD, _GPU_GET_GID_FLAGS, _MODE, _GPU, flags))
+    {
+        rmStatus = gpuGetGidInfo(pGpu, &pGidString, &gidStrlen, flags);
+    }
+    else if (FLD_TEST_DRF(2080_GPU_CMD, _GPU_GET_GID_FLAGS, _MODE, _UGPU, flags))
+    {
+        rmStatus = gpuGetUgidInfo(pGpu, &pGidString, &gidStrlen, flags, pGidInfoParams->index);
+    }
+    else
+    {
+        rmStatus = NV_ERR_INVALID_PARAMETER;
+    }
+
     if (rmStatus == NV_OK)
     {
         if (sizeof(pGidInfoParams->data) >= gidStrlen)
@@ -3646,12 +3917,14 @@ subdeviceCtrlCmdGpuRpcGspTest_IMPL
     NvU32 *data = (NvU32 *) pParams->data;
     OBJGPU *pGpu = GPU_RES_GET_GPU(pSubdevice);
 
-    if (IS_GSP_CLIENT(pGpu))
+    if (IS_FW_CLIENT(pGpu))
     {
         CALL_CONTEXT *pCallContext  = resservGetTlsCallContext();
         RmCtrlParams *pRmCtrlParams = pCallContext->pControlParams;
         pParams->startTimestamp = osGetTimestamp();
-        if (pParams->test == NV2080_CTRL_GPU_RPC_GSP_TEST_SERIALIZED_INTEGRITY)
+        if ((pParams->test == NV2080_CTRL_GPU_RPC_GSP_TEST_SERIALIZED_INTEGRITY) ||
+            (pParams->test == NV2080_CTRL_GPU_RPC_GSP_TEST_SERIALIZED_NOP) ||
+            (pParams->test == NV2080_CTRL_GPU_RPC_GSP_TEST_TIMEOUT))
         {
             NV_RM_RPC_CONTROL(pGpu,
                         pRmCtrlParams->hClient,
@@ -3680,15 +3953,34 @@ subdeviceCtrlCmdGpuRpcGspTest_IMPL
         return status;
     }
 
-    for (NvU32 i = 0; i < pParams->dataSize; i++)
+    if (pParams->test == NV2080_CTRL_GPU_RPC_GSP_TEST_SERIALIZED_INTEGRITY)
     {
-        if (data[i] != i * 2) {
-            status = NV_ERR_INVALID_DATA;
-            NV_PRINTF(LEVEL_ERROR, "RPC TEST: mismatch in input data, expected %u, received %u\n", i * 2, data[i]);
+        if ((pParams->dataSize != 0) && (data == NULL))
+        {
+            return NV_ERR_INVALID_ARGUMENT;
         }
-        data[i] = i * 3;
+
+        for (NvU32 i = 0; i < pParams->dataSize; i++)
+        {
+            if (data[i] != i * 2) {
+                status = NV_ERR_INVALID_DATA;
+                NV_PRINTF(LEVEL_ERROR, "RPC TEST: mismatch in input data, expected %u, received %u\n", i * 2, data[i]);
+            }
+            data[i] = i * 3;
+        }
+        return status;
     }
-    return status;
+    else if (pParams->test == NV2080_CTRL_GPU_RPC_GSP_TEST_TIMEOUT)
+    {
+        // delay by a multiple of the default timeout such that 
+        // 1 RPC times out
+        // a timeout on the CPURM occurs after 1.5 * the default timeout
+        // so 2* should be enough to ensure a timeout on the CPURM
+        if (pGpu->timeoutData.defaultus)
+            osDelayUs(pGpu->timeoutData.defaultus * 2);
+    }
+
+    return NV_OK;
 }
 
 /*
@@ -3830,7 +4122,10 @@ subdeviceCtrlCmdThermalSystemExecuteV2_IMPL(Subdevice *pSubdevice,
     OBJGPU *pGpu = GPU_RES_GET_GPU(pSubdevice);
     RM_API *pRmApi = GPU_GET_PHYSICAL_RMAPI(pGpu);
     NvU32 instructionListSize = pSystemExecuteParams->instructionListSize;
-    (void)instructionListSize;
+
+    NV_CHECK_OR_RETURN(LEVEL_ERROR,
+                       instructionListSize <= NV_ARRAY_ELEMENTS(pSystemExecuteParams->instructionList),
+                       NV_ERR_INVALID_ARGUMENT);
 
     NV_STATUS status = NV_OK;
     NvBool bForwardRmctrl;
@@ -4116,3 +4411,175 @@ subdeviceCtrlCmdThermalSystemExecuteV2_IMPL(Subdevice *pSubdevice,
 
 }
 
+#define GDMA_FUZZ_BUFFER_SIZE (1024 * 1024)
+#define GDMA_ADDR_ALIGN       4
+#define GDMA_BUFFER_ALIGN     16
+
+/*!
+ * @brief  This command asks GSP-RM to perform GDMA transfer tests.
+ */
+NV_STATUS
+subdeviceCtrlCmdGspGdmaFuzzTest_IMPL
+(
+    Subdevice *pSubdevice,
+    NV2080_CTRL_CMD_GSP_GDMA_FUZZ_TEST_PARAMS *pGspGdmaFuzzTestParams
+)
+{
+    NV_STATUS status;
+    OBJGPU *pGpu = GPU_RES_GET_GPU(pSubdevice);
+    RsClient *pRsClient = RES_GET_CLIENT(pSubdevice);
+    MEMORY_DESCRIPTOR *pMemDesc = NULL;
+
+    if (!IS_GSP_CLIENT(pGpu))
+    {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+
+    NV_CHECK_OK_OR_GOTO(
+        status,
+        LEVEL_ERROR,
+        memdescCreate(&pMemDesc, pGpu,
+                      GDMA_FUZZ_BUFFER_SIZE, RM_PAGE_SIZE,
+                      NV_MEMORY_CONTIGUOUS, ADDR_SYSMEM, NV_MEMORY_UNCACHED,
+                      MEMDESC_FLAGS_NONE),
+        cleanup);
+
+    memdescTagAlloc(status, NV_FB_ALLOC_RM_INTERNAL_OWNER_UNNAMED_TAG_13, pMemDesc);
+    if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR, "Failed to alloc test buffer, status: 0x%x\n", status);
+        goto cleanup;
+    }
+
+    pGspGdmaFuzzTestParams->pSysmemPA = memdescGetPhysAddr(pMemDesc, AT_GPU, 0);
+
+    NV_RM_RPC_CONTROL(pGpu, pRsClient->hClient, RES_GET_HANDLE(pSubdevice),
+                      NV2080_CTRL_CMD_GSP_GDMA_FUZZ_TEST,
+                      pGspGdmaFuzzTestParams, sizeof(*pGspGdmaFuzzTestParams),
+                      status);
+
+cleanup:
+    memdescFree(pMemDesc);
+    memdescDestroy(pMemDesc);
+
+    return status;
+}
+
+NV_STATUS
+subdeviceCtrlCmdGpuErrorInjectionControl_IMPL(Subdevice *pSubdevice,
+                                              NV2080_CTRL_GPU_ERROR_INJECTION_CONTROL_PARAMS *pParams)
+{
+    if (pParams->errorType == NV2080_CTRL_GPU_INJECT_ERROR_MESSAGE_QUEUE)
+    {
+        OBJGPU *pGpu = GPU_RES_GET_GPU(pSubdevice);
+        OBJRPC *pRpc = GPU_GET_RPC(pGpu);
+        MESSAGE_QUEUE_INFO *pMQI = pRpc->pMessageQueueInfo;
+
+        pMQI->bErrorInjectionEnabled = NV_TRUE;
+    }
+    else if (pParams->errorType == NV2080_CTRL_GPU_INJECT_ERROR_MEMORY_SUBSYSTEM_TIMEOUT)
+    {
+#if RMCFG_MODULE_KERNEL_GMMU && (defined(DEBUG) || defined(DEVELOP) || defined(NV_VERIF_FEATURES))
+        OBJGPU *pGpu = GPU_RES_GET_GPU(pSubdevice);
+        KernelGmmu *pKernelGmmu = GPU_GET_KERNEL_GMMU(pGpu);
+
+        if ((pKernelGmmu == NULL) || !pGpu->bMemsubsysErrDetectionEnabled)
+        {
+            return NV_ERR_NOT_SUPPORTED;
+        }
+
+        pKernelGmmu->bInjectMemSubsysErrorTimeout = NV_TRUE;
+#else
+        return NV_ERR_NOT_SUPPORTED;
+#endif // RMCFG_MODULE_KERNEL_GMMU && (defined(DEBUG) || defined(DEVELOP) || defined(NV_VERIF_FEATURES))
+    }
+    else
+    {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+
+    NV_PRINTF(LEVEL_ERROR, "GSP-RM Error Injection: Received error injection request.\n");
+    return NV_OK;
+}
+
+/*!
+ * @brief  This command checks if there is a memory subsystem HW error.
+ */
+NV_STATUS
+subdeviceCtrlCmdGpuCheckMemSubsysError_IMPL(Subdevice *pSubdevice,
+                                            NV2080_CTRL_GPU_CHECK_MEM_SUBSYS_ERROR_PARAMS *pParams)
+{
+    NV_STATUS status = NV_OK;
+
+    OBJGPU     *pGpu        = GPU_RES_GET_GPU(pSubdevice);
+    KernelGmmu *pKernelGmmu = GPU_GET_KERNEL_GMMU(pGpu);
+
+    status = kgmmuCheckMemSubsysError_HAL(pGpu, pKernelGmmu);
+
+    return status;
+}
+
+/*!
+ * @brief  This command returns the RM default timeout in ms.
+ */
+NV_STATUS
+subdeviceCtrlCmdGpuGetDefaultTimeout_IMPL(Subdevice *pSubdevice,
+                                          NV2080_CTRL_GPU_GET_DEFAULT_TIMEOUT_PARAMS *pParams)
+{
+    OBJGPU *pGpu = GPU_RES_GET_GPU(pSubdevice);
+
+    NV_ASSERT_OR_RETURN(pGpu->timeoutData.defaultus != 0, NV_ERR_GENERIC);
+
+    pParams->defaultTimeout = pGpu->timeoutData.defaultus / 1000;
+
+    return NV_OK;
+}
+
+/*!
+ * @brief Set migration block state for devtools usage
+ *
+ * This control allows devtools to signal when they are in critical sections
+ * that cannot survive live migration. In vGPU environments, this is sent via RPC
+ * to the host plugin which implements the blocking logic.
+ *
+ * @return NV_OK
+ */
+NV_STATUS
+subdeviceCtrlCmdGpuSetMigrationBlock_IMPL
+(
+    Subdevice *pSubdevice,
+    NV2080_CTRL_GPU_SET_MIGRATION_BLOCK_PARAMS *pParams
+)
+{
+    return NV_OK;
+}
+
+/*!
+ * @brief Return EGM (Extended GPU Memory) info for this GPU.
+ *
+ * Reads EGM base physical address, size, and NUMA node ID from
+ * cached MemoryManager fields populated at GPU init.
+ */
+NV_STATUS
+subdeviceCtrlCmdGpuGetEgmInfo_IMPL
+(
+    Subdevice                           *pSubdevice,
+    NV2080_CTRL_GPU_GET_EGM_INFO_PARAMS *pParams
+)
+{
+    OBJGPU        *pGpu           = GPU_RES_GET_GPU(pSubdevice);
+    MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
+
+    NV_ASSERT_OR_RETURN(pParams != NULL, NV_ERR_INVALID_ARGUMENT);
+
+    if (!pMemoryManager->bLocalEgmEnabled)
+    {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+
+    pParams->egmPhysAddr = pMemoryManager->localEgmBasePhysAddr;
+    pParams->egmSize     = pMemoryManager->localEgmSize;
+    pParams->egmNodeId   = pMemoryManager->localEgmNodeId;
+
+    return NV_OK;
+}

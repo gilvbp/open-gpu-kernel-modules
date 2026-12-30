@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2005-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2005-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -31,11 +31,13 @@
 //
 
 #include "ctrl/ctrl0000/ctrl0000base.h"
-#include "ctrl/ctrl0000/ctrl0000system.h"
 #include "ctrl/ctrlxxxx.h"
+#include "ctrl/ctrl2080/ctrl2080nvlink_common.h"
 #include "nvlimits.h"
 
 /* NV01_ROOT (client) GPU control commands and parameters */
+
+typedef NV2080_CTRL_NVLINK_LINK_MASK NV0000_CTRL_NVLINK_LINK_MASK;
 
 /*
  * NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS
@@ -122,6 +124,18 @@ typedef struct NV0000_CTRL_GPU_GET_ID_INFO_PARAMS {
  *         System-on-Chip (SOC).
  *       NV0000_CTRL_GPU_ID_INFO_ATS_ENABLED
  *         When ATS is enabled on the system.
+ *       NV0000_CTRL_GPU_ID_INFO_SOC_TYPE
+ *         This field indicates the GPU type for SOC-based GPUs.  Legal values
+ *         for this field include:
+ *           NV0000_CTRL_GPU_ID_INFO_SOC_TYPE_NONE
+ *             This value indicates the GPU is not an SOC GPU.
+ *           NV0000_CTRL_GPU_ID_INFO_SOC_TYPE_DISPLAY
+ *             This value indicates the GPU is an SOC display GPU.
+ *           NV0000_CTRL_GPU_ID_INFO_SOC_TYPE_IGPU
+ *             This value indicates the GPU is an iGPU.
+ *           NV0000_CTRL_GPU_ID_INFO_SOC_TYPE_DISPLAY_AND_IGPU
+ *             This value indicates the GPU is both an iGPU and an SOC
+ *             display GPU.
  *   [out] deviceInstance
  *     This parameter returns the broadcast device instance number associated
  *     with the specified GPU.  This value can be used to instantiate
@@ -192,6 +206,11 @@ typedef struct NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS {
 #define NV0000_CTRL_GPU_ID_INFO_ATS_ENABLED                        6:6
 #define NV0000_CTRL_GPU_ID_INFO_ATS_ENABLED_FALSE            (0x00000000U)
 #define NV0000_CTRL_GPU_ID_INFO_ATS_ENABLED_TRUE             (0x00000001U)
+#define NV0000_CTRL_GPU_ID_INFO_SOC_TYPE                           8:7
+#define NV0000_CTRL_GPU_ID_INFO_SOC_TYPE_NONE                (0x00000000U)
+#define NV0000_CTRL_GPU_ID_INFO_SOC_TYPE_DISPLAY             (0x00000001U)
+#define NV0000_CTRL_GPU_ID_INFO_SOC_TYPE_IGPU                (0x00000002U)
+#define NV0000_CTRL_GPU_ID_INFO_SOC_TYPE_DISPLAY_AND_IGPU    (0x00000003U)
 
 /*
  * NV0000_CTRL_CMD_GPU_GET_INIT_STATUS
@@ -268,6 +287,9 @@ typedef struct NV0000_CTRL_GPU_GET_DEVICE_IDS_PARAMS {
  *     be used with the NV0000_CTRL_CMD_GPU_ATTACH_IDS and
  *     NV0000_CTRL_CMD_GPU_DETACH_ID commands to attach and detach
  *     the GPU.
+ *     Valid entries are returned in ascending numerical GPU ID order.
+ *     This order is deterministic for an unchanged set of GPU IDs
+ *     and does not depend on probe-registration order.
  *     The valid entries in gpuIds[] are contiguous, with a value
  *     of NV0000_CTRL_GPU_INVALID_ID indicating the invalid entries.
  *   excludedGpuIds[]
@@ -275,8 +297,17 @@ typedef struct NV0000_CTRL_GPU_GET_DEVICE_IDS_PARAMS {
  *     An excluded GPU ID is an opaque platform-dependent value that
  *     can be used with NV0000_CTRL_CMD_GPU_GET_PCI_INFO and
  *     NV0000_CTRL_CMD_GPU_GET_UUID_INFO.
+ *     Valid entries are returned in ascending numerical GPU ID order.
  *     The valid entries in excludedGpuIds[] are contiguous, with a value
  *     of NV0000_CTRL_GPU_INVALID_ID indicating the invalid entries.
+ *   gpuFlags[]
+ *     This parameter returns flags for each valid entry in the gpuIds[]
+ *     table. Each flag remains paired with its corresponding GPU ID.
+ *     Note that excluded GPUs do not have a gpuFlags[] entry.
+ *     Valid flag values include:
+ *       NV0000_CTRL_GPU_PROBED_ID_INFO_FLAGS_SOC_DISPLAY
+ *         When TRUE this flag indicates the GPU supports SOC Display
+ *         functionality.
  *
  * Possible status values returned are:
  *   NV_OK
@@ -290,7 +321,13 @@ typedef struct NV0000_CTRL_GPU_GET_DEVICE_IDS_PARAMS {
 typedef struct NV0000_CTRL_GPU_GET_PROBED_IDS_PARAMS {
     NvU32 gpuIds[NV0000_CTRL_GPU_MAX_PROBED_GPUS];
     NvU32 excludedGpuIds[NV0000_CTRL_GPU_MAX_PROBED_GPUS];
+    NvU32 gpuFlags[NV0000_CTRL_GPU_MAX_PROBED_GPUS];
 } NV0000_CTRL_GPU_GET_PROBED_IDS_PARAMS;
+
+/* valid flags values */
+#define NV0000_CTRL_GPU_PROBED_ID_FLAGS_SOC_DISPLAY               0:0
+#define NV0000_CTRL_GPU_PROBED_ID_FLAGS_SOC_DISPLAY_FALSE (0x00000000U)
+#define NV0000_CTRL_GPU_PROBED_ID_FLAGS_SOC_DISPLAY_TRUE  (0x00000001U)
 
 /*
  * NV0000_CTRL_CMD_GPU_GET_PCI_INFO
@@ -318,7 +355,7 @@ typedef struct NV0000_CTRL_GPU_GET_PROBED_IDS_PARAMS {
  *   NV_ERR_NOT_SUPPORTED
  *   NV_ERR_INVALID_ARGUMENT
  */
-#define NV0000_CTRL_CMD_GPU_GET_PCI_INFO (0x21bU) /* finn: Evaluated from "(FINN_NV01_ROOT_GPU_INTERFACE_ID << 8) | NV0000_CTRL_GPU_GET_PCI_INFO_PARAMS_MESSAGE_ID" */
+#define NV0000_CTRL_CMD_GPU_GET_PCI_INFO                  (0x21bU) /* finn: Evaluated from "(FINN_NV01_ROOT_GPU_INTERFACE_ID << 8) | NV0000_CTRL_GPU_GET_PCI_INFO_PARAMS_MESSAGE_ID" */
 
 #define NV0000_CTRL_GPU_GET_PCI_INFO_PARAMS_MESSAGE_ID (0x1BU)
 
@@ -492,43 +529,13 @@ typedef struct NV0000_CTRL_GPU_GET_VIDEO_LINKS_PARAMS {
 
 
 /*
- * NV0000_CTRL_CMD_GPU_GET_SVM_SIZE
- *
- * This command is used to get the SVM size.
- *
- *   gpuId
- *     This parameter uniquely identifies the GPU whose associated
- *     SVM size is to be returned. The value of this field must
- *     match one of those in the table returned by
- *     NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS
- *
- *   SvmSize
- *     SVM size is returned in this.
- * Possible status values returned are:
- *   NV_OK
- *   NV_ERR_INVALID_ARGUMENT
- *   NV_ERR_INVALID_STATE
- *
- */
-#define NV0000_CTRL_CMD_GPU_GET_SVM_SIZE (0x240U) /* finn: Evaluated from "(FINN_NV01_ROOT_GPU_INTERFACE_ID << 8) | NV0000_CTRL_GPU_GET_SVM_SIZE_PARAMS_MESSAGE_ID" */
-
-#define NV0000_CTRL_GPU_GET_SVM_SIZE_PARAMS_MESSAGE_ID (0x40U)
-
-typedef struct NV0000_CTRL_GPU_GET_SVM_SIZE_PARAMS {
-    NvU32 gpuId;
-    NvU32 svmSize;
-} NV0000_CTRL_GPU_GET_SVM_SIZE_PARAMS;
-
-
-
-/*
  * NV0000_CTRL_CMD_GPU_GET_UUID_INFO
  *
  * This command returns requested information pertaining to the GPU
  * specified by the GPU UUID passed in.
  *
  * Generally only GPUs that have been attached are visible to this call. Therefore
- * queries on unattached GPUs will fail with NV_ERR_OBJECT_NOT_FOUND.  However, 
+ * queries on unattached GPUs will fail with NV_ERR_OBJECT_NOT_FOUND.  However,
  * a query for a SHA1 UUID may succeed for an unattached GPU in cases where the GID
  * is cached, such as an excluded GPU.
  *
@@ -559,10 +566,10 @@ typedef struct NV0000_CTRL_GPU_GET_SVM_SIZE_PARAMS {
  *   NV_ERR_OBJECT_NOT_FOUND
  *
  */
-#define NV0000_CTRL_CMD_GPU_GET_UUID_INFO                                   (0x274U) /* finn: Evaluated from "(FINN_NV01_ROOT_GPU_INTERFACE_ID << 8) | NV0000_CTRL_GPU_GET_UUID_INFO_PARAMS_MESSAGE_ID" */
+#define NV0000_CTRL_CMD_GPU_GET_UUID_INFO (0x274U) /* finn: Evaluated from "(FINN_NV01_ROOT_GPU_INTERFACE_ID << 8) | NV0000_CTRL_GPU_GET_UUID_INFO_PARAMS_MESSAGE_ID" */
 
 /* maximum possible number of bytes of GID information */
-#define NV0000_GPU_MAX_GID_LENGTH                                           (0x00000100U)
+#define NV0000_GPU_MAX_GID_LENGTH         (0x00000100U)
 
 #define NV0000_CTRL_GPU_GET_UUID_INFO_PARAMS_MESSAGE_ID (0x74U)
 
@@ -803,37 +810,7 @@ typedef struct NV0000_CTRL_GPU_GET_MEMOP_ENABLE_PARAMS {
     NvU32 enableMask;
 } NV0000_CTRL_GPU_GET_MEMOP_ENABLE_PARAMS;
 
-#define NV0000_CTRL_GPU_FLAGS_MEMOP_ENABLE   (0x00000001U)
-
-
-
-/*
- * NV0000_CTRL_CMD_GPU_DISABLE_NVLINK_INIT
- *
- * This privileged command is used to disable initialization for the NVLinks
- * provided in the mask.
- *
- * The mask must be applied before the GPU is attached. DISABLE_NVLINK_INIT
- * is an NOP for non-NVLink GPUs.
- *
- * Possible status values returned are:
- *   NV_OK
- *   NV_ERR_INVALID_ARGUMENT
- *   NV_ERR_INVALID_DEVICE
- *   NV_ERR_INSUFFICIENT_PERMISSIONS
- *   NV_ERR_INVALID_STATE
- *   NV_ERR_IN_USE
- *
- */
-#define NV0000_CTRL_CMD_GPU_DISABLE_NVLINK_INIT (0x281U) /* finn: Evaluated from "(FINN_NV01_ROOT_GPU_INTERFACE_ID << 8) | NV0000_CTRL_GPU_DISABLE_NVLINK_INIT_PARAMS_MESSAGE_ID" */
-
-#define NV0000_CTRL_GPU_DISABLE_NVLINK_INIT_PARAMS_MESSAGE_ID (0x81U)
-
-typedef struct NV0000_CTRL_GPU_DISABLE_NVLINK_INIT_PARAMS {
-    NvU32  gpuId;
-    NvU32  mask;
-    NvBool bSkipHwNvlinkDisable;
-} NV0000_CTRL_GPU_DISABLE_NVLINK_INIT_PARAMS;
+#define NV0000_CTRL_GPU_FLAGS_MEMOP_ENABLE               (0x00000001U)
 
 
 #define NV0000_CTRL_GPU_LEGACY_CONFIG_MAX_PARAM_DATA     0x00000175U
@@ -841,41 +818,9 @@ typedef struct NV0000_CTRL_GPU_DISABLE_NVLINK_INIT_PARAMS {
 #define NV0000_CTRL_GPU_LEGACY_CONFIG_MAX_PROPERTIES_OUT 5U
 
 /*
- * NV0000_CTRL_CMD_GPU_LEGACY_CONFIG
- *
- * Path to use legacy RM GetConfig/Set API. This API is being phased out.
- */
-#define NV0000_CTRL_CMD_GPU_LEGACY_CONFIG                (0x282U) /* finn: Evaluated from "(FINN_NV01_ROOT_GPU_INTERFACE_ID << 8) | NV0000_CTRL_GPU_LEGACY_CONFIG_PARAMS_MESSAGE_ID" */
-
-#define NV0000_CTRL_GPU_LEGACY_CONFIG_PARAMS_MESSAGE_ID (0x82U)
-
-typedef struct NV0000_CTRL_GPU_LEGACY_CONFIG_PARAMS {
-    NvHandle hContext;    /* [in]  - Handle of object to perform operation on (Device, Subdevice, etc) */
-    NvU32    opType;      /* [in]  - Type of API */
-    NvV32    index;       /* [in]  - command type */
-    NvU32    dataType;    /* [out] - data union type */
-
-    union {
-        struct {
-            NvU8  paramData[NV0000_CTRL_GPU_LEGACY_CONFIG_MAX_PARAM_DATA];
-            NvU32 paramSize;
-        } configEx;
-        struct {
-            NvU32 propertyId;
-            NvU32 propertyIn[NV0000_CTRL_GPU_LEGACY_CONFIG_MAX_PROPERTIES_IN];
-            NvU32 propertyOut[NV0000_CTRL_GPU_LEGACY_CONFIG_MAX_PROPERTIES_OUT];
-        } reservedProperty;
-    } data;
-} NV0000_CTRL_GPU_LEGACY_CONFIG_PARAMS;
-
-#define NV0000_CTRL_GPU_LEGACY_CONFIG_OP_TYPE_GET_EX   (0x00000002U)
-#define NV0000_CTRL_GPU_LEGACY_CONFIG_OP_TYPE_SET_EX   (0x00000003U)
-#define NV0000_CTRL_GPU_LEGACY_CONFIG_OP_TYPE_RESERVED (0x00000004U)
-
-/*
  * NV0000_CTRL_CMD_IDLE_CHANNELS
  */
-#define NV0000_CTRL_CMD_IDLE_CHANNELS                  (0x283U) /* finn: Evaluated from "(FINN_NV01_ROOT_GPU_INTERFACE_ID << 8) | NV0000_CTRL_GPU_IDLE_CHANNELS_PARAMS_MESSAGE_ID" */
+#define NV0000_CTRL_CMD_IDLE_CHANNELS                    (0x283U) /* finn: Evaluated from "(FINN_NV01_ROOT_GPU_INTERFACE_ID << 8) | NV0000_CTRL_GPU_IDLE_CHANNELS_PARAMS_MESSAGE_ID" */
 
 #define NV0000_CTRL_GPU_IDLE_CHANNELS_PARAMS_MESSAGE_ID (0x83U)
 
@@ -896,10 +841,13 @@ typedef struct NV0000_CTRL_GPU_IDLE_CHANNELS_PARAMS {
 #define NV0000_CTRL_GPU_IMAGE_TYPE_GSP           (0x00000001U)
 #define NV0000_CTRL_GPU_IMAGE_TYPE_GSP_LOG       (0x00000002U)
 #define NV0000_CTRL_GPU_IMAGE_TYPE_BINDATA_IMAGE (0x00000003U)
+#define NV0000_CTRL_GPU_IMAGE_TYPE_UCODES        (0x00000004U)
 /*
  * NV0000_CTRL_CMD_PUSH_UCODE_IMAGE
  *
- * This command is used to push the GSP ucode into RM.
+ * This command is used to push the GSP ucode (or related image such as
+ * gsp_log, bindata, or ucodes_*.bin) into RM. The image type is selected
+ * via the @ref image field using NV0000_CTRL_GPU_IMAGE_TYPE_*.
  * This function is used only on VMware
  *
  * Possible status values returned are:
@@ -929,14 +877,13 @@ typedef struct NV0000_CTRL_GPU_PUSH_UCODE_IMAGE_PARAMS {
  * NVLINK_BW_MODE is an NOP for non-NVLink GPUs.
  *
  *   [in] mode
- *      BW mode requested defined as a DRF
  *      Possible Legacy values that can be set in bits 2:0:
  *        NV0000_CTRL_CMD_GPU_NVLINK_BW_MODE_FULL
  *        NV0000_CTRL_CMD_GPU_NVLINK_BW_MODE_OFF
  *        NV0000_CTRL_CMD_GPU_NVLINK_BW_MODE_MIN
  *        NV0000_CTRL_CMD_GPU_NVLINK_BW_MODE_HALF
  *        NV0000_CTRL_CMD_GPU_NVLINK_BW_MODE_3QUARTER
- *      Link count can be requested on Blackwell+ in bits 7:3
+ *        bits  3:15   can be used to specify link count
  *
  * Possible status values returned are:
  *   NV_OK
@@ -948,7 +895,7 @@ typedef struct NV0000_CTRL_GPU_PUSH_UCODE_IMAGE_PARAMS {
  */
 
 #define NV0000_CTRL_CMD_GPU_NVLINK_BW_MODE_SETTING_LEGACY     2:0
-#define NV0000_CTRL_CMD_GPU_NVLINK_BW_MODE_SETTING_LINK_COUNT 7:3
+#define NV0000_CTRL_CMD_GPU_NVLINK_BW_MODE_SETTING_LINK_COUNT 15:3
 
 #define NV0000_CTRL_CMD_GPU_NVLINK_BW_MODE_FULL       (0x00U)
 #define NV0000_CTRL_CMD_GPU_NVLINK_BW_MODE_OFF        (0x01U)
@@ -966,7 +913,7 @@ typedef struct NV0000_CTRL_GPU_PUSH_UCODE_IMAGE_PARAMS {
 #define NV0000_CTRL_GPU_SET_NVLINK_BW_MODE_PARAMS_MESSAGE_ID (0x86U)
 
 typedef struct NV0000_CTRL_GPU_SET_NVLINK_BW_MODE_PARAMS {
-    NvU8 mode;
+    NvU16 mode;
 } NV0000_CTRL_GPU_SET_NVLINK_BW_MODE_PARAMS;
 
 /*
@@ -1123,6 +1070,32 @@ typedef struct NV0000_CTRL_GPU_ASYNC_ATTACH_ID_PARAMS {
 typedef struct NV0000_CTRL_GPU_WAIT_ATTACH_ID_PARAMS {
     NvU32 gpuId;
 } NV0000_CTRL_GPU_WAIT_ATTACH_ID_PARAMS;
+
+/*
+ * NV0000_CTRL_CMD_GPU_PCI_READ_WRITE
+ *
+ * This control is supported only on MODS.
+ *
+ */
+
+#define NV0000_CTRL_CMD_GPU_PCI_READ_WRITE_DATA_SIZE_08 0
+#define NV0000_CTRL_CMD_GPU_PCI_READ_WRITE_DATA_SIZE_16 1
+#define NV0000_CTRL_CMD_GPU_PCI_READ_WRITE_DATA_SIZE_32 2
+
+#define NV0000_CTRL_CMD_GPU_PCI_READ_WRITE              (0x291U) /* finn: Evaluated from "(FINN_NV01_ROOT_GPU_INTERFACE_ID << 8) | NV0000_CTRL_GPU_PCI_READ_WRITE_PARAMS_MESSAGE_ID" */
+
+#define NV0000_CTRL_GPU_PCI_READ_WRITE_PARAMS_MESSAGE_ID (0x91U)
+
+typedef struct NV0000_CTRL_GPU_PCI_READ_WRITE_PARAMS {
+    NvBool bWrite;
+    NvU16  pciDomain;
+    NvU8   pciBus;
+    NvU8   pciDevice;
+    NvU8   pciFunction;
+    NvU8   pciOffset;
+    NvU32  dataSize;
+    NvU32  data;
+} NV0000_CTRL_GPU_PCI_READ_WRITE_PARAMS;
 
 /* _ctrl0000gpu_h_ */
 

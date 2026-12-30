@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2008-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2008-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -51,6 +51,7 @@
 #include "vgpu/vgpu_version.h"
 #include "vgpu/rpc.h"
 #include "vgpu/vgpu_events.h"
+#include "ctrl/ctrl2080/ctrl2080clk.h"
 #include "virtualization/hypervisor/hypervisor.h"
 #include "os/os.h"
 #include "gpu/timer/objtmr.h"
@@ -59,7 +60,11 @@
 #include "os-interface.h"
 #endif
 
+#include "griddisplayless/objgriddisplayless.h"
+
 #include "nv_sriov_defines.h"
+#include "gpu/gpu_access.h"
+#include "published/ampere/ga102/dev_vm.h"
 #include "nvrm_registry.h"
 #include "vgpu/dev_vgpu.h"
 #include "vgpu/vgpu_util.h"
@@ -115,14 +120,18 @@
 
 #include "gpu/gsp/message_queue_priv.h"
 
+#include "mctp_format.h"
+#include "nvdm_format.h"
+#include "gmcapi/gmcapi_base.h"
+
 static NvBool bProfileRPC = NV_FALSE;
 static NvU64 startTimeInNs, endTimeInNs, elapsedTimeInNs;
 
 static NV_STATUS updateHostVgpuFbUsage(OBJGPU *pGpu, NvHandle hClient, NvHandle hDevice,
                                        NvHandle hSubdevice);
 
-static NV_STATUS _rpcSendMessage_VGPUGSP(OBJGPU *pGpu, OBJRPC *pRPC);
-static NV_STATUS _rpcRecvPoll_VGPUGSP(OBJGPU *pGpu, OBJRPC *pRPC, NvU32 expectedFunc);
+static NV_STATUS _rpcSendMessage_VGPUGSP(OBJGPU *pGpu, OBJRPC *pRPC, NvU32 *pSequence);
+static NV_STATUS _rpcRecvPoll_VGPUGSP(OBJGPU *pGpu, OBJRPC *pRPC, NvU32 expectedFunc, NvU32 expectedSequence);
 void setGuestEccStatus(OBJGPU *pGpu);
 
 typedef NV_STATUS dma_control_copy_params_to_rpc_buffer_v(NvU32 cmd, void *Params, void *params_in);
@@ -131,7 +140,7 @@ typedef NV_STATUS dma_control_copy_params_from_rpc_buffer_v(NvU32 cmd, void *par
 #define VGPU_GSP_HIBERNATION_SHRD_BUFF_SIZE   RM_PAGE_SIZE_2M
 #define VGPU_GSP_HIBERNATION_DATA_BUFF_SIZE    8 * 1024 * 1024
 #define VGPU_GSP_HIBERNATION_DATA_MAX_SIZE    48 * 1024 * 1024
-#define VGPU_GSP_HIBERNTAION_TIMEOUT_US       8000000
+#define VGPU_GSP_HIBERNTAION_TIMEOUT_US       ((NV_VGPU_RPC_TIMEOUT_DEFAULT_USEC * 64u) / 100u) // 8s
 
 static NvU32 _gspHibernationBufAvailableData(OBJGPU *pGpu, OBJVGPU *pVGpu);
 static NV_STATUS _transferDataFromGspHibernationBuf(OBJGPU *pGpu, OBJVGPU *pVGpu, NvU64 num_bytes);
@@ -203,7 +212,7 @@ static RPC_VGX_VERSION rpcVgxVersion;
 static NvBool bSkipRpcVersionHandshake = NV_FALSE;
 
 // SYSMEM pfn bitMap info
-VGPU_SYSMEM_PFN_INFO vgpuSysmemPfnInfo = {.bitmapNodes = {NULL}};
+VGPU_SYSMEM_PFN_INFO vgpuSysmemPfnInfo;
 
 #define RESMAN_BUILD
 #define BUILD_LEGACY_RPCS
@@ -301,7 +310,6 @@ _freeRpcMemDescSysmem(
 {
     memdescUnmapOld(*ppMemDesc,
                     memdescGetFlag(*ppMemDesc, MEMDESC_FLAGS_KERNEL_MODE),
-                    0,
                     *ppMemBuffer,
                     *ppMemPriv);
     memdescFree(*ppMemDesc);
@@ -539,7 +547,7 @@ static NV_STATUS _setupGspDebugBuff(OBJGPU *pGpu, OBJVGPU *pVGpu)
         return NV_OK;
 
     status = _allocRpcMemDesc(pGpu,
-                              RM_PAGE_SIZE,
+                              VGPU_SHARED_MEMORY_BUFFER_SIZE_8K,
                               NV_MEMORY_CONTIGUOUS,
                               ADDR_SYSMEM,
                               0,
@@ -555,7 +563,22 @@ static NV_STATUS _setupGspDebugBuff(OBJGPU *pGpu, OBJVGPU *pVGpu)
     pVGpu->debugBuff.pfn = memdescGetPte(pVGpu->debugBuff.pMemDesc, AT_GPU, 0) >> RM_PAGE_SHIFT;
 
     pVGpu->gspCtrlBuf->v1.debugBuf.addr = vgpuGspMakeBufferAddress(&pVGpu->debugBuff, pVGpu->debugBuff.pfn);
+    if (pVGpu->gspCtrlBuf->v1.debugBuf.addr == VGPU_GSP_BUF_ADDR_V1_VALIDITY_INVALID)
+    {
+        NV_PRINTF(LEVEL_ERROR, "RPC: Failed to construct debug buffer address\n");
+        return NV_ERR_INVALID_ADDRESS;
+    }
+
     pVGpu->gspCtrlBuf->v1.requestedGspCaps = FLD_SET_DRF(_VGPU, _GSP_CAPS, _DEBUG_BUFF_SUPPORTED, _TRUE,
+                                                         pVGpu->gspCtrlBuf->v1.requestedGspCaps);
+    return NV_OK;
+}
+
+static NV_STATUS _setupGspMCTPRpc(OBJGPU *pGpu, OBJVGPU *pVGpu)
+{
+    pVGpu->gspCtrlBuf->v1.requestedGspCaps = FLD_SET_DRF(_VGPU, _GSP_CAPS, _MCTP_RPC_SUPPORTED, _TRUE,
+                                                         pVGpu->gspCtrlBuf->v1.requestedGspCaps);
+    pVGpu->gspCtrlBuf->v1.requestedGspCaps = FLD_SET_DRF(_VGPU, _GSP_CAPS, _MCTP_EVENTS_SUPPORTED, _TRUE,
                                                          pVGpu->gspCtrlBuf->v1.requestedGspCaps);
 
     return NV_OK;
@@ -589,7 +612,6 @@ static NV_STATUS _setupGspHibernateShrdBuff(OBJGPU *pGpu, OBJVGPU *pVGpu)
     NV_STATUS status;
     NvU32 memFlags = 0;
 
-    portDbgPrintf("Alloc shared hibernation buffer for vGPU GSP\n");
     status = _allocRpcMemDesc(pGpu,
                               VGPU_GSP_HIBERNATION_SHRD_BUFF_SIZE,
                               NV_MEMORY_CONTIGUOUS,
@@ -645,6 +667,61 @@ static NV_STATUS _tryEnableGspDebugBuff(OBJGPU *pGpu, OBJVGPU *pVGpu)
     return NV_OK;
 }
 
+/*
+ * Configure the GSP RPC path after plugin capability negotiation.
+ * Legacy RPC remains the default path unless the plugin grants MCTP RPC support.
+ */
+static NV_STATUS _configureGspRpcPath(OBJGPU *pGpu, OBJVGPU *pVGpu)
+{
+    NV_ASSERT_OR_RETURN(pVGpu->pRpc != NULL, NV_ERR_INVALID_STATE);
+
+    pVGpu->pRpc->bMCTPRpcSupported = NV_FALSE;
+    pVGpu->pRpc->mctpHeader = NULL;
+
+    if (!FLD_TEST_DRF(_VGPU, _GSP_CAPS, _MCTP_RPC_SUPPORTED, _TRUE,
+                      pVGpu->gspResponseBuf->v1.enabledGspCaps))
+    {
+        NV_PRINTF(LEVEL_INFO, "GSP MCTP RPC not granted by plugin, Legacy RPC path enabled\n");
+        return NV_OK;
+    }
+
+    // Adjust message buffer to leave space for the MCTP/NVDM header at the start.
+    {
+        NvU32 hdrSize = NV_VGPU_MSG_MCTP_INDEX_COUNT * sizeof(NvU32);
+        NvU8 *pBuf = (NvU8 *)pVGpu->gspMessageBuf.pMemory;
+
+        NV_ASSERT_OR_RETURN(pBuf != NULL, NV_ERR_INVALID_STATE);
+
+        pVGpu->pRpc->mctpHeader     = (NvU32 *)pBuf;
+        pVGpu->pRpc->message_buffer = (NvU32 *)(pBuf + hdrSize);
+        pVGpu->pRpc->largeRpcSize   = RM_PAGE_SIZE_128K - hdrSize;
+        pVGpu->pRpc->bMCTPRpcSupported = NV_TRUE;
+    }
+    NV_PRINTF(LEVEL_INFO, "GSP MCTP RPC enabled!\n");
+    return NV_OK;
+}
+
+static NV_STATUS _configureGspMCTPEvents(OBJGPU *pGpu, OBJVGPU *pVGpu)
+{
+    // For now if this doesn't work we don't fail it, we just continue to assume
+    // old sizes for everything.
+    if (FLD_TEST_DRF(_VGPU, _GSP_CAPS, _MCTP_EVENTS_SUPPORTED, _TRUE,
+                      pVGpu->gspResponseBuf->v1.enabledGspCaps))
+    {
+        NV_PRINTF(LEVEL_INFO, "GSP MCTP Events supported!\n");
+
+        pVGpu->bMctpEventsSupported = NV_TRUE;
+        pVGpu->eventRingSize = RM_PAGE_SIZE_128K;
+        pVGpu->eventRingElementSize = VGPU_EVENT_BUF_ENTRY_SIZE_MCTP;
+        pVGpu->eventRingElementCount = pVGpu->eventRingSize  / pVGpu->eventRingElementSize;
+    }
+    else
+    {
+        NV_PRINTF(LEVEL_INFO, "GSP MCTP Events not supported!\n");
+    }
+    return NV_OK;
+}
+
 static NV_STATUS _initSysmemPfnRing(OBJGPU *pGpu)
 {
     NV_STATUS status = NV_OK;
@@ -694,6 +771,7 @@ static NV_STATUS _setupSysmemPfnBitMap(OBJGPU *pGpu, OBJVGPU *pVGpu)
 {
     NV_STATUS status = NV_OK;
     VGPU_SYSMEM_PFN_BITMAP_NODE_P node = NULL;
+    NvBool bBitmapNodesAllocated = NV_FALSE;
 
     if (RMCFG_FEATURE_PLATFORM_MODS ||
         !pGpu->getProperty(pGpu, PDB_PROP_GPU_SRIOV_SYSMEM_DIRTY_PAGE_TRACKING_ENABLED))
@@ -702,6 +780,16 @@ static NV_STATUS _setupSysmemPfnBitMap(OBJGPU *pGpu, OBJVGPU *pVGpu)
     if (vgpuSysmemPfnInfo.pMemDesc_sysmemPfnRing == NULL)
     {
         listInitIntrusive(&(vgpuSysmemPfnInfo.listVgpuSysmemPfnBitmapHead));
+    }
+
+    if (vgpuSysmemPfnInfo.pBitmapNodes == NULL)
+    {
+        const NvLength bitmapNodesSize = sizeof(vgpuSysmemPfnInfo.pBitmapNodes[0]) * MAX_SYSMEM_PFN_BITMAP_NODE;
+        vgpuSysmemPfnInfo.pBitmapNodes = portMemAllocNonPaged(bitmapNodesSize);
+        NV_ASSERT_TRUE_OR_GOTO(status, vgpuSysmemPfnInfo.pBitmapNodes != NULL, NV_ERR_NO_MEMORY, done);
+
+        bBitmapNodesAllocated = NV_TRUE;
+        portMemSet(vgpuSysmemPfnInfo.pBitmapNodes, 0, bitmapNodesSize);
     }
 
     // Initialize the per vGPU sysmem segment list.
@@ -776,6 +864,12 @@ done:
 
         vgpuSysmemPfnInfo.guestMaxPfn = 0;
         vgpuSysmemPfnInfo.sizeInBytes = 0;
+
+        if (bBitmapNodesAllocated)
+        {
+            portMemFree(vgpuSysmemPfnInfo.pBitmapNodes);
+            vgpuSysmemPfnInfo.pBitmapNodes = NULL;
+        }
     }
     else
     {
@@ -936,6 +1030,9 @@ void teardownSysmemPfnBitMap(OBJGPU *pGpu, OBJVGPU *pVGpu)
 
         vgpuSysmemPfnInfo.guestMaxPfn = 0;
         vgpuSysmemPfnInfo.sizeInBytes = 0;
+
+        portMemFree(vgpuSysmemPfnInfo.pBitmapNodes);
+        vgpuSysmemPfnInfo.pBitmapNodes = NULL;
     }
     else
     {
@@ -1199,15 +1296,17 @@ static NvU64 vgpuGspMakeBufferAddress(VGPU_MEM_INFO *pMemInfo, NvU64 gpfn)
             gspBufferAddr |= REF_DEF64(VGPU_GSP_BUF_ADDR_V1_APERTURE, _FBMEM);
             break;
         default:
-            NV_PRINTF(LEVEL_ERROR, "RPC: Invlid address space %d\n", addressSpace);
-            gspBufferAddr = VGPU_GSP_BUF_ADDR_V1_VALIDITY_INVALID;
-            break;
+            NV_PRINTF(LEVEL_ERROR, "RPC: Invalid address space %d\n", addressSpace);
+            return VGPU_GSP_BUF_ADDR_V1_VALIDITY_INVALID;
     }
 
     switch (size)
     {
         case RM_PAGE_SIZE:
             gspBufferAddr |= REF_DEF64(VGPU_GSP_BUF_ADDR_V2_SIZE, _4K);
+            break;
+        case VGPU_SHARED_MEMORY_BUFFER_SIZE_8K:
+            gspBufferAddr |= REF_DEF64(VGPU_GSP_BUF_ADDR_V2_SIZE, _8K);
             break;
         case RM_PAGE_SIZE_128K:
             gspBufferAddr |= REF_DEF64(VGPU_GSP_BUF_ADDR_V2_SIZE, _128K);
@@ -1217,8 +1316,7 @@ static NvU64 vgpuGspMakeBufferAddress(VGPU_MEM_INFO *pMemInfo, NvU64 gpfn)
             break;
         default:
             NV_PRINTF(LEVEL_ERROR, "RPC: Invalid buffer size %lld\n", size);
-            gspBufferAddr = VGPU_GSP_BUF_ADDR_V1_VALIDITY_INVALID;
-            break;
+            return VGPU_GSP_BUF_ADDR_V1_VALIDITY_INVALID;
     }
 
     return gspBufferAddr;
@@ -1277,6 +1375,8 @@ static NV_STATUS _vgpuGspSendSetupRequest(OBJGPU *pGpu, NvU64 scratchRegVal)
 {
     OBJRPC *pRpc = GPU_GET_RPC(pGpu);
 
+    NV_CHECK_OR_RETURN(LEVEL_ERROR, (pRpc != NULL), NV_ERR_INVALID_POINTER);
+
     // Write the scratch registers
     rpcVgpuGspWriteScratchRegister_HAL(pRpc, pGpu, scratchRegVal);
 
@@ -1320,6 +1420,20 @@ static NV_STATUS _vgpuGspSetupCommunicationWithPlugin(OBJGPU *pGpu, OBJVGPU *pVG
     pVGpu->gspCtrlBuf->v1.msgBuf.addr         = vgpuGspMakeBufferAddress(&pVGpu->gspMessageBuf, pVGpu->gspMessageBuf.pfn);
     pVGpu->gspCtrlBuf->v1.sharedMem.addr      = vgpuGspMakeBufferAddress(&pVGpu->sharedMemory, pVGpu->sharedMemory.pfn);
     pVGpu->gspCtrlBuf->v1.eventBuf.addr       = vgpuGspMakeBufferAddress(&pVGpu->eventRing.mem, pVGpu->eventRing.mem.pfn);
+
+    if (pVGpu->gspCtrlBuf->v1.responseBuf.addr == VGPU_GSP_BUF_ADDR_V1_VALIDITY_INVALID ||
+        pVGpu->gspCtrlBuf->v1.msgBuf.addr      == VGPU_GSP_BUF_ADDR_V1_VALIDITY_INVALID ||
+        pVGpu->gspCtrlBuf->v1.sharedMem.addr   == VGPU_GSP_BUF_ADDR_V1_VALIDITY_INVALID ||
+        pVGpu->gspCtrlBuf->v1.eventBuf.addr    == VGPU_GSP_BUF_ADDR_V1_VALIDITY_INVALID)
+    {
+        NV_PRINTF(LEVEL_ERROR, "RPC: Failed to construct buffer address: "
+                  "responseBuf=0x%llx msgBuf=0x%llx sharedMem=0x%llx eventBuf=0x%llx\n",
+                  pVGpu->gspCtrlBuf->v1.responseBuf.addr,
+                  pVGpu->gspCtrlBuf->v1.msgBuf.addr,
+                  pVGpu->gspCtrlBuf->v1.sharedMem.addr,
+                  pVGpu->gspCtrlBuf->v1.eventBuf.addr);
+        return NV_ERR_INVALID_ADDRESS;
+    }
 
     //
     // Save the BAR2 offsets for the buffers located in FBMEM
@@ -1405,6 +1519,11 @@ static NV_STATUS _vgpuGspSetupCommunicationWithPlugin(OBJGPU *pGpu, OBJVGPU *pVG
     }
 
     addrCtrlBuf = vgpuGspMakeBufferAddress(&pVGpu->gspCtrlBufInfo, pVGpu->gspCtrlBufInfo.pfn);
+    if (addrCtrlBuf == VGPU_GSP_BUF_ADDR_V1_VALIDITY_INVALID)
+    {
+        NV_PRINTF(LEVEL_ERROR, "RPC: Failed to construct control buffer address\n");
+        return NV_ERR_INVALID_ADDRESS;
+    }
 
     status = _vgpuGspSendSetupRequest(pGpu, addrCtrlBuf);
     if (status != NV_OK)
@@ -1417,15 +1536,27 @@ static NV_STATUS _vgpuGspSetupCommunicationWithPlugin(OBJGPU *pGpu, OBJVGPU *pVG
         NvU64 gfn = 0;
         OBJRPC *pRpc = GPU_GET_RPC(pGpu);
 
+        NV_CHECK_OR_RETURN(LEVEL_ERROR, (pRpc != NULL), NV_ERR_INVALID_POINTER);
+
         NV_PRINTF(LEVEL_INFO, "RPC: Response buf addr IOVA   0x%llx\n", pVGpu->gspCtrlBuf->v1.responseBuf.addr);
 
         gfn = memdescGetPte(pVGpu->gspResponseBufInfo.pMemDesc, AT_CPU, 0) >> RM_PAGE_SHIFT;
         pVGpu->gspCtrlBuf->v1.responseBuf.addr    = vgpuGspMakeBufferAddress(&pVGpu->gspResponseBufInfo, gfn);
+        if (pVGpu->gspCtrlBuf->v1.responseBuf.addr == VGPU_GSP_BUF_ADDR_V1_VALIDITY_INVALID)
+        {
+            NV_PRINTF(LEVEL_ERROR, "RPC: Failed to construct response buffer address (coherent CPU mapping)\n");
+            return NV_ERR_INVALID_ADDRESS;
+        }
 
         NV_PRINTF(LEVEL_INFO, "RPC: Control  buf addr IOVA   0x%llx\n", addrCtrlBuf);
 
         gfn = memdescGetPte(pVGpu->gspCtrlBufInfo.pMemDesc, AT_CPU, 0) >> RM_PAGE_SHIFT;
         addrCtrlBuf = vgpuGspMakeBufferAddress(&pVGpu->gspCtrlBufInfo, gfn);
+        if (addrCtrlBuf == VGPU_GSP_BUF_ADDR_V1_VALIDITY_INVALID)
+        {
+            NV_PRINTF(LEVEL_ERROR, "RPC: Failed to construct control buffer address (coherent CPU mapping)\n");
+            return NV_ERR_INVALID_ADDRESS;
+        }
 
         rpcVgpuGspWriteScratchRegister_HAL(pRpc, pGpu, addrCtrlBuf);
     }
@@ -1490,13 +1621,22 @@ void vgpuGspTeardownBuffers(OBJGPU *pGpu)
 NV_STATUS vgpuGspSetupBuffers(OBJGPU *pGpu)
 {
     NV_STATUS status = NV_OK;
-    OBJVGPU *pVGpu = GPU_GET_VGPU(pGpu);
+    OBJVGPU *pVGpu = NULL;
     VGPU_STATIC_INFO *pVSInfo = GPU_GET_STATIC_INFO(pGpu);
+
+    pVGpu = GPU_GET_VGPU(pGpu);
+
+    NV_CHECK_OR_RETURN(LEVEL_ERROR, (pVGpu != NULL), NV_ERR_INVALID_POINTER);
 
     if (!IS_VGPU_GSP_PLUGIN_OFFLOAD_ENABLED(pGpu))
     {
         return NV_ERR_NOT_SUPPORTED;
     }
+
+    // Modifying the DMA address size to the value supported by the hardware
+    osDmaSetAddressSize(pGpu->pOsGpuInfo, gpuarchGetSystemPhysAddrWidth_HAL(gpuGetArch(pGpu)));
+
+    NV_CHECK_OR_RETURN(LEVEL_ERROR, (pVGpu->pRpc != NULL), NV_ERR_INVALID_POINTER);
 
     rpcSendMessage_FNPTR(pVGpu->pRpc) = _rpcSendMessage_VGPUGSP;
     rpcRecvPoll_FNPTR(pVGpu->pRpc)    = _rpcRecvPoll_VGPUGSP;
@@ -1504,7 +1644,7 @@ NV_STATUS vgpuGspSetupBuffers(OBJGPU *pGpu)
     status = _setupGspControlBuffer(pGpu, pVGpu);
     if (status != NV_OK)
     {
-        NV_PRINTF(LEVEL_ERROR, "RPC: GSP Shared memory setup failed: 0x%x\n", status);
+        NV_PRINTF(LEVEL_ERROR, "RPC: GSP Control buffer setup failed: 0x%x\n", status);
         goto fail;
     }
 
@@ -1545,6 +1685,13 @@ NV_STATUS vgpuGspSetupBuffers(OBJGPU *pGpu)
     if (status != NV_OK)
     {
         NV_PRINTF(LEVEL_ERROR, "RPC: Debug memory setup failed: 0x%x\n", status);
+        goto fail;
+    }
+
+    status = _setupGspMCTPRpc(pGpu, pVGpu);
+    if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR, "RPC: MCTP RPC setup failed: 0x%x\n", status);
         goto fail;
     }
 
@@ -1590,6 +1737,20 @@ NV_STATUS vgpuGspSetupBuffers(OBJGPU *pGpu)
     if (status != NV_OK)
     {
         NV_PRINTF(LEVEL_ERROR, "RPC: Enable debug buffer failed: 0x%x\n", status);
+        goto fail;
+    }
+
+    status = _configureGspRpcPath(pGpu, pVGpu);
+    if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR, "RPC: GSP RPC path configuration failed: 0x%x\n", status);
+        goto fail;
+    }
+
+    status = _configureGspMCTPEvents(pGpu, pVGpu);
+    if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_INFO, "RPC: Enable MCTP Events failed: 0x%x\n", status);
         goto fail;
     }
 
@@ -1736,6 +1897,10 @@ NV_STATUS initRpcInfrastructure_VGPU(OBJGPU *pGpu)
     pVGpu->bVncConnected = !!(*(NvU32 *)(pVGpu->shared_memory +
                             (NV_VGPU_SHARED_MEMORY_POINTER_VNC / sizeof(NvU32))));
 
+    // Init this to a value that should cause things to fail quickly if
+    // 64-bit values aren't being used everywhere.
+    pVGpu->sequence_base_gmc = 0x100000000ULL;
+
     // Set a flag indicating that the rpc initialization is done
     pVGpu->bRpcInitialized = NV_TRUE;
 
@@ -1790,30 +1955,139 @@ NV_STATUS freeRpcInfrastructure_VGPU(OBJGPU *pGpu)
     return rmStatus;
 }
 
-NV_STATUS rpcSendMessage_IMPL(OBJGPU *pGpu, OBJRPC *pRpc)
+NV_STATUS rpcSendMessage_IMPL(OBJGPU *pGpu, OBJRPC *pRpc, NvU32 *pSequence)
 {
     NV_PRINTF(LEVEL_ERROR, "virtual function not implemented.\n");
     return NV_ERR_NOT_SUPPORTED;
 }
 
-NV_STATUS rpcRecvPoll_IMPL(OBJGPU *pGpu, OBJRPC *pRpc, NvU32 expectedFunc)
+NV_STATUS rpcRecvPoll_IMPL(OBJGPU *pGpu, OBJRPC *pRpc, NvU32 expectedFunc, NvU32 expectedSequence)
 {
     NV_PRINTF(LEVEL_ERROR, "virtual function not implemented.\n");
     return NV_ERR_NOT_SUPPORTED;
 }
 
-static NV_STATUS _rpcSendMessage_VGPUGSP(OBJGPU *pGpu, OBJRPC *pRpc)
+static NV_STATUS _rpcSendMessage_VGPUGSP(OBJGPU *pGpu, OBJRPC *pRpc, NvU32 *pSequence)
 {
     OBJVGPU *pVGpu = GPU_GET_VGPU(pGpu);
 
-    vgpu_rpc_message_header_v->sequence = pVGpu->sequence_base++;
+    NV_ASSERT(pSequence != NULL);
+    rpcGetVgpuMessageHeader(pRpc)->sequence = *pSequence = pVGpu->sequence_base++;
+
+    if (pRpc->bMCTPRpcSupported)
+    {
+        NV_ASSERT_OR_RETURN(pRpc->mctpHeader != NULL, NV_ERR_INVALID_STATE);
+
+        // Add MCTP/NVDM header.
+        pRpc->mctpHeader[NV_VGPU_MSG_MCTP_INDEX_MCTP_MAGIC] = NV_VGPU_MSG_SIGNATURE_VALID_MCTP;
+        pRpc->mctpHeader[NV_VGPU_MSG_MCTP_INDEX_MCTP_PAYLOAD_SIZE] = NV_VGPU_MSG_MCTP_INDEX_COUNT * sizeof(NvU32) + pRpc->largeRpcSize;
+        // For now set this to the worst case because we don't really know the payload size.
+        pRpc->mctpHeader[NV_VGPU_MSG_MCTP_INDEX_MCTP_HEADER] = mctpCreateTransportHeader(1, 1, 0, 0,
+            (rpcGetVgpuMessageHeader(pRpc)->sequence)) | REF_NUM(MCTP_HEADER_TO, 1);
+
+        pRpc->mctpHeader[NV_VGPU_MSG_MCTP_INDEX_NVDM_HEADER] = mctpCreateNvdmHeader(NVDM_TYPE_RM_RPC);
+        pRpc->mctpHeader[NV_VGPU_MSG_MCTP_INDEX_NVDM_PAYLOAD_SIZE] = pRpc->largeRpcSize;
+        pRpc->mctpHeader[NV_VGPU_MSG_MCTP_INDEX_NVDM_RESERVED] = 0;
+    }
 
     return _vgpuGspSendRpcRequest(pGpu, pRpc);
 }
 
-static NV_STATUS _rpcRecvPoll_VGPUGSP(OBJGPU *pGpu, OBJRPC *pRPC, NvU32 expectedFunc)
+static NV_STATUS _rpcRecvPoll_VGPUGSP(OBJGPU *pGpu, OBJRPC *pRPC, NvU32 expectedFunc, NvU32 expectedSequence)
 {
     return _vgpuGspWaitForResponse(pGpu);
+}
+
+static NV_STATUS _rpcSendMessageGMC_VGPUGSP(OBJGPU *pGpu, OBJRPC *pRpc, NvU64 *pSequence, NvU32 payloadSize)
+{
+    OBJVGPU *pVGpu = GPU_GET_VGPU(pGpu);
+
+    NV_ASSERT(pSequence != NULL);
+    GMCAPI_HEADER *gmcHeader = (GMCAPI_HEADER *)pRpc->message_buffer;
+
+    if (!pRpc->bMCTPRpcSupported)
+    {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+    NV_ASSERT_OR_RETURN(pRpc->mctpHeader != NULL, NV_ERR_INVALID_STATE);
+
+    gmcHeader->sequence = *pSequence = pVGpu->sequence_base_gmc++;
+
+    NvU32 mctpHeader = mctpCreateTransportHeader(1, 1, 0, 0, gmcHeader->sequence) | REF_NUM(MCTP_HEADER_TO, 1);
+    NvU32 nvdmHeader = mctpCreateNvdmHeader(NVDM_TYPE_GMCAPI);
+
+    // Add MCTP/NVDM header and vGPU framing info.
+    pRpc->mctpHeader[NV_VGPU_MSG_MCTP_INDEX_MCTP_MAGIC] = NV_VGPU_MSG_SIGNATURE_VALID_MCTP;
+    pRpc->mctpHeader[NV_VGPU_MSG_MCTP_INDEX_MCTP_PAYLOAD_SIZE] = NV_VGPU_MSG_MCTP_INDEX_COUNT * sizeof(NvU32) + payloadSize;
+    pRpc->mctpHeader[NV_VGPU_MSG_MCTP_INDEX_MCTP_HEADER] = mctpHeader;
+    pRpc->mctpHeader[NV_VGPU_MSG_MCTP_INDEX_NVDM_HEADER] = nvdmHeader;
+    pRpc->mctpHeader[NV_VGPU_MSG_MCTP_INDEX_NVDM_PAYLOAD_SIZE] = payloadSize;
+    pRpc->mctpHeader[NV_VGPU_MSG_MCTP_INDEX_NVDM_RESERVED] = 0;
+
+    return _vgpuGspSendRpcRequest(pGpu, pRpc);
+}
+
+static NV_STATUS _rpcRecvPollGMC_VGPUGSP(OBJGPU *pGpu, OBJRPC *pRpc, NvU32 expectedFunc, NvU64 expectedSequence, NvU32 *pReceivedFrameSize)
+{
+    GMCAPI_HEADER *gmcHeader = (GMCAPI_HEADER *)pRpc->message_buffer;
+
+    if (!pRpc->bMCTPRpcSupported)
+    {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+    NV_ASSERT_OR_RETURN(pRpc->mctpHeader != NULL, NV_ERR_INVALID_STATE);
+
+    NV_STATUS status = _vgpuGspWaitForResponse(pGpu);
+    NvU32 receivedFrameSize;
+
+    if (status != NV_OK)
+    {
+        return status;
+    }
+
+    NvU32 mctpHeader = mctpCreateTransportHeader(1, 1, 0, 0, expectedSequence) | REF_NUM(MCTP_HEADER_TO, 0);
+    NvU32 nvdmHeader = mctpCreateNvdmHeader(NVDM_TYPE_GMCAPI);
+
+    if (pRpc->mctpHeader[NV_VGPU_MSG_MCTP_INDEX_MCTP_MAGIC] != NV_VGPU_MSG_SIGNATURE_VALID_MCTP ||
+        pRpc->mctpHeader[NV_VGPU_MSG_MCTP_INDEX_MCTP_HEADER] != mctpHeader ||
+        pRpc->mctpHeader[NV_VGPU_MSG_MCTP_INDEX_NVDM_HEADER] != nvdmHeader)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+                  "Invalid MCTP/NVDM header: expected sig: 0x%x mctp: 0x%x nvdm: 0x%x,"
+                  " got sig: 0x%x mctp: 0x%x nvdm: 0x%x",
+                  NV_VGPU_MSG_SIGNATURE_VALID_MCTP, mctpHeader, nvdmHeader,
+                  pRpc->mctpHeader[NV_VGPU_MSG_MCTP_INDEX_MCTP_MAGIC],
+                  pRpc->mctpHeader[NV_VGPU_MSG_MCTP_INDEX_MCTP_HEADER],
+                  pRpc->mctpHeader[NV_VGPU_MSG_MCTP_INDEX_NVDM_HEADER]);
+        return NV_ERR_INVALID_STATE;
+    }
+
+    NvU32 minFrameSize = NV_VGPU_MSG_MCTP_INDEX_COUNT * sizeof(NvU32) + sizeof(GMCAPI_HEADER);
+    receivedFrameSize = pRpc->mctpHeader[NV_VGPU_MSG_MCTP_INDEX_MCTP_PAYLOAD_SIZE];
+    if (receivedFrameSize < minFrameSize)
+    {
+        NV_PRINTF(LEVEL_ERROR, "Invalid frame size: expected at least %u, got %u",
+                  minFrameSize, receivedFrameSize);
+        return NV_ERR_INVALID_STATE;
+    }
+
+    *pReceivedFrameSize = pRpc->mctpHeader[NV_VGPU_MSG_MCTP_INDEX_NVDM_PAYLOAD_SIZE];
+
+    if (GMCAPI_HEADER_COMMAND_ID(gmcHeader->command) != expectedFunc)
+    {
+        NV_PRINTF(LEVEL_ERROR, "Invalid command ID: expected %u, got %u",
+                  expectedFunc, GMCAPI_HEADER_COMMAND_ID(gmcHeader->command));
+        return NV_ERR_INVALID_STATE;
+    }
+
+    if (gmcHeader->sequence != expectedSequence)
+    {
+        NV_PRINTF(LEVEL_ERROR, "Invalid sequence ID: expected 0x%llx, got 0x%llx",
+                  expectedSequence, gmcHeader->sequence);
+        return NV_ERR_INVALID_STATE;
+    }
+
+    return NV_OK;
 }
 
 static NV_STATUS _issueRpcAndWait(OBJGPU *pGpu, OBJRPC *pRpc)
@@ -1822,6 +2096,7 @@ static NV_STATUS _issueRpcAndWait(OBJGPU *pGpu, OBJRPC *pRpc)
     RPC_METER_LIST *pNewEntry = NULL;
     OBJVGPU *pVGpu = GPU_GET_VGPU(pGpu);
     RMTIMEOUT timeout;
+    rpc_message_header_v *pVgpuRpcHeader = rpcGetVgpuMessageHeader(pRpc);
 
     // should not be called in broadcast mode
     NV_ASSERT_OR_RETURN(!gpumgrGetBcEnabledStatus(pGpu), NV_ERR_INVALID_STATE);
@@ -1847,7 +2122,18 @@ static NV_STATUS _issueRpcAndWait(OBJGPU *pGpu, OBJRPC *pRpc)
 
         rpcMeterHead.pTail = pNewEntry;
 
-        pNewEntry->rpcData.rpcDataTag = vgpu_rpc_message_header_v->function;
+        pNewEntry->rpcData.rpcDataTag = pVgpuRpcHeader->function;
+
+
+        switch (pVgpuRpcHeader->function)
+        {
+            case NV_VGPU_MSG_FUNCTION_RM_API_CONTROL:
+                pNewEntry->rpcData.rpcExtraData = rpcGetVgpuMessageData(pRpc)->rm_api_control_v.params.cmd;
+                break;
+            default:
+                break;
+        }
+
 
         rpcProfilerEntryCount++;
 
@@ -1855,14 +2141,15 @@ static NV_STATUS _issueRpcAndWait(OBJGPU *pGpu, OBJRPC *pRpc)
     }
 
     // For HCC, cache expectedFunc value before encrypting.
-    NvU32 expectedFunc = vgpu_rpc_message_header_v->function;
+    NvU32 expectedFunc = pVgpuRpcHeader->function;
+    NvU32 expectedSequence = 0;
 
-    status = rpcSendMessage(pGpu, pRpc);
+    status = rpcSendMessage(pGpu, pRpc, &expectedSequence);
     if (status != NV_OK)
     {
         NV_PRINTF_COND(pRpc->bQuietPrints, LEVEL_INFO, LEVEL_ERROR,
-            "rpcSendMessage failed with status 0x%08x for fn %d!\n",
-            status, vgpu_rpc_message_header_v->function);
+            "rpcSendMessage failed with status 0x%08x for fn %d sequence %d!\n",
+            status, expectedFunc, expectedSequence);
         //
         // It has been observed that returning NV_ERR_BUSY_RETRY in a bad state (RPC
         // buffers full and not being serviced) can make things worse, i.e. turn RPC
@@ -1873,7 +2160,7 @@ static NV_STATUS _issueRpcAndWait(OBJGPU *pGpu, OBJRPC *pRpc)
     }
 
     if ((IS_VIRTUAL(pGpu)) && (pVGpu->bGspPlugin) && (pVGpu->gspHibernateShrdBufInfo.pfn != 0) &&
-        (vgpu_rpc_message_header_v->function == NV_VGPU_MSG_FUNCTION_SAVE_HIBERNATION_DATA))
+        (expectedFunc == NV_VGPU_MSG_FUNCTION_SAVE_HIBERNATION_DATA))
     {
         NvU64 available_data = _gspHibernationBufAvailableData(pGpu, pVGpu);
 
@@ -1909,7 +2196,7 @@ static NV_STATUS _issueRpcAndWait(OBJGPU *pGpu, OBJRPC *pRpc)
     }
 
     if ((IS_VIRTUAL(pGpu)) && (pVGpu->bGspPlugin) && (pVGpu->gspHibernateShrdBufInfo.pfn != 0) &&
-        (vgpu_rpc_message_header_v->function == NV_VGPU_MSG_FUNCTION_RESTORE_HIBERNATION_DATA))
+        (expectedFunc == NV_VGPU_MSG_FUNCTION_RESTORE_HIBERNATION_DATA))
     {
         NvU64 bytes_rem;
         NvU64 free_space = 0;
@@ -1956,21 +2243,21 @@ static NV_STATUS _issueRpcAndWait(OBJGPU *pGpu, OBJRPC *pRpc)
         }
     }
 
-    // Use cached expectedFunc here because vgpu_rpc_message_header_v is encrypted for HCC.
-    status = rpcRecvPoll(pGpu, pRpc, expectedFunc);
+    // Use cached expectedFunc here because pVgpuRpcHeader is encrypted for HCC.
+    status = rpcRecvPoll(pGpu, pRpc, expectedFunc, expectedSequence);
     if (status != NV_OK)
     {
         if (status == NV_ERR_TIMEOUT)
         {
             NV_PRINTF_COND(pRpc->bQuietPrints, LEVEL_INFO, LEVEL_ERROR,
-                "rpcRecvPoll timedout for fn %d!\n",
-                 vgpu_rpc_message_header_v->function);
+                "rpcRecvPoll timedout for fn %d sequence %u!\n",
+                 expectedFunc, expectedSequence);
         }
         else
         {
             NV_PRINTF_COND(pRpc->bQuietPrints, LEVEL_INFO, LEVEL_ERROR,
-                "rpcRecvPoll failed with status 0x%08x for fn %d!\n",
-                 status, vgpu_rpc_message_header_v->function);
+                "rpcRecvPoll failed with status 0x%08x for fn %d sequence %u!\n",
+                 status, expectedFunc, expectedSequence);
         }
         return status;
     }
@@ -1979,18 +2266,19 @@ static NV_STATUS _issueRpcAndWait(OBJGPU *pGpu, OBJRPC *pRpc)
         osGetPerformanceCounter(&pNewEntry->rpcData.endTimeInNs);
 
     // Now check if RPC really succeeded
-    if (vgpu_rpc_message_header_v->rpc_result != NV_VGPU_MSG_RESULT_SUCCESS)
+    if (pVgpuRpcHeader->rpc_result != NV_VGPU_MSG_RESULT_SUCCESS)
     {
-        if (vgpu_rpc_message_header_v->rpc_result == NV_VGPU_MSG_RESULT_RPC_API_CONTROL_NOT_SUPPORTED)
+        if (pVgpuRpcHeader->rpc_result == NV_VGPU_MSG_RESULT_RPC_API_CONTROL_NOT_SUPPORTED)
             return NV_VGPU_MSG_RESULT_RPC_API_CONTROL_NOT_SUPPORTED;
+        {
+            NV_PRINTF_COND(pRpc->bQuietPrints, LEVEL_INFO, LEVEL_WARNING,
+                           "RPC failed with status 0x%08x for fn %d!\n",
+                           pVgpuRpcHeader->rpc_result,
+                           expectedFunc);
+        }
 
-        NV_PRINTF_COND(pRpc->bQuietPrints, LEVEL_INFO, LEVEL_WARNING,
-                       "RPC failed with status 0x%08x for fn %d!\n",
-                       vgpu_rpc_message_header_v->rpc_result,
-                       vgpu_rpc_message_header_v->function);
-
-        if (vgpu_rpc_message_header_v->rpc_result < DRF_BASE(NV_VGPU_MSG_RESULT__VMIOP))
-            return vgpu_rpc_message_header_v->rpc_result;
+        if (pVgpuRpcHeader->rpc_result < DRF_BASE(NV_VGPU_MSG_RESULT__VMIOP))
+            return pVgpuRpcHeader->rpc_result;
 
         return NV_ERR_GENERIC;
     }
@@ -2001,15 +2289,16 @@ static NV_STATUS _issueRpcAndWait(OBJGPU *pGpu, OBJRPC *pRpc)
 static NV_STATUS _issueRpcAsync(OBJGPU *pGpu, OBJRPC *pRpc)
 {
     NV_STATUS status;
+    NvU32     expectedFunc  = rpcGetVgpuMessageHeader(pRpc)->function;
 
     // should not be called in broadcast mode
     NV_ASSERT_OR_RETURN(!gpumgrGetBcEnabledStatus(pGpu), NV_ERR_INVALID_STATE);
 
-    status = rpcSendMessage(pGpu, pRpc);
+    status = rpcSendMessage(pGpu, pRpc, NULL);
     if (status != NV_OK)
     {
-        NV_PRINTF(LEVEL_ERROR, "rpcSendMessage failed with status 0x%08x for fn %d!\n",
-                  status, vgpu_rpc_message_header_v->function);
+        NV_PRINTF(LEVEL_ERROR, "rpcSendMessage async failed with status 0x%08x for fn %d!\n",
+                  status, expectedFunc);
         NV_ASSERT(0);
         //
         // It has been observed that returning NV_ERR_BUSY_RETRY in a bad state (RPC
@@ -2033,26 +2322,39 @@ static NV_STATUS _issueRpcLarge
     NvBool bWait
 )
 {
+    rpc_message_header_v *pVgpuRpcHeader = rpcGetVgpuMessageHeader(pRpc);
     NvU8      *pBuf8         = (NvU8 *)pBuffer;
     NV_STATUS  nvStatus      = NV_OK;
-    NvU32      expectedFunc  = vgpu_rpc_message_header_v->function;
+    NvU32      expectedFunc  = pVgpuRpcHeader->function;
+    NvU32      firstSequence = pRpc->sequence;
+    NvU32      lastSequence, waitSequence;
     NvU32      entryLength;
     NvU32      remainingSize = bufSize;
     NvU32      recordCount   = 0;
+    NvU32      controlCmd    = 0;
 
     // should not be called in broadcast mode
     NV_ASSERT_OR_RETURN(!gpumgrGetBcEnabledStatus(pGpu), NV_ERR_INVALID_STATE);
 
+    if ((expectedFunc == NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL) &&
+        (pBuffer != NULL) &&
+        (bufSize >= sizeof(rpc_message_header_v) + sizeof(rpc_gsp_rm_control_v03_00)))
+    {
+        const rpc_message_header_v *pFullRpcHeader = pBuffer;
+
+        controlCmd = pFullRpcHeader->rpc_message_data->gsp_rm_control_v03_00.cmd;
+    }
+
     // Copy the initial buffer
     entryLength = NV_MIN(bufSize, pRpc->maxRpcSize);
 
-    if ((NvU8 *)vgpu_rpc_message_header_v != pBuf8)
-        portMemCopy(vgpu_rpc_message_header_v, entryLength, pBuf8, entryLength);
+    if ((NvU8 *)pVgpuRpcHeader != pBuf8)
+        portMemCopy(pVgpuRpcHeader, entryLength, pBuf8, entryLength);
 
     // Set the correct length for this queue entry.
-    vgpu_rpc_message_header_v->length = entryLength;
+    pVgpuRpcHeader->length = entryLength;
 
-    nvStatus = rpcSendMessage(pGpu, pRpc);
+    nvStatus = rpcSendMessage(pGpu, pRpc, &lastSequence);
     if (nvStatus != NV_OK)
     {
         NV_PRINTF(LEVEL_ERROR, "rpcSendMessage failed with status 0x%08x for fn %d!\n",
@@ -2076,19 +2378,19 @@ static NV_STATUS _issueRpcLarge
         if (entryLength > remainingSize)
             entryLength = remainingSize;
 
-        if (gpuIsCCFeatureEnabled(pGpu))
-        {
-            // Zero out the entire RPC message header to clear the state of previous chunk.
-            portMemSet(vgpu_rpc_message_header_v, 0, sizeof(rpc_message_header_v));
-        }
+        // Zero out the entire RPC message header to clear the state of previous chunk.
+        portMemSet(pVgpuRpcHeader, 0, sizeof(rpc_message_header_v));
+        pVgpuRpcHeader->header_version = DRF_DEF(_VGPU, _MSG_HEADER_VERSION, _MAJOR, _TOT) |
+                                         DRF_DEF(_VGPU, _MSG_HEADER_VERSION, _MINOR, _TOT);
+        pVgpuRpcHeader->signature = NV_VGPU_MSG_SIGNATURE_VALID;
 
-        portMemCopy(rpc_message, entryLength, pBuf8, entryLength);
+        portMemCopy(rpcGetVgpuMessageData(pRpc), entryLength, pBuf8, entryLength);
 
         // Set the correct length for this queue entry.
-        vgpu_rpc_message_header_v->length   = entryLength + sizeof(rpc_message_header_v);
-        vgpu_rpc_message_header_v->function = NV_VGPU_MSG_FUNCTION_CONTINUATION_RECORD;
+        pVgpuRpcHeader->length   = entryLength + sizeof(rpc_message_header_v);
+        pVgpuRpcHeader->function = NV_VGPU_MSG_FUNCTION_CONTINUATION_RECORD;
 
-        nvStatus = rpcSendMessage(pGpu, pRpc);
+        nvStatus = rpcSendMessage(pGpu, pRpc, &lastSequence);
         if (nvStatus != NV_OK)
         {
             NV_PRINTF(LEVEL_ERROR,
@@ -2109,6 +2411,8 @@ static NV_STATUS _issueRpcLarge
         recordCount++;
     }
 
+    NV_ASSERT(lastSequence == (firstSequence + recordCount));
+
     if (!bWait)
     {
         // In case of Async RPC, we are done here.
@@ -2116,59 +2420,77 @@ static NV_STATUS _issueRpcLarge
     }
 
     // Always receive at least one..
-    nvStatus = rpcRecvPoll(pGpu, pRpc, expectedFunc);
+    waitSequence = firstSequence;
+
+    nvStatus = rpcRecvPoll(pGpu, pRpc, expectedFunc, waitSequence);
     if (nvStatus != NV_OK)
     {
         if (nvStatus == NV_ERR_TIMEOUT)
         {
-            NV_PRINTF(LEVEL_ERROR, "rpcRecvPoll timedout for fn %d!\n",
-                      vgpu_rpc_message_header_v->function);
+            NV_PRINTF(LEVEL_ERROR,
+                      "rpcRecvPoll timedout for fn %d sequence %d (bufSize=0x%x controlCmd=0x%08x)\n",
+                      expectedFunc, waitSequence, bufSize, controlCmd);
         }
         else
         {
-            NV_PRINTF(LEVEL_ERROR, "rpcRecvPoll failed with status 0x%08x for fn %d!\n",
-                      nvStatus, vgpu_rpc_message_header_v->function);
+            NV_PRINTF(LEVEL_ERROR, "rpcRecvPoll failed with status 0x%08x for fn %d sequence %d!\n",
+                      nvStatus, expectedFunc, waitSequence);
         }
         NV_ASSERT(0);
         return nvStatus;
     }
 
+    if ((recordCount > 0) &&
+        (expectedFunc == NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL) &&
+        (pVgpuRpcHeader->length == sizeof(rpc_message_header_v)) &&
+        (pVgpuRpcHeader->rpc_result == NV_ERR_NO_MEMORY))
+    {
+        NV_PRINTF(LEVEL_ERROR,
+                  "GSP_RM_CONTROL request reassembly failed: controlCmd=0x%08x sequence=%u bufSize=0x%x\n",
+                  controlCmd, firstSequence, bufSize);
+        return NV_ERR_NO_MEMORY;
+    }
+
     pBuf8 = (NvU8 *)pBuffer;
     remainingSize = bufSize;
-    entryLength = NV_MIN(bufSize, vgpu_rpc_message_header_v->length);
+    entryLength = NV_MIN(bufSize, pVgpuRpcHeader->length);
     NV_CHECK_OR_RETURN(LEVEL_ERROR, entryLength <= pRpc->maxRpcSize, NV_ERR_INVALID_STATE);
 
-    if (((NvU8 *)vgpu_rpc_message_header_v != pBuf8) && bBidirectional)
-      portMemCopy(pBuf8, entryLength, vgpu_rpc_message_header_v, entryLength);
+    if (((NvU8 *)pVgpuRpcHeader != pBuf8) && bBidirectional)
+      portMemCopy(pBuf8, entryLength, pVgpuRpcHeader, entryLength);
 
     remainingSize -= entryLength;
     pBuf8   += entryLength;
+    waitSequence++;
 
     // For bidirectional transfer messages, need to receive all other frames as well
     if (bBidirectional && (recordCount > 0))
     {
         while (remainingSize > 0)
         {
-            nvStatus = rpcRecvPoll(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CONTINUATION_RECORD);
+            nvStatus = rpcRecvPoll(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CONTINUATION_RECORD, waitSequence);
             if (nvStatus != NV_OK)
             {
                 if (nvStatus == NV_ERR_TIMEOUT)
                 {
                     NV_PRINTF(LEVEL_ERROR,
-                              "rpcRecvPoll timedout for fn %d continuation record (remainingSize=0x%x)!\n",
-                              vgpu_rpc_message_header_v->function, remainingSize);
+                              "rpcRecvPoll timedout for fn %d sequence %d continuation record "
+                              "(firstSequence=%u lastSequence=%u remainingSize=0x%x "
+                              "remainingRecords=%u controlCmd=0x%08x)\n",
+                              expectedFunc, waitSequence, firstSequence,
+                              lastSequence, remainingSize, recordCount, controlCmd);
                 }
                 else
                 {
                     NV_PRINTF(LEVEL_ERROR,
-                              "rpcRecvPoll failed with status 0x%08x for fn %d continuation record! (remainingSize=0x%x)\n",
-                              nvStatus, vgpu_rpc_message_header_v->function, remainingSize);
+                              "rpcRecvPoll failed with status 0x%08x for fn %d sequence %d continuation record! (remainingSize=0x%x)\n",
+                              nvStatus, expectedFunc, waitSequence, remainingSize);
                 }
                 NV_ASSERT(0);
                 return nvStatus;
             }
 
-            entryLength = vgpu_rpc_message_header_v->length;
+            entryLength = pVgpuRpcHeader->length;
             NV_CHECK_OR_RETURN(LEVEL_ERROR, entryLength <= pRpc->maxRpcSize, NV_ERR_INVALID_STATE);
             NV_CHECK_OR_RETURN(LEVEL_ERROR, entryLength >= sizeof(rpc_message_header_v), NV_ERR_INVALID_STATE);
             entryLength -= sizeof(rpc_message_header_v);
@@ -2176,24 +2498,26 @@ static NV_STATUS _issueRpcLarge
             if (entryLength > remainingSize)
                 entryLength = remainingSize;
 
-            portMemCopy(pBuf8, entryLength, rpc_message, entryLength);
+            portMemCopy(pBuf8, entryLength, rpcGetVgpuMessageData(pRpc), entryLength);
             remainingSize -= entryLength;
             pBuf8         += entryLength;
             recordCount--;
+            waitSequence++;
         }
-        vgpu_rpc_message_header_v->function = expectedFunc;
+        pVgpuRpcHeader->function = expectedFunc;
         NV_ASSERT(recordCount == 0);
+        NV_ASSERT(waitSequence - 1 == lastSequence);
     }
 
     // Now check if RPC really succeeded
-    if (vgpu_rpc_message_header_v->rpc_result != NV_VGPU_MSG_RESULT_SUCCESS)
+    if (pVgpuRpcHeader->rpc_result != NV_VGPU_MSG_RESULT_SUCCESS)
     {
         NV_PRINTF(LEVEL_WARNING, "RPC failed with status 0x%08x for fn %d!\n",
-                  vgpu_rpc_message_header_v->rpc_result,
-                  vgpu_rpc_message_header_v->function);
+                  pVgpuRpcHeader->rpc_result,
+                  expectedFunc);
 
-        if (vgpu_rpc_message_header_v->rpc_result < DRF_BASE(NV_VGPU_MSG_RESULT__VMIOP))
-            return vgpu_rpc_message_header_v->rpc_result;
+        if (pVgpuRpcHeader->rpc_result < DRF_BASE(NV_VGPU_MSG_RESULT__VMIOP))
+            return pVgpuRpcHeader->rpc_result;
 
         return NV_ERR_GENERIC;
     }
@@ -2215,19 +2539,6 @@ static NV_STATUS _issueRpcAndWaitLarge
                           NV_TRUE);  //bWait
 }
 
-static NV_STATUS _issueRpcAsyncLarge
-(
-    OBJGPU *pGpu,
-    OBJRPC *pRpc,
-    NvU32 bufSize,
-    const void *pBuffer
-)
-{
-    return _issueRpcLarge(pGpu, pRpc, bufSize, pBuffer,
-                          NV_FALSE,  //bBidirectional
-                          NV_FALSE); //bWait
-}
-
 static NV_STATUS _issuePteDescRpc
 (
     OBJGPU     *pGpu,
@@ -2237,7 +2548,7 @@ static NV_STATUS _issuePteDescRpc
     RmPhysAddr *guestPages
 )
 {
-    rpc_message_header_v    *pHdr             = vgpu_rpc_message_header_v;
+    rpc_message_header_v    *pHdr             = rpcGetVgpuMessageHeader(pRpc);
     void                    *pAllocatedRecord = NULL;
     struct pte_desc         *pPteDesc;
     NV_STATUS                nvStatus         = NV_OK;
@@ -2384,7 +2695,7 @@ NV_STATUS _setRmReturnParams_v(OBJGPU *pGpu, OBJRPC *pRpc, NvU32 hClass, void *p
         case FERMI_CONTEXT_SHARE_A:
         {
             NV_CTXSHARE_ALLOCATION_PARAMETERS *pContextShareParams = pKernelCreateParams;
-            pContextShareParams->subctxId = rpc_message->alloc_object_v.params.param_FERMI_CONTEXT_SHARE_A.subctxId;
+            pContextShareParams->subctxId = rpcGetVgpuMessageData(pRpc)->alloc_object_v.params.param_FERMI_CONTEXT_SHARE_A.subctxId;
             break;
         }
 
@@ -2397,7 +2708,7 @@ NV_STATUS _setRmReturnParams_v(OBJGPU *pGpu, OBJRPC *pRpc, NvU32 hClass, void *p
 // Serialize object creation parameters into ALLOC_OBJECT RPC message buffer
 NV_STATUS _serializeClassParams_v(OBJGPU *pGpu, OBJRPC *pRpc, NvU32 hClass, void *pCreateParms)
 {
-    alloc_object_params_v *params = &rpc_message->alloc_object_v.params;
+    alloc_object_params_v *params = &rpcGetVgpuMessageData(pRpc)->alloc_object_v.params;
     NvU32 param_length = 0;
     ct_assert(sizeof(alloc_object_params_v) == NV_ALLOC_STRUCTURE_SIZE_v26_00);
 
@@ -2464,6 +2775,7 @@ NV_STATUS _serializeClassParams_v(OBJGPU *pGpu, OBJRPC *pRpc, NvU32 hClass, void
             }
 
         case NVC9B7_VIDEO_ENCODER:
+        case NVCEB7_VIDEO_ENCODER:
             {
                 NV_MSENC_ALLOCATION_PARAMETERS *pParams = pCreateParms;
                 params->param_NVD0B7_VIDEO_ENCODER.size                      = pParams->size;
@@ -2482,6 +2794,7 @@ NV_STATUS _serializeClassParams_v(OBJGPU *pGpu, OBJRPC *pRpc, NvU32 hClass, void
                 params->param_FERMI_VASPACE_A.vaSize      = pParams->vaSize;
                 params->param_FERMI_VASPACE_A.bigPageSize = pParams->bigPageSize;
                 params->param_FERMI_VASPACE_A.vaBase      = pParams->vaBase;
+                params->param_FERMI_VASPACE_A.pasid       = pParams->pasid;
 
                 param_length = sizeof(params->param_FERMI_VASPACE_A);
                 break;
@@ -2511,6 +2824,7 @@ NV_STATUS _serializeClassParams_v(OBJGPU *pGpu, OBJRPC *pRpc, NvU32 hClass, void
         case NVB8B0_VIDEO_DECODER:
         case NVC9B0_VIDEO_DECODER:
         case NVCDB0_VIDEO_DECODER:
+        case NVCEB0_VIDEO_DECODER:
         case NVCFB0_VIDEO_DECODER:
             {
                 NV_BSP_ALLOCATION_PARAMETERS *pParams = pCreateParms;
@@ -2653,12 +2967,13 @@ NV_STATUS _serializeClassParams_v(OBJGPU *pGpu, OBJRPC *pRpc, NvU32 hClass, void
 
         case NVC9FA_VIDEO_OFA:
         case NVCDFA_VIDEO_OFA:
+        case NVCEFA_VIDEO_OFA:
         case NVC6FA_VIDEO_OFA:
         case NVC7FA_VIDEO_OFA:
         case NVB8FA_VIDEO_OFA:
         case NVCFFA_VIDEO_OFA:
         {
-            alloc_object_params_v* params = &rpc_message->alloc_object_v.params;
+            alloc_object_params_v* params = &rpcGetVgpuMessageData(pRpc)->alloc_object_v.params;
             NV_OFA_ALLOCATION_PARAMETERS *pParams = pCreateParms;
             if (pParams != NULL) {
                 params->param_NVC9FA_VIDEO_OFA.size                      = pParams->size;
@@ -2671,6 +2986,7 @@ NV_STATUS _serializeClassParams_v(OBJGPU *pGpu, OBJRPC *pRpc, NvU32 hClass, void
 
         case NVB8D1_VIDEO_NVJPG:
         case NVC9D1_VIDEO_NVJPG:
+        case NVCED0_VIDEO_NVJPG:
         case NVCDD1_VIDEO_NVJPG:
         case NVCFD1_VIDEO_NVJPG:
         {
@@ -2686,7 +3002,7 @@ NV_STATUS _serializeClassParams_v(OBJGPU *pGpu, OBJRPC *pRpc, NvU32 hClass, void
             return NV_ERR_INVALID_CLASS;
     }
 
-    rpc_message->alloc_object_v.param_len = param_length;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.param_len = param_length;
 
     // all done.
     return NV_OK;
@@ -2723,6 +3039,18 @@ NV_STATUS _serializeClassParams_v27_00(OBJGPU *pGpu, OBJRPC *pRpc, NvU32 hClass,
 {
     switch (hClass)
     {
+        case NVD1B7_VIDEO_ENCODER:
+            return _serializeClassParams_v26_00(pGpu, pRpc, NVCFB7_VIDEO_ENCODER, pCreateParms);
+        case NVD1B0_VIDEO_DECODER:
+            return _serializeClassParams_v26_00(pGpu, pRpc, NVCFB0_VIDEO_DECODER, pCreateParms);
+        case NVD1FA_VIDEO_OFA:
+            return _serializeClassParams_v26_00(pGpu, pRpc, NVCFFA_VIDEO_OFA, pCreateParms);
+        case NVD2D1_VIDEO_NVJPG:
+            return _serializeClassParams_v26_00(pGpu, pRpc, NVCFD1_VIDEO_NVJPG, pCreateParms);
+        case NVD2B0_VIDEO_DECODER:
+            return _serializeClassParams_v26_00(pGpu, pRpc, NVCFB0_VIDEO_DECODER, pCreateParms);
+        case NVD2FA_VIDEO_OFA:
+            return _serializeClassParams_v26_00(pGpu, pRpc, NVCFFA_VIDEO_OFA, pCreateParms);
         default:
             return _serializeClassParams_v26_00(pGpu, pRpc, hClass, pCreateParms);
     }
@@ -2733,9 +3061,10 @@ NV_STATUS _serializeClassParams_v29_06(OBJGPU *pGpu, OBJRPC *pRpc, NvU32 hClass,
     NvU32 param_length = 0;
     switch (hClass)
     {
+        case NVD2FA_VIDEO_OFA:
         case NVCDFA_VIDEO_OFA:
         {
-            alloc_object_params_v29_06* params = &rpc_message->alloc_object_v29_06.params;
+            alloc_object_params_v29_06* params = &rpcGetVgpuMessageData(pRpc)->alloc_object_v29_06.params;
             NV_OFA_ALLOCATION_PARAMETERS *pParams = pCreateParms;
             if (pParams != NULL) {
                 params->param_NVC9FA_VIDEO_OFA.size                      = pParams->size;
@@ -2749,20 +3078,29 @@ NV_STATUS _serializeClassParams_v29_06(OBJGPU *pGpu, OBJRPC *pRpc, NvU32 hClass,
             return _serializeClassParams_v27_00(pGpu, pRpc, hClass, pCreateParms);
     }
 
-    rpc_message->alloc_object_v29_06.param_len = param_length;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v29_06.param_len = param_length;
 
    // all done.
     return NV_OK;
 }
 
-/* Copy params from RPC buffer*/
-static NV_STATUS engine_utilization_copy_params_from_rpc_buffer_v09_0C(NvU32 cmd, void *params_in, void *Params)
+NV_STATUS _serializeClassParams_v2B_04(OBJGPU *pGpu, OBJRPC *pRpc, NvU32 hClass, void *pCreateParms)
 {
-    vgpuGetEngineUtilization_data_v *pParams = Params;
+    return _serializeClassParams_v29_06(pGpu, pRpc, hClass, pCreateParms);
+}
+
+NV_STATUS _serializeClassParams_v2C_01(OBJGPU *pGpu, OBJRPC *pRpc, NvU32 hClass, void *pCreateParms)
+{
+    return _serializeClassParams_v2B_04(pGpu, pRpc, hClass, pCreateParms);
+}
+
+/* Copy params from RPC buffer*/
+static NV_STATUS engine_utilization_copy_params_from_rpc_buffer_v1F_0E(NvU32 cmd, void *params_in, void *Params)
+{
+    vgpuGetEngineUtilization_data_v1F_0E *pParams = Params;
 
     switch (cmd)
     {
-
         case NV2080_CTRL_CMD_PERF_GET_VID_ENG_PERFMON_SAMPLE:
         {
             NV2080_CTRL_PERF_GET_VID_ENG_PERFMON_SAMPLE_PARAMS_v05_00  *src  = &pParams->vidPerfmonSample;
@@ -2807,6 +3145,31 @@ static NV_STATUS engine_utilization_copy_params_from_rpc_buffer_v09_0C(NvU32 cmd
             break;
         }
 
+        case NV2080_CTRL_CMD_PERF_GET_GPUMON_PERFMON_UTIL_SAMPLES_V2:
+        {
+            NvU32 i;
+            NV2080_CTRL_PERF_GPUMON_PERFMON_UTIL_SAMPLE_v1F_0E    *src  = pParams->gpumonPerfmonsampleV2;
+            NV2080_CTRL_PERF_GPUMON_PERFMON_UTIL_SAMPLE           *dest = params_in;
+
+            for (i = 0; i < NV2080_CTRL_PERF_GPUMON_SAMPLE_COUNT_PERFMON_UTIL_v1F_0E; i++)
+            {
+                dest[i].base.timeStamp  = src[i].timeStamp;
+
+                dest[i].fb.util         = src[i].fb.util;
+                dest[i].fb.procId       = src[i].fb.procId;
+
+                dest[i].gr.util         = src[i].gr.util;
+                dest[i].gr.procId       = src[i].gr.procId;
+
+                dest[i].nvenc.util      = src[i].nvenc.util;
+                dest[i].nvenc.procId    = src[i].nvenc.procId;
+
+                dest[i].nvdec.util      = src[i].nvdec.util;
+                dest[i].nvdec.procId    = src[i].nvdec.procId;
+            }
+            break;
+        }
+
         default:
         {
             NV_PRINTF(LEVEL_ERROR,
@@ -2820,13 +3183,12 @@ static NV_STATUS engine_utilization_copy_params_from_rpc_buffer_v09_0C(NvU32 cmd
 }
 
 /* Copy params to RPC buffer*/
-static NV_STATUS engine_utilization_copy_params_to_rpc_buffer_v09_0C(NvU32 cmd, void *Params, void *params_in)
+static NV_STATUS engine_utilization_copy_params_to_rpc_buffer_v1F_0E(NvU32 cmd, void *Params, void *params_in)
 {
-    vgpuGetEngineUtilization_data_v *pParams = Params;
+    vgpuGetEngineUtilization_data_v1F_0E *pParams = Params;
 
     switch (cmd)
     {
-
         case NV2080_CTRL_CMD_PERF_GET_VID_ENG_PERFMON_SAMPLE:
         {
             NV2080_CTRL_PERF_GET_VID_ENG_PERFMON_SAMPLE_PARAMS          *src  = params_in;
@@ -2866,6 +3228,11 @@ static NV_STATUS engine_utilization_copy_params_to_rpc_buffer_v09_0C(NvU32 cmd, 
             break;
         }
 
+        case NV2080_CTRL_CMD_PERF_GET_GPUMON_PERFMON_UTIL_SAMPLES_V2:
+        {
+            break;
+        }
+
         default:
         {
             NV_PRINTF(LEVEL_ERROR,
@@ -2877,107 +3244,32 @@ static NV_STATUS engine_utilization_copy_params_to_rpc_buffer_v09_0C(NvU32 cmd, 
     return NV_OK;
 }
 
-/* Copy params from RPC buffer*/
-static NV_STATUS engine_utilization_copy_params_from_rpc_buffer_v1E_0D(NvU32 cmd, void *params_in, void *Params)
-{
-
-    switch (cmd)
-    {
-        default:
-            return engine_utilization_copy_params_from_rpc_buffer_v09_0C(cmd, params_in, Params);
-    }
-
-    return NV_OK;
-}
-
-/* Copy params to RPC buffer*/
-static NV_STATUS engine_utilization_copy_params_to_rpc_buffer_v1E_0D(NvU32 cmd, void *Params, void *params_in)
-{
-
-    switch (cmd)
-    {
-        default:
-            return engine_utilization_copy_params_to_rpc_buffer_v09_0C(cmd, Params, params_in);
-    }
-
-    return NV_OK;
-}
-
-/* Copy params from RPC buffer*/
-static NV_STATUS engine_utilization_copy_params_from_rpc_buffer_v1F_0E(NvU32 cmd, void *params_in, void *Params)
-{
-    vgpuGetEngineUtilization_data_v1F_0E *pParams = Params;
-
-    switch (cmd)
-    {
-        case NV2080_CTRL_CMD_PERF_GET_GPUMON_PERFMON_UTIL_SAMPLES_V2:
-        {
-            NvU32 i;
-            NV2080_CTRL_PERF_GPUMON_PERFMON_UTIL_SAMPLE_v1F_0E    *src  = pParams->gpumonPerfmonsampleV2;
-            NV2080_CTRL_PERF_GPUMON_PERFMON_UTIL_SAMPLE           *dest = params_in;
-
-            for (i = 0; i < NV2080_CTRL_PERF_GPUMON_SAMPLE_COUNT_PERFMON_UTIL_v1F_0E; i++)
-            {
-                dest[i].base.timeStamp  = src[i].timeStamp;
-
-                dest[i].fb.util         = src[i].fb.util;
-                dest[i].fb.procId       = src[i].fb.procId;
-
-                dest[i].gr.util         = src[i].gr.util;
-                dest[i].gr.procId       = src[i].gr.procId;
-
-                dest[i].nvenc.util      = src[i].nvenc.util;
-                dest[i].nvenc.procId    = src[i].nvenc.procId;
-
-                dest[i].nvdec.util      = src[i].nvdec.util;
-                dest[i].nvdec.procId    = src[i].nvdec.procId;
-            }
-            break;
-        }
-
-        default:
-            return engine_utilization_copy_params_from_rpc_buffer_v1E_0D(cmd, params_in, Params);
-    }
-
-    return NV_OK;
-}
-
-/* Copy params to RPC buffer*/
-static NV_STATUS engine_utilization_copy_params_to_rpc_buffer_v1F_0E(NvU32 cmd, void *Params, void *params_in)
-{
-    switch (cmd)
-    {
-        case NV2080_CTRL_CMD_PERF_GET_GPUMON_PERFMON_UTIL_SAMPLES_V2:
-        {
-            break;
-        }
-        default:
-            return engine_utilization_copy_params_to_rpc_buffer_v1E_0D(cmd, Params, params_in);
-    }
-
-    return NV_OK;
-}
-
 NV_STATUS rpcLog_v03_00(OBJGPU *pGpu, OBJRPC *pRpc, const char *logstr, NvU32 loglevel)
 {
     NV_STATUS status;
     NvU32     length;
 
-    status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_LOG, sizeof(rpc_log_v03_00));
-    if (status != NV_OK)
-        return status;
+    if (logstr == NULL)
+    {
+        return NV_ERR_INVALID_POINTER;
+    }
 
     length = (NvU32)portStringLength(logstr) + 1;
-    if (length > sizeof(rpc_log_v03_00) + pRpc->maxRpcSize)
+
+    if (sizeof(rpc_log_v03_00) + length > pRpc->maxRpcSize)
     {
         NV_PRINTF(LEVEL_ERROR, "LOG RPC - string too long\n");
         return NV_ERR_BUFFER_TOO_SMALL;
     }
 
-    rpc_message->log_v03_00.level    = loglevel;
-    rpc_message->log_v03_00.log_len  = length;
+    status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_LOG, sizeof(rpc_log_v03_00) + length);
+    if (status != NV_OK)
+        return status;
 
-    portStringCopy(rpc_message->log_v03_00.log_msg, rpc_message->log_v03_00.log_len,
+    rpcGetVgpuMessageData(pRpc)->log_v03_00.level    = loglevel;
+    rpcGetVgpuMessageData(pRpc)->log_v03_00.log_len  = length;
+
+    portStringCopy(rpcGetVgpuMessageData(pRpc)->log_v03_00.log_msg, rpcGetVgpuMessageData(pRpc)->log_v03_00.log_len,
                    logstr, length);
 
     status = _issueRpcAndWait(pGpu, pRpc);
@@ -2993,23 +3285,26 @@ _freeGfxpBuffer
     KernelGraphicsContext *pKernelGraphicsContext
 )
 {
-    NV_STATUS   status     = NV_OK;
-    Subdevice  *pSubDevice = NULL;
-    RM_API     *pRmApi     = rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL);
-    NvHandle    hClient    = NV01_NULL_OBJECT;
-    RsClient   *pClient;
-    NvU32       subdeviceInstance;
-    NvU8        i;
-
-    VGPU_GFXP_BUFFERS * pVgpuGfxpBuffers = kgrctxGetVgpuGfxpBuffers(pGpu, pKernelGraphicsContext);
+    NV_STATUS          status           = NV_OK;
+    Subdevice         *pSubDevice       = NULL;
+    RM_API            *pRmApi           = rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL);
+    NvHandle           hClient          = NV01_NULL_OBJECT;
+    VGPU_GFXP_BUFFERS *pVgpuGfxpBuffers = NULL;
+    RsClient          *pClient;
+    NvU32              subdeviceInstance;
+    NvU8               i;
 
     if ((pGpu == NULL) ||
         (pDevice == NULL) ||
-        (pKernelGraphicsContext == NULL) ||
-        (pVgpuGfxpBuffers == NULL))
+        (pKernelGraphicsContext == NULL))
     {
         return;
     }
+
+    pVgpuGfxpBuffers = kgrctxGetVgpuGfxpBuffers(pGpu, pKernelGraphicsContext);
+
+    if (pVgpuGfxpBuffers == NULL)
+        return;
 
     pClient = RES_GET_CLIENT(pDevice);
     hClient = pClient->hClient;
@@ -3052,13 +3347,14 @@ _freeGfxpBuffer
     {
         if (pVgpuGfxpBuffers->dmaOffset[i])
         {
-            NV_ASSERT_OK(pRmApi->Unmap(pRmApi,
-                                       hClient,
-                                       RES_GET_HANDLE(pDevice),
-                                       pVgpuGfxpBuffers->hDma[i],
-                                       0,
-                                       pVgpuGfxpBuffers->dmaOffset[i],
-                                       0));
+            NVOS47_PARAMETERS unmapDmaParams = {0};
+
+            unmapDmaParams.hClient   = hClient;
+            unmapDmaParams.hDevice   = RES_GET_HANDLE(pDevice);
+            unmapDmaParams.hDma      = pVgpuGfxpBuffers->hDma[i];
+            unmapDmaParams.dmaOffset = pVgpuGfxpBuffers->dmaOffset[i];
+
+            NV_ASSERT_OK(pRmApi->Unmap(pRmApi, &unmapDmaParams));
         }
 
         if (pVgpuGfxpBuffers->hDma[i])
@@ -3287,7 +3583,7 @@ NV_STATUS rpcFree_v03_00(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle 
 {
     NV_STATUS status = NV_ERR_NOT_SUPPORTED;
     NVOS00_PARAMETERS_v03_00 *rpc_params;
-    rpc_params = &rpc_message->free_v03_00.params;
+    rpc_params = &rpcGetVgpuMessageData(pRpc)->free_v03_00.params;
     NvBool rpcToHost = NV_TRUE;
 
     if ((status = _rpcFreePrologue(pGpu, hClient, hParent, hObject, &rpcToHost)) != NV_OK)
@@ -3328,7 +3624,7 @@ NV_STATUS rpcAllocRoot_v07_00(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient)
     //
     // Get guest process ID and process name (if applicable) from client database
     //
-    rpc_message->alloc_root_v07_00.processName[0] = '\0';
+    rpcGetVgpuMessageData(pRpc)->alloc_root_v07_00.processName[0] = '\0';
 
     pClient = serverutilGetClientUnderLock(hClient);
     if (pClient == NULL)
@@ -3349,7 +3645,7 @@ NV_STATUS rpcAllocRoot_v07_00(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient)
     {
         processID = pClient->ProcID;
         NV_ASSERT(processID == osGetCurrentProcess());
-        osGetCurrentProcessName(rpc_message->alloc_root_v07_00.processName, NV_PROC_NAME_MAX_LENGTH);
+        osGetCurrentProcessName(rpcGetVgpuMessageData(pRpc)->alloc_root_v07_00.processName, NV_PROC_NAME_MAX_LENGTH);
     }
 
     //
@@ -3370,8 +3666,8 @@ NV_STATUS rpcAllocRoot_v07_00(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient)
         }
     }
 
-    rpc_message->alloc_root_v07_00.hClient   = hClient;
-    rpc_message->alloc_root_v07_00.processID = processID;
+    rpcGetVgpuMessageData(pRpc)->alloc_root_v07_00.hClient   = hClient;
+    rpcGetVgpuMessageData(pRpc)->alloc_root_v07_00.processID = processID;
 
     status = _issueRpcAndWait(pGpu, pRpc);
     return status;
@@ -3385,7 +3681,7 @@ NV_STATUS rpcAllocShareDevice_v03_00(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClien
     NV_STATUS status = NV_ERR_NOT_SUPPORTED;
     NV_DEVICE_ALLOCATION_PARAMETERS_v03_00 *rpc_params;
 
-    rpc_params = &rpc_message->alloc_share_device_v03_00.params;
+    rpc_params = &rpcGetVgpuMessageData(pRpc)->alloc_share_device_v03_00.params;
 
     // The ALLOC_DEVICE RPC is a bit special as it's the first client based RPC that
     // can be issued (as we need a pGpu, which requires a hDevice). So, at this point
@@ -3402,12 +3698,12 @@ NV_STATUS rpcAllocShareDevice_v03_00(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClien
     if (status != NV_OK)
         return status;
 
-    rpc_message->alloc_share_device_v03_00.hClient  = hClient;
-    rpc_message->alloc_share_device_v03_00.hDevice  = hDevice;
+    rpcGetVgpuMessageData(pRpc)->alloc_share_device_v03_00.hClient  = hClient;
+    rpcGetVgpuMessageData(pRpc)->alloc_share_device_v03_00.hDevice  = hDevice;
     rpc_params->hClientShare                   = hClientShare;
     rpc_params->hTargetClient                  = hTargetClient;
     rpc_params->hTargetDevice                  = hTargetDevice;
-    rpc_message->alloc_share_device_v03_00.hClass   = hClass;
+    rpcGetVgpuMessageData(pRpc)->alloc_share_device_v03_00.hClass   = hClass;
     rpc_params->flags                          = flags;
     rpc_params->vaSpaceSize                    = vaSize;
     rpc_params->vaMode                         = vaMode;
@@ -3432,25 +3728,25 @@ NV_STATUS rpcAllocMemory_v13_01(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, Nv
     if (status != NV_OK)
         return status;
 
-    rpc_message->alloc_memory_v13_01.hClient   = hClient;
-    rpc_message->alloc_memory_v13_01.hDevice   = hDevice;
-    rpc_message->alloc_memory_v13_01.hMemory   = hMemory;
-    rpc_message->alloc_memory_v13_01.hClass    = hClass;
-    rpc_message->alloc_memory_v13_01.flags     = flags;
-    rpc_message->alloc_memory_v13_01.pteAdjust = pMemDesc->PteAdjust;
-    rpc_message->alloc_memory_v13_01.format    = memdescGetPteKind(pMemDesc);
-    rpc_message->alloc_memory_v13_01.length    = pMemDesc->Size;
+    rpcGetVgpuMessageData(pRpc)->alloc_memory_v13_01.hClient   = hClient;
+    rpcGetVgpuMessageData(pRpc)->alloc_memory_v13_01.hDevice   = hDevice;
+    rpcGetVgpuMessageData(pRpc)->alloc_memory_v13_01.hMemory   = hMemory;
+    rpcGetVgpuMessageData(pRpc)->alloc_memory_v13_01.hClass    = hClass;
+    rpcGetVgpuMessageData(pRpc)->alloc_memory_v13_01.flags     = flags;
+    rpcGetVgpuMessageData(pRpc)->alloc_memory_v13_01.pteAdjust = pMemDesc->PteAdjust;
+    rpcGetVgpuMessageData(pRpc)->alloc_memory_v13_01.format    = memdescGetPteKind(pMemDesc);
+    rpcGetVgpuMessageData(pRpc)->alloc_memory_v13_01.length    = pMemDesc->Size;
     // Allocations made by a virtulaized guest may not actually be contiguous
     // so the legacy path requires a PTE per page of the memdesc. In the case
     // of a memdesc that claims to be contiguous, _writePteDescEntires expands
     // the array of PTEs based on the single PTE from memdescGetPteArray and
     // the number of pages specified by pageCount.
-    rpc_message->alloc_memory_v13_01.pageCount = (NvU32)pMemDesc->PageCount;
+    rpcGetVgpuMessageData(pRpc)->alloc_memory_v13_01.pageCount = (NvU32)pMemDesc->PageCount;
     if (IS_GSP_CLIENT(pGpu))
     {
         // For GSP, only send the actual PTEs set up with the memdesc.
         // When the memdesc is contiguous this only sends 1 PTE.
-        rpc_message->alloc_memory_v13_01.pageCount = memdescGetPteArraySize(pMemDesc, AT_GPU);
+        rpcGetVgpuMessageData(pRpc)->alloc_memory_v13_01.pageCount = memdescGetPteArraySize(pMemDesc, AT_GPU);
         status = _issuePteDescRpc(pGpu, pRpc,
                                   NV_OFFSETOF(rpc_message_header_v,
                                   rpc_message_data[0].alloc_memory_v13_01.pteDesc),
@@ -3460,6 +3756,107 @@ NV_STATUS rpcAllocMemory_v13_01(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, Nv
 
     return status;
 }
+
+NV_STATUS rpcAllocMemory_v30_02(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hDevice, NvHandle hMemory, NvU32 hClass,
+                               NvU32 flags, MEMORY_DESCRIPTOR *pMemDesc)
+{
+    NV_STATUS status = NV_OK;
+
+    if (pMemDesc == NULL)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+                  "NVRM_RPC: AllocMemory: pMemDesc arg was NULL\n");
+        return NV_ERR_GENERIC;
+    }
+
+    status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_ALLOC_MEMORY, sizeof(rpc_alloc_memory_v30_02));
+    if (status != NV_OK)
+        return status;
+
+    rpcGetVgpuMessageData(pRpc)->alloc_memory_v30_02.hClient   = hClient;
+    rpcGetVgpuMessageData(pRpc)->alloc_memory_v30_02.hDevice   = hDevice;
+    rpcGetVgpuMessageData(pRpc)->alloc_memory_v30_02.hMemory   = hMemory;
+    rpcGetVgpuMessageData(pRpc)->alloc_memory_v30_02.hClass    = hClass;
+    rpcGetVgpuMessageData(pRpc)->alloc_memory_v30_02.flags     = flags;
+    rpcGetVgpuMessageData(pRpc)->alloc_memory_v30_02.pteAdjust = pMemDesc->PteAdjust;
+    rpcGetVgpuMessageData(pRpc)->alloc_memory_v30_02.format    = memdescGetPteKind(pMemDesc);
+    rpcGetVgpuMessageData(pRpc)->alloc_memory_v30_02.length    = pMemDesc->Size;
+    // Allocations made by a virtulaized guest may not actually be contiguous
+    // so the legacy path requires a PTE per page of the memdesc. In the case
+    // of a memdesc that claims to be contiguous, _writePteDescEntires expands
+    // the array of PTEs based on the single PTE from memdescGetPteArray and
+    // the number of pages specified by pageCount.
+    rpcGetVgpuMessageData(pRpc)->alloc_memory_v30_02.pageCount = (NvU32)pMemDesc->PageCount;
+    rpcGetVgpuMessageData(pRpc)->alloc_memory_v30_02.pageArrayGranularity = RM_PAGE_SIZE;
+    if (IS_GSP_CLIENT(pGpu))
+    {
+        // For GSP, only send the actual PTEs set up with the memdesc.
+        // When the memdesc is contiguous this only sends 1 PTE.
+        rpcGetVgpuMessageData(pRpc)->alloc_memory_v30_02.pageCount = memdescGetPteArraySize(pMemDesc, AT_GPU);
+        status = _issuePteDescRpc(pGpu, pRpc,
+                                  NV_OFFSETOF(rpc_message_header_v,
+                                  rpc_message_data[0].alloc_memory_v30_02.pteDesc),
+                                  memdescGetPteArraySize(pMemDesc, AT_GPU),
+                                  memdescGetPteArray(pMemDesc, AT_GPU));
+    }
+
+    return status;
+}
+
+NV_STATUS rpcAllocMemory_v30_0A(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hDevice, NvHandle hMemory, NvU32 hClass,
+                               NvU32 flags, MEMORY_DESCRIPTOR *pMemDesc)
+{
+    NV_STATUS status = NV_OK;
+
+    if (pMemDesc == NULL)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+                  "NVRM_RPC: AllocMemory: pMemDesc arg was NULL\n");
+        return NV_ERR_GENERIC;
+    }
+
+    status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_ALLOC_MEMORY, sizeof(rpc_alloc_memory_v30_0A));
+    if (status != NV_OK)
+        return status;
+
+    rpcGetVgpuMessageData(pRpc)->alloc_memory_v30_0A.hClient   = hClient;
+    rpcGetVgpuMessageData(pRpc)->alloc_memory_v30_0A.hDevice   = hDevice;
+    rpcGetVgpuMessageData(pRpc)->alloc_memory_v30_0A.hMemory   = hMemory;
+    rpcGetVgpuMessageData(pRpc)->alloc_memory_v30_0A.hClass    = hClass;
+    rpcGetVgpuMessageData(pRpc)->alloc_memory_v30_0A.flags     = flags;
+    rpcGetVgpuMessageData(pRpc)->alloc_memory_v30_0A.pteAdjust = pMemDesc->PteAdjust;
+    rpcGetVgpuMessageData(pRpc)->alloc_memory_v30_0A.format    = memdescGetPteKind(pMemDesc);
+    rpcGetVgpuMessageData(pRpc)->alloc_memory_v30_0A.length    = pMemDesc->Size;
+    // Allocations made by a virtulaized guest may not actually be contiguous
+    // so the legacy path requires a PTE per page of the memdesc. In the case
+    // of a memdesc that claims to be contiguous, _writePteDescEntires expands
+    // the array of PTEs based on the single PTE from memdescGetPteArray and
+    // the number of pages specified by pageCount.
+    rpcGetVgpuMessageData(pRpc)->alloc_memory_v30_0A.pageCount = (NvU32)pMemDesc->PageCount;
+    rpcGetVgpuMessageData(pRpc)->alloc_memory_v30_0A.pageArrayGranularity = RM_PAGE_SIZE;
+    rpcGetVgpuMessageData(pRpc)->alloc_memory_v30_0A.numaNode             = NV0000_CTRL_NO_NUMA_NODE;
+    if (IS_GSP_CLIENT(pGpu))
+    {
+        ADDRESS_TRANSLATION addressTranslation =
+            memdescIsEgm(pMemDesc) ? AT_CPU : AT_GPU;
+
+        rpcGetVgpuMessageData(pRpc)->alloc_memory_v30_0A.numaNode =
+            memdescGetNumaNode(pMemDesc);
+        // Send absolute physical addresses for EGM so GSP-RM can build its
+        // native EGM mappings. Preserve GPU-visible addresses for all other
+        // memory, including IOMMU-mapped system memory.
+        rpcGetVgpuMessageData(pRpc)->alloc_memory_v30_0A.pageCount =
+            memdescGetPteArraySize(pMemDesc, addressTranslation);
+        status = _issuePteDescRpc(pGpu, pRpc,
+                                  NV_OFFSETOF(rpc_message_header_v,
+                                  rpc_message_data[0].alloc_memory_v30_0A.pteDesc),
+                                  memdescGetPteArraySize(pMemDesc, addressTranslation),
+                                  memdescGetPteArray(pMemDesc, addressTranslation));
+    }
+
+    return status;
+}
+
 
 NV_STATUS rpcAllocChannelDma_v1F_04(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hDevice, NvHandle hChannel, NvU32 hClass,
                                     NV_CHANNEL_ALLOC_PARAMS *pGpfifoAllocParams, NvU32 *pChID)
@@ -3474,13 +3871,13 @@ NV_STATUS rpcAllocChannelDma_v1F_04(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient
     if (status != NV_OK)
         return status;
 
-    rpc_message->alloc_channel_dma_v1F_04.hClient   = hClient;
-    rpc_message->alloc_channel_dma_v1F_04.hDevice   = hDevice;
-    rpc_message->alloc_channel_dma_v1F_04.hChannel  = hChannel;
-    rpc_message->alloc_channel_dma_v1F_04.hClass    = hClass;
-    rpc_message->alloc_channel_dma_v1F_04.chid      = *pChID;
+    rpcGetVgpuMessageData(pRpc)->alloc_channel_dma_v1F_04.hClient   = hClient;
+    rpcGetVgpuMessageData(pRpc)->alloc_channel_dma_v1F_04.hDevice   = hDevice;
+    rpcGetVgpuMessageData(pRpc)->alloc_channel_dma_v1F_04.hChannel  = hChannel;
+    rpcGetVgpuMessageData(pRpc)->alloc_channel_dma_v1F_04.hClass    = hClass;
+    rpcGetVgpuMessageData(pRpc)->alloc_channel_dma_v1F_04.chid      = *pChID;
 
-    pChannelGPFIFOAllocParms = &rpc_message->alloc_channel_dma_v1F_04.params;
+    pChannelGPFIFOAllocParms = &rpcGetVgpuMessageData(pRpc)->alloc_channel_dma_v1F_04.params;
 
     pChannelGPFIFOAllocParms->hObjectError    = pGpfifoAllocParams->hObjectError;
     pChannelGPFIFOAllocParms->hObjectBuffer   = pGpfifoAllocParams->hObjectBuffer;
@@ -3521,13 +3918,13 @@ NV_STATUS rpcAllocChannelDma_v1F_04(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient
     pChannelGPFIFOAllocParms->eccErrorNotifierMem.addressSpace   = pGpfifoAllocParams->eccErrorNotifierMem.addressSpace;
     pChannelGPFIFOAllocParms->eccErrorNotifierMem.cacheAttrib    = pGpfifoAllocParams->eccErrorNotifierMem.cacheAttrib;
 
-    rpc_message->alloc_channel_dma_v1F_04.flags = 0;
+    rpcGetVgpuMessageData(pRpc)->alloc_channel_dma_v1F_04.flags = 0;
 
     // issue ALLOC_CHANNEL RPC
     status = _issueRpcAndWait(pGpu, pRpc);
     if (status == NV_OK)
     {
-        *pChID = rpc_message->alloc_channel_dma_v1F_04.chid;     // return allocated channel ID
+        *pChID = rpcGetVgpuMessageData(pRpc)->alloc_channel_dma_v1F_04.chid;     // return allocated channel ID
     }
     return status;
 }
@@ -3560,8 +3957,6 @@ _allocateGfxpBuffer
     NV2080_CTRL_GR_CTXSW_PREEMPTION_BIND_PARAMS pParams;
     VGPU_GFXP_BUFFERS* pVgpuGfxpBuffers = NULL;
 
-    NV_ASSERT(kgrctxGetVgpuGfxpBuffers(pGpu, pKernelGraphicsContext) == NULL);
-
     if ((pGpu == NULL) ||
         (pClient == NULL) ||
         (pKernelChannel == NULL) ||
@@ -3569,6 +3964,8 @@ _allocateGfxpBuffer
     {
         return;
     }
+
+    NV_ASSERT(kgrctxGetVgpuGfxpBuffers(pGpu, pKernelGraphicsContext) == NULL);
 
     subdeviceInstance = gpumgrGetSubDeviceInstanceFromGpu(pGpu);
     pVSI = GPU_GET_STATIC_INFO(pGpu);
@@ -3594,6 +3991,8 @@ _allocateGfxpBuffer
 
     for (i = 0; i < NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND_BUFFERS_CONTEXT_POOL; i++)
     {
+        NVOS46_PARAMETERS mapDmaParams = {0};
+
         engineId = NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_ENGINE_ID_GRAPHICS_PREEMPT + i;
 
         // Skip allocation of GR_CTXSW_PREMPTION_BIND_BUFFERS with size == 0.
@@ -3696,15 +4095,13 @@ _allocateGfxpBuffer
 
         pVgpuGfxpBuffers->hDma[i] = hDma;
 
-        status = pRmApi->Map(pRmApi,
-                             hClient,
-                             RES_GET_HANDLE(pDevice),
-                             hDma,
-                             hMemory,
-                             0,
-                             pVSI->ctxBuffInfo.engineContextBuffersInfo[engineIdx].engine[engineId].size,
-                             NV04_MAP_MEMORY_FLAGS_NONE,
-                             &dmaOffset[i]);
+        mapDmaParams.hClient   = hClient;
+        mapDmaParams.hDevice   = RES_GET_HANDLE(pDevice);
+        mapDmaParams.hDma      = hDma;
+        mapDmaParams.hMemory   = hMemory;
+        mapDmaParams.length    = pVSI->ctxBuffInfo.engineContextBuffersInfo[engineIdx].engine[engineId].size;
+
+        status = pRmApi->Map(pRmApi, &mapDmaParams);
         if (status != NV_OK)
         {
             NV_PRINTF(LEVEL_ERROR,
@@ -3713,6 +4110,7 @@ _allocateGfxpBuffer
             goto exit;
         }
 
+        dmaOffset[i] = mapDmaParams.dmaOffset;
         pVgpuGfxpBuffers->dmaOffset[i] = dmaOffset[i];
     }
 
@@ -3913,11 +4311,11 @@ NV_STATUS rpcAllocObject_v(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandl
     if (status != NV_OK)
         return status;
 
-    rpc_message->alloc_object_v.hClient   = hClient;
-    rpc_message->alloc_object_v.hParent   = hChannel;
-    rpc_message->alloc_object_v.hObject   = hObject;
-    rpc_message->alloc_object_v.hClass    = hClass ;
-    rpc_message->alloc_object_v.param_len = 0;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.hClient   = hClient;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.hParent   = hChannel;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.hObject   = hObject;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.hClass    = hClass ;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.param_len = 0;
 
     if (params != NULL)
     {
@@ -3969,11 +4367,11 @@ NV_STATUS rpcAllocObject_v25_08(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, Nv
     if (status != NV_OK)
         return status;
 
-    rpc_message->alloc_object_v.hClient   = hClient;
-    rpc_message->alloc_object_v.hParent   = hChannel;
-    rpc_message->alloc_object_v.hObject   = hObject;
-    rpc_message->alloc_object_v.hClass    = hClass ;
-    rpc_message->alloc_object_v.param_len = 0;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.hClient   = hClient;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.hParent   = hChannel;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.hObject   = hObject;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.hClass    = hClass ;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.param_len = 0;
 
     if (params != NULL)
     {
@@ -4025,11 +4423,11 @@ NV_STATUS rpcAllocObject_v26_00(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, Nv
     if (status != NV_OK)
         return status;
 
-    rpc_message->alloc_object_v.hClient   = hClient;
-    rpc_message->alloc_object_v.hParent   = hChannel;
-    rpc_message->alloc_object_v.hObject   = hObject;
-    rpc_message->alloc_object_v.hClass    = hClass ;
-    rpc_message->alloc_object_v.param_len = 0;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.hClient   = hClient;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.hParent   = hChannel;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.hObject   = hObject;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.hClass    = hClass ;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.param_len = 0;
 
     if (params != NULL)
     {
@@ -4081,11 +4479,11 @@ NV_STATUS rpcAllocObject_v27_00(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, Nv
     if (status != NV_OK)
         return status;
 
-    rpc_message->alloc_object_v.hClient   = hClient;
-    rpc_message->alloc_object_v.hParent   = hChannel;
-    rpc_message->alloc_object_v.hObject   = hObject;
-    rpc_message->alloc_object_v.hClass    = hClass ;
-    rpc_message->alloc_object_v.param_len = 0;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.hClient   = hClient;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.hParent   = hChannel;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.hObject   = hObject;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.hClass    = hClass ;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.param_len = 0;
 
     if (params != NULL)
     {
@@ -4137,11 +4535,11 @@ NV_STATUS rpcAllocObject_v29_06(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, Nv
     if (status != NV_OK)
         return status;
 
-    rpc_message->alloc_object_v.hClient   = hClient;
-    rpc_message->alloc_object_v.hParent   = hChannel;
-    rpc_message->alloc_object_v.hObject   = hObject;
-    rpc_message->alloc_object_v.hClass    = hClass ;
-    rpc_message->alloc_object_v.param_len = 0;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.hClient   = hClient;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.hParent   = hChannel;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.hObject   = hObject;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.hClass    = hClass ;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.param_len = 0;
 
     if (params != NULL)
     {
@@ -4169,51 +4567,209 @@ NV_STATUS rpcAllocObject_v29_06(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, Nv
     return status;
 }
 
-NV_STATUS rpcMapMemoryDma_v03_00(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hDevice, NvHandle hDma, NvHandle hMemory,
-                                NvU64 offset, NvU64 length, NvU32 flags, NvU64 *pDmaOffset)
+NV_STATUS rpcAllocObject_v2B_04(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hChannel, NvHandle hObject,
+                                NvU32 hClass, void *params)
 {
     NV_STATUS status;
-    NVOS46_PARAMETERS_v03_00 *rpc_params = &rpc_message->map_memory_dma_v03_00.params;
+    NvBool rpcToHost = NV_TRUE;
 
+    status = _rpcAllocObjectPrologue(pGpu, pRpc, hClient, hObject, hClass, &rpcToHost);
+    if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+                  "Alloc object RPC prologue failed (status: 0x%x) for hObject: 0x%x, "
+                  "hClass: 0x%x, hChannel: 0x%x, hClient: 0x%x\n", status,
+                  hObject, hClass, hChannel, hClient);
+        return status;
+    }
+
+    if (rpcToHost == NV_FALSE)
+        return status;
+
+    status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_ALLOC_OBJECT, sizeof(rpc_alloc_object_v2B_04));
+    if (status != NV_OK)
+        return status;
+
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.hClient   = hClient;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.hParent   = hChannel;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.hObject   = hObject;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.hClass    = hClass ;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.param_len = 0;
+
+    if (params != NULL)
+    {
+        status = _serializeClassParams_v2B_04(pGpu, pRpc, hClass, params);
+        if (status != NV_OK)
+        {
+            NV_PRINTF(LEVEL_ERROR,
+                      "RmAllocObjectEx: vGPU: object RPC skipped (handle = 0x%08x, class = "
+                      "0x%x) with non-NULL params ptr\n", hObject, hClass);
+            // XXX: No RPC for unsupported classes. This must be taken care of.
+            // Return failure so that we can identify when this situation arises.
+            NV_ASSERT_OR_RETURN(0,status);
+            return status;
+        }
+    }
+
+    status = _issueRpcAndWait(pGpu, pRpc);
+
+    // Populate return values!
+    if ((status == NV_OK) && params)
+    {
+        status = _setRmReturnParams_v(pGpu, pRpc, hClass, params);
+    }
+
+    return status;
+}
+
+NV_STATUS rpcAllocObject_v2C_01(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hChannel, NvHandle hObject,
+                                NvU32 hClass, void *params)
+{
+    NV_STATUS status;
+    NvBool rpcToHost = NV_TRUE;
+
+    status = _rpcAllocObjectPrologue(pGpu, pRpc, hClient, hObject, hClass, &rpcToHost);
+    if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+                  "Alloc object RPC prologue failed (status: 0x%x) for hObject: 0x%x, "
+                  "hClass: 0x%x, hChannel: 0x%x, hClient: 0x%x\n", status,
+                  hObject, hClass, hChannel, hClient);
+        return status;
+    }
+
+    if (rpcToHost == NV_FALSE)
+        return status;
+
+    status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_ALLOC_OBJECT, sizeof(rpc_alloc_object_v2C_01));
+    if (status != NV_OK)
+        return status;
+
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.hClient   = hClient;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.hParent   = hChannel;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.hObject   = hObject;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.hClass    = hClass ;
+    rpcGetVgpuMessageData(pRpc)->alloc_object_v.param_len = 0;
+
+    if (params != NULL)
+    {
+        status = _serializeClassParams_v2C_01(pGpu, pRpc, hClass, params);
+        if (status != NV_OK)
+        {
+            NV_PRINTF(LEVEL_ERROR,
+                      "RmAllocObjectEx: vGPU: object RPC skipped (handle = 0x%08x, class = "
+                      "0x%x) with non-NULL params ptr\n", hObject, hClass);
+            // XXX: No RPC for unsupported classes. This must be taken care of.
+            // Return failure so that we can identify when this situation arises.
+            NV_ASSERT_OR_RETURN(0,status);
+            return status;
+        }
+    }
+
+    status = _issueRpcAndWait(pGpu, pRpc);
+
+    // Populate return values!
+    if ((status == NV_OK) && params)
+    {
+        status = _setRmReturnParams_v(pGpu, pRpc, hClass, params);
+    }
+
+    return status;
+}
+
+NV_STATUS rpcMapMemoryDma_v03_00(OBJGPU *pGpu, OBJRPC *pRpc, NVOS46_PARAMETERS *pParams)
+{
+    NV_STATUS status;
+
+    NVOS46_PARAMETERS_v03_00 *rpc_params = &rpcGetVgpuMessageData(pRpc)->map_memory_dma_v03_00.params;
     status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_MAP_MEMORY_DMA, sizeof(rpc_map_memory_dma_v03_00));
     if (status != NV_OK)
         return status;
 
-    rpc_params->hClient = hClient;
-    rpc_params->hDevice = hDevice;
-    rpc_params->hDma    = hDma;
-    rpc_params->hMemory = hMemory;
-    rpc_params->flags   = flags;
+    rpc_params->hClient = pParams->hClient;
+    rpc_params->hDevice = pParams->hDevice;
+    rpc_params->hDma    = pParams->hDma;
+    rpc_params->hMemory = pParams->hMemory;
+    rpc_params->flags   = pParams->flags;
 
-    rpc_params->offset      = offset;
-    rpc_params->length      = length;
-    rpc_params->dmaOffset   = *pDmaOffset;
+    rpc_params->offset      = pParams->offset;
+    rpc_params->length      = pParams->length;
+    rpc_params->dmaOffset   = pParams->dmaOffset;
 
     status = _issueRpcAndWait(pGpu, pRpc);
 
     if (status == NV_OK)
     {
-        *pDmaOffset = rpc_params->dmaOffset;
+        pParams->dmaOffset = rpc_params->dmaOffset;
     }
     return status;
 }
 
-NV_STATUS rpcUnmapMemoryDma_v03_00(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hDevice, NvHandle hDma,
-                                  NvHandle hMemory, NvU32 flags, NvU64 pDmaOffset)
+NV_STATUS rpcMapMemoryDma_v2C_05(OBJGPU *pGpu, OBJRPC *pRpc, NVOS46_PARAMETERS *pParams)
 {
     NV_STATUS status;
-    NVOS47_PARAMETERS_v03_00 *rpc_params = &rpc_message->unmap_memory_dma_v03_00.params;
+    NVOS46_PARAMETERS_v2C_05  *rpc_params = &rpcGetVgpuMessageData(pRpc)->map_memory_dma_v2C_05.params;
 
+    status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_MAP_MEMORY_DMA, sizeof(rpc_map_memory_dma_v2C_05));
+    if (status != NV_OK)
+        return status;
+
+    rpc_params->hClient = pParams->hClient;
+    rpc_params->hDevice = pParams->hDevice;
+    rpc_params->hDma    = pParams->hDma;
+    rpc_params->hMemory = pParams->hMemory;
+    rpc_params->flags   = pParams->flags;
+
+    rpc_params->offset       = pParams->offset;
+    rpc_params->length       = pParams->length;
+    rpc_params->dmaOffset    = pParams->dmaOffset;
+    rpc_params->kindOverride = pParams->kindOverride;
+
+    status = _issueRpcAndWait(pGpu, pRpc);
+
+    if (status == NV_OK)
+    {
+        pParams->dmaOffset = rpc_params->dmaOffset;
+    }
+    return status;
+}
+
+NV_STATUS rpcUnmapMemoryDma_v03_00(OBJGPU *pGpu, OBJRPC *pRpc, NVOS47_PARAMETERS *pParams)
+{
+    NV_STATUS status;
+
+    NVOS47_PARAMETERS_v03_00 *rpc_params = &rpcGetVgpuMessageData(pRpc)->unmap_memory_dma_v03_00.params;
     status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_UNMAP_MEMORY_DMA, sizeof(rpc_unmap_memory_dma_v03_00));
     if (status != NV_OK)
         return status;
 
-    rpc_params->hClient     = hClient;
-    rpc_params->hDevice     = hDevice;
-    rpc_params->hDma        = hDma;
-    rpc_params->hMemory     = hMemory;
-    rpc_params->flags       = flags;
-    rpc_params->dmaOffset   = pDmaOffset;
+    rpc_params->hClient     = pParams->hClient;
+    rpc_params->hDevice     = pParams->hDevice;
+    rpc_params->hDma        = pParams->hDma;
+    rpc_params->hMemory     = pParams->hMemory;
+    rpc_params->flags       = pParams->flags;
+    rpc_params->dmaOffset   = pParams->dmaOffset;
+
+    status = _issueRpcAndWait(pGpu, pRpc);
+    return status;
+}
+
+NV_STATUS rpcUnmapMemoryDma_v2C_05(OBJGPU *pGpu, OBJRPC *pRpc, NVOS47_PARAMETERS *pParams)
+{
+    NV_STATUS status;
+    NVOS47_PARAMETERS_v2C_05 *rpc_params = &rpcGetVgpuMessageData(pRpc)->unmap_memory_dma_v2C_05.params;
+
+    status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_UNMAP_MEMORY_DMA, sizeof(rpc_unmap_memory_dma_v2C_05));
+    if (status != NV_OK)
+        return status;
+
+    rpc_params->hClient     = pParams->hClient;
+    rpc_params->hDevice     = pParams->hDevice;
+    rpc_params->hDma        = pParams->hDma;
+    rpc_params->hMemory     = pParams->hMemory;
+    rpc_params->flags       = pParams->flags;
+    rpc_params->size        = pParams->size;
+    rpc_params->dmaOffset   = pParams->dmaOffset;
 
     status = _issueRpcAndWait(pGpu, pRpc);
     return status;
@@ -4223,7 +4779,7 @@ NV_STATUS rpcAllocSubdevice_v08_01(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient,
                                   NvU32 hClass, NvU32 subDeviceInst)
 {
     NV_STATUS status = NV_ERR_NOT_SUPPORTED;
-    NVOS21_PARAMETERS_v03_00 *rpc_params = &rpc_message->alloc_subdevice_v08_01.params;
+    NVOS21_PARAMETERS_v03_00 *rpc_params = &rpcGetVgpuMessageData(pRpc)->alloc_subdevice_v08_01.params;
 
     status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_ALLOC_SUBDEVICE, sizeof(rpc_alloc_subdevice_v08_01));
     if (status != NV_OK)
@@ -4233,7 +4789,7 @@ NV_STATUS rpcAllocSubdevice_v08_01(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient,
     rpc_params->hObjectParent                         = hDevice;
     rpc_params->hObjectNew                            = hSubDevice;
     rpc_params->hClass                                = hClass;
-    rpc_message->alloc_subdevice_v08_01.subDeviceInst = subDeviceInst;
+    rpcGetVgpuMessageData(pRpc)->alloc_subdevice_v08_01.subDeviceInst = subDeviceInst;
 
     status = _issueRpcAndWait(pGpu, pRpc);
 
@@ -4244,7 +4800,7 @@ NV_STATUS rpcDupObject_v03_00(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHa
                              NvHandle hClientSrc, NvHandle hObjectSrc, NvU32 flags)
 {
     NV_STATUS status = NV_OK;
-    NVOS55_PARAMETERS_v03_00 *rpc_params = &rpc_message->dup_object_v03_00.params;
+    NVOS55_PARAMETERS_v03_00 *rpc_params = &rpcGetVgpuMessageData(pRpc)->dup_object_v03_00.params;
 
     if (IS_VIRTUAL_WITH_SRIOV(pGpu) &&
        !gpuIsWarBug200577889SriovHeavyEnabled(pGpu) &&
@@ -4279,7 +4835,6 @@ NV_STATUS rpcDupObject_v03_00(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHa
             categoryClassId = pMemory->categoryClassId;
 
             if ((categoryClassId == NV01_MEMORY_LOCAL_USER) ||
-                (categoryClassId == NV01_MEMORY_FLA) ||
                 (categoryClassId == NV50_MEMORY_VIRTUAL) ||
                 (categoryClassId == NV01_MEMORY_SYSTEM) ||
                 (categoryClassId == NV01_MEMORY_SYSTEM_OS_DESCRIPTOR))
@@ -4328,15 +4883,15 @@ NV_STATUS rpcIdleChannels_v03_00(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle *phClients
     if (status != NV_OK)
         return status;
 
-    rpc_message->idle_channels_v03_00.flags       = flags;
-    rpc_message->idle_channels_v03_00.timeout     = timeout;
-    rpc_message->idle_channels_v03_00.nchannels   = numEntries;
+    rpcGetVgpuMessageData(pRpc)->idle_channels_v03_00.flags       = flags;
+    rpcGetVgpuMessageData(pRpc)->idle_channels_v03_00.timeout     = timeout;
+    rpcGetVgpuMessageData(pRpc)->idle_channels_v03_00.nchannels   = numEntries;
 
     for (i = 0; i < numEntries; i++)
     {
-        rpc_message->idle_channels_v03_00.channel_list[i].phClient  = ((NvU32) phClients[i]);
-        rpc_message->idle_channels_v03_00.channel_list[i].phDevice  = ((NvU32) phDevices[i]);
-        rpc_message->idle_channels_v03_00.channel_list[i].phChannel = ((NvU32) phChannels[i]);
+        rpcGetVgpuMessageData(pRpc)->idle_channels_v03_00.channel_list[i].phClient  = ((NvU32) phClients[i]);
+        rpcGetVgpuMessageData(pRpc)->idle_channels_v03_00.channel_list[i].phDevice  = ((NvU32) phDevices[i]);
+        rpcGetVgpuMessageData(pRpc)->idle_channels_v03_00.channel_list[i].phChannel = ((NvU32) phChannels[i]);
     }
 
     status = _issueRpcAndWait(pGpu, pRpc);
@@ -4385,13 +4940,13 @@ NV_STATUS rpcAllocEvent_v03_00(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvH
     if (status != NV_OK)
         return status;
 
-    rpc_message->alloc_event_v03_00.hClient       = hClient;
-    rpc_message->alloc_event_v03_00.hParentClient = hParentClient;
-    rpc_message->alloc_event_v03_00.hChannel      = hChannel;
-    rpc_message->alloc_event_v03_00.hObject       = hObject;
-    rpc_message->alloc_event_v03_00.hEvent        = hEvent;
-    rpc_message->alloc_event_v03_00.hClass        = hClass;
-    rpc_message->alloc_event_v03_00.notifyIndex   = notifyIndex;
+    rpcGetVgpuMessageData(pRpc)->alloc_event_v03_00.hClient       = hClient;
+    rpcGetVgpuMessageData(pRpc)->alloc_event_v03_00.hParentClient = hParentClient;
+    rpcGetVgpuMessageData(pRpc)->alloc_event_v03_00.hChannel      = hChannel;
+    rpcGetVgpuMessageData(pRpc)->alloc_event_v03_00.hObject       = hObject;
+    rpcGetVgpuMessageData(pRpc)->alloc_event_v03_00.hEvent        = hEvent;
+    rpcGetVgpuMessageData(pRpc)->alloc_event_v03_00.hClass        = hClass;
+    rpcGetVgpuMessageData(pRpc)->alloc_event_v03_00.notifyIndex   = notifyIndex;
 
     status = _issueRpcAndWait(pGpu, pRpc);
     return status;
@@ -4415,8 +4970,187 @@ NV_STATUS rpcDmaControl_v24_05(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvH
     return rpcDmaControl_wrapper(pGpu, pRpc, hClient, hObject, cmd, pParamStructPtr, paramSize);
 }
 
+//
+// vGPU HWS fast path: pack the rmctrl params for `hwsCmd` into VF scratch regs,
+// then ring the VGPU_HWS doorbell. The host services the bit in
+// processGspNotifyInterrupt (rmgsp.c), runs the matching _INTERNAL helper, and
+// writes the result into the request/result register. The guest blocks on the
+// protocol completion marker to preserve synchronous control-call semantics,
+// required for SUBMIT (PromoteCtx and other downstream ops expect the runlist
+// to be committed before they run); harmless overhead for CHANNEL_UPDATE.
+//
+// Used by NV2080_CTRL_CMD_FIFO_VGPU_SWRUNLIST_{SUBMIT,CHANNEL_UPDATE} to skip
+// the CPU vGPU plugin RPC ring. The request/result register carries request
+// data while HEADER.STATUS is PENDING, then carries the raw NV_STATUS after
+// HEADER.STATUS transitions to DONE.
+//
+static NV_STATUS _vgpuHwsBypassCall(OBJGPU *pGpu, NvU32 hwsCmd, void *pParamStructPtr)
+{
+    NvU32     header         = 0;
+    NvU32     requestPayload = 0;
+    NvU32     resultPayload  = 0;
+    NvU32     statusVal      = NV_OK;
+    RMTIMEOUT timeout;
+
+    NV_ASSERT_OR_RETURN(pParamStructPtr != NULL, NV_ERR_INVALID_ARGUMENT);
+
+    //
+    // The wire format packs the rmctrl params into 32-bit scratch registers
+    // with narrow bit fields. Validate that every value the caller passed
+    // fits the wire field width up front; REF_NUM would silently truncate
+    // otherwise and the host would observe corrupted parameters. Limits:
+    //   engineType         16 bits  -> max NVBIT(16)
+    //   vChId, numEntries  12 bits  -> max NVBIT(12) (also bounded by the
+    //                                  legacy MAX_CHANNEL_ENTRIES = 1024)
+    //   channelLevel        2 bits  -> max NVBIT(2)  (LEVEL enum values)
+    //   operation           2 bits  -> max NVBIT(2)  (OP enum values)
+    //
+    switch (hwsCmd)
+    {
+        case NV_VGPU_HWS_CMD_SUBMIT:
+        {
+            NV2080_CTRL_FIFO_VGPU_SWRUNLIST_SUBMIT_PARAMS *params =
+                (NV2080_CTRL_FIFO_VGPU_SWRUNLIST_SUBMIT_PARAMS *)pParamStructPtr;
+            if (params->engineType >= NVBIT(16))
+            {
+                NV_PRINTF(LEVEL_ERROR,
+                    "vgpu-hws bypass SUBMIT: param out of wire range "
+                    "(engineType=0x%x)\n",
+                    params->engineType);
+                return NV_ERR_INVALID_ARGUMENT;
+            }
+            header   = REF_NUM(NV_VF_SCRATCH_VGPU_HWS_HEADER_CMD,
+                               hwsCmd) |
+                       REF_NUM(NV_VF_SCRATCH_VGPU_HWS_HEADER_ENGINE_TYPE,
+                               params->engineType) |
+                       REF_NUM(NV_VF_SCRATCH_VGPU_HWS_HEADER_VERSION,
+                               NV_VGPU_HWS_PROTOCOL_VERSION_0);
+            requestPayload = REF_NUM(NV_VF_SCRATCH_VGPU_HWS_PAYLOAD_SUB_UPDATE_RUNLIST,
+                                     !!params->bUpdateRunlist);
+            break;
+        }
+        case NV_VGPU_HWS_CMD_CHANNEL_UPDATE:
+        {
+            NV2080_CTRL_FIFO_VGPU_SWRUNLIST_CHANNEL_UPDATE_PARAMS *params =
+                (NV2080_CTRL_FIFO_VGPU_SWRUNLIST_CHANNEL_UPDATE_PARAMS *)pParamStructPtr;
+            if (params->engineType   >= NVBIT(16) ||
+                params->vChId        >= NVBIT(12) ||
+                params->channelLevel >= NVBIT(2)  ||
+                params->operation    >= NVBIT(2))
+            {
+                NV_PRINTF(LEVEL_ERROR,
+                    "vgpu-hws bypass CHANNEL_UPDATE: param out of wire range "
+                    "(engineType=0x%x vChId=0x%x level=%u op=%u)\n",
+                    params->engineType, params->vChId, params->channelLevel, params->operation);
+                return NV_ERR_INVALID_ARGUMENT;
+            }
+            header   = REF_NUM(NV_VF_SCRATCH_VGPU_HWS_HEADER_CMD,
+                               hwsCmd) |
+                       REF_NUM(NV_VF_SCRATCH_VGPU_HWS_HEADER_ENGINE_TYPE,
+                               params->engineType) |
+                       REF_NUM(NV_VF_SCRATCH_VGPU_HWS_HEADER_VERSION,
+                               NV_VGPU_HWS_PROTOCOL_VERSION_0);
+            requestPayload = REF_NUM(NV_VF_SCRATCH_VGPU_HWS_PAYLOAD_CU_VCHID,
+                                     params->vChId) |
+                             REF_NUM(NV_VF_SCRATCH_VGPU_HWS_PAYLOAD_CU_LEVEL,
+                                     params->channelLevel) |
+                             REF_NUM(NV_VF_SCRATCH_VGPU_HWS_PAYLOAD_CU_OPERATION,
+                                     params->operation);
+            break;
+        }
+        default:
+            NV_PRINTF(LEVEL_ERROR,
+                      "vgpu-hws bypass: unknown cmd %u\n", hwsCmd);
+            return NV_ERR_NOT_SUPPORTED;
+    }
+
+    header = FLD_SET_REF_NUM(NV_VF_SCRATCH_VGPU_HWS_HEADER_STATUS,
+                             NV_VF_SCRATCH_VGPU_HWS_HEADER_STATUS_PENDING,
+                             header);
+
+    //
+    // The request/result register carries request data while the header
+    // completion bits, not payload contents, are used for polling.
+    //
+    GPU_VREG_WR32(pGpu,
+        NV_VIRTUAL_FUNCTION_PRIV_MAILBOX_SCRATCH(NV_VF_SCRATCH_REGISTER_VGPU_HWS_PAYLOAD),
+        requestPayload);
+    GPU_VREG_WR32(pGpu,
+        NV_VIRTUAL_FUNCTION_PRIV_MAILBOX_SCRATCH(NV_VF_SCRATCH_REGISTER_VGPU_HWS_HEADER),
+        header);
+
+    //
+    // Memory barrier so the scratch writes complete before the doorbell ring
+    // is observed by the host (matches existing _vgpuGspSendRequest pattern).
+    //
+    portAtomicMemoryFenceStore();
+
+    //
+    // Doorbell takes a 12-bit VECTOR INDEX (bit position to ring), NOT a
+    // bitmask. Existing RPC paths pass NV_DOORBELL_NOTIFY_LEAF_VF_*_HANDLE
+    // (the bit position) directly -- see _vgpuGspSendRequest at rpc.c:2380.
+    // Writing NVBIT(handle) would ring the wrong vector (vector NVBIT(handle)
+    // instead of vector handle).
+    //
+    GPU_VREG_WR32(pGpu, NV_VIRTUAL_FUNCTION_PRIV_DOORBELL,
+                  NV_DOORBELL_NOTIFY_LEAF_VF_VGPU_HWS_HANDLE);
+
+    //
+    // Block on the host writing STATUS. This restores the same happens-before
+    // ordering legacy RPC provides: when this function returns, the host has
+    // run subdeviceCtrlCmdFifoVgpuSwRunlist*_INTERNAL to completion, so the
+    // caller's next operation (e.g. PromoteCtx) sees committed runlist state.
+    //
+    // The host writes the raw NV_STATUS from the _INTERNAL helper, so on a
+    // failed _INTERNAL the caller sees the same status code it would have
+    // received from the legacy RPC path (NV_ERR_INVALID_ARGUMENT,
+    // NV_ERR_INVALID_STATE, NV_ERR_NOT_SUPPORTED, etc.).
+    //
+    gpuSetTimeout(pGpu, GPU_TIMEOUT_DEFAULT, &timeout, 0);
+    while (NV_TRUE)
+    {
+        header = GPU_VREG_RD32(pGpu,
+            NV_VIRTUAL_FUNCTION_PRIV_MAILBOX_SCRATCH(NV_VF_SCRATCH_REGISTER_VGPU_HWS_HEADER));
+        if (REF_VAL(NV_VF_SCRATCH_VGPU_HWS_HEADER_STATUS, header) ==
+            NV_VF_SCRATCH_VGPU_HWS_HEADER_STATUS_DONE)
+        {
+            break;
+        }
+
+        if (gpuCheckTimeout(pGpu, &timeout) == NV_ERR_TIMEOUT)
+        {
+            NV_PRINTF(LEVEL_ERROR,
+                "vgpu-hws bypass: timeout waiting for host completion "
+                "(cmd=%u)\n", hwsCmd);
+            return NV_ERR_TIMEOUT;
+        }
+    }
+
+    // Ensure the result read cannot be observed before HEADER.STATUS.
+    portAtomicMemoryFenceLoad();
+    resultPayload = GPU_VREG_RD32(pGpu,
+        NV_VIRTUAL_FUNCTION_PRIV_MAILBOX_SCRATCH(NV_VF_SCRATCH_REGISTER_VGPU_HWS_PAYLOAD));
+    statusVal = REF_VAL(NV_VF_SCRATCH_VGPU_HWS_PAYLOAD_RESULT, resultPayload);
+
+    if (statusVal != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+            "vgpu-hws bypass: host returned cmd=%u with status=0x%x\n",
+            hwsCmd, statusVal);
+    }
+
+    //
+    // The bypass path skips the CPU vGPU plugin entirely (guest -> VF
+    // scratch -> GSP-RM), so VMIOP-range result codes (which only the
+    // plugin produces) cannot appear here. The host's _INTERNAL helper
+    // returns standard NV_ERR_* codes, which we propagate verbatim --
+    // exactly the legacy RPC path's behaviour for non-VMIOP statuses.
+    //
+    return (NV_STATUS)statusVal;
+}
+
 NV_STATUS rpcDmaControl_wrapper(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, NvU32 cmd,
-                               void *pParamStructPtr, NvU32 paramSize)
+                                void *pParamStructPtr, NvU32 paramSize)
 {
 
     if ((pParamStructPtr == NULL && paramSize != 0) ||
@@ -4468,7 +5202,21 @@ NV_STATUS rpcDmaControl_wrapper(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, Nv
 
         case NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS:
             return rpcCtrlFifoDisableChannels_HAL(pGpu, pRpc, hClient, hObject, pParamStructPtr);
+        case NV2080_CTRL_CMD_FIFO_VGPU_SWRUNLIST_SUBMIT:
+            if (pGpu->getProperty(pGpu, PDB_PROP_GPU_VGPU_HWS_BYPASS_DISABLED))
+			{
+                return rpcCtrlFifoVgpuSwrunlistSubmit_HAL(pGpu, pRpc,
+                    hClient, hObject, pParamStructPtr);
+			}
+            return _vgpuHwsBypassCall(pGpu, NV_VGPU_HWS_CMD_SUBMIT, pParamStructPtr);
 
+        case NV2080_CTRL_CMD_FIFO_VGPU_SWRUNLIST_CHANNEL_UPDATE:
+            if (pGpu->getProperty(pGpu, PDB_PROP_GPU_VGPU_HWS_BYPASS_DISABLED))
+			{
+                return rpcCtrlFifoVgpuSwrunlistChannelUpdate_HAL(pGpu, pRpc,
+                    hClient, hObject, pParamStructPtr);
+			}
+            return _vgpuHwsBypassCall(pGpu, NV_VGPU_HWS_CMD_CHANNEL_UPDATE, pParamStructPtr);
         case NVA06C_CTRL_CMD_PREEMPT:
             return rpcCtrlPreempt_HAL(pGpu, pRpc, hClient, hObject, pParamStructPtr);
 
@@ -4498,6 +5246,9 @@ NV_STATUS rpcDmaControl_wrapper(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, Nv
 
         case NV2080_CTRL_CMD_GPU_INITIALIZE_CTX:
             return rpcCtrlGpuInitializeCtx_HAL(pGpu, pRpc, hClient, hObject, pParamStructPtr);
+
+        case NV2080_CTRL_CMD_GPU_SET_MIGRATION_BLOCK:
+            return rpcCtrlGpuSetMigrationBlock_HAL(pGpu, pRpc, hClient, hObject, pParamStructPtr);
 
         case NV90F1_CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES:
             return rpcCtrlVaspaceCopyServerReservedPdes_HAL(pGpu, pRpc, hClient, hObject, pParamStructPtr);
@@ -4559,6 +5310,9 @@ NV_STATUS rpcDmaControl_wrapper(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, Nv
         case NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY:
             return rpcUnsetPageDirectory_HAL(pGpu, pRpc, hClient, hObject, pParamStructPtr);
 
+        case NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY:
+            return rpcSetPageDirectory_HAL(pGpu, pRpc, hClient, hObject, pParamStructPtr);
+
         case NVB0CC_CTRL_CMD_ALLOC_PMA_STREAM:
         case NVB0CC_CTRL_CMD_INTERNAL_ALLOC_PMA_STREAM:
             return rpcCtrlAllocPmaStream_HAL(pGpu, pRpc, hClient, hObject, pParamStructPtr);
@@ -4568,9 +5322,6 @@ NV_STATUS rpcDmaControl_wrapper(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, Nv
 
         case NV2080_CTRL_CMD_FB_GET_INFO_V2:
             return rpcCtrlFbGetInfoV2_HAL(pGpu, pRpc, hClient, hObject, pParamStructPtr);
-
-        case NV0080_CTRL_CMD_FIFO_SET_CHANNEL_PROPERTIES:
-            return rpcCtrlFifoSetChannelProperties_HAL(pGpu, pRpc, hClient, hObject, pParamStructPtr);
 
         case NV2080_CTRL_CMD_GPU_EVICT_CTX:
             return rpcCtrlGpuEvictCtx_HAL(pGpu, pRpc, hClient, hObject, pParamStructPtr);
@@ -4741,6 +5492,9 @@ NV_STATUS rpcDmaControl_wrapper(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, Nv
         case NV2080_CTRL_CMD_GSP_GET_LIBOS_HEAP_STATS:
             return rpcCtrlSubdeviceGetLibosHeapStats_HAL(pGpu, pRpc, pParamStructPtr);
 
+        case NV2080_CTRL_CMD_INTERNAL_GPU_CHECK_CTS_ID_VALID:
+            return rpcCtrlCmdInternalGpuCheckCtsIdValid_HAL(pGpu, pRpc, hClient, hObject, pParamStructPtr);
+
         default:
         {
             NV_PRINTF(LEVEL_ERROR, "DMA Control Command cmd 0x%x NOT supported\n", cmd);
@@ -4753,7 +5507,7 @@ NV_STATUS rpcCtrlStopChannel_v1A_1E(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient
 {
     NV_STATUS status;
     NVA06F_CTRL_STOP_CHANNEL_PARAMS *pParams = (NVA06F_CTRL_STOP_CHANNEL_PARAMS *)pParamStructPtr;
-    rpc_ctrl_stop_channel_v1A_1E *rpc_params = &rpc_message->ctrl_stop_channel_v1A_1E;
+    rpc_ctrl_stop_channel_v1A_1E *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_stop_channel_v1A_1E;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -4781,7 +5535,7 @@ NV_STATUS rpcCtrlGpuEvictCtx_v1A_1C(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient
 {
     NV_STATUS status;
     NV2080_CTRL_GPU_EVICT_CTX_PARAMS *pParams = (NV2080_CTRL_GPU_EVICT_CTX_PARAMS *)pParamStructPtr;
-    rpc_ctrl_gpu_evict_ctx_v1A_1C *rpc_params = &rpc_message->ctrl_gpu_evict_ctx_v1A_1C;
+    rpc_ctrl_gpu_evict_ctx_v1A_1C *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_gpu_evict_ctx_v1A_1C;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -4805,47 +5559,14 @@ NV_STATUS rpcCtrlGpuEvictCtx_v1A_1C(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient
     return status;
 }
 
-NV_STATUS rpcCtrlFbGetFsInfo_v24_00(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, void *pParamStructPtr)
-{
-    NV_STATUS status = NV_OK;
-    NV2080_CTRL_FB_GET_FS_INFO_PARAMS *pParams = (NV2080_CTRL_FB_GET_FS_INFO_PARAMS *)pParamStructPtr;
-    rpc_ctrl_fb_get_fs_info_v24_00 *rpc_buffer_params = &rpc_message->ctrl_fb_get_fs_info_v24_00;
-
-    status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CTRL_FB_GET_FS_INFO,
-                                  sizeof(rpc_ctrl_fb_get_fs_info_v24_00));
-    if (status != NV_OK)
-        return status;
-
-    ct_assert(NV2080_CTRL_FB_FS_INFO_MAX_QUERIES_v24_00 == NV2080_CTRL_FB_FS_INFO_MAX_QUERIES);
-    ct_assert(NV2080_CTRL_FB_FS_INFO_MAX_QUERY_SIZE_v1A_1D == NV2080_CTRL_FB_FS_INFO_MAX_QUERY_SIZE);
-
-    rpc_buffer_params->hClient = hClient;
-    rpc_buffer_params->hObject = hObject;
-
-    status = serialize_NV2080_CTRL_FB_GET_FS_INFO_PARAMS_v24_00(pParams, (NvU8 *)&(rpc_buffer_params->params), 0, NULL);
-    if (status != NV_OK)
-        return status;
-
-    status = _issueRpcAndWait(pGpu, pRpc);
-    if (status != NV_OK)
-    {
-        NV_PRINTF(LEVEL_ERROR,
-                  "Get FB FS Info RPC failed with error 0x%x\n", status);
-        return status;
-    }
-
-    status = deserialize_NV2080_CTRL_FB_GET_FS_INFO_PARAMS_v24_00(pParams, (NvU8 *)&(rpc_buffer_params->params), 0, NULL);
-    return status;
-}
-
 NV_STATUS rpcCtrlFbGetFsInfo_v26_04(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, void *pParamStructPtr)
 {
     NV_STATUS status = NV_OK;
     NV2080_CTRL_FB_GET_FS_INFO_PARAMS *pParams = (NV2080_CTRL_FB_GET_FS_INFO_PARAMS *)pParamStructPtr;
-    rpc_ctrl_fb_get_fs_info_v26_04 *rpc_buffer_params = &rpc_message->ctrl_fb_get_fs_info_v26_04;
+    rpc_ctrl_fb_get_fs_info_v26_04 *rpc_buffer_params = &rpcGetVgpuMessageData(pRpc)->ctrl_fb_get_fs_info_v26_04;
 
     status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CTRL_FB_GET_FS_INFO,
-                                  sizeof(rpc_ctrl_fb_get_fs_info_v24_00));
+                                  sizeof(rpc_ctrl_fb_get_fs_info_v26_04));
     if (status != NV_OK)
         return status;
 
@@ -4871,11 +5592,44 @@ NV_STATUS rpcCtrlFbGetFsInfo_v26_04(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient
     return status;
 }
 
+NV_STATUS rpcCtrlFbGetFsInfo_v2B_07(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, void *pParamStructPtr)
+{
+    NV_STATUS status = NV_OK;
+    NV2080_CTRL_FB_GET_FS_INFO_PARAMS *pParams = (NV2080_CTRL_FB_GET_FS_INFO_PARAMS *)pParamStructPtr;
+    rpc_ctrl_fb_get_fs_info_v2B_07 *rpc_buffer_params = &rpcGetVgpuMessageData(pRpc)->ctrl_fb_get_fs_info_v2B_07;
+
+    status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CTRL_FB_GET_FS_INFO,
+                                  sizeof(rpc_ctrl_fb_get_fs_info_v2B_07));
+    if (status != NV_OK)
+        return status;
+
+    ct_assert(NV2080_CTRL_FB_FS_INFO_MAX_QUERIES_v24_00 == NV2080_CTRL_FB_FS_INFO_MAX_QUERIES);
+    ct_assert(NV2080_CTRL_FB_FS_INFO_MAX_QUERY_SIZE_v1A_1D == NV2080_CTRL_FB_FS_INFO_MAX_QUERY_SIZE);
+
+    rpc_buffer_params->hClient = hClient;
+    rpc_buffer_params->hObject = hObject;
+
+    status = serialize_NV2080_CTRL_FB_GET_FS_INFO_PARAMS_v2B_07(pParams, (NvU8 *)&(rpc_buffer_params->params), 0, NULL);
+    if (status != NV_OK)
+        return status;
+
+    status = _issueRpcAndWait(pGpu, pRpc);
+    if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+                  "Get FB FS Info RPC failed with error 0x%x\n", status);
+        return status;
+    }
+
+    status = deserialize_NV2080_CTRL_FB_GET_FS_INFO_PARAMS_v2B_07(pParams, (NvU8 *)&(rpc_buffer_params->params), 0, NULL);
+    return status;
+}
+
 NV_STATUS rpcCtrlGrmgrGetGrFsInfo_v1A_1D(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, void *pParamStructPtr)
 {
     NV_STATUS status = NV_OK;
     NV2080_CTRL_GRMGR_GET_GR_FS_INFO_PARAMS *pParams = (NV2080_CTRL_GRMGR_GET_GR_FS_INFO_PARAMS *)pParamStructPtr;
-    rpc_ctrl_grmgr_get_gr_fs_info_v1A_1D *rpc_buffer_params = &rpc_message->ctrl_grmgr_get_gr_fs_info_v1A_1D;
+    rpc_ctrl_grmgr_get_gr_fs_info_v1A_1D *rpc_buffer_params = &rpcGetVgpuMessageData(pRpc)->ctrl_grmgr_get_gr_fs_info_v1A_1D;
 
     status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CTRL_GRMGR_GET_GR_FS_INFO,
                                   sizeof(rpc_ctrl_grmgr_get_gr_fs_info_v1A_1D));
@@ -4904,6 +5658,39 @@ NV_STATUS rpcCtrlGrmgrGetGrFsInfo_v1A_1D(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hC
     return status;
 }
 
+NV_STATUS rpcCtrlGrmgrGetGrFsInfo_v2B_09(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, void *pParamStructPtr)
+{
+    NV_STATUS status = NV_OK;
+    NV2080_CTRL_GRMGR_GET_GR_FS_INFO_PARAMS *pParams = (NV2080_CTRL_GRMGR_GET_GR_FS_INFO_PARAMS *)pParamStructPtr;
+    rpc_ctrl_grmgr_get_gr_fs_info_v2B_09 *rpc_buffer_params = &rpcGetVgpuMessageData(pRpc)->ctrl_grmgr_get_gr_fs_info_v2B_09;
+
+    status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CTRL_GRMGR_GET_GR_FS_INFO,
+                                  sizeof(rpc_ctrl_grmgr_get_gr_fs_info_v2B_09));
+    if (status != NV_OK)
+        return status;
+
+    ct_assert(NV2080_CTRL_GRMGR_GR_FS_INFO_MAX_QUERIES_v1A_1D == NV2080_CTRL_GRMGR_GR_FS_INFO_MAX_QUERIES);
+    ct_assert(NV2080_CTRL_GRMGR_MAX_SMC_IDS_v1A_1D == NV2080_CTRL_GRMGR_MAX_SMC_IDS);
+
+    rpc_buffer_params->hClient = hClient;
+    rpc_buffer_params->hObject = hObject;
+
+    status = serialize_NV2080_CTRL_GRMGR_GET_GR_FS_INFO_PARAMS_v2B_09(pParams, (NvU8 *)&(rpc_buffer_params->params), 0, NULL);
+    if (status != NV_OK)
+        return status;
+
+    status = _issueRpcAndWait(pGpu, pRpc);
+    if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+                  "Get GR FS Info RPC failed with error 0x%x\n", status);
+        return status;
+    }
+
+    status = deserialize_NV2080_CTRL_GRMGR_GET_GR_FS_INFO_PARAMS_v2B_09(pParams, (NvU8 *)&(rpc_buffer_params->params), 0, NULL);
+    return status;
+}
+
 NV_STATUS rpcCtrlFlaSetupInstanceMemBlock_v21_05
 (
     OBJGPU     *pGpu,
@@ -4915,7 +5702,7 @@ NV_STATUS rpcCtrlFlaSetupInstanceMemBlock_v21_05
 {
     NV_STATUS status;
     NV2080_CTRL_FLA_SETUP_INSTANCE_MEM_BLOCK_PARAMS *pParams = (NV2080_CTRL_FLA_SETUP_INSTANCE_MEM_BLOCK_PARAMS*)pParamStructPtr;
-    rpc_ctrl_fla_setup_instance_mem_block_v21_05 *rpc_params = &rpc_message->ctrl_fla_setup_instance_mem_block_v21_05;
+    rpc_ctrl_fla_setup_instance_mem_block_v21_05 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_fla_setup_instance_mem_block_v21_05;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -4945,7 +5732,7 @@ NV_STATUS rpcCtrlGetTotalHsCredits_v21_08(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle h
 {
     NV_STATUS status;
     NVB0CC_CTRL_GET_TOTAL_HS_CREDITS_PARAMS *pParams        = (NVB0CC_CTRL_GET_TOTAL_HS_CREDITS_PARAMS *)pParamStructPtr;
-    rpc_ctrl_get_total_hs_credits_v21_08 *rpc_buffer_params = &rpc_message->ctrl_get_total_hs_credits_v21_08;
+    rpc_ctrl_get_total_hs_credits_v21_08 *rpc_buffer_params = &rpcGetVgpuMessageData(pRpc)->ctrl_get_total_hs_credits_v21_08;
 
     status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CTRL_GET_TOTAL_HS_CREDITS,
                                   sizeof(rpc_ctrl_get_total_hs_credits_v21_08));
@@ -4974,7 +5761,7 @@ NV_STATUS rpcCtrlGetHsCredits_v21_08(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClien
 {
     NV_STATUS status;
     NVB0CC_CTRL_GET_HS_CREDITS_PARAMS *pParams        = (NVB0CC_CTRL_GET_HS_CREDITS_PARAMS *)pParamStructPtr;
-    rpc_ctrl_get_hs_credits_v21_08 *rpc_buffer_params = &rpc_message->ctrl_get_hs_credits_v21_08;
+    rpc_ctrl_get_hs_credits_v21_08 *rpc_buffer_params = &rpcGetVgpuMessageData(pRpc)->ctrl_get_hs_credits_v21_08;
 
     status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CTRL_GET_HS_CREDITS,
                                   sizeof(rpc_ctrl_get_hs_credits_v21_08));
@@ -5003,7 +5790,7 @@ NV_STATUS rpcCtrlReserveHes_v29_07(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient,
 {
     NV_STATUS status = NV_OK;
     NVB0CC_CTRL_RESERVE_HES_PARAMS *pParams        = (NVB0CC_CTRL_RESERVE_HES_PARAMS *)pParamStructPtr;
-    rpc_ctrl_reserve_hes_v29_07 *rpc_buffer_params = &rpc_message->ctrl_reserve_hes_v29_07;
+    rpc_ctrl_reserve_hes_v29_07 *rpc_buffer_params = &rpcGetVgpuMessageData(pRpc)->ctrl_reserve_hes_v29_07;
 
     status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CTRL_RESERVE_HES,
                                   sizeof(rpc_ctrl_reserve_hes_v29_07));
@@ -5030,7 +5817,7 @@ NV_STATUS rpcCtrlReleaseHes_v29_07(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient,
 {
     NV_STATUS status = NV_OK;
     NVB0CC_CTRL_RELEASE_HES_PARAMS *pParams        = (NVB0CC_CTRL_RELEASE_HES_PARAMS *)pParamStructPtr;
-    rpc_ctrl_release_hes_v29_07 *rpc_buffer_params = &rpc_message->ctrl_release_hes_v29_07;
+    rpc_ctrl_release_hes_v29_07 *rpc_buffer_params = &rpcGetVgpuMessageData(pRpc)->ctrl_release_hes_v29_07;
 
     status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CTRL_RELEASE_HES,
                                   sizeof(rpc_ctrl_release_hes_v29_07));
@@ -5057,7 +5844,7 @@ NV_STATUS rpcCtrlReserveCcuProf_v29_07(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hCli
 {
     NV_STATUS status = NV_OK;
     NVB0CC_CTRL_RESERVE_CCUPROF_PARAMS *pParams         = (NVB0CC_CTRL_RESERVE_CCUPROF_PARAMS *)pParamStructPtr;
-    rpc_ctrl_reserve_ccu_prof_v29_07 *rpc_buffer_params = &rpc_message->ctrl_reserve_ccu_prof_v29_07;
+    rpc_ctrl_reserve_ccu_prof_v29_07 *rpc_buffer_params = &rpcGetVgpuMessageData(pRpc)->ctrl_reserve_ccu_prof_v29_07;
 
     status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CTRL_RESERVE_CCU_PROF,
                                   sizeof(rpc_ctrl_reserve_ccu_prof_v29_07));
@@ -5085,7 +5872,7 @@ NV_STATUS rpcCtrlReserveCcuProf_v29_07(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hCli
 NV_STATUS rpcCtrlReleaseCcuProf_v29_07(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, void *pParamStructPtr)
 {
     NV_STATUS status = NV_OK;
-    rpc_ctrl_release_ccu_prof_v29_07 *rpc_buffer_params = &rpc_message->ctrl_release_ccu_prof_v29_07;
+    rpc_ctrl_release_ccu_prof_v29_07 *rpc_buffer_params = &rpcGetVgpuMessageData(pRpc)->ctrl_release_ccu_prof_v29_07;
 
     status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CTRL_RELEASE_CCU_PROF,
                                   sizeof(rpc_ctrl_release_ccu_prof_v29_07));
@@ -5109,7 +5896,7 @@ NV_STATUS rpcCtrlCmdGetChipletHsCreditPool_v29_0A(OBJGPU *pGpu, OBJRPC *pRpc, Nv
 {
     NV_STATUS status = NV_OK;
     NVB0CC_CTRL_GET_CHIPLET_HS_CREDIT_POOL *pParams = (NVB0CC_CTRL_GET_CHIPLET_HS_CREDIT_POOL *)pParamStructPtr;
-    rpc_ctrl_cmd_get_chiplet_hs_credit_pool_v29_0A *rpc_buffer_params = &rpc_message->ctrl_cmd_get_chiplet_hs_credit_pool_v29_0A;
+    rpc_ctrl_cmd_get_chiplet_hs_credit_pool_v29_0A *rpc_buffer_params = &rpcGetVgpuMessageData(pRpc)->ctrl_cmd_get_chiplet_hs_credit_pool_v29_0A;
     NVB0CC_CTRL_GET_CHIPLET_HS_CREDIT_POOL_v29_0A *pParams_buf = &rpc_buffer_params->params;
 
     status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CTRL_CMD_GET_CHIPLET_HS_CREDIT_POOL,
@@ -5142,7 +5929,7 @@ NV_STATUS rpcCtrlCmdGetHsCreditsMapping_v29_0A(OBJGPU *pGpu, OBJRPC *pRpc, NvHan
 {
     NV_STATUS status = NV_OK;
     NVB0CC_CTRL_GET_HS_CREDITS_POOL_MAPPING_PARAMS *pParams = (NVB0CC_CTRL_GET_HS_CREDITS_POOL_MAPPING_PARAMS *)pParamStructPtr;
-    rpc_ctrl_cmd_get_hs_credits_mapping_v29_0A *rpc_buffer_params = &rpc_message->ctrl_cmd_get_hs_credits_mapping_v29_0A;
+    rpc_ctrl_cmd_get_hs_credits_mapping_v29_0A *rpc_buffer_params = &rpcGetVgpuMessageData(pRpc)->ctrl_cmd_get_hs_credits_mapping_v29_0A;
     NVB0CC_CTRL_GET_HS_CREDITS_POOL_MAPPING_PARAMS_v29_0A *pParams_buf = &rpc_buffer_params->params;
 
     status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CTRL_CMD_GET_HS_CREDITS_MAPPING,
@@ -5178,7 +5965,7 @@ NV_STATUS rpcCtrlSetHsCredits_v21_08(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClien
 {
     NV_STATUS status;
     NVB0CC_CTRL_SET_HS_CREDITS_PARAMS *pParams        = (NVB0CC_CTRL_SET_HS_CREDITS_PARAMS *)pParamStructPtr;
-    rpc_ctrl_set_hs_credits_v21_08 *rpc_buffer_params = &rpc_message->ctrl_set_hs_credits_v21_08;
+    rpc_ctrl_set_hs_credits_v21_08 *rpc_buffer_params = &rpcGetVgpuMessageData(pRpc)->ctrl_set_hs_credits_v21_08;
 
     status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CTRL_SET_HS_CREDITS,
                                   sizeof(rpc_ctrl_set_hs_credits_v21_08));
@@ -5206,7 +5993,7 @@ NV_STATUS rpcCtrlSetHsCredits_v21_08(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClien
 NV_STATUS rpcCtrlPmAreaPcSampler_v21_0B(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, NvU32 cmd,void *pParamStructPtr)
 {
     NV_STATUS status;
-    rpc_ctrl_pm_area_pc_sampler_v21_0B *rpc_buffer_params = &rpc_message->ctrl_pm_area_pc_sampler_v21_0B;
+    rpc_ctrl_pm_area_pc_sampler_v21_0B *rpc_buffer_params = &rpcGetVgpuMessageData(pRpc)->ctrl_pm_area_pc_sampler_v21_0B;
 
     status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CTRL_PM_AREA_PC_SAMPLER,
                                   sizeof(rpc_ctrl_pm_area_pc_sampler_v21_0B));
@@ -5227,10 +6014,10 @@ NV_STATUS rpcCtrlPmAreaPcSampler_v21_0B(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hCl
 static NV_STATUS rpcRmApiControl_wrapper(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, NvU32 cmd,
                                          void *pParamStructPtr, NvU32 paramSize)
 {
-    NvU8  *dest                          = (NvU8 *)&rpc_message->rm_api_control_v.rm_api_params;
+    NvU8  *dest                          = (NvU8 *)&rpcGetVgpuMessageData(pRpc)->rm_api_control_v.rm_api_params;
     NvU8  *pParams                       = pParamStructPtr;
     NvU32  rpc_param_header_size         = sizeof(rpc_rm_api_control_v);
-    NVOS54_PARAMETERS_v03_00 *rpc_params = &rpc_message->rm_api_control_v.params;
+    NVOS54_PARAMETERS_v03_00 *rpc_params = &rpcGetVgpuMessageData(pRpc)->rm_api_control_v.params;
     NV_STATUS status;
 
     const NvU32 fixed_param_size = sizeof(rpc_message_header_v) + sizeof(NVOS54_PARAMETERS_v03_00);
@@ -5272,78 +6059,6 @@ static NV_STATUS rpcRmApiControl_wrapper(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hC
     return rpc_params->status;
 }
 
-NV_STATUS rpcRmApiControl_v25_0D(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, NvU32 cmd,
-                                 void *pParamStructPtr, NvU32 paramSize)
-{
-    return rpcRmApiControl_wrapper(pGpu, pRpc, hClient, hObject, cmd, pParamStructPtr, paramSize);
-}
-
-NV_STATUS rpcRmApiControl_v25_0F(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, NvU32 cmd,
-                                 void *pParamStructPtr, NvU32 paramSize)
-{
-    return rpcRmApiControl_wrapper(pGpu, pRpc, hClient, hObject, cmd, pParamStructPtr, paramSize);
-}
-
-NV_STATUS rpcRmApiControl_v25_10(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, NvU32 cmd,
-                                 void *pParamStructPtr, NvU32 paramSize)
-{
-    return rpcRmApiControl_wrapper(pGpu, pRpc, hClient, hObject, cmd, pParamStructPtr, paramSize);
-}
-
-NV_STATUS rpcRmApiControl_v25_14(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, NvU32 cmd,
-                                 void *pParamStructPtr, NvU32 paramSize)
-{
-    return rpcRmApiControl_wrapper(pGpu, pRpc, hClient, hObject, cmd, pParamStructPtr, paramSize);
-}
-
-NV_STATUS rpcRmApiControl_v25_15(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, NvU32 cmd,
-                                 void *pParamStructPtr, NvU32 paramSize)
-{
-    return rpcRmApiControl_wrapper(pGpu, pRpc, hClient, hObject, cmd, pParamStructPtr, paramSize);
-}
-
-NV_STATUS rpcRmApiControl_v25_16(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, NvU32 cmd,
-                                 void *pParamStructPtr, NvU32 paramSize)
-{
-    return rpcRmApiControl_wrapper(pGpu, pRpc, hClient, hObject, cmd, pParamStructPtr, paramSize);
-}
-
-NV_STATUS rpcRmApiControl_v25_17(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, NvU32 cmd,
-                                 void *pParamStructPtr, NvU32 paramSize)
-{
-    return rpcRmApiControl_wrapper(pGpu, pRpc, hClient, hObject, cmd, pParamStructPtr, paramSize);
-}
-
-NV_STATUS rpcRmApiControl_v25_18(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, NvU32 cmd,
-                                 void *pParamStructPtr, NvU32 paramSize)
-{
-    return rpcRmApiControl_wrapper(pGpu, pRpc, hClient, hObject, cmd, pParamStructPtr, paramSize);
-}
-
-NV_STATUS rpcRmApiControl_v25_19(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, NvU32 cmd,
-                                 void *pParamStructPtr, NvU32 paramSize)
-{
-    return rpcRmApiControl_wrapper(pGpu, pRpc, hClient, hObject, cmd, pParamStructPtr, paramSize);
-}
-
-NV_STATUS rpcRmApiControl_v25_1A(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, NvU32 cmd,
-                                 void *pParamStructPtr, NvU32 paramSize)
-{
-    return rpcRmApiControl_wrapper(pGpu, pRpc, hClient, hObject, cmd, pParamStructPtr, paramSize);
-}
-
-NV_STATUS rpcRmApiControl_v27_03(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, NvU32 cmd,
-                                 void *pParamStructPtr, NvU32 paramSize)
-{
-    return rpcRmApiControl_wrapper(pGpu, pRpc, hClient, hObject, cmd, pParamStructPtr, paramSize);
-}
-
-NV_STATUS rpcRmApiControl_v29_04(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, NvU32 cmd,
-                                 void *pParamStructPtr, NvU32 paramSize)
-{
-    return rpcRmApiControl_wrapper(pGpu, pRpc, hClient, hObject, cmd, pParamStructPtr, paramSize);
-}
-
 NV_STATUS rpcRmApiControl_v29_09(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, NvU32 cmd,
                                  void *pParamStructPtr, NvU32 paramSize)
 {
@@ -5356,12 +6071,72 @@ NV_STATUS rpcRmApiControl_v2A_08(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, N
     return rpcRmApiControl_wrapper(pGpu, pRpc, hClient, hObject, cmd, pParamStructPtr, paramSize);
 }
 
+NV_STATUS rpcRmApiControl_v2C_04(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, NvU32 cmd,
+                                 void *pParamStructPtr, NvU32 paramSize)
+{
+    return rpcRmApiControl_wrapper(pGpu, pRpc, hClient, hObject, cmd, pParamStructPtr, paramSize);
+}
+
+NV_STATUS rpcRmApiControl_v2C_06(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, NvU32 cmd,
+                                 void *pParamStructPtr, NvU32 paramSize)
+{
+    return rpcRmApiControl_wrapper(pGpu, pRpc, hClient, hObject, cmd, pParamStructPtr, paramSize);
+}
+
+NV_STATUS rpcRmApiControl_v2E_05(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, NvU32 cmd,
+                                 void *pParamStructPtr, NvU32 paramSize)
+{
+    return rpcRmApiControl_wrapper(pGpu, pRpc, hClient, hObject, cmd, pParamStructPtr, paramSize);
+}
+
+NV_STATUS rpcRmApiControl_v2F_01(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, NvU32 cmd,
+                                 void *pParamStructPtr, NvU32 paramSize)
+{
+    return rpcRmApiControl_wrapper(pGpu, pRpc, hClient, hObject, cmd, pParamStructPtr, paramSize);
+}
+
+NV_STATUS rpcRmApiControl_v2F_03(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, NvU32 cmd,
+                                 void *pParamStructPtr, NvU32 paramSize)
+{
+    return rpcRmApiControl_wrapper(pGpu, pRpc, hClient, hObject, cmd, pParamStructPtr, paramSize);
+}
+
+NV_STATUS rpcRmApiControl_v2F_05(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, NvU32 cmd,
+                                 void *pParamStructPtr, NvU32 paramSize)
+{
+    return rpcRmApiControl_wrapper(pGpu, pRpc, hClient, hObject, cmd, pParamStructPtr, paramSize);
+}
+
+NV_STATUS rpcRmApiControl_v30_04(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, NvU32 cmd,
+                                 void *pParamStructPtr, NvU32 paramSize)
+{
+    return rpcRmApiControl_wrapper(pGpu, pRpc, hClient, hObject, cmd, pParamStructPtr, paramSize);
+}
+
+NV_STATUS rpcRmApiControl_v30_06(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, NvU32 cmd,
+                                 void *pParamStructPtr, NvU32 paramSize)
+{
+    return rpcRmApiControl_wrapper(pGpu, pRpc, hClient, hObject, cmd, pParamStructPtr, paramSize);
+}
+
+NV_STATUS rpcRmApiControl_v30_08(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, NvU32 cmd,
+                                 void *pParamStructPtr, NvU32 paramSize)
+{
+    return rpcRmApiControl_wrapper(pGpu, pRpc, hClient, hObject, cmd, pParamStructPtr, paramSize);
+}
+
+NV_STATUS rpcRmApiControl_v30_0B(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, NvU32 cmd,
+                                 void *pParamStructPtr, NvU32 paramSize)
+{
+    return rpcRmApiControl_wrapper(pGpu, pRpc, hClient, hObject, cmd, pParamStructPtr, paramSize);
+}
+
 NV_STATUS rpcGetBrandCaps_v25_12(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, NvU32 cmd,
                                  void *pParamStructPtr, NvU32 paramSize)
 {
     NV_STATUS status;
     NV0080_CTRL_GPU_GET_BRAND_CAPS_PARAMS *pParams = (NV0080_CTRL_GPU_GET_BRAND_CAPS_PARAMS*)pParamStructPtr;
-    rpc_get_brand_caps_v25_12 *rpc_params = &rpc_message->get_brand_caps_v25_12;
+    rpc_get_brand_caps_v25_12 *rpc_params = &rpcGetVgpuMessageData(pRpc)->get_brand_caps_v25_12;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -5388,7 +6163,7 @@ NV_STATUS rpcGetBrandCaps_v25_12(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, N
 static NvBool
 isFbUsageUpdateRequired(NvU64 fbUsed, OBJGPU *pGpu)
 {
-    NvU32 sec, usec;
+    NvU64 nowNs;
     OBJVGPU *pVgpu = GPU_GET_VGPU(pGpu);
 
     if (!pVgpu)
@@ -5403,13 +6178,13 @@ isFbUsageUpdateRequired(NvU64 fbUsed, OBJGPU *pGpu)
     }
 
     // Should not RPC more than once per second.
-    if ((osGetCurrentTime(&sec, &usec) != NV_OK) ||
-        ((((sec * 1000000) + usec) - pVgpu->last_fb_update_timestamp) < 1000000))
+    nowNs = osGetMonotonicTimeNs();
+    if ((nowNs - pVgpu->last_fb_update_timestamp) < NSEC_PER_SEC)
     {
         return NV_FALSE;
     }
 
-    pVgpu->last_fb_update_timestamp = (sec * 1000000) + usec;
+    pVgpu->last_fb_update_timestamp = nowNs;
     pVgpu->last_fb_used_value       = fbUsed;
 
     return NV_TRUE;
@@ -5419,7 +6194,7 @@ NV_STATUS rpcCtrlSetVgpuFbUsage_v1A_08(OBJGPU *pGpu, OBJRPC *pRpc, void *pParamS
 {
     NV_STATUS status;
     NVA080_CTRL_SET_FB_USAGE_PARAMS *pParams = (NVA080_CTRL_SET_FB_USAGE_PARAMS *)pParamStructPtr;
-    NVA080_CTRL_SET_FB_USAGE_PARAMS_v07_02  *rpc_fb_params = &rpc_message->ctrl_set_vgpu_fb_usage_v1A_08.setFbUsage;
+    NVA080_CTRL_SET_FB_USAGE_PARAMS_v07_02  *rpc_fb_params = &rpcGetVgpuMessageData(pRpc)->ctrl_set_vgpu_fb_usage_v1A_08.setFbUsage;
 
     if (!isFbUsageUpdateRequired(pParams->fbUsed, pGpu))
         return NV_OK;
@@ -5451,7 +6226,7 @@ NV_STATUS rpcCtrlNvencSwSessionUpdateInfo_v1A_09(OBJGPU *pGpu, OBJRPC *pRpc, NvH
 {
     NV_STATUS status;
     NVA0BC_CTRL_NVENC_SW_SESSION_UPDATE_INFO_PARAMS *pParams = (NVA0BC_CTRL_NVENC_SW_SESSION_UPDATE_INFO_PARAMS *)pParamStructPtr;
-    NVA0BC_CTRL_NVENC_SW_SESSION_UPDATE_INFO_PARAMS_v06_01  *rpc_ctrl_params = &rpc_message->ctrl_nvenc_sw_session_update_info_v1A_09.nvencSessionUpdate;
+    NVA0BC_CTRL_NVENC_SW_SESSION_UPDATE_INFO_PARAMS_v06_01  *rpc_ctrl_params = &rpcGetVgpuMessageData(pRpc)->ctrl_nvenc_sw_session_update_info_v1A_09.nvencSessionUpdate;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -5460,8 +6235,8 @@ NV_STATUS rpcCtrlNvencSwSessionUpdateInfo_v1A_09(OBJGPU *pGpu, OBJRPC *pRpc, NvH
     if (status != NV_OK)
         return status;
 
-    rpc_message->ctrl_nvenc_sw_session_update_info_v1A_09.hClient = hClient;
-    rpc_message->ctrl_nvenc_sw_session_update_info_v1A_09.hObject = hObject;
+    rpcGetVgpuMessageData(pRpc)->ctrl_nvenc_sw_session_update_info_v1A_09.hClient = hClient;
+    rpcGetVgpuMessageData(pRpc)->ctrl_nvenc_sw_session_update_info_v1A_09.hObject = hObject;
 
     status = serialize_NVA0BC_CTRL_NVENC_SW_SESSION_UPDATE_INFO_PARAMS_v06_01(pParams,
                                                                               (NvU8 *) rpc_ctrl_params,
@@ -5483,7 +6258,7 @@ NV_STATUS rpcCtrlResetChannel_v1A_09(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClien
 {
     NV_STATUS status;
     NV906F_CTRL_CMD_RESET_CHANNEL_PARAMS *pParams = (NV906F_CTRL_CMD_RESET_CHANNEL_PARAMS *)pParamStructPtr;
-    NV906F_CTRL_CMD_RESET_CHANNEL_PARAMS_v10_01  *rpc_ctrl_params = &rpc_message->ctrl_reset_channel_v1A_09.resetChannel;
+    NV906F_CTRL_CMD_RESET_CHANNEL_PARAMS_v10_01  *rpc_ctrl_params = &rpcGetVgpuMessageData(pRpc)->ctrl_reset_channel_v1A_09.resetChannel;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -5492,8 +6267,8 @@ NV_STATUS rpcCtrlResetChannel_v1A_09(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClien
     if (status != NV_OK)
         return status;
 
-    rpc_message->ctrl_reset_channel_v1A_09.hClient = hClient;
-    rpc_message->ctrl_reset_channel_v1A_09.hObject = hObject;
+    rpcGetVgpuMessageData(pRpc)->ctrl_reset_channel_v1A_09.hClient = hClient;
+    rpcGetVgpuMessageData(pRpc)->ctrl_reset_channel_v1A_09.hObject = hObject;
 
     status = serialize_NV906F_CTRL_CMD_RESET_CHANNEL_PARAMS_v10_01(pParams,
                                                                    (NvU8 *) rpc_ctrl_params,
@@ -5515,7 +6290,7 @@ NV_STATUS rpcCtrlResetIsolatedChannel_v1A_09(OBJGPU *pGpu, OBJRPC *pRpc, NvHandl
 {
     NV_STATUS status;
     NV506F_CTRL_CMD_RESET_ISOLATED_CHANNEL_PARAMS *pParams = (NV506F_CTRL_CMD_RESET_ISOLATED_CHANNEL_PARAMS *)pParamStructPtr;
-    NV506F_CTRL_CMD_RESET_ISOLATED_CHANNEL_PARAMS_v03_00  *rpc_ctrl_params = &rpc_message->ctrl_reset_isolated_channel_v1A_09.resetIsolatedChannel;
+    NV506F_CTRL_CMD_RESET_ISOLATED_CHANNEL_PARAMS_v03_00  *rpc_ctrl_params = &rpcGetVgpuMessageData(pRpc)->ctrl_reset_isolated_channel_v1A_09.resetIsolatedChannel;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -5524,8 +6299,8 @@ NV_STATUS rpcCtrlResetIsolatedChannel_v1A_09(OBJGPU *pGpu, OBJRPC *pRpc, NvHandl
     if (status != NV_OK)
         return status;
 
-    rpc_message->ctrl_reset_isolated_channel_v1A_09.hClient = hClient;
-    rpc_message->ctrl_reset_isolated_channel_v1A_09.hObject = hObject;
+    rpcGetVgpuMessageData(pRpc)->ctrl_reset_isolated_channel_v1A_09.hClient = hClient;
+    rpcGetVgpuMessageData(pRpc)->ctrl_reset_isolated_channel_v1A_09.hObject = hObject;
 
     status = serialize_NV506F_CTRL_CMD_RESET_ISOLATED_CHANNEL_PARAMS_v03_00(pParams,
                                                                             (NvU8 *) rpc_ctrl_params,
@@ -5547,7 +6322,7 @@ NV_STATUS rpcCtrlGpuHandleVfPriFault_v1A_09(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle
 {
     NV_STATUS status;
     NV2080_CTRL_CMD_GPU_HANDLE_VF_PRI_FAULT_PARAMS *pParams = (NV2080_CTRL_CMD_GPU_HANDLE_VF_PRI_FAULT_PARAMS *)pParamStructPtr;
-    NV2080_CTRL_CMD_GPU_HANDLE_VF_PRI_FAULT_PARAMS_v18_09 *rpc_ctrl_params = &rpc_message->ctrl_gpu_handle_vf_pri_fault_v1A_09.handleVfPriFault;
+    NV2080_CTRL_CMD_GPU_HANDLE_VF_PRI_FAULT_PARAMS_v18_09 *rpc_ctrl_params = &rpcGetVgpuMessageData(pRpc)->ctrl_gpu_handle_vf_pri_fault_v1A_09.handleVfPriFault;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -5556,8 +6331,8 @@ NV_STATUS rpcCtrlGpuHandleVfPriFault_v1A_09(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle
     if (status != NV_OK)
         return status;
 
-    rpc_message->ctrl_gpu_handle_vf_pri_fault_v1A_09.hClient = hClient;
-    rpc_message->ctrl_gpu_handle_vf_pri_fault_v1A_09.hObject = hObject;
+    rpcGetVgpuMessageData(pRpc)->ctrl_gpu_handle_vf_pri_fault_v1A_09.hClient = hClient;
+    rpcGetVgpuMessageData(pRpc)->ctrl_gpu_handle_vf_pri_fault_v1A_09.hObject = hObject;
 
     status = serialize_NV2080_CTRL_CMD_GPU_HANDLE_VF_PRI_FAULT_PARAMS_v18_09(pParams,
                                                                              (NvU8 *) rpc_ctrl_params,
@@ -5579,7 +6354,7 @@ NV_STATUS rpcCtrlPerfBoost_v1A_09(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, 
 {
     NV_STATUS status;
     NV2080_CTRL_PERF_BOOST_PARAMS *pParams = (NV2080_CTRL_PERF_BOOST_PARAMS *)pParamStructPtr;
-    NV2080_CTRL_PERF_BOOST_PARAMS_v03_00 *rpc_ctrl_params = &rpc_message->ctrl_perf_boost_v1A_09.perfBoost;
+    NV2080_CTRL_PERF_BOOST_PARAMS_v03_00 *rpc_ctrl_params = &rpcGetVgpuMessageData(pRpc)->ctrl_perf_boost_v1A_09.perfBoost;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -5588,8 +6363,8 @@ NV_STATUS rpcCtrlPerfBoost_v1A_09(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, 
     if (status != NV_OK)
         return status;
 
-    rpc_message->ctrl_perf_boost_v1A_09.hClient = hClient;
-    rpc_message->ctrl_perf_boost_v1A_09.hObject = hObject;
+    rpcGetVgpuMessageData(pRpc)->ctrl_perf_boost_v1A_09.hClient = hClient;
+    rpcGetVgpuMessageData(pRpc)->ctrl_perf_boost_v1A_09.hObject = hObject;
 
     status = serialize_NV2080_CTRL_PERF_BOOST_PARAMS_v03_00(pParams,
                                                             (NvU8 *) rpc_ctrl_params,
@@ -5611,7 +6386,7 @@ NV_STATUS rpcCtrlGetZbcClearTable_v1A_09(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hC
 {
     NV_STATUS status;
     NV9096_CTRL_GET_ZBC_CLEAR_TABLE_PARAMS *pParams = (NV9096_CTRL_GET_ZBC_CLEAR_TABLE_PARAMS *)pParamStructPtr;
-    NV9096_CTRL_GET_ZBC_CLEAR_TABLE_PARAMS_v04_00 *rpc_ctrl_params = &rpc_message->ctrl_get_zbc_clear_table_v1A_09.getZbcClearTable;
+    NV9096_CTRL_GET_ZBC_CLEAR_TABLE_PARAMS_v04_00 *rpc_ctrl_params = &rpcGetVgpuMessageData(pRpc)->ctrl_get_zbc_clear_table_v1A_09.getZbcClearTable;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -5620,8 +6395,8 @@ NV_STATUS rpcCtrlGetZbcClearTable_v1A_09(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hC
     if (status != NV_OK)
         return status;
 
-    rpc_message->ctrl_get_zbc_clear_table_v1A_09.hClient = hClient;
-    rpc_message->ctrl_get_zbc_clear_table_v1A_09.hObject = hObject;
+    rpcGetVgpuMessageData(pRpc)->ctrl_get_zbc_clear_table_v1A_09.hClient = hClient;
+    rpcGetVgpuMessageData(pRpc)->ctrl_get_zbc_clear_table_v1A_09.hObject = hObject;
 
     status = serialize_NV9096_CTRL_GET_ZBC_CLEAR_TABLE_PARAMS_v04_00(pParams,
                                                                      (NvU8 *) rpc_ctrl_params,
@@ -5643,7 +6418,7 @@ NV_STATUS rpcCtrlSetZbcColorClear_v1A_09(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hC
 {
     NV_STATUS status;
     NV9096_CTRL_SET_ZBC_COLOR_CLEAR_PARAMS *pParams = (NV9096_CTRL_SET_ZBC_COLOR_CLEAR_PARAMS *)pParamStructPtr;
-    NV9096_CTRL_SET_ZBC_COLOR_CLEAR_PARAMS_v03_00 *rpc_ctrl_params = &rpc_message->ctrl_set_zbc_color_clear_v1A_09.setZbcColorClr;
+    NV9096_CTRL_SET_ZBC_COLOR_CLEAR_PARAMS_v03_00 *rpc_ctrl_params = &rpcGetVgpuMessageData(pRpc)->ctrl_set_zbc_color_clear_v1A_09.setZbcColorClr;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -5652,8 +6427,8 @@ NV_STATUS rpcCtrlSetZbcColorClear_v1A_09(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hC
     if (status != NV_OK)
         return status;
 
-    rpc_message->ctrl_set_zbc_color_clear_v1A_09.hClient = hClient;
-    rpc_message->ctrl_set_zbc_color_clear_v1A_09.hObject = hObject;
+    rpcGetVgpuMessageData(pRpc)->ctrl_set_zbc_color_clear_v1A_09.hClient = hClient;
+    rpcGetVgpuMessageData(pRpc)->ctrl_set_zbc_color_clear_v1A_09.hObject = hObject;
 
     status = serialize_NV9096_CTRL_SET_ZBC_COLOR_CLEAR_PARAMS_v03_00(pParams,
                                                                  (NvU8 *) rpc_ctrl_params,
@@ -5675,7 +6450,7 @@ NV_STATUS rpcCtrlSetZbcDepthClear_v1A_09(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hC
 {
     NV_STATUS status;
     NV9096_CTRL_SET_ZBC_DEPTH_CLEAR_PARAMS *pParams = (NV9096_CTRL_SET_ZBC_DEPTH_CLEAR_PARAMS *)pParamStructPtr;
-    NV9096_CTRL_SET_ZBC_DEPTH_CLEAR_PARAMS_v03_00 *rpc_ctrl_params = &rpc_message->ctrl_set_zbc_depth_clear_v1A_09.setZbcDepthClr;
+    NV9096_CTRL_SET_ZBC_DEPTH_CLEAR_PARAMS_v03_00 *rpc_ctrl_params = &rpcGetVgpuMessageData(pRpc)->ctrl_set_zbc_depth_clear_v1A_09.setZbcDepthClr;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -5684,8 +6459,8 @@ NV_STATUS rpcCtrlSetZbcDepthClear_v1A_09(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hC
     if (status != NV_OK)
         return status;
 
-    rpc_message->ctrl_set_zbc_depth_clear_v1A_09.hClient = hClient;
-    rpc_message->ctrl_set_zbc_depth_clear_v1A_09.hObject = hObject;
+    rpcGetVgpuMessageData(pRpc)->ctrl_set_zbc_depth_clear_v1A_09.hClient = hClient;
+    rpcGetVgpuMessageData(pRpc)->ctrl_set_zbc_depth_clear_v1A_09.hObject = hObject;
 
     status = serialize_NV9096_CTRL_SET_ZBC_DEPTH_CLEAR_PARAMS_v03_00(pParams,
                                                                      (NvU8 *) rpc_ctrl_params,
@@ -5707,7 +6482,7 @@ NV_STATUS rpcCtrlSetZbcStencilClear_v27_06(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle 
 {
     NV_STATUS                                        status          = NV_OK;
     NV9096_CTRL_SET_ZBC_STENCIL_CLEAR_PARAMS        *pParams         = (NV9096_CTRL_SET_ZBC_STENCIL_CLEAR_PARAMS *) pParamStructPtr;
-    NV9096_CTRL_SET_ZBC_STENCIL_CLEAR_PARAMS_v27_06 *rpc_ctrl_params = &rpc_message->ctrl_set_zbc_stencil_clear_v27_06.setZbcStencilClr;
+    NV9096_CTRL_SET_ZBC_STENCIL_CLEAR_PARAMS_v27_06 *rpc_ctrl_params = &rpcGetVgpuMessageData(pRpc)->ctrl_set_zbc_stencil_clear_v27_06.setZbcStencilClr;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -5716,8 +6491,8 @@ NV_STATUS rpcCtrlSetZbcStencilClear_v27_06(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle 
     if (status != NV_OK)
         return status;
 
-    rpc_message->ctrl_set_zbc_stencil_clear_v27_06.hClient = hClient;
-    rpc_message->ctrl_set_zbc_stencil_clear_v27_06.hObject = hObject;
+    rpcGetVgpuMessageData(pRpc)->ctrl_set_zbc_stencil_clear_v27_06.hClient = hClient;
+    rpcGetVgpuMessageData(pRpc)->ctrl_set_zbc_stencil_clear_v27_06.hObject = hObject;
 
     status = serialize_NV9096_CTRL_SET_ZBC_STENCIL_CLEAR_PARAMS_v27_06(pParams,
                                                                        (NvU8 *) rpc_ctrl_params,
@@ -5739,7 +6514,7 @@ NV_STATUS rpcCtrlGpfifoSchedule_v1A_0A(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hCli
 {
     NV_STATUS status;
     NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS *pParams = (NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS *)pParamStructPtr;
-    NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS_v03_00 *rpc_ctrl_params = &rpc_message->ctrl_gpfifo_schedule_v1A_0A.gpfifoSchedule;
+    NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS_v03_00 *rpc_ctrl_params = &rpcGetVgpuMessageData(pRpc)->ctrl_gpfifo_schedule_v1A_0A.gpfifoSchedule;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -5748,9 +6523,9 @@ NV_STATUS rpcCtrlGpfifoSchedule_v1A_0A(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hCli
     if (status != NV_OK)
         return status;
 
-    rpc_message->ctrl_gpfifo_schedule_v1A_0A.hClient = hClient;
-    rpc_message->ctrl_gpfifo_schedule_v1A_0A.hObject = hObject;
-    rpc_message->ctrl_gpfifo_schedule_v1A_0A.cmd = cmd;
+    rpcGetVgpuMessageData(pRpc)->ctrl_gpfifo_schedule_v1A_0A.hClient = hClient;
+    rpcGetVgpuMessageData(pRpc)->ctrl_gpfifo_schedule_v1A_0A.hObject = hObject;
+    rpcGetVgpuMessageData(pRpc)->ctrl_gpfifo_schedule_v1A_0A.cmd = cmd;
 
     status = serialize_NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS_v03_00(pParams,
                                                                  (NvU8 *) rpc_ctrl_params,
@@ -5772,7 +6547,7 @@ NV_STATUS rpcCtrlSetTimeslice_v1A_0A(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClien
 {
     NV_STATUS status;
     NVA06C_CTRL_TIMESLICE_PARAMS *pParams = (NVA06C_CTRL_TIMESLICE_PARAMS *)pParamStructPtr;
-    NVA06C_CTRL_TIMESLICE_PARAMS_v06_00 *rpc_ctrl_params = &rpc_message->ctrl_set_timeslice_v1A_0A.setTimeSlice;
+    NVA06C_CTRL_TIMESLICE_PARAMS_v06_00 *rpc_ctrl_params = &rpcGetVgpuMessageData(pRpc)->ctrl_set_timeslice_v1A_0A.setTimeSlice;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -5781,8 +6556,8 @@ NV_STATUS rpcCtrlSetTimeslice_v1A_0A(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClien
     if (status != NV_OK)
         return status;
 
-    rpc_message->ctrl_set_timeslice_v1A_0A.hClient = hClient;
-    rpc_message->ctrl_set_timeslice_v1A_0A.hObject = hObject;
+    rpcGetVgpuMessageData(pRpc)->ctrl_set_timeslice_v1A_0A.hClient = hClient;
+    rpcGetVgpuMessageData(pRpc)->ctrl_set_timeslice_v1A_0A.hObject = hObject;
 
     status = serialize_NVA06C_CTRL_TIMESLICE_PARAMS_v06_00(pParams,
                                                            (NvU8 *) rpc_ctrl_params,
@@ -5804,7 +6579,7 @@ NV_STATUS rpcCtrlFifoDisableChannels_v1A_0A(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle
 {
     NV_STATUS status;
     NV2080_CTRL_FIFO_DISABLE_CHANNELS_PARAMS *pParams = (NV2080_CTRL_FIFO_DISABLE_CHANNELS_PARAMS *)pParamStructPtr;
-    NV2080_CTRL_FIFO_DISABLE_CHANNELS_PARAMS_v06_00 *rpc_ctrl_params = &rpc_message->ctrl_fifo_disable_channels_v1A_0A.fifoDisableChannels;
+    NV2080_CTRL_FIFO_DISABLE_CHANNELS_PARAMS_v06_00 *rpc_ctrl_params = &rpcGetVgpuMessageData(pRpc)->ctrl_fifo_disable_channels_v1A_0A.fifoDisableChannels;
 
     ct_assert(NV2080_CTRL_FIFO_DISABLE_CHANNELS_MAX_ENTRIES == 64);
 
@@ -5815,8 +6590,8 @@ NV_STATUS rpcCtrlFifoDisableChannels_v1A_0A(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle
     if (status != NV_OK)
         return status;
 
-    rpc_message->ctrl_fifo_disable_channels_v1A_0A.hClient = hClient;
-    rpc_message->ctrl_fifo_disable_channels_v1A_0A.hObject = hObject;
+    rpcGetVgpuMessageData(pRpc)->ctrl_fifo_disable_channels_v1A_0A.hClient = hClient;
+    rpcGetVgpuMessageData(pRpc)->ctrl_fifo_disable_channels_v1A_0A.hObject = hObject;
 
     status = serialize_NV2080_CTRL_FIFO_DISABLE_CHANNELS_PARAMS_v06_00(pParams,
                                                                        (NvU8 *) rpc_ctrl_params,
@@ -5834,11 +6609,79 @@ NV_STATUS rpcCtrlFifoDisableChannels_v1A_0A(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle
     return status;
 }
 
+
+NV_STATUS rpcCtrlFifoVgpuSwrunlistSubmit_v2F_02(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, void *pParamStructPtr)
+{
+    NV_STATUS status;
+    NV2080_CTRL_FIFO_VGPU_SWRUNLIST_SUBMIT_PARAMS *pParams = (NV2080_CTRL_FIFO_VGPU_SWRUNLIST_SUBMIT_PARAMS *)pParamStructPtr;
+    NV2080_CTRL_FIFO_VGPU_SWRUNLIST_SUBMIT_PARAMS_v2F_02 *rpc_ctrl_params = &rpcGetVgpuMessageData(pRpc)->ctrl_fifo_vgpu_swrunlist_submit_v2F_02.vgpuSwrunlistSubmit;
+
+    status = rpcWriteCommonHeader(pGpu,
+                                  pRpc,
+                                  NV_VGPU_MSG_FUNCTION_CTRL_FIFO_VGPU_SWRUNLIST_SUBMIT,
+                                  sizeof(rpc_ctrl_fifo_vgpu_swrunlist_submit_v2F_02));
+    if (status != NV_OK)
+        return status;
+
+    rpcGetVgpuMessageData(pRpc)->ctrl_fifo_vgpu_swrunlist_submit_v2F_02.hClient = hClient;
+    rpcGetVgpuMessageData(pRpc)->ctrl_fifo_vgpu_swrunlist_submit_v2F_02.hObject = hObject;
+
+    status = serialize_NV2080_CTRL_FIFO_VGPU_SWRUNLIST_SUBMIT_PARAMS_v2F_02(pParams,
+                                                                       (NvU8 *) rpc_ctrl_params,
+                                                                       0, NULL);
+    if (status != NV_OK)
+        return status;
+
+    status = _issueRpcAndWait(pGpu, pRpc);
+    if (status != NV_OK)
+        return status;
+
+    status = deserialize_NV2080_CTRL_FIFO_VGPU_SWRUNLIST_SUBMIT_PARAMS_v2F_02(pParams,
+                                                                         (NvU8 *) rpc_ctrl_params,
+                                                                         0, NULL);
+    return status;
+
+}
+
+NV_STATUS rpcCtrlFifoVgpuSwrunlistChannelUpdate_v2F_02(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, void *pParamStructPtr)
+{
+    NV_STATUS status;
+    NV2080_CTRL_FIFO_VGPU_SWRUNLIST_CHANNEL_UPDATE_PARAMS *pParams =
+        (NV2080_CTRL_FIFO_VGPU_SWRUNLIST_CHANNEL_UPDATE_PARAMS *)pParamStructPtr;
+    NV2080_CTRL_FIFO_VGPU_SWRUNLIST_CHANNEL_UPDATE_PARAMS_v2F_02 *rpc_ctrl_params =
+        &rpcGetVgpuMessageData(pRpc)->ctrl_fifo_vgpu_swrunlist_channel_update_v2F_02.vgpuSwrunlistChannelUpdate;
+
+    status = rpcWriteCommonHeader(pGpu,
+                                  pRpc,
+                                  NV_VGPU_MSG_FUNCTION_CTRL_FIFO_VGPU_SWRUNLIST_CHANNEL_UPDATE,
+                                  sizeof(rpc_ctrl_fifo_vgpu_swrunlist_channel_update_v2F_02));
+    if (status != NV_OK)
+        return status;
+
+    rpcGetVgpuMessageData(pRpc)->ctrl_fifo_vgpu_swrunlist_channel_update_v2F_02.hClient = hClient;
+    rpcGetVgpuMessageData(pRpc)->ctrl_fifo_vgpu_swrunlist_channel_update_v2F_02.hObject = hObject;
+
+    status = serialize_NV2080_CTRL_FIFO_VGPU_SWRUNLIST_CHANNEL_UPDATE_PARAMS_v2F_02(pParams,
+                                                                         (NvU8 *)rpc_ctrl_params,
+                                                                         0, NULL);
+    if (status != NV_OK)
+        return status;
+
+    status = _issueRpcAndWait(pGpu, pRpc);
+    if (status != NV_OK)
+        return status;
+
+    status = deserialize_NV2080_CTRL_FIFO_VGPU_SWRUNLIST_CHANNEL_UPDATE_PARAMS_v2F_02(pParams,
+                                                                         (NvU8 *)rpc_ctrl_params,
+                                                                         0, NULL);
+    return status;
+}
+
 NV_STATUS rpcCtrlPreempt_v1A_0A(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, void *pParamStructPtr)
 {
     NV_STATUS status;
     NVA06C_CTRL_PREEMPT_PARAMS *pParams = (NVA06C_CTRL_PREEMPT_PARAMS *)pParamStructPtr;
-    NVA06C_CTRL_PREEMPT_PARAMS_v09_0A *rpc_ctrl_params = &rpc_message->ctrl_preempt_v1A_0A.cmdPreempt;
+    NVA06C_CTRL_PREEMPT_PARAMS_v09_0A *rpc_ctrl_params = &rpcGetVgpuMessageData(pRpc)->ctrl_preempt_v1A_0A.cmdPreempt;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -5847,8 +6690,8 @@ NV_STATUS rpcCtrlPreempt_v1A_0A(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, Nv
     if (status != NV_OK)
         return status;
 
-    rpc_message->ctrl_preempt_v1A_0A.hClient = hClient;
-    rpc_message->ctrl_preempt_v1A_0A.hObject = hObject;
+    rpcGetVgpuMessageData(pRpc)->ctrl_preempt_v1A_0A.hClient = hClient;
+    rpcGetVgpuMessageData(pRpc)->ctrl_preempt_v1A_0A.hObject = hObject;
 
     status = serialize_NVA06C_CTRL_PREEMPT_PARAMS_v09_0A(pParams,
                                                          (NvU8 *) rpc_ctrl_params,
@@ -5870,7 +6713,7 @@ NV_STATUS rpcCtrlSetTsgInterleaveLevel_v1A_0A(OBJGPU *pGpu, OBJRPC *pRpc, NvHand
 {
     NV_STATUS status;
     NVA06C_CTRL_INTERLEAVE_LEVEL_PARAMS *pParams = (NVA06C_CTRL_INTERLEAVE_LEVEL_PARAMS *)pParamStructPtr;
-    NVA06C_CTRL_INTERLEAVE_LEVEL_PARAMS_v17_02 *rpc_ctrl_params = &rpc_message->ctrl_set_tsg_interleave_level_v1A_0A.interleaveLevelTSG;
+    NVA06C_CTRL_INTERLEAVE_LEVEL_PARAMS_v17_02 *rpc_ctrl_params = &rpcGetVgpuMessageData(pRpc)->ctrl_set_tsg_interleave_level_v1A_0A.interleaveLevelTSG;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -5879,8 +6722,8 @@ NV_STATUS rpcCtrlSetTsgInterleaveLevel_v1A_0A(OBJGPU *pGpu, OBJRPC *pRpc, NvHand
     if (status != NV_OK)
         return status;
 
-    rpc_message->ctrl_set_tsg_interleave_level_v1A_0A.hClient = hClient;
-    rpc_message->ctrl_set_tsg_interleave_level_v1A_0A.hObject = hObject;
+    rpcGetVgpuMessageData(pRpc)->ctrl_set_tsg_interleave_level_v1A_0A.hClient = hClient;
+    rpcGetVgpuMessageData(pRpc)->ctrl_set_tsg_interleave_level_v1A_0A.hObject = hObject;
 
     status = serialize_NVA06C_CTRL_INTERLEAVE_LEVEL_PARAMS_v17_02(pParams,
                                                                   (NvU8 *) rpc_ctrl_params,
@@ -5902,7 +6745,7 @@ NV_STATUS rpcCtrlSetChannelInterleaveLevel_v1A_0A(OBJGPU *pGpu, OBJRPC *pRpc, Nv
 {
     NV_STATUS status;
     NVA06F_CTRL_INTERLEAVE_LEVEL_PARAMS *pParams = (NVA06F_CTRL_INTERLEAVE_LEVEL_PARAMS *)pParamStructPtr;
-    NVA06F_CTRL_INTERLEAVE_LEVEL_PARAMS_v17_02 *rpc_ctrl_params = &rpc_message->ctrl_set_channel_interleave_level_v1A_0A.interleaveLevelChannel;
+    NVA06F_CTRL_INTERLEAVE_LEVEL_PARAMS_v17_02 *rpc_ctrl_params = &rpcGetVgpuMessageData(pRpc)->ctrl_set_channel_interleave_level_v1A_0A.interleaveLevelChannel;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -5911,8 +6754,8 @@ NV_STATUS rpcCtrlSetChannelInterleaveLevel_v1A_0A(OBJGPU *pGpu, OBJRPC *pRpc, Nv
     if (status != NV_OK)
         return status;
 
-    rpc_message->ctrl_set_channel_interleave_level_v1A_0A.hClient = hClient;
-    rpc_message->ctrl_set_channel_interleave_level_v1A_0A.hObject = hObject;
+    rpcGetVgpuMessageData(pRpc)->ctrl_set_channel_interleave_level_v1A_0A.hClient = hClient;
+    rpcGetVgpuMessageData(pRpc)->ctrl_set_channel_interleave_level_v1A_0A.hObject = hObject;
 
     status = serialize_NVA06F_CTRL_INTERLEAVE_LEVEL_PARAMS_v17_02(pParams,
                                                                   (NvU8 *) rpc_ctrl_params,
@@ -5930,39 +6773,11 @@ NV_STATUS rpcCtrlSetChannelInterleaveLevel_v1A_0A(OBJGPU *pGpu, OBJRPC *pRpc, Nv
     return status;
 }
 
-NV_STATUS rpcCtrlGrCtxswPreemptionBind_v1A_0E(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, void *pParamStructPtr)
-{
-    NV_STATUS status;
-    NV2080_CTRL_GR_CTXSW_PREEMPTION_BIND_PARAMS *pParams = (NV2080_CTRL_GR_CTXSW_PREEMPTION_BIND_PARAMS *)pParamStructPtr;
-    rpc_ctrl_gr_ctxsw_preemption_bind_v1A_0E *rpc_params = &rpc_message->ctrl_gr_ctxsw_preemption_bind_v1A_0E;
-
-    status = rpcWriteCommonHeader(pGpu,
-                                  pRpc,
-                                  NV_VGPU_MSG_FUNCTION_CTRL_GR_CTXSW_PREEMPTION_BIND,
-                                  sizeof(rpc_ctrl_gr_ctxsw_preemption_bind_v1A_0E));
-    if (status != NV_OK)
-        return status;
-
-    rpc_params->hClient = hClient;
-    rpc_params->hObject = hObject;
-
-    status = serialize_NV2080_CTRL_GR_CTXSW_PREEMPTION_BIND_PARAMS_v12_01(pParams, (NvU8 *) &rpc_params->ctrlParams, 0, NULL);
-    if (status != NV_OK)
-        return status;
-
-    status = _issueRpcAndWait(pGpu, pRpc);
-    if (status != NV_OK)
-        return status;
-
-    status = deserialize_NV2080_CTRL_GR_CTXSW_PREEMPTION_BIND_PARAMS_v12_01(pParams, (NvU8 *) &rpc_params->ctrlParams, 0, NULL);
-    return status;
-}
-
 NV_STATUS rpcCtrlGrCtxswPreemptionBind_v28_07(OBJGPU* pGpu, OBJRPC* pRpc, NvHandle hClient, NvHandle hObject, void* pParamStructPtr)
 {
     NV_STATUS status;
     NV2080_CTRL_GR_CTXSW_PREEMPTION_BIND_PARAMS* pParams = (NV2080_CTRL_GR_CTXSW_PREEMPTION_BIND_PARAMS*)pParamStructPtr;
-    rpc_ctrl_gr_ctxsw_preemption_bind_v28_07* rpc_params = &rpc_message->ctrl_gr_ctxsw_preemption_bind_v28_07;
+    rpc_ctrl_gr_ctxsw_preemption_bind_v28_07* rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_gr_ctxsw_preemption_bind_v28_07;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -5986,11 +6801,39 @@ NV_STATUS rpcCtrlGrCtxswPreemptionBind_v28_07(OBJGPU* pGpu, OBJRPC* pRpc, NvHand
     return status;
 }
 
+NV_STATUS rpcCtrlGpuSetMigrationBlock_v2E_0B(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, void *pParamStructPtr)
+{
+    NV_STATUS status;
+    NV2080_CTRL_GPU_SET_MIGRATION_BLOCK_PARAMS *pParams = (NV2080_CTRL_GPU_SET_MIGRATION_BLOCK_PARAMS *)pParamStructPtr;
+    rpc_ctrl_gpu_set_migration_block_v2E_0B *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_gpu_set_migration_block_v2E_0B;
+
+    status = rpcWriteCommonHeader(pGpu, pRpc,
+                                  NV_VGPU_MSG_FUNCTION_CTRL_GPU_SET_MIGRATION_BLOCK,
+                                  sizeof(rpc_ctrl_gpu_set_migration_block_v2E_0B));
+    if (status != NV_OK)
+        return status;
+
+    rpc_params->hClient = hClient;
+    rpc_params->hObject = hObject;
+
+    status = serialize_NV2080_CTRL_GPU_SET_MIGRATION_BLOCK_PARAMS_v2E_0B(pParams, (NvU8*)&rpc_params->ctrlParams, 0, NULL);
+    if (status != NV_OK)
+        return status;
+
+    status = _issueRpcAndWait(pGpu, pRpc);
+    if (status != NV_OK)
+        return status;
+
+    status = deserialize_NV2080_CTRL_GPU_SET_MIGRATION_BLOCK_PARAMS_v2E_0B(pParams, (NvU8*)&rpc_params->ctrlParams, 0, NULL);
+
+    return status;
+}
+
 NV_STATUS rpcCtrlGrSetCtxswPreemptionMode_v1A_0E(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, void *pParamStructPtr)
 {
     NV_STATUS status;
     NV2080_CTRL_GR_SET_CTXSW_PREEMPTION_MODE_PARAMS *pParams = (NV2080_CTRL_GR_SET_CTXSW_PREEMPTION_MODE_PARAMS *)pParamStructPtr;
-    rpc_ctrl_gr_set_ctxsw_preemption_mode_v1A_0E *rpc_params = &rpc_message->ctrl_gr_set_ctxsw_preemption_mode_v1A_0E;
+    rpc_ctrl_gr_set_ctxsw_preemption_mode_v1A_0E *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_gr_set_ctxsw_preemption_mode_v1A_0E;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -6018,7 +6861,7 @@ NV_STATUS rpcCtrlGrCtxswZcullBind_v1A_0E(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hC
 {
     NV_STATUS status;
     NV2080_CTRL_GR_CTXSW_ZCULL_BIND_PARAMS *pParams = (NV2080_CTRL_GR_CTXSW_ZCULL_BIND_PARAMS *)pParamStructPtr;
-    rpc_ctrl_gr_ctxsw_zcull_bind_v1A_0E *rpc_params = &rpc_message->ctrl_gr_ctxsw_zcull_bind_v1A_0E;
+    rpc_ctrl_gr_ctxsw_zcull_bind_v1A_0E *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_gr_ctxsw_zcull_bind_v1A_0E;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -6046,7 +6889,7 @@ NV_STATUS rpcCtrlGpuInitializeCtx_v1A_0E(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hC
 {
     NV_STATUS status;
     NV2080_CTRL_GPU_INITIALIZE_CTX_PARAMS *pParams = (NV2080_CTRL_GPU_INITIALIZE_CTX_PARAMS *)pParamStructPtr;
-    rpc_ctrl_gpu_initialize_ctx_v1A_0E *rpc_params = &rpc_message->ctrl_gpu_initialize_ctx_v1A_0E;
+    rpc_ctrl_gpu_initialize_ctx_v1A_0E *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_gpu_initialize_ctx_v1A_0E;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -6074,7 +6917,7 @@ NV_STATUS rpcCtrlVaspaceCopyServerReservedPdes_v1E_04(OBJGPU *pGpu, OBJRPC *pRpc
 {
     NV_STATUS status;
     NV90F1_CTRL_VASPACE_COPY_SERVER_RESERVED_PDES_PARAMS *pParams = (NV90F1_CTRL_VASPACE_COPY_SERVER_RESERVED_PDES_PARAMS *)pParamStructPtr;
-    rpc_ctrl_vaspace_copy_server_reserved_pdes_v1E_04 *rpc_params = &rpc_message->ctrl_vaspace_copy_server_reserved_pdes_v1E_04;
+    rpc_ctrl_vaspace_copy_server_reserved_pdes_v1E_04 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_vaspace_copy_server_reserved_pdes_v1E_04;
 
     ct_assert(GMMU_FMT_MAX_LEVELS_v1A_12 == GMMU_FMT_MAX_LEVELS);
 
@@ -6104,7 +6947,7 @@ NV_STATUS rpcCtrlMcServiceInterrupts_v1A_0E(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle
 {
     NV_STATUS status;
     NV2080_CTRL_MC_SERVICE_INTERRUPTS_PARAMS *pParams = (NV2080_CTRL_MC_SERVICE_INTERRUPTS_PARAMS *)pParamStructPtr;
-    rpc_ctrl_mc_service_interrupts_v1A_0E *rpc_params = &rpc_message->ctrl_mc_service_interrupts_v1A_0E;
+    rpc_ctrl_mc_service_interrupts_v1A_0E *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_mc_service_interrupts_v1A_0E;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -6169,9 +7012,9 @@ NV_STATUS rpcCtrlGetP2pCapsV2_v1F_0D
             goto exit;
 
         /* Fill up the input values to the RPC */
-        rpc_message->ctrl_get_p2p_caps_v2_v1F_0D.iter = index;
-        rpc_message->ctrl_get_p2p_caps_v2_v1F_0D.gpuCount = pParams->gpuCount;
-        portMemCopy(rpc_message->ctrl_get_p2p_caps_v2_v1F_0D.gpuIds,
+        rpcGetVgpuMessageData(pRpc)->ctrl_get_p2p_caps_v2_v1F_0D.iter = index;
+        rpcGetVgpuMessageData(pRpc)->ctrl_get_p2p_caps_v2_v1F_0D.gpuCount = pParams->gpuCount;
+        portMemCopy(rpcGetVgpuMessageData(pRpc)->ctrl_get_p2p_caps_v2_v1F_0D.gpuIds,
                     NV0000_CTRL_SYSTEM_MAX_ATTACHED_GPUS * sizeof(NvU32),
                     pParams->gpuIds,
                     NV0000_CTRL_SYSTEM_MAX_ATTACHED_GPUS * sizeof(NvU32));
@@ -6191,13 +7034,13 @@ NV_STATUS rpcCtrlGetP2pCapsV2_v1F_0D
              * Copy this only once as the values stays the same  across
              * iterations.
              */
-            pParams->p2pCaps = rpc_message->ctrl_get_p2p_caps_v2_v1F_0D.p2pCaps;
-            pParams->p2pOptimalReadCEs = rpc_message->ctrl_get_p2p_caps_v2_v1F_0D.p2pOptimalReadCEs;
-            pParams->p2pOptimalWriteCEs = rpc_message->ctrl_get_p2p_caps_v2_v1F_0D.p2pOptimalWriteCEs;
+            pParams->p2pCaps = rpcGetVgpuMessageData(pRpc)->ctrl_get_p2p_caps_v2_v1F_0D.p2pCaps;
+            pParams->p2pOptimalReadCEs = rpcGetVgpuMessageData(pRpc)->ctrl_get_p2p_caps_v2_v1F_0D.p2pOptimalReadCEs;
+            pParams->p2pOptimalWriteCEs = rpcGetVgpuMessageData(pRpc)->ctrl_get_p2p_caps_v2_v1F_0D.p2pOptimalWriteCEs;
 
             portMemCopy(pParams->p2pCapsStatus,
                         NV0000_CTRL_P2P_CAPS_INDEX_TABLE_SIZE_v1F_0D,
-                        rpc_message->ctrl_get_p2p_caps_v2_v1F_0D.p2pCapsStatus,
+                        rpcGetVgpuMessageData(pRpc)->ctrl_get_p2p_caps_v2_v1F_0D.p2pCapsStatus,
                         NV0000_CTRL_P2P_CAPS_INDEX_TABLE_SIZE_v1F_0D);
         }
 
@@ -6207,7 +7050,7 @@ NV_STATUS rpcCtrlGetP2pCapsV2_v1F_0D
          */
         portMemCopy((pParams->busPeerIds + index * VGPU_RPC_GET_P2P_CAPS_V2_MAX_GPUS_SQUARED_PER_RPC),
                     VGPU_RPC_GET_P2P_CAPS_V2_MAX_GPUS_SQUARED_PER_RPC * sizeof(NvU32),
-                    rpc_message->ctrl_get_p2p_caps_v2_v1F_0D.busPeerIds,
+                    rpcGetVgpuMessageData(pRpc)->ctrl_get_p2p_caps_v2_v1F_0D.busPeerIds,
                     VGPU_RPC_GET_P2P_CAPS_V2_MAX_GPUS_SQUARED_PER_RPC * sizeof(NvU32));
     }
 
@@ -6219,7 +7062,7 @@ NV_STATUS rpcCtrlSubdeviceGetP2pCaps_v21_02(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle
 {
     NV_STATUS status;
     NV2080_CTRL_GET_P2P_CAPS_PARAMS *pParams = (NV2080_CTRL_GET_P2P_CAPS_PARAMS *)pParamStructPtr;
-    rpc_ctrl_subdevice_get_p2p_caps_v21_02 *rpc_params = &rpc_message->ctrl_subdevice_get_p2p_caps_v21_02;
+    rpc_ctrl_subdevice_get_p2p_caps_v21_02 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_subdevice_get_p2p_caps_v21_02;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -6244,7 +7087,7 @@ NV_STATUS rpcCtrlGpuPromoteCtx_v1A_20(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClie
 {
     NV_STATUS status;
     NV2080_CTRL_GPU_PROMOTE_CTX_PARAMS *pParams = (NV2080_CTRL_GPU_PROMOTE_CTX_PARAMS *)pParamStructPtr;
-    NV2080_CTRL_GPU_PROMOTE_CTX_PARAMS_v1A_20  *rpc_ctrl_params = &rpc_message->ctrl_gpu_promote_ctx_v1A_20.promoteCtx;
+    NV2080_CTRL_GPU_PROMOTE_CTX_PARAMS_v1A_20  *rpc_ctrl_params = &rpcGetVgpuMessageData(pRpc)->ctrl_gpu_promote_ctx_v1A_20.promoteCtx;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -6253,8 +7096,8 @@ NV_STATUS rpcCtrlGpuPromoteCtx_v1A_20(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClie
     if (status != NV_OK)
         return status;
 
-    rpc_message->ctrl_gpu_promote_ctx_v1A_20.hClient = hClient;
-    rpc_message->ctrl_gpu_promote_ctx_v1A_20.hObject = hObject;
+    rpcGetVgpuMessageData(pRpc)->ctrl_gpu_promote_ctx_v1A_20.hClient = hClient;
+    rpcGetVgpuMessageData(pRpc)->ctrl_gpu_promote_ctx_v1A_20.hObject = hObject;
 
     status = serialize_NV2080_CTRL_GPU_PROMOTE_CTX_PARAMS_v1A_20(pParams,
                                                                  (NvU8 *) rpc_ctrl_params,
@@ -6276,7 +7119,7 @@ NV_STATUS rpcCtrlReservePmAreaSmpc_v1A_0F(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle h
 {
     NV_STATUS status = NV_OK;
     NVB0CC_CTRL_RESERVE_PM_AREA_SMPC_PARAMS *pParams = (NVB0CC_CTRL_RESERVE_PM_AREA_SMPC_PARAMS *)pParamStructPtr;
-    rpc_ctrl_reserve_pm_area_smpc_v1A_0F *rpc_buffer_params = &rpc_message->ctrl_reserve_pm_area_smpc_v1A_0F;
+    rpc_ctrl_reserve_pm_area_smpc_v1A_0F *rpc_buffer_params = &rpcGetVgpuMessageData(pRpc)->ctrl_reserve_pm_area_smpc_v1A_0F;
 
     status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CTRL_RESERVE_PM_AREA_SMPC,
                                       sizeof(rpc_ctrl_reserve_pm_area_smpc_v1A_0F));
@@ -6308,7 +7151,7 @@ NV_STATUS rpcCtrlReserveHwpmLegacy_v1A_0F(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle h
 {
     NV_STATUS status = NV_OK;
     NVB0CC_CTRL_RESERVE_HWPM_LEGACY_PARAMS *pParams = (NVB0CC_CTRL_RESERVE_HWPM_LEGACY_PARAMS *)pParamStructPtr;
-    rpc_ctrl_reserve_hwpm_legacy_v1A_0F *rpc_buffer_params = &rpc_message->ctrl_reserve_hwpm_legacy_v1A_0F;
+    rpc_ctrl_reserve_hwpm_legacy_v1A_0F *rpc_buffer_params = &rpcGetVgpuMessageData(pRpc)->ctrl_reserve_hwpm_legacy_v1A_0F;
 
     status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CTRL_RESERVE_HWPM_LEGACY,
                                       sizeof(rpc_ctrl_reserve_hwpm_legacy_v1A_0F));
@@ -6340,7 +7183,7 @@ NV_STATUS rpcCtrlB0ccExecRegOps_v1A_0F(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hCli
 {
     NV_STATUS status = NV_OK;
     NVB0CC_CTRL_EXEC_REG_OPS_PARAMS *pParams = (NVB0CC_CTRL_EXEC_REG_OPS_PARAMS *)pParamStructPtr;
-    rpc_ctrl_b0cc_exec_reg_ops_v1A_0F *rpc_buffer_params = &rpc_message->ctrl_b0cc_exec_reg_ops_v1A_0F;
+    rpc_ctrl_b0cc_exec_reg_ops_v1A_0F *rpc_buffer_params = &rpcGetVgpuMessageData(pRpc)->ctrl_b0cc_exec_reg_ops_v1A_0F;
 
     ct_assert(NVB0CC_REGOPS_MAX_COUNT == 124);
 
@@ -6374,7 +7217,7 @@ NV_STATUS rpcCtrlB0ccExecRegOps_v1A_0F(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hCli
 NV_STATUS rpcCtrlBindPmResources_v1A_0F(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject)
 {
     NV_STATUS status = NV_OK;
-    rpc_ctrl_bind_pm_resources_v1A_0F *rpc_buffer_params = &rpc_message->ctrl_bind_pm_resources_v1A_0F;
+    rpc_ctrl_bind_pm_resources_v1A_0F *rpc_buffer_params = &rpcGetVgpuMessageData(pRpc)->ctrl_bind_pm_resources_v1A_0F;
 
     status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CTRL_BIND_PM_RESOURCES,
                                       sizeof(rpc_ctrl_bind_pm_resources_v1A_0F));
@@ -6400,7 +7243,7 @@ NV_STATUS rpcCtrlAllocPmaStream_v1A_14(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hCli
 {
     NV_STATUS status = NV_OK;
     NVB0CC_CTRL_ALLOC_PMA_STREAM_PARAMS *pParams = (NVB0CC_CTRL_ALLOC_PMA_STREAM_PARAMS *)pParamStructPtr;
-    rpc_ctrl_alloc_pma_stream_v1A_14 *rpc_buffer_params = &rpc_message->ctrl_alloc_pma_stream_v1A_14;
+    rpc_ctrl_alloc_pma_stream_v1A_14 *rpc_buffer_params = &rpcGetVgpuMessageData(pRpc)->ctrl_alloc_pma_stream_v1A_14;
 
     status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CTRL_ALLOC_PMA_STREAM,
                                       sizeof(rpc_ctrl_alloc_pma_stream_v1A_14));
@@ -6428,43 +7271,11 @@ NV_STATUS rpcCtrlAllocPmaStream_v1A_14(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hCli
     return status;
 }
 
-NV_STATUS rpcCtrlPmaStreamUpdateGetPut_v1A_14(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, void *pParamStructPtr)
-{
-    NV_STATUS status = NV_OK;
-    NVB0CC_CTRL_PMA_STREAM_UPDATE_GET_PUT_PARAMS *pParams = (NVB0CC_CTRL_PMA_STREAM_UPDATE_GET_PUT_PARAMS *)pParamStructPtr;
-    rpc_ctrl_pma_stream_update_get_put_v1A_14 *rpc_buffer_params = &rpc_message->ctrl_pma_stream_update_get_put_v1A_14;
-
-    status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CTRL_PMA_STREAM_UPDATE_GET_PUT,
-                                      sizeof(rpc_ctrl_pma_stream_update_get_put_v1A_14));
-    if (status != NV_OK)
-        return status;
-
-    rpc_buffer_params->hClient = hClient;
-    rpc_buffer_params->hObject = hObject;
-
-    status = serialize_NVB0CC_CTRL_PMA_STREAM_UPDATE_GET_PUT_PARAMS_v1A_14(pParams, (NvU8 *)&(rpc_buffer_params->params), 0, NULL);
-    if (status != NV_OK)
-        return status;
-
-    status = _issueRpcAndWait(pGpu, pRpc);
-
-    if (status != NV_OK)
-    {
-        NV_PRINTF(LEVEL_ERROR,
-                  "PMA Stream update get/put RPC failed with error 0x%x\n", status);
-        return status;
-    }
-
-    status = deserialize_NVB0CC_CTRL_PMA_STREAM_UPDATE_GET_PUT_PARAMS_v1A_14(pParams, (NvU8 *)&(rpc_buffer_params->params), 0, NULL);
-
-    return status;
-}
-
 NV_STATUS rpcCtrlPmaStreamUpdateGetPut_v29_0B(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, void *pParamStructPtr)
 {
     NV_STATUS status = NV_OK;
     NVB0CC_CTRL_PMA_STREAM_UPDATE_GET_PUT_PARAMS *pParams = (NVB0CC_CTRL_PMA_STREAM_UPDATE_GET_PUT_PARAMS *)pParamStructPtr;
-    rpc_ctrl_pma_stream_update_get_put_v29_0B *rpc_buffer_params = &rpc_message->ctrl_pma_stream_update_get_put_v29_0B;
+    rpc_ctrl_pma_stream_update_get_put_v29_0B *rpc_buffer_params = &rpcGetVgpuMessageData(pRpc)->ctrl_pma_stream_update_get_put_v29_0B;
 
     status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CTRL_PMA_STREAM_UPDATE_GET_PUT,
                                   sizeof(rpc_ctrl_pma_stream_update_get_put_v29_0B));
@@ -6496,7 +7307,7 @@ NV_STATUS rpcCtrlGrPcSamplingMode_v1A_1F(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hC
 {
     NV_STATUS status = NV_OK;
     NV2080_CTRL_GR_PC_SAMPLING_MODE_PARAMS *pParams = (NV2080_CTRL_GR_PC_SAMPLING_MODE_PARAMS *)pParamStructPtr;
-    rpc_ctrl_gr_pc_sampling_mode_v1A_1F *rpc_buffer_params = &rpc_message->ctrl_gr_pc_sampling_mode_v1A_1F;
+    rpc_ctrl_gr_pc_sampling_mode_v1A_1F *rpc_buffer_params = &rpcGetVgpuMessageData(pRpc)->ctrl_gr_pc_sampling_mode_v1A_1F;
 
     status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CTRL_GR_PC_SAMPLING_MODE,
                                       sizeof(rpc_ctrl_gr_pc_sampling_mode_v1A_1F));
@@ -6528,7 +7339,7 @@ NV_STATUS rpcCtrlPerfRatedTdpGetStatus_v1A_1F(OBJGPU *pGpu, OBJRPC *pRpc, NvHand
 {
     NV_STATUS status = NV_OK;
     NV2080_CTRL_PERF_RATED_TDP_STATUS_PARAMS *pParams = (NV2080_CTRL_PERF_RATED_TDP_STATUS_PARAMS *)pParamStructPtr;
-    rpc_ctrl_perf_rated_tdp_get_status_v1A_1F *rpc_buffer_params = &rpc_message->ctrl_perf_rated_tdp_get_status_v1A_1F;
+    rpc_ctrl_perf_rated_tdp_get_status_v1A_1F *rpc_buffer_params = &rpcGetVgpuMessageData(pRpc)->ctrl_perf_rated_tdp_get_status_v1A_1F;
 
     status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CTRL_PERF_RATED_TDP_GET_STATUS,
                                       sizeof(rpc_ctrl_perf_rated_tdp_get_status_v1A_1F));
@@ -6562,7 +7373,7 @@ NV_STATUS rpcCtrlPerfRatedTdpSetControl_v1A_1F(OBJGPU *pGpu, OBJRPC *pRpc, NvHan
 {
     NV_STATUS status = NV_OK;
     NV2080_CTRL_PERF_RATED_TDP_CONTROL_PARAMS *pParams = (NV2080_CTRL_PERF_RATED_TDP_CONTROL_PARAMS *)pParamStructPtr;
-    rpc_ctrl_perf_rated_tdp_set_control_v1A_1F *rpc_buffer_params = &rpc_message->ctrl_perf_rated_tdp_set_control_v1A_1F;
+    rpc_ctrl_perf_rated_tdp_set_control_v1A_1F *rpc_buffer_params = &rpcGetVgpuMessageData(pRpc)->ctrl_perf_rated_tdp_set_control_v1A_1F;
 
     status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CTRL_PERF_RATED_TDP_SET_CONTROL,
                                       sizeof(rpc_ctrl_perf_rated_tdp_set_control_v1A_1F));
@@ -6594,7 +7405,7 @@ NV_STATUS rpcCtrlFreePmaStream_v1A_1F(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClie
 {
     NV_STATUS status = NV_OK;
     NVB0CC_CTRL_FREE_PMA_STREAM_PARAMS *pParams = (NVB0CC_CTRL_FREE_PMA_STREAM_PARAMS *)pParamStructPtr;
-    rpc_ctrl_free_pma_stream_v1A_1F *rpc_buffer_params = &rpc_message->ctrl_free_pma_stream_v1A_1F;
+    rpc_ctrl_free_pma_stream_v1A_1F *rpc_buffer_params = &rpcGetVgpuMessageData(pRpc)->ctrl_free_pma_stream_v1A_1F;
 
     status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CTRL_FREE_PMA_STREAM,
                                       sizeof(rpc_ctrl_free_pma_stream_v1A_1F));
@@ -6626,7 +7437,13 @@ NV_STATUS rpcCtrlTimerSetGrTickFreq_v1A_1F(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle 
 {
     NV_STATUS status = NV_OK;
     NV2080_CTRL_CMD_TIMER_SET_GR_TICK_FREQ_PARAMS *pParams = (NV2080_CTRL_CMD_TIMER_SET_GR_TICK_FREQ_PARAMS *)pParamStructPtr;
-    rpc_ctrl_timer_set_gr_tick_freq_v1A_1F *rpc_buffer_params = &rpc_message->ctrl_timer_set_gr_tick_freq_v1A_1F;
+    rpc_ctrl_timer_set_gr_tick_freq_v1A_1F *rpc_buffer_params = &rpcGetVgpuMessageData(pRpc)->ctrl_timer_set_gr_tick_freq_v1A_1F;
+
+    // Hopper and later architectures, hardware does not support changing the GR Tick frequency
+    if (IsHOPPERorBetter(pGpu))
+    {
+        return NV_ERR_NOT_SUPPORTED;
+    }
 
     status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CTRL_TIMER_SET_GR_TICK_FREQ,
                                       sizeof(rpc_ctrl_timer_set_gr_tick_freq_v1A_1F));
@@ -6661,7 +7478,7 @@ NV_STATUS rpcCtrlFifoSetupVfZombieSubctxPdb_v1A_23(
     NV2080_CTRL_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB_PARAMS *pParams =
                                                         (NV2080_CTRL_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB_PARAMS *)pParamStructPtr;
 
-    rpc_ctrl_fifo_setup_vf_zombie_subctx_pdb_v1A_23 *rpc_params = &rpc_message->ctrl_fifo_setup_vf_zombie_subctx_pdb_v1A_23;
+    rpc_ctrl_fifo_setup_vf_zombie_subctx_pdb_v1A_23 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_fifo_setup_vf_zombie_subctx_pdb_v1A_23;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -6689,7 +7506,7 @@ NV_STATUS rpcCtrlDbgSetSingleSmSingleStep_v1C_02(OBJGPU *pGpu, OBJRPC *pRpc, NvH
 {
     NV_STATUS status = NV_OK;
     NV83DE_CTRL_DEBUG_SET_SINGLE_SM_SINGLE_STEP_PARAMS *pParams = (NV83DE_CTRL_DEBUG_SET_SINGLE_SM_SINGLE_STEP_PARAMS *)pParamStructPtr;
-    rpc_ctrl_dbg_set_single_sm_single_step_v1C_02 *rpc_buffer_params = &rpc_message->ctrl_dbg_set_single_sm_single_step_v1C_02;
+    rpc_ctrl_dbg_set_single_sm_single_step_v1C_02 *rpc_buffer_params = &rpcGetVgpuMessageData(pRpc)->ctrl_dbg_set_single_sm_single_step_v1C_02;
 
     status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CTRL_DBG_SET_SINGLE_SM_SINGLE_STEP,
                                       sizeof(rpc_ctrl_dbg_set_single_sm_single_step_v1C_02));
@@ -6721,7 +7538,7 @@ NV_STATUS rpcCtrlGrGetTpcPartitionMode_v1C_04(OBJGPU *pGpu, OBJRPC *pRpc, NvHand
 {
     NV_STATUS status = NV_OK;
     NV0080_CTRL_GR_TPC_PARTITION_MODE_PARAMS *pParams = (NV0080_CTRL_GR_TPC_PARTITION_MODE_PARAMS *)pParamStructPtr;
-    rpc_ctrl_gr_get_tpc_partition_mode_v1C_04 *rpc_buffer_params = &rpc_message->ctrl_gr_get_tpc_partition_mode_v1C_04;
+    rpc_ctrl_gr_get_tpc_partition_mode_v1C_04 *rpc_buffer_params = &rpcGetVgpuMessageData(pRpc)->ctrl_gr_get_tpc_partition_mode_v1C_04;
 
     status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CTRL_GR_GET_TPC_PARTITION_MODE,
                                       sizeof(rpc_ctrl_gr_get_tpc_partition_mode_v1C_04));
@@ -6753,7 +7570,7 @@ NV_STATUS rpcCtrlGrSetTpcPartitionMode_v1C_04(OBJGPU *pGpu, OBJRPC *pRpc, NvHand
 {
     NV_STATUS status = NV_OK;
     NV0080_CTRL_GR_TPC_PARTITION_MODE_PARAMS *pParams = (NV0080_CTRL_GR_TPC_PARTITION_MODE_PARAMS *)pParamStructPtr;
-    rpc_ctrl_gr_set_tpc_partition_mode_v1C_04 *rpc_buffer_params = &rpc_message->ctrl_gr_set_tpc_partition_mode_v1C_04;
+    rpc_ctrl_gr_set_tpc_partition_mode_v1C_04 *rpc_buffer_params = &rpcGetVgpuMessageData(pRpc)->ctrl_gr_set_tpc_partition_mode_v1C_04;
 
     status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CTRL_GR_SET_TPC_PARTITION_MODE,
                                       sizeof(rpc_ctrl_gr_set_tpc_partition_mode_v1C_04));
@@ -6794,7 +7611,7 @@ NV_STATUS rpcCtrlInternalMemsysSetZbcReferenced_v1F_05
     NV2080_CTRL_INTERNAL_MEMSYS_SET_ZBC_REFERENCED_PARAMS *pParams =
                                 (NV2080_CTRL_INTERNAL_MEMSYS_SET_ZBC_REFERENCED_PARAMS *)pParamStructPtr;
 
-    rpc_ctrl_internal_memsys_set_zbc_referenced_v1F_05 *rpc_params = &rpc_message->ctrl_internal_memsys_set_zbc_referenced_v1F_05;
+    rpc_ctrl_internal_memsys_set_zbc_referenced_v1F_05 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_internal_memsys_set_zbc_referenced_v1F_05;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -6835,7 +7652,7 @@ NV_STATUS rpcCtrlInternalMemsysSetZbcReferenced_v2A_00
     NV0080_CTRL_INTERNAL_MEMSYS_SET_ZBC_REFERENCED_PARAMS *pParams =
                                 (NV0080_CTRL_INTERNAL_MEMSYS_SET_ZBC_REFERENCED_PARAMS *)pParamStructPtr;
 
-    rpc_ctrl_internal_memsys_set_zbc_referenced_v2A_00 *rpc_params = &rpc_message->ctrl_internal_memsys_set_zbc_referenced_v2A_00;
+    rpc_ctrl_internal_memsys_set_zbc_referenced_v2A_00 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_internal_memsys_set_zbc_referenced_v2A_00;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -6863,6 +7680,88 @@ NV_STATUS rpcCtrlInternalMemsysSetZbcReferenced_v2A_00
     return status;
 }
 
+NV_STATUS rpcCtrlInternalMemsysSetZbcReferenced_v2B_0E
+(
+    OBJGPU     *pGpu,
+    OBJRPC     *pRpc,
+    NvHandle    hClient,
+    NvHandle    hObject,
+    void        *pParamStructPtr
+)
+{
+    NV_STATUS status;
+    NV0080_CTRL_INTERNAL_MEMSYS_SET_ZBC_REFERENCED_PARAMS *pParams =
+                                (NV0080_CTRL_INTERNAL_MEMSYS_SET_ZBC_REFERENCED_PARAMS *)pParamStructPtr;
+
+    rpc_ctrl_internal_memsys_set_zbc_referenced_v2B_0E *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_internal_memsys_set_zbc_referenced_v2B_0E;
+
+    status = rpcWriteCommonHeader(pGpu,
+                                  pRpc,
+                                  NV_VGPU_MSG_FUNCTION_CTRL_INTERNAL_MEMSYS_SET_ZBC_REFERENCED,
+                                  sizeof(rpc_ctrl_internal_memsys_set_zbc_referenced_v2B_0E));
+    if (status != NV_OK)
+        return status;
+
+    rpc_params->hClient = hClient;
+    rpc_params->hObject = hObject;
+
+    status = serialize_NV0080_CTRL_INTERNAL_MEMSYS_SET_ZBC_REFERENCED_PARAMS_v2B_0E(pParams, (NvU8 *) &rpc_params->params, 0, NULL);
+    if (status != NV_OK)
+        return status;
+
+    status = _issueRpcAndWait(pGpu, pRpc);
+
+    if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR, "RPC to internal memsys set zbc referenced failed with error 0x%x\n", status);
+        return status;
+    }
+
+    status = deserialize_NV0080_CTRL_INTERNAL_MEMSYS_SET_ZBC_REFERENCED_PARAMS_v2B_0E(pParams, (NvU8 *) &rpc_params->params, 0, NULL);
+    return status;
+}
+
+NV_STATUS rpcCtrlInternalMemsysSetZbcReferenced_v2E_08
+(
+    OBJGPU     *pGpu,
+    OBJRPC     *pRpc,
+    NvHandle    hClient,
+    NvHandle    hObject,
+    void        *pParamStructPtr
+)
+{
+    NV_STATUS status;
+    NV0080_CTRL_INTERNAL_MEMSYS_SET_ZBC_REFERENCED_PARAMS *pParams =
+                                (NV0080_CTRL_INTERNAL_MEMSYS_SET_ZBC_REFERENCED_PARAMS *)pParamStructPtr;
+
+    rpc_ctrl_internal_memsys_set_zbc_referenced_v2E_08 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_internal_memsys_set_zbc_referenced_v2E_08;
+
+    status = rpcWriteCommonHeader(pGpu,
+                                  pRpc,
+                                  NV_VGPU_MSG_FUNCTION_CTRL_INTERNAL_MEMSYS_SET_ZBC_REFERENCED,
+                                  sizeof(rpc_ctrl_internal_memsys_set_zbc_referenced_v2E_08));
+    if (status != NV_OK)
+        return status;
+
+    rpc_params->hClient = hClient;
+    rpc_params->hObject = hObject;
+
+    status = serialize_NV0080_CTRL_INTERNAL_MEMSYS_SET_ZBC_REFERENCED_PARAMS_v2E_08(pParams, (NvU8 *) &rpc_params->params, 0, NULL);
+    if (status != NV_OK)
+        return status;
+
+    status = _issueRpcAndWait(pGpu, pRpc);
+
+    if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR, "RPC to internal memsys set zbc referenced failed with error 0x%x\n", status);
+        return status;
+    }
+
+    status = deserialize_NV0080_CTRL_INTERNAL_MEMSYS_SET_ZBC_REFERENCED_PARAMS_v2E_08(pParams, (NvU8 *) &rpc_params->params, 0, NULL);
+    return status;
+}
+
 NV_STATUS rpcCtrlFabricMemoryDescribe_v1E_0C
 (
     OBJGPU     *pGpu,
@@ -6876,7 +7775,7 @@ NV_STATUS rpcCtrlFabricMemoryDescribe_v1E_0C
     NV00F8_CTRL_DESCRIBE_PARAMS *pParams =
                                 (NV00F8_CTRL_DESCRIBE_PARAMS *)pParamStructPtr;
 
-    rpc_ctrl_fabric_memory_describe_v1E_0C *rpc_params = &rpc_message->ctrl_fabric_memory_describe_v1E_0C;
+    rpc_ctrl_fabric_memory_describe_v1E_0C *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_fabric_memory_describe_v1E_0C;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -6921,7 +7820,7 @@ NV_STATUS rpcCtrlFabricMemStats_v1E_0C
     NV2080_CTRL_FLA_GET_FABRIC_MEM_STATS_PARAMS *pParams =
                                 (NV2080_CTRL_FLA_GET_FABRIC_MEM_STATS_PARAMS *)pParamStructPtr;
 
-    rpc_ctrl_fabric_mem_stats_v1E_0C *rpc_params = &rpc_message->ctrl_fabric_mem_stats_v1E_0C;
+    rpc_ctrl_fabric_mem_stats_v1E_0C *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_fabric_mem_stats_v1E_0C;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -6967,7 +7866,7 @@ rpcCtrlInternalPromoteFaultMethodBuffers_v1E_07
     NVA06C_CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS_PARAMS *pParams =
         (NVA06C_CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS_PARAMS *)pParamStructPtr;
     rpc_ctrl_internal_promote_fault_method_buffers_v1E_07 *rpc_buffer_params =
-        &rpc_message->ctrl_internal_promote_fault_method_buffers_v1E_07;
+        &rpcGetVgpuMessageData(pRpc)->ctrl_internal_promote_fault_method_buffers_v1E_07;
 
     status = rpcWriteCommonHeader( pGpu, pRpc,
         NV_VGPU_MSG_FUNCTION_CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS,
@@ -7005,7 +7904,7 @@ NV_STATUS rpcCtrlInternalQuiescePmaChannel_v1C_08(OBJGPU *pGpu, OBJRPC *pRpc, Nv
 {
     NV_STATUS status = NV_OK;
     NVB0CC_CTRL_INTERNAL_QUIESCE_PMA_CHANNEL_PARAMS *pParams = (NVB0CC_CTRL_INTERNAL_QUIESCE_PMA_CHANNEL_PARAMS *)pParamStructPtr;
-    rpc_ctrl_internal_quiesce_pma_channel_v1C_08 *rpc_buffer_params = &rpc_message->ctrl_internal_quiesce_pma_channel_v1C_08;
+    rpc_ctrl_internal_quiesce_pma_channel_v1C_08 *rpc_buffer_params = &rpcGetVgpuMessageData(pRpc)->ctrl_internal_quiesce_pma_channel_v1C_08;
 
     status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CTRL_INTERNAL_QUIESCE_PMA_CHANNEL,
                                       sizeof(rpc_ctrl_internal_quiesce_pma_channel_v1C_08));
@@ -7037,7 +7936,7 @@ NV_STATUS rpcCtrlInternalSriovPromotePmaStream_v1C_0C(OBJGPU *pGpu, OBJRPC *pRpc
 {
     NV_STATUS status = NV_OK;
     NVB0CC_CTRL_INTERNAL_SRIOV_PROMOTE_PMA_STREAM_PARAMS *pParams = (NVB0CC_CTRL_INTERNAL_SRIOV_PROMOTE_PMA_STREAM_PARAMS *)pParamStructPtr;
-    rpc_ctrl_internal_sriov_promote_pma_stream_v1C_0C *rpc_buffer_params = &rpc_message->ctrl_internal_sriov_promote_pma_stream_v1C_0C;
+    rpc_ctrl_internal_sriov_promote_pma_stream_v1C_0C *rpc_buffer_params = &rpcGetVgpuMessageData(pRpc)->ctrl_internal_sriov_promote_pma_stream_v1C_0C;
 
     status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CTRL_INTERNAL_SRIOV_PROMOTE_PMA_STREAM,
                                       sizeof(rpc_ctrl_internal_sriov_promote_pma_stream_v1C_0C));
@@ -7069,7 +7968,7 @@ NV_STATUS rpcCtrlDbgClearAllSmErrorStates_v1A_0C(OBJGPU *pGpu, OBJRPC *pRpc, NvH
 {
     NV_STATUS status;
     NV83DE_CTRL_DEBUG_CLEAR_ALL_SM_ERROR_STATES_PARAMS *pParams = (NV83DE_CTRL_DEBUG_CLEAR_ALL_SM_ERROR_STATES_PARAMS *)pParamStructPtr;
-    rpc_ctrl_dbg_clear_all_sm_error_states_v1A_0C   *rpc_params = &rpc_message->ctrl_dbg_clear_all_sm_error_states_v1A_0C;
+    rpc_ctrl_dbg_clear_all_sm_error_states_v1A_0C   *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_dbg_clear_all_sm_error_states_v1A_0C;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -7097,7 +7996,7 @@ NV_STATUS rpcCtrlDbgSetExceptionMask_v1A_0C(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle
 {
     NV_STATUS status;
     NV83DE_CTRL_DEBUG_SET_EXCEPTION_MASK_PARAMS *pParams = (NV83DE_CTRL_DEBUG_SET_EXCEPTION_MASK_PARAMS *)pParamStructPtr;
-    rpc_ctrl_dbg_set_exception_mask_v1A_0C   *rpc_params = &rpc_message->ctrl_dbg_set_exception_mask_v1A_0C;
+    rpc_ctrl_dbg_set_exception_mask_v1A_0C   *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_dbg_set_exception_mask_v1A_0C;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -7125,7 +8024,7 @@ NV_STATUS rpcCtrlDbgReadAllSmErrorStates_v21_06(OBJGPU *pGpu, OBJRPC *pRpc, NvHa
 {
     NV_STATUS status, numSMsRead = 0;
     NV83DE_CTRL_DEBUG_READ_ALL_SM_ERROR_STATES_PARAMS *pParams = (NV83DE_CTRL_DEBUG_READ_ALL_SM_ERROR_STATES_PARAMS *)pParamStructPtr;
-    rpc_ctrl_dbg_read_all_sm_error_states_v21_06   *rpc_params = &rpc_message->ctrl_dbg_read_all_sm_error_states_v21_06;
+    rpc_ctrl_dbg_read_all_sm_error_states_v21_06   *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_dbg_read_all_sm_error_states_v21_06;
 
     if (pRpc->maxRpcSize <
         (sizeof(rpc_message_header_v) +
@@ -7175,7 +8074,7 @@ NV_STATUS rpcCtrlExecPartitionsCreate_v24_05(OBJGPU *pGpu, OBJRPC *pRpc, NvHandl
     NVC637_CTRL_EXEC_PARTITIONS_CREATE_PARAMS *pParams =
                                 (NVC637_CTRL_EXEC_PARTITIONS_CREATE_PARAMS *)pParamStructPtr;
 
-    rpc_ctrl_exec_partitions_create_v24_05 *rpc_params = &rpc_message->ctrl_exec_partitions_create_v24_05;
+    rpc_ctrl_exec_partitions_create_v24_05 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_exec_partitions_create_v24_05;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -7222,6 +8121,59 @@ exit:
     return status;
 }
 
+NV_STATUS rpcCtrlExecPartitionsCreate_v2E_01(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, void *pParamStructPtr)
+{
+    NV_STATUS status;
+    NVC637_CTRL_EXEC_PARTITIONS_CREATE_PARAMS *pParams =
+                                (NVC637_CTRL_EXEC_PARTITIONS_CREATE_PARAMS *)pParamStructPtr;
+
+    rpc_ctrl_exec_partitions_create_v2E_01 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_exec_partitions_create_v2E_01;
+
+    status = rpcWriteCommonHeader(pGpu,
+                                  pRpc,
+                                  NV_VGPU_MSG_FUNCTION_CTRL_EXEC_PARTITIONS_CREATE,
+                                  sizeof(rpc_ctrl_exec_partitions_create_v2E_01));
+    if (status != NV_OK)
+        return status;
+
+    rpc_params->hClient = hClient;
+    rpc_params->hObject = hObject;
+
+    status = serialize_NVC637_CTRL_CMD_EXEC_PARTITIONS_CREATE_v2E_01(pParams, (NvU8 *) &rpc_params->execPartitionsCreate, 0, NULL);
+    if (status != NV_OK)
+        return status;
+
+    status = _issueRpcAndWait(pGpu, pRpc);
+
+    if (status == NV_OK)
+    {
+        status = rpc_params->status;
+
+        if (rpc_params->status == NV_OK)
+        {
+            status = deserialize_NVC637_CTRL_CMD_EXEC_PARTITIONS_CREATE_v2E_01(pParams, (NvU8 *) &rpc_params->execPartitionsCreate, 0, NULL);
+            if (status != NV_OK)
+            {
+                NV_PRINTF(LEVEL_ERROR, "NVRM_RPC: deserialize exec partition creation params : failed.\n");
+                goto exit;
+            }
+
+            NV_RM_RPC_GET_CONSOLIDATED_GR_STATIC_INFO(pGpu, status);
+            if (status != NV_OK)
+            {
+                NV_PRINTF(LEVEL_ERROR, "NVRM_RPC: GET_CONSOLIDATED_GR_STATIC_INFO : failed.\n");
+            }
+        }
+    }
+    else
+    {
+        NV_PRINTF(LEVEL_ERROR, "RPC to create exec partitions failed with error 0x%x\n", status);
+    }
+
+exit:
+    return status;
+}
+
 NV_STATUS rpcCtrlExecPartitionsDelete_v1F_0A
 (
     OBJGPU     *pGpu,
@@ -7235,7 +8187,7 @@ NV_STATUS rpcCtrlExecPartitionsDelete_v1F_0A
     NVC637_CTRL_EXEC_PARTITIONS_DELETE_PARAMS *pParams =
                                 (NVC637_CTRL_EXEC_PARTITIONS_DELETE_PARAMS *)pParamStructPtr;
 
-    rpc_ctrl_exec_partitions_delete_v1F_0A *rpc_params = &rpc_message->ctrl_exec_partitions_delete_v1F_0A;
+    rpc_ctrl_exec_partitions_delete_v1F_0A *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_exec_partitions_delete_v1F_0A;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -7276,7 +8228,7 @@ NV_STATUS rpcCtrlExecPartitionsExport_v29_0C
     NVC637_CTRL_EXEC_PARTITIONS_IMPORT_EXPORT_PARAMS *pParams =
                                 (NVC637_CTRL_EXEC_PARTITIONS_IMPORT_EXPORT_PARAMS *)pParamStructPtr;
 
-    rpc_ctrl_exec_partitions_export_v29_0C *rpc_params = &rpc_message->ctrl_exec_partitions_export_v29_0C;
+    rpc_ctrl_exec_partitions_export_v29_0C *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_exec_partitions_export_v29_0C;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -7305,6 +8257,48 @@ NV_STATUS rpcCtrlExecPartitionsExport_v29_0C
     return status;
 }
 
+NV_STATUS rpcCtrlExecPartitionsExport_v2E_01
+(
+    OBJGPU     *pGpu,
+    OBJRPC     *pRpc,
+    NvHandle    hClient,
+    NvHandle    hObject,
+    void        *pParamStructPtr
+)
+{
+    NV_STATUS status;
+    NVC637_CTRL_EXEC_PARTITIONS_IMPORT_EXPORT_PARAMS *pParams =
+                                (NVC637_CTRL_EXEC_PARTITIONS_IMPORT_EXPORT_PARAMS *)pParamStructPtr;
+
+    rpc_ctrl_exec_partitions_export_v2E_01 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_exec_partitions_export_v2E_01;
+
+    status = rpcWriteCommonHeader(pGpu,
+                                  pRpc,
+                                  NV_VGPU_MSG_FUNCTION_CTRL_EXEC_PARTITIONS_EXPORT,
+                                  sizeof(rpc_ctrl_exec_partitions_export_v2E_01));
+    if (status != NV_OK)
+        return status;
+
+    rpc_params->hClient = hClient;
+    rpc_params->hObject = hObject;
+
+    status = serialize_NVC637_CTRL_CMD_EXEC_PARTITIONS_EXPORT_v2E_01(pParams, (NvU8 *) &rpc_params->execPartitionsExport, 0, NULL);
+    if (status != NV_OK)
+        return status;
+
+    status = _issueRpcAndWait(pGpu, pRpc);
+
+    if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR, "RPC to export exec partitions failed with error 0x%x\n", status);
+        return status;
+    }
+
+    status = deserialize_NVC637_CTRL_CMD_EXEC_PARTITIONS_EXPORT_v2E_01(pParams, (NvU8 *) &rpc_params->execPartitionsExport, 0, NULL);
+
+    return status;
+}
+
 NV_STATUS rpcCtrlGpfifoGetWorkSubmitToken_v1F_0A
 (
     OBJGPU     *pGpu,
@@ -7318,7 +8312,7 @@ NV_STATUS rpcCtrlGpfifoGetWorkSubmitToken_v1F_0A
     NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN_PARAMS *pParams =
                                 (NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN_PARAMS *)pParamStructPtr;
 
-    rpc_ctrl_gpfifo_get_work_submit_token_v1F_0A *rpc_params = &rpc_message->ctrl_gpfifo_get_work_submit_token_v1F_0A;
+    rpc_ctrl_gpfifo_get_work_submit_token_v1F_0A *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_gpfifo_get_work_submit_token_v1F_0A;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -7359,7 +8353,7 @@ NV_STATUS rpcCtrlGpfifoSetWorkSubmitTokenNotifIndex_v1F_0A
     NVC36F_CTRL_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX_PARAMS *pParams =
                                 (NVC36F_CTRL_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX_PARAMS *)pParamStructPtr;
 
-    rpc_ctrl_gpfifo_set_work_submit_token_notif_index_v1F_0A *rpc_params = &rpc_message->ctrl_gpfifo_set_work_submit_token_notif_index_v1F_0A;
+    rpc_ctrl_gpfifo_set_work_submit_token_notif_index_v1F_0A *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_gpfifo_set_work_submit_token_notif_index_v1F_0A;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -7400,7 +8394,7 @@ NV_STATUS rpcCtrlMasterGetVirtualFunctionErrorContIntrMask_v1F_0D
     NV90E6_CTRL_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK_PARAMS *pParams =
         (NV90E6_CTRL_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK_PARAMS *)pParamStructPtr;
 
-    rpc_ctrl_master_get_virtual_function_error_cont_intr_mask_v1F_0D *rpc_params = &rpc_message->ctrl_master_get_virtual_function_error_cont_intr_mask_v1F_0D;
+    rpc_ctrl_master_get_virtual_function_error_cont_intr_mask_v1F_0D *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_master_get_virtual_function_error_cont_intr_mask_v1F_0D;
 
     if ((IS_VIRTUAL_WITH_SRIOV(pGpu)) && (!IS_MIG_IN_USE(pGpu)))
     {
@@ -7441,7 +8435,7 @@ NV_STATUS rpcCtrlDbgSuspendContext_v1A_10(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle h
 {
     NV_STATUS status;
     NV83DE_CTRL_CMD_DEBUG_SUSPEND_CONTEXT_PARAMS *pParams = (NV83DE_CTRL_CMD_DEBUG_SUSPEND_CONTEXT_PARAMS *)pParamStructPtr;
-    rpc_ctrl_dbg_suspend_context_v1A_10 *rpc_params = &rpc_message->ctrl_dbg_suspend_context_v1A_10;
+    rpc_ctrl_dbg_suspend_context_v1A_10 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_dbg_suspend_context_v1A_10;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -7468,7 +8462,7 @@ NV_STATUS rpcCtrlDbgSuspendContext_v1A_10(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle h
 NV_STATUS rpcCtrlDbgResumeContext_v1A_10(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject)
 {
     NV_STATUS status;
-    rpc_ctrl_dbg_resume_context_v1A_10 *rpc_params = &rpc_message->ctrl_dbg_resume_context_v1A_10;
+    rpc_ctrl_dbg_resume_context_v1A_10 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_dbg_resume_context_v1A_10;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -7489,7 +8483,7 @@ NV_STATUS rpcCtrlDbgExecRegOps_v1A_10(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClie
 {
     NV_STATUS status;
     NV83DE_CTRL_DEBUG_EXEC_REG_OPS_PARAMS *pParams = (NV83DE_CTRL_DEBUG_EXEC_REG_OPS_PARAMS *)pParamStructPtr;
-    rpc_ctrl_dbg_exec_reg_ops_v1A_10 *rpc_params = &rpc_message->ctrl_dbg_exec_reg_ops_v1A_10;
+    rpc_ctrl_dbg_exec_reg_ops_v1A_10 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_dbg_exec_reg_ops_v1A_10;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -7517,7 +8511,7 @@ NV_STATUS rpcCtrlDbgSetModeMmuDebug_v1A_10(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle 
 {
     NV_STATUS status;
     NV83DE_CTRL_DEBUG_SET_MODE_MMU_DEBUG_PARAMS *pParams = (NV83DE_CTRL_DEBUG_SET_MODE_MMU_DEBUG_PARAMS *)pParamStructPtr;
-    rpc_ctrl_dbg_set_mode_mmu_debug_v1A_10 *rpc_params = &rpc_message->ctrl_dbg_set_mode_mmu_debug_v1A_10;
+    rpc_ctrl_dbg_set_mode_mmu_debug_v1A_10 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_dbg_set_mode_mmu_debug_v1A_10;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -7545,7 +8539,7 @@ NV_STATUS rpcCtrlDbgSetModeMmuGccDebug_v2A_05(OBJGPU *pGpu, OBJRPC *pRpc, NvHand
 {
     NV_STATUS status;
     NV83DE_CTRL_DEBUG_SET_MODE_MMU_GCC_DEBUG_PARAMS *pParams = (NV83DE_CTRL_DEBUG_SET_MODE_MMU_GCC_DEBUG_PARAMS *)pParamStructPtr;
-    rpc_ctrl_dbg_set_mode_mmu_gcc_debug_v2A_05 *rpc_params = &rpc_message->ctrl_dbg_set_mode_mmu_gcc_debug_v2A_05;
+    rpc_ctrl_dbg_set_mode_mmu_gcc_debug_v2A_05 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_dbg_set_mode_mmu_gcc_debug_v2A_05;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -7573,7 +8567,7 @@ NV_STATUS rpcCtrlDbgClearSingleSmErrorState_v1A_10(OBJGPU *pGpu, OBJRPC *pRpc, N
 {
     NV_STATUS status;
     NV83DE_CTRL_DEBUG_CLEAR_SINGLE_SM_ERROR_STATE_PARAMS *pParams = (NV83DE_CTRL_DEBUG_CLEAR_SINGLE_SM_ERROR_STATE_PARAMS *)pParamStructPtr;
-    rpc_ctrl_dbg_clear_single_sm_error_state_v1A_10 *rpc_params = &rpc_message->ctrl_dbg_clear_single_sm_error_state_v1A_10;
+    rpc_ctrl_dbg_clear_single_sm_error_state_v1A_10 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_dbg_clear_single_sm_error_state_v1A_10;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -7601,7 +8595,7 @@ NV_STATUS rpcCtrlDbgReadSingleSmErrorState_v21_06(OBJGPU *pGpu, OBJRPC *pRpc, Nv
 {
     NV_STATUS status;
     NV83DE_CTRL_DEBUG_READ_SINGLE_SM_ERROR_STATE_PARAMS *pParams = (NV83DE_CTRL_DEBUG_READ_SINGLE_SM_ERROR_STATE_PARAMS *)pParamStructPtr;
-    rpc_ctrl_dbg_read_single_sm_error_state_v21_06 *rpc_params = &rpc_message->ctrl_dbg_read_single_sm_error_state_v21_06;
+    rpc_ctrl_dbg_read_single_sm_error_state_v21_06 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_dbg_read_single_sm_error_state_v21_06;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -7629,7 +8623,7 @@ NV_STATUS rpcCtrlDbgSetModeErrbarDebug_v1A_10(OBJGPU *pGpu, OBJRPC *pRpc, NvHand
 {
     NV_STATUS status;
     NV83DE_CTRL_DEBUG_SET_MODE_ERRBAR_DEBUG_PARAMS *pParams = (NV83DE_CTRL_DEBUG_SET_MODE_ERRBAR_DEBUG_PARAMS *)pParamStructPtr;
-    rpc_ctrl_dbg_set_mode_errbar_debug_v1A_10 *rpc_params = &rpc_message->ctrl_dbg_set_mode_errbar_debug_v1A_10;
+    rpc_ctrl_dbg_set_mode_errbar_debug_v1A_10 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_dbg_set_mode_errbar_debug_v1A_10;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -7657,7 +8651,7 @@ NV_STATUS rpcCtrlDbgSetNextStopTriggerType_v1A_10(OBJGPU *pGpu, OBJRPC *pRpc, Nv
 {
     NV_STATUS status;
     NV83DE_CTRL_DEBUG_SET_NEXT_STOP_TRIGGER_TYPE_PARAMS *pParams = (NV83DE_CTRL_DEBUG_SET_NEXT_STOP_TRIGGER_TYPE_PARAMS *)pParamStructPtr;
-    rpc_ctrl_dbg_set_next_stop_trigger_type_v1A_10 *rpc_params = &rpc_message->ctrl_dbg_set_next_stop_trigger_type_v1A_10;
+    rpc_ctrl_dbg_set_next_stop_trigger_type_v1A_10 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_dbg_set_next_stop_trigger_type_v1A_10;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -7685,7 +8679,7 @@ NV_STATUS rpcCtrlDmaSetDefaultVaspace_v1A_0E(OBJGPU *pGpu, OBJRPC *pRpc, NvHandl
 {
     NV_STATUS status;
     NV0080_CTRL_DMA_SET_DEFAULT_VASPACE_PARAMS *pParams = (NV0080_CTRL_DMA_SET_DEFAULT_VASPACE_PARAMS *)pParamStructPtr;
-    rpc_ctrl_dma_set_default_vaspace_v1A_0E *rpc_params = &rpc_message->ctrl_dma_set_default_vaspace_v1A_0E;
+    rpc_ctrl_dma_set_default_vaspace_v1A_0E *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_dma_set_default_vaspace_v1A_0E;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -7713,7 +8707,7 @@ NV_STATUS rpcCtrlGetCePceMask_v1A_0E(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClien
 {
     NV_STATUS status;
     NV2080_CTRL_CE_GET_CE_PCE_MASK_PARAMS *pParams = (NV2080_CTRL_CE_GET_CE_PCE_MASK_PARAMS *)pParamStructPtr;
-    rpc_ctrl_get_ce_pce_mask_v1A_0E *rpc_params = &rpc_message->ctrl_get_ce_pce_mask_v1A_0E;
+    rpc_ctrl_get_ce_pce_mask_v1A_0E *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_get_ce_pce_mask_v1A_0E;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -7741,7 +8735,7 @@ NV_STATUS rpcCtrlGetZbcClearTableEntry_v1A_0E(OBJGPU *pGpu, OBJRPC *pRpc, NvHand
 {
     NV_STATUS status;
     NV9096_CTRL_GET_ZBC_CLEAR_TABLE_ENTRY_PARAMS *pParams = (NV9096_CTRL_GET_ZBC_CLEAR_TABLE_ENTRY_PARAMS *)pParamStructPtr;
-    rpc_ctrl_get_zbc_clear_table_entry_v1A_0E *rpc_params = &rpc_message->ctrl_get_zbc_clear_table_entry_v1A_0E;
+    rpc_ctrl_get_zbc_clear_table_entry_v1A_0E *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_get_zbc_clear_table_entry_v1A_0E;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -7765,39 +8759,11 @@ NV_STATUS rpcCtrlGetZbcClearTableEntry_v1A_0E(OBJGPU *pGpu, OBJRPC *pRpc, NvHand
     return status;
 }
 
-NV_STATUS rpcCtrlGetNvlinkStatus_v23_04(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, void *pParamStructPtr)
-{
-    NV_STATUS status;
-    NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS *pParams = (NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS *)pParamStructPtr;
-    rpc_ctrl_get_nvlink_status_v23_04 *rpc_params = &rpc_message->ctrl_get_nvlink_status_v23_04;
-
-    status = rpcWriteCommonHeader(pGpu,
-                                  pRpc,
-                                  NV_VGPU_MSG_FUNCTION_CTRL_GET_NVLINK_STATUS,
-                                  sizeof(rpc_ctrl_get_nvlink_status_v23_04));
-    if (status != NV_OK)
-        return status;
-
-    rpc_params->hClient = hClient;
-    rpc_params->hObject = hObject;
-
-    status = serialize_NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS_v23_04(pParams, (NvU8 *) &rpc_params->ctrlParams, 0, NULL);
-    if (status != NV_OK)
-        return status;
-
-    status = _issueRpcAndWait(pGpu, pRpc);
-    if (status != NV_OK)
-        return status;
-
-    status = deserialize_NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS_v23_04(pParams, (NvU8 *) &rpc_params->ctrlParams, 0, NULL);
-    return status;
-}
-
 NV_STATUS rpcCtrlGetNvlinkStatus_v28_09(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, void *pParamStructPtr)
 {
     NV_STATUS status;
     NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS *pParams = (NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS *)pParamStructPtr;
-    rpc_ctrl_get_nvlink_status_v28_09 *rpc_params = &rpc_message->ctrl_get_nvlink_status_v28_09;
+    rpc_ctrl_get_nvlink_status_v28_09 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_get_nvlink_status_v28_09;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -7821,11 +8787,112 @@ NV_STATUS rpcCtrlGetNvlinkStatus_v28_09(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hCl
     return status;
 }
 
+NV_STATUS rpcCtrlGetNvlinkStatus_v2B_11(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, void *pParamStructPtr)
+{
+    NV_STATUS status;
+    NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS *pParams = (NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS *)pParamStructPtr;
+    rpc_ctrl_get_nvlink_status_v2B_11 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_get_nvlink_status_v2B_11;
+
+    status = rpcWriteCommonHeader(pGpu,
+                                  pRpc,
+                                  NV_VGPU_MSG_FUNCTION_CTRL_GET_NVLINK_STATUS,
+                                  sizeof(rpc_ctrl_get_nvlink_status_v2B_11));
+    if (status != NV_OK)
+        return status;
+
+    rpc_params->hClient = hClient;
+    rpc_params->hObject = hObject;
+
+    status = serialize_NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS_v2B_11(pParams, (NvU8 *) &rpc_params->ctrlParams, 0, NULL);
+    if (status != NV_OK)
+        return status;
+
+    status = _issueRpcAndWait(pGpu, pRpc);
+    if (status != NV_OK)
+        return status;
+
+    status = deserialize_NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS_v2B_11(pParams, (NvU8 *) &rpc_params->ctrlParams, 0, NULL);
+    return status;
+}
+
+NV_STATUS rpcCtrlGetNvlinkStatus_v2D_01(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, void *pParamStructPtr)
+{
+    NV_STATUS status;
+    NvU32 numLinksRead = 0;
+    NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS *pParams = (NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS *)pParamStructPtr;
+    rpc_ctrl_get_nvlink_status_v2D_01 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_get_nvlink_status_v2D_01;
+
+    // Calculate how many links we can fit in one RPC
+    NvU32 rpcHeaderSize = sizeof(rpc_message_header_v);
+    NvU32 rpcStructSize = sizeof(rpc_ctrl_get_nvlink_status_v2D_01);
+    NvU32 linkInfoSize  = sizeof(NV2080_CTRL_NVLINK_LINK_STATUS_INFO_v28_09);
+    NvU32 totalLinks = NV2080_CTRL_NVLINK_MAX_LINKS_v2D_01;
+
+    NvU32 rpcStructOverhead = rpcStructSize - (linkInfoSize * totalLinks);
+
+    // Available space for linkInfo in the 4KB buffer
+    NvU32 availableSpace = pRpc->maxRpcSize - rpcHeaderSize - rpcStructOverhead;
+    NvU32 maxLinksPerRpc = availableSpace / linkInfoSize;
+
+    // Safety check
+    if (maxLinksPerRpc == 0) {
+        NV_PRINTF(LEVEL_ERROR, "NVRM_RPC: Insufficient space for any links in RPC buffer\n");
+        return NV_ERR_BUFFER_TOO_SMALL;
+    }
+
+    // Initialize the output structure
+    portMemSet(pParams, 0, sizeof(*pParams));
+
+    // Loop to handle both single-pass and multi-pass
+    while (numLinksRead < totalLinks) {
+        NvU32 linksToRead = NV_MIN(totalLinks - numLinksRead, maxLinksPerRpc);
+
+        // Create a mask for the links we want to read in this pass
+        NvU64 linkMask = 0;
+        for (NvU32 i = 0; i < linksToRead; i++) {
+            linkMask |= (1ULL << (numLinksRead + i)); // Use absolute mask
+        }
+
+        // Calculate actual message size for THIS pass
+        NvU32 actualMessageSize = rpcStructOverhead + (linksToRead * linkInfoSize);
+
+        status = rpcWriteCommonHeader(pGpu,
+                                      pRpc,
+                                      NV_VGPU_MSG_FUNCTION_CTRL_GET_NVLINK_STATUS,
+                                      actualMessageSize);
+        if (status != NV_OK)
+            return status;
+
+        rpc_params->hClient = hClient;
+        rpc_params->hObject = hObject;
+
+        // Set the mask to indicate which links to read
+        rpc_params->ctrlParams.enabledLinks.masks[0] = linkMask;
+        rpc_params->ctrlParams.enabledLinks.lenMasks = 1;
+
+        status = serialize_NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS_v2D_01(pParams, (NvU8 *) &rpc_params->ctrlParams, 0, NULL);
+        if (status != NV_OK)
+            return status;
+
+        status = _issueRpcAndWait(pGpu, pRpc);
+        if (status != NV_OK)
+            return status;
+
+        status = deserialize_NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS_v2D_01(pParams, (NvU8 *) &rpc_params->ctrlParams, 0, NULL);
+        if (status != NV_OK)
+            return status;
+
+        numLinksRead += linksToRead;
+    }
+
+    return status;
+}
+
 NV_STATUS rpcCtrlGetP2pCaps_v1F_0D(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, void *pParamStructPtr)
 {
     NV_STATUS status;
     NV0000_CTRL_SYSTEM_GET_P2P_CAPS_PARAMS *pParams = (NV0000_CTRL_SYSTEM_GET_P2P_CAPS_PARAMS *)pParamStructPtr;
-    rpc_ctrl_get_p2p_caps_v1F_0D *rpc_params = &rpc_message->ctrl_get_p2p_caps_v1F_0D;
+    rpc_ctrl_get_p2p_caps_v1F_0D *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_get_p2p_caps_v1F_0D;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -7853,7 +8920,7 @@ NV_STATUS rpcCtrlGetP2pCapsMatrix_v1A_0E(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hC
 {
     NV_STATUS status;
     NV0000_CTRL_SYSTEM_GET_P2P_CAPS_MATRIX_PARAMS *pParams = (NV0000_CTRL_SYSTEM_GET_P2P_CAPS_MATRIX_PARAMS *)pParamStructPtr;
-    rpc_ctrl_get_p2p_caps_matrix_v1A_0E *rpc_params = &rpc_message->ctrl_get_p2p_caps_matrix_v1A_0E;
+    rpc_ctrl_get_p2p_caps_matrix_v1A_0E *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_get_p2p_caps_matrix_v1A_0E;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -7877,39 +8944,11 @@ NV_STATUS rpcCtrlGetP2pCapsMatrix_v1A_0E(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hC
     return status;
 }
 
-NV_STATUS rpcCtrlFbGetInfoV2_v25_0A(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, void *pParamStructPtr)
-{
-    NV_STATUS status;
-    NV2080_CTRL_FB_GET_INFO_V2_PARAMS *pParams = (NV2080_CTRL_FB_GET_INFO_V2_PARAMS *)pParamStructPtr;
-    rpc_ctrl_fb_get_info_v2_v25_0A *rpc_params = &rpc_message->ctrl_fb_get_info_v2_v25_0A;
-
-    status = rpcWriteCommonHeader(pGpu,
-                                  pRpc,
-                                  NV_VGPU_MSG_FUNCTION_CTRL_FB_GET_INFO_V2,
-                                  sizeof(rpc_ctrl_fb_get_info_v2_v25_0A));
-    if (status != NV_OK)
-        return status;
-
-    rpc_params->hClient = hClient;
-    rpc_params->hObject = hObject;
-
-    status = serialize_NV2080_CTRL_FB_GET_INFO_V2_PARAMS_v25_0A(pParams, (NvU8 *) &rpc_params->ctrlParams, 0, NULL);
-    if (status != NV_OK)
-        return status;
-
-    status = _issueRpcAndWait(pGpu, pRpc);
-    if (status != NV_OK)
-        return status;
-
-    status = deserialize_NV2080_CTRL_FB_GET_INFO_V2_PARAMS_v25_0A(pParams, (NvU8 *) &rpc_params->ctrlParams, 0, NULL);
-    return status;
-}
-
 NV_STATUS rpcCtrlFbGetInfoV2_v27_00(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, void *pParamStructPtr)
 {
     NV_STATUS status;
     NV2080_CTRL_FB_GET_INFO_V2_PARAMS *pParams = (NV2080_CTRL_FB_GET_INFO_V2_PARAMS *)pParamStructPtr;
-    rpc_ctrl_fb_get_info_v2_v27_00 *rpc_params = &rpc_message->ctrl_fb_get_info_v2_v27_00;
+    rpc_ctrl_fb_get_info_v2_v27_00 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_fb_get_info_v2_v27_00;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -7933,6 +8972,34 @@ NV_STATUS rpcCtrlFbGetInfoV2_v27_00(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient
     return status;
 }
 
+NV_STATUS rpcCtrlFbGetInfoV2_v2B_00(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, void *pParamStructPtr)
+{
+    NV_STATUS status;
+    NV2080_CTRL_FB_GET_INFO_V2_PARAMS *pParams = (NV2080_CTRL_FB_GET_INFO_V2_PARAMS *)pParamStructPtr;
+    rpc_ctrl_fb_get_info_v2_v2B_00 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_fb_get_info_v2_v2B_00;
+
+    status = rpcWriteCommonHeader(pGpu,
+                                  pRpc,
+                                  NV_VGPU_MSG_FUNCTION_CTRL_FB_GET_INFO_V2,
+                                  sizeof(rpc_ctrl_fb_get_info_v2_v2B_00));
+    if (status != NV_OK)
+        return status;
+
+    rpc_params->hClient = hClient;
+    rpc_params->hObject = hObject;
+
+    status = serialize_NV2080_CTRL_FB_GET_INFO_V2_PARAMS_v2B_00(pParams, (NvU8 *) &rpc_params->ctrlParams, 0, NULL);
+    if (status != NV_OK)
+        return status;
+
+    status = _issueRpcAndWait(pGpu, pRpc);
+    if (status != NV_OK)
+        return status;
+
+    status = deserialize_NV2080_CTRL_FB_GET_INFO_V2_PARAMS_v2B_00(pParams, (NvU8 *) &rpc_params->ctrlParams, 0, NULL);
+    return status;
+}
+
 NV_STATUS rpcUpdateGpmGuestBufferInfo_v27_01(OBJGPU *pGpu, OBJRPC *pRpc, NvU64 gpfn, NvU32 swizzId, NvU32 computeId,
                                              NvU32 bufSize, NvBool bMap)
 {
@@ -7943,11 +9010,31 @@ NV_STATUS rpcUpdateGpmGuestBufferInfo_v27_01(OBJGPU *pGpu, OBJRPC *pRpc, NvU64 g
     if (status != NV_OK)
         return status;
 
-    rpc_message->update_gpm_guest_buffer_info_v27_01.gpfn           = gpfn;
-    rpc_message->update_gpm_guest_buffer_info_v27_01.swizzId        = swizzId;
-    rpc_message->update_gpm_guest_buffer_info_v27_01.computeId      = computeId;
-    rpc_message->update_gpm_guest_buffer_info_v27_01.bufSize        = bufSize;
-    rpc_message->update_gpm_guest_buffer_info_v27_01.bMap           = bMap;
+    rpcGetVgpuMessageData(pRpc)->update_gpm_guest_buffer_info_v27_01.gpfn           = gpfn;
+    rpcGetVgpuMessageData(pRpc)->update_gpm_guest_buffer_info_v27_01.swizzId        = swizzId;
+    rpcGetVgpuMessageData(pRpc)->update_gpm_guest_buffer_info_v27_01.computeId      = computeId;
+    rpcGetVgpuMessageData(pRpc)->update_gpm_guest_buffer_info_v27_01.bufSize        = bufSize;
+    rpcGetVgpuMessageData(pRpc)->update_gpm_guest_buffer_info_v27_01.bMap           = bMap;
+
+    status = _issueRpcAndWait(pGpu, pRpc);
+    return status;
+}
+
+NV_STATUS rpcUpdateGpmGuestBufferInfo_v2B_07(OBJGPU *pGpu, OBJRPC *pRpc, NvU64 gpfn, NvU32 swizzId, NvU32 computeId,
+    NvU32 bufSize, NvBool bMap)
+{
+    NV_STATUS status = NV_OK;
+    status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_UPDATE_GPM_GUEST_BUFFER_INFO,
+                                  sizeof(rpc_update_gpm_guest_buffer_info_v2B_07));
+
+    if (status != NV_OK)
+        return status;
+
+    rpcGetVgpuMessageData(pRpc)->update_gpm_guest_buffer_info_v2B_07.gpfn           = gpfn;
+    rpcGetVgpuMessageData(pRpc)->update_gpm_guest_buffer_info_v2B_07.swizzId        = swizzId;
+    rpcGetVgpuMessageData(pRpc)->update_gpm_guest_buffer_info_v2B_07.computeId      = computeId;
+    rpcGetVgpuMessageData(pRpc)->update_gpm_guest_buffer_info_v2B_07.bufSize        = bufSize;
+    rpcGetVgpuMessageData(pRpc)->update_gpm_guest_buffer_info_v2B_07.bMap           = bMap;
 
     status = _issueRpcAndWait(pGpu, pRpc);
     return status;
@@ -7957,7 +9044,7 @@ NV_STATUS rpcCtrlGetMmuDebugMode_v1E_06(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hCl
 {
     NV_STATUS status = NV_OK;
     NV0090_CTRL_GET_MMU_DEBUG_MODE_PARAMS *pParams = (NV0090_CTRL_GET_MMU_DEBUG_MODE_PARAMS *)pParamStructPtr;
-    rpc_ctrl_get_mmu_debug_mode_v1E_06 *rpc_buffer_params = &rpc_message->ctrl_get_mmu_debug_mode_v1E_06;
+    rpc_ctrl_get_mmu_debug_mode_v1E_06 *rpc_buffer_params = &rpcGetVgpuMessageData(pRpc)->ctrl_get_mmu_debug_mode_v1E_06;
 
     status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CTRL_GET_MMU_DEBUG_MODE,
                                       sizeof(rpc_ctrl_get_mmu_debug_mode_v1E_06));
@@ -7987,37 +9074,16 @@ NV_STATUS rpcCtrlGetMmuDebugMode_v1E_06(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hCl
 
 NV_STATUS rpcCtrlFifoSetChannelProperties_v1A_16(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, void *pParamStructPtr)
 {
-    NV_STATUS status;
-    NV0080_CTRL_FIFO_SET_CHANNEL_PROPERTIES_PARAMS *pParams = (NV0080_CTRL_FIFO_SET_CHANNEL_PROPERTIES_PARAMS *)pParamStructPtr;
-    rpc_ctrl_fifo_set_channel_properties_v1A_16 *rpc_params = &rpc_message->ctrl_fifo_set_channel_properties_v1A_16;
+    osAssertFailed();
 
-    status = rpcWriteCommonHeader(pGpu,
-                                  pRpc,
-                                  NV_VGPU_MSG_FUNCTION_CTRL_FIFO_SET_CHANNEL_PROPERTIES,
-                                  sizeof(rpc_ctrl_fifo_set_channel_properties_v1A_16));
-    if (status != NV_OK)
-        return status;
-
-    rpc_params->hClient = hClient;
-    rpc_params->hObject = hObject;
-
-    status = serialize_NV0080_CTRL_FIFO_SET_CHANNEL_PROPERTIES_PARAMS_v03_00(pParams, (NvU8 *) &rpc_params->ctrlParams, 0, NULL);
-    if (status != NV_OK)
-        return status;
-
-    status = _issueRpcAndWait(pGpu, pRpc);
-    if (status != NV_OK)
-        return status;
-
-    status = deserialize_NV0080_CTRL_FIFO_SET_CHANNEL_PROPERTIES_PARAMS_v03_00(pParams, (NvU8 *) &rpc_params->ctrlParams, 0, NULL);
-    return status;
+    return NV_ERR_NOT_SUPPORTED;
 }
 
 NV_STATUS rpcCtrlBusSetP2pMapping_v29_08(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, void *pParamStructPtr)
 {
     NV_STATUS status;
     NV2080_CTRL_BUS_SET_P2P_MAPPING_PARAMS *pParams = (NV2080_CTRL_BUS_SET_P2P_MAPPING_PARAMS *)pParamStructPtr;
-    rpc_ctrl_bus_set_p2p_mapping_v29_08 *rpc_params = &rpc_message->ctrl_bus_set_p2p_mapping_v29_08;
+    rpc_ctrl_bus_set_p2p_mapping_v29_08 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_bus_set_p2p_mapping_v29_08;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -8041,39 +9107,11 @@ NV_STATUS rpcCtrlBusSetP2pMapping_v29_08(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hC
     return status;
 }
 
-NV_STATUS rpcCtrlBusSetP2pMapping_v21_03(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, void *pParamStructPtr)
-{
-    NV_STATUS status;
-    NV2080_CTRL_BUS_SET_P2P_MAPPING_PARAMS *pParams = (NV2080_CTRL_BUS_SET_P2P_MAPPING_PARAMS *)pParamStructPtr;
-    rpc_ctrl_bus_set_p2p_mapping_v21_03 *rpc_params = &rpc_message->ctrl_bus_set_p2p_mapping_v21_03;
-
-    status = rpcWriteCommonHeader(pGpu,
-                                  pRpc,
-                                  NV_VGPU_MSG_FUNCTION_CTRL_BUS_SET_P2P_MAPPING,
-                                  sizeof(rpc_ctrl_bus_set_p2p_mapping_v21_03));
-    if (status != NV_OK)
-        return status;
-
-    rpc_params->hClient = hClient;
-    rpc_params->hObject = hObject;
-
-    status = serialize_NV2080_CTRL_BUS_SET_P2P_MAPPING_PARAMS_v21_03(pParams, (NvU8 *) &rpc_params->params, 0, NULL);
-    if (status != NV_OK)
-        return status;
-
-    status = _issueRpcAndWait(pGpu, pRpc);
-    if (status != NV_OK)
-        return status;
-
-    status = deserialize_NV2080_CTRL_BUS_SET_P2P_MAPPING_PARAMS_v21_03(pParams, (NvU8 *) &rpc_params->params, 0, NULL);
-    return status;
-}
-
 NV_STATUS rpcCtrlBusUnsetP2pMapping_v21_03(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, void *pParamStructPtr)
 {
     NV_STATUS status;
     NV2080_CTRL_BUS_UNSET_P2P_MAPPING_PARAMS *pParams = (NV2080_CTRL_BUS_UNSET_P2P_MAPPING_PARAMS *)pParamStructPtr;
-    rpc_ctrl_bus_unset_p2p_mapping_v21_03 *rpc_params = &rpc_message->ctrl_bus_unset_p2p_mapping_v21_03;
+    rpc_ctrl_bus_unset_p2p_mapping_v21_03 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_bus_unset_p2p_mapping_v21_03;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -8101,7 +9139,7 @@ NV_STATUS rpcCtrlGpuGetInfoV2_v25_11(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClien
 {
     NV_STATUS status;
     NV2080_CTRL_GPU_GET_INFO_V2_PARAMS *pParams = (NV2080_CTRL_GPU_GET_INFO_V2_PARAMS *)pParamStructPtr;
-    rpc_ctrl_gpu_get_info_v2_v25_11 *rpc_params = &rpc_message->ctrl_gpu_get_info_v2_v25_11;
+    rpc_ctrl_gpu_get_info_v2_v25_11 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_gpu_get_info_v2_v25_11;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -8129,7 +9167,7 @@ NV_STATUS rpcCtrlGpuGetInfoV2_v2A_04(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClien
 {
     NV_STATUS status;
     NV2080_CTRL_GPU_GET_INFO_V2_PARAMS *pParams = (NV2080_CTRL_GPU_GET_INFO_V2_PARAMS *)pParamStructPtr;
-    rpc_ctrl_gpu_get_info_v2_v2A_04 *rpc_params = &rpc_message->ctrl_gpu_get_info_v2_v2A_04;
+    rpc_ctrl_gpu_get_info_v2_v2A_04 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_gpu_get_info_v2_v2A_04;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -8153,11 +9191,184 @@ NV_STATUS rpcCtrlGpuGetInfoV2_v2A_04(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClien
     return status;
 }
 
+NV_STATUS rpcCtrlGpuGetInfoV2_v2B_03(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, void *pParamStructPtr)
+{
+    NV_STATUS status;
+    NV2080_CTRL_GPU_GET_INFO_V2_PARAMS *pParams = (NV2080_CTRL_GPU_GET_INFO_V2_PARAMS *)pParamStructPtr;
+    rpc_ctrl_gpu_get_info_v2_v2B_03 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_gpu_get_info_v2_v2B_03;
+
+    status = rpcWriteCommonHeader(pGpu,
+                                  pRpc,
+                                  NV_VGPU_MSG_FUNCTION_CTRL_GPU_GET_INFO_V2,
+                                  sizeof(rpc_ctrl_gpu_get_info_v2_v2B_03));
+    if (status != NV_OK)
+        return status;
+
+    rpc_params->hClient = hClient;
+    rpc_params->hObject = hObject;
+
+    status = serialize_NV2080_CTRL_GPU_GET_INFO_V2_PARAMS_v2B_03(pParams, (NvU8 *) &rpc_params->params, 0, NULL);
+    if (status != NV_OK)
+        return status;
+
+    status = _issueRpcAndWait(pGpu, pRpc);
+    if (status != NV_OK)
+        return status;
+
+    status = deserialize_NV2080_CTRL_GPU_GET_INFO_V2_PARAMS_v2B_03(pParams, (NvU8 *) &rpc_params->params, 0, NULL);
+    return status;
+}
+
+NV_STATUS rpcCtrlGpuGetInfoV2_v2B_05(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient,
+                                     NvHandle hObject, void *pParamStructPtr)
+{
+    NV_STATUS status;
+    NV2080_CTRL_GPU_GET_INFO_V2_PARAMS *pParams = (NV2080_CTRL_GPU_GET_INFO_V2_PARAMS *)pParamStructPtr;
+    rpc_ctrl_gpu_get_info_v2_v2B_05 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_gpu_get_info_v2_v2B_05;
+
+    status = rpcWriteCommonHeader(pGpu,
+                                  pRpc,
+                                  NV_VGPU_MSG_FUNCTION_CTRL_GPU_GET_INFO_V2,
+                                  sizeof(rpc_ctrl_gpu_get_info_v2_v2B_05));
+    if (status != NV_OK)
+        return status;
+
+    rpc_params->hClient = hClient;
+    rpc_params->hObject = hObject;
+
+    status = serialize_NV2080_CTRL_GPU_GET_INFO_V2_PARAMS_v2B_05(pParams, (NvU8 *) &rpc_params->params, 0, NULL);
+    if (status != NV_OK)
+        return status;
+
+    status = _issueRpcAndWait(pGpu, pRpc);
+    if (status != NV_OK)
+        return status;
+
+    status = deserialize_NV2080_CTRL_GPU_GET_INFO_V2_PARAMS_v2B_05(pParams, (NvU8 *) &rpc_params->params, 0, NULL);
+    return status;
+}
+
+NV_STATUS rpcCtrlGpuGetInfoV2_v2B_0C(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient,
+                                     NvHandle hObject, void *pParamStructPtr)
+{
+    NV_STATUS status;
+    NV2080_CTRL_GPU_GET_INFO_V2_PARAMS *pParams = (NV2080_CTRL_GPU_GET_INFO_V2_PARAMS *)pParamStructPtr;
+    rpc_ctrl_gpu_get_info_v2_v2B_0C *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_gpu_get_info_v2_v2B_0C;
+
+    status = rpcWriteCommonHeader(pGpu,
+                                  pRpc,
+                                  NV_VGPU_MSG_FUNCTION_CTRL_GPU_GET_INFO_V2,
+                                  sizeof(rpc_ctrl_gpu_get_info_v2_v2B_0C));
+    if (status != NV_OK)
+        return status;
+
+    rpc_params->hClient = hClient;
+    rpc_params->hObject = hObject;
+
+    status = serialize_NV2080_CTRL_GPU_GET_INFO_V2_PARAMS_v2B_0C(pParams, (NvU8 *) &rpc_params->params, 0, NULL);
+    if (status != NV_OK)
+        return status;
+
+    status = _issueRpcAndWait(pGpu, pRpc);
+    if (status != NV_OK)
+        return status;
+
+    status = deserialize_NV2080_CTRL_GPU_GET_INFO_V2_PARAMS_v2B_0C(pParams, (NvU8 *) &rpc_params->params, 0, NULL);
+    return status;
+}
+
+NV_STATUS rpcCtrlGpuGetInfoV2_v2B_13(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient,
+                                     NvHandle hObject, void *pParamStructPtr)
+{
+    NV_STATUS status;
+    NV2080_CTRL_GPU_GET_INFO_V2_PARAMS *pParams = (NV2080_CTRL_GPU_GET_INFO_V2_PARAMS *)pParamStructPtr;
+    rpc_ctrl_gpu_get_info_v2_v2B_13 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_gpu_get_info_v2_v2B_13;
+
+    status = rpcWriteCommonHeader(pGpu,
+                                  pRpc,
+                                  NV_VGPU_MSG_FUNCTION_CTRL_GPU_GET_INFO_V2,
+                                  sizeof(rpc_ctrl_gpu_get_info_v2_v2B_13));
+    if (status != NV_OK)
+        return status;
+
+    rpc_params->hClient = hClient;
+    rpc_params->hObject = hObject;
+
+    status = serialize_NV2080_CTRL_GPU_GET_INFO_V2_PARAMS_v2B_13(pParams, (NvU8 *) &rpc_params->params, 0, NULL);
+    if (status != NV_OK)
+        return status;
+
+    status = _issueRpcAndWait(pGpu, pRpc);
+    if (status != NV_OK)
+        return status;
+
+    status = deserialize_NV2080_CTRL_GPU_GET_INFO_V2_PARAMS_v2B_13(pParams, (NvU8 *) &rpc_params->params, 0, NULL);
+    return status;
+}
+
+NV_STATUS rpcCtrlGpuGetInfoV2_v2E_0C(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient,
+                                     NvHandle hObject, void *pParamStructPtr)
+{
+    NV_STATUS status;
+    NV2080_CTRL_GPU_GET_INFO_V2_PARAMS *pParams = (NV2080_CTRL_GPU_GET_INFO_V2_PARAMS *)pParamStructPtr;
+    rpc_ctrl_gpu_get_info_v2_v2E_0C *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_gpu_get_info_v2_v2E_0C;
+
+    status = rpcWriteCommonHeader(pGpu,
+                                  pRpc,
+                                  NV_VGPU_MSG_FUNCTION_CTRL_GPU_GET_INFO_V2,
+                                  sizeof(rpc_ctrl_gpu_get_info_v2_v2E_0C));
+    if (status != NV_OK)
+        return status;
+
+    rpc_params->hClient = hClient;
+    rpc_params->hObject = hObject;
+
+    status = serialize_NV2080_CTRL_GPU_GET_INFO_V2_PARAMS_v2E_0C(pParams, (NvU8 *) &rpc_params->params, 0, NULL);
+    if (status != NV_OK)
+        return status;
+
+    status = _issueRpcAndWait(pGpu, pRpc);
+    if (status != NV_OK)
+        return status;
+
+    status = deserialize_NV2080_CTRL_GPU_GET_INFO_V2_PARAMS_v2E_0C(pParams, (NvU8 *) &rpc_params->params, 0, NULL);
+    return status;
+}
+
+NV_STATUS rpcCtrlGpuGetInfoV2_v30_0C(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient,
+                                     NvHandle hObject, void *pParamStructPtr)
+{
+    NV_STATUS status;
+    NV2080_CTRL_GPU_GET_INFO_V2_PARAMS *pParams = (NV2080_CTRL_GPU_GET_INFO_V2_PARAMS *)pParamStructPtr;
+    rpc_ctrl_gpu_get_info_v2_v30_0C *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_gpu_get_info_v2_v30_0C;
+
+    status = rpcWriteCommonHeader(pGpu,
+                                  pRpc,
+                                  NV_VGPU_MSG_FUNCTION_CTRL_GPU_GET_INFO_V2,
+                                  sizeof(rpc_ctrl_gpu_get_info_v2_v30_0C));
+    if (status != NV_OK)
+        return status;
+
+    rpc_params->hClient = hClient;
+    rpc_params->hObject = hObject;
+
+    status = serialize_NV2080_CTRL_GPU_GET_INFO_V2_PARAMS_v30_0C(pParams, (NvU8 *) &rpc_params->params, 0, NULL);
+    if (status != NV_OK)
+        return status;
+
+    status = _issueRpcAndWait(pGpu, pRpc);
+    if (status != NV_OK)
+        return status;
+
+    status = deserialize_NV2080_CTRL_GPU_GET_INFO_V2_PARAMS_v30_0C(pParams, (NvU8 *) &rpc_params->params, 0, NULL);
+    return status;
+}
+
 NV_STATUS rpcCtrlGpuMigratableOps_v21_07(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, NvHandle hObject, void *pParamStructPtr)
 {
     NV_STATUS status;
     NV2080_CTRL_GPU_MIGRATABLE_OPS_PARAMS *pParams = (NV2080_CTRL_GPU_MIGRATABLE_OPS_PARAMS *)pParamStructPtr;
-    rpc_ctrl_gpu_migratable_ops_v21_07 *rpc_params = &rpc_message->ctrl_gpu_migratable_ops_v21_07;
+    rpc_ctrl_gpu_migratable_ops_v21_07 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_gpu_migratable_ops_v21_07;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -8195,7 +9406,7 @@ NV_STATUS rpcCtrlDbgGetModeMmuDebug_v25_04(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle 
 {
     NV_STATUS status;
     NV83DE_CTRL_DEBUG_GET_MODE_MMU_DEBUG_PARAMS *pParams = (NV83DE_CTRL_DEBUG_GET_MODE_MMU_DEBUG_PARAMS *)pParamStructPtr;
-    rpc_ctrl_dbg_get_mode_mmu_debug_v25_04 *rpc_params = &rpc_message->ctrl_dbg_get_mode_mmu_debug_v25_04;
+    rpc_ctrl_dbg_get_mode_mmu_debug_v25_04 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_dbg_get_mode_mmu_debug_v25_04;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -8223,7 +9434,7 @@ NV_STATUS rpcCtrlDbgGetModeMmuGccDebug_v2A_05(OBJGPU *pGpu, OBJRPC *pRpc, NvHand
 {
     NV_STATUS status;
     NV83DE_CTRL_DEBUG_GET_MODE_MMU_GCC_DEBUG_PARAMS *pParams = (NV83DE_CTRL_DEBUG_GET_MODE_MMU_GCC_DEBUG_PARAMS *)pParamStructPtr;
-    rpc_ctrl_dbg_get_mode_mmu_gcc_debug_v2A_05 *rpc_params = &rpc_message->ctrl_dbg_get_mode_mmu_gcc_debug_v2A_05;
+    rpc_ctrl_dbg_get_mode_mmu_gcc_debug_v2A_05 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_dbg_get_mode_mmu_gcc_debug_v2A_05;
 
     status = rpcWriteCommonHeader(pGpu,
                                   pRpc,
@@ -8244,6 +9455,39 @@ NV_STATUS rpcCtrlDbgGetModeMmuGccDebug_v2A_05(OBJGPU *pGpu, OBJRPC *pRpc, NvHand
         return status;
 
     status = deserialize_NV83DE_CTRL_DEBUG_GET_MODE_MMU_GCC_DEBUG_PARAMS_v2A_05(pParams, (NvU8 *) &rpc_params->ctrlParams, 0, NULL);
+    return status;
+}
+
+NV_STATUS rpcSendGuestStunCompletion_v30_07
+(
+    OBJGPU *pGpu,
+    OBJRPC *pRpc,
+    NvU32 stunEventType,
+    NvU32 stunEventStatus
+)
+{
+    NV_STATUS status;
+    rpc_send_guest_stun_completion_v30_07 *rpc_params = &rpcGetVgpuMessageData(pRpc)->send_guest_stun_completion_v30_07;
+
+    if ((stunEventType != NV_VGPU_GPU_STUN_EVENT_TYPE_STUN) &&
+        (stunEventType != NV_VGPU_GPU_STUN_EVENT_TYPE_UNSTUN))
+    {
+        NV_PRINTF(LEVEL_ERROR,
+                  "Unknown STUN event type=%u\n", stunEventType);
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+
+    status = rpcWriteCommonHeader(pGpu,
+                                  pRpc,
+                                  NV_VGPU_MSG_FUNCTION_SEND_GUEST_STUN_COMPLETION,
+                                  sizeof(rpc_send_guest_stun_completion_v30_07));
+    if (status != NV_OK)
+        return status;
+
+    rpc_params->stunEventType   = stunEventType;
+    rpc_params->stunEventStatus = stunEventStatus;
+
+    status = _issueRpcAndWait(pGpu, pRpc);
     return status;
 }
 
@@ -8316,9 +9560,9 @@ NV_STATUS RmRpcSetGuestSystemInfo(OBJGPU *pGpu, OBJRPC *pRpc)
     if(sizeof(NV_VERSION_STRING) < NV0000_CTRL_CMD_SYSTEM_GET_VGX_SYSTEM_INFO_BUFFER_SIZE)
     {
         data_len = NV_ROUNDUP((NV0000_CTRL_CMD_SYSTEM_GET_VGX_SYSTEM_INFO_BUFFER_SIZE), sizeof(NvU32));
-        rpc_message->set_guest_system_info_v.guestDriverVersionBufferLength = data_len;
-        portStringCopy(rpc_message->set_guest_system_info_v.guestDriverVersion,
-                       sizeof(rpc_message->set_guest_system_info_v.guestDriverVersion),
+        rpcGetVgpuMessageData(pRpc)->set_guest_system_info_v.guestDriverVersionBufferLength = data_len;
+        portStringCopy(rpcGetVgpuMessageData(pRpc)->set_guest_system_info_v.guestDriverVersion,
+                       sizeof(rpcGetVgpuMessageData(pRpc)->set_guest_system_info_v.guestDriverVersion),
                        (const char*)NV_VERSION_STRING, data_len);
     }
     else
@@ -8329,9 +9573,9 @@ NV_STATUS RmRpcSetGuestSystemInfo(OBJGPU *pGpu, OBJRPC *pRpc)
     if(sizeof(NV_BUILD_BRANCH_VERSION) < NV0000_CTRL_CMD_SYSTEM_GET_VGX_SYSTEM_INFO_BUFFER_SIZE)
     {
         data_len = NV_ROUNDUP((NV0000_CTRL_CMD_SYSTEM_GET_VGX_SYSTEM_INFO_BUFFER_SIZE), sizeof(NvU32));
-        rpc_message->set_guest_system_info_v.guestVersionBufferLength = data_len;
-        portStringCopy(rpc_message->set_guest_system_info_v.guestVersion,
-                       sizeof(rpc_message->set_guest_system_info_v.guestVersion),
+        rpcGetVgpuMessageData(pRpc)->set_guest_system_info_v.guestVersionBufferLength = data_len;
+        portStringCopy(rpcGetVgpuMessageData(pRpc)->set_guest_system_info_v.guestVersion,
+                       sizeof(rpcGetVgpuMessageData(pRpc)->set_guest_system_info_v.guestVersion),
                        (const char*)NV_BUILD_BRANCH_VERSION, data_len);
     }
     else
@@ -8342,9 +9586,9 @@ NV_STATUS RmRpcSetGuestSystemInfo(OBJGPU *pGpu, OBJRPC *pRpc)
     if (sizeof(NV_DISPLAY_DRIVER_TITLE) < NV0000_CTRL_CMD_SYSTEM_GET_VGX_SYSTEM_INFO_BUFFER_SIZE)
     {
         data_len = NV_ROUNDUP((NV0000_CTRL_CMD_SYSTEM_GET_VGX_SYSTEM_INFO_BUFFER_SIZE), sizeof(NvU32));
-        rpc_message->set_guest_system_info_v.guestTitleBufferLength = data_len;
-        portStringCopy(rpc_message->set_guest_system_info_v.guestTitle,
-                       sizeof(rpc_message->set_guest_system_info_v.guestTitle),
+        rpcGetVgpuMessageData(pRpc)->set_guest_system_info_v.guestTitleBufferLength = data_len;
+        portStringCopy(rpcGetVgpuMessageData(pRpc)->set_guest_system_info_v.guestTitle,
+                       sizeof(rpcGetVgpuMessageData(pRpc)->set_guest_system_info_v.guestTitle),
                        (const char*)NV_DISPLAY_DRIVER_TITLE, data_len);
     }
     else
@@ -8352,20 +9596,20 @@ NV_STATUS RmRpcSetGuestSystemInfo(OBJGPU *pGpu, OBJRPC *pRpc)
         return NV_ERR_BUFFER_TOO_SMALL;
     }
 
-    rpc_message->set_guest_system_info_v.guestClNum = NV_BUILD_CHANGELIST_NUM;
-    rpc_message->set_guest_system_info_v.vgxVersionMajorNum = VGX_MAJOR_VERSION_NUMBER;
-    rpc_message->set_guest_system_info_v.vgxVersionMinorNum = VGX_MINOR_VERSION_NUMBER;
+    rpcGetVgpuMessageData(pRpc)->set_guest_system_info_v.guestClNum = NV_BUILD_CHANGELIST_NUM;
+    rpcGetVgpuMessageData(pRpc)->set_guest_system_info_v.vgxVersionMajorNum = VGX_MAJOR_VERSION_NUMBER;
+    rpcGetVgpuMessageData(pRpc)->set_guest_system_info_v.vgxVersionMinorNum = VGX_MINOR_VERSION_NUMBER;
 
     status = _issueRpcAndWait(pGpu, pRpc);
 
-    if ((status == NV_OK) && (vgpu_rpc_message_header_v->rpc_result_private != NV_OK))
+    if ((status == NV_OK) && (rpcGetVgpuMessageHeader(pRpc)->rpc_result_private != NV_OK))
     {
-        status = vgpu_rpc_message_header_v->rpc_result_private;
-        if ((rpc_message->set_guest_system_info_v.vgxVersionMajorNum != VGX_MAJOR_VERSION_NUMBER) ||
-            (rpc_message->set_guest_system_info_v.vgxVersionMinorNum != VGX_MINOR_VERSION_NUMBER))
+        status = rpcGetVgpuMessageHeader(pRpc)->rpc_result_private;
+        if ((rpcGetVgpuMessageData(pRpc)->set_guest_system_info_v.vgxVersionMajorNum != VGX_MAJOR_VERSION_NUMBER) ||
+            (rpcGetVgpuMessageData(pRpc)->set_guest_system_info_v.vgxVersionMinorNum != VGX_MINOR_VERSION_NUMBER))
         {
-            if (RPC_VERSION_FROM_VGX_VERSION(rpc_message->set_guest_system_info_v.vgxVersionMajorNum,
-                                             rpc_message->set_guest_system_info_v.vgxVersionMinorNum) >=
+            if (RPC_VERSION_FROM_VGX_VERSION(rpcGetVgpuMessageData(pRpc)->set_guest_system_info_v.vgxVersionMajorNum,
+                                             rpcGetVgpuMessageData(pRpc)->set_guest_system_info_v.vgxVersionMinorNum) >=
                 RPC_VERSION_FROM_VGX_VERSION(NV_VGPU_GRIDSW_VERSION_MIN_SUPPORTED_INTERNAL_MAJOR,
                                              NV_VGPU_GRIDSW_VERSION_MIN_SUPPORTED_INTERNAL_MINOR))
             {
@@ -8375,8 +9619,8 @@ NV_STATUS RmRpcSetGuestSystemInfo(OBJGPU *pGpu, OBJRPC *pRpc)
                           "NVRM_RPC: SetGuestSystemInfo: Retrying with the VGX version requested "
                           "by the host.\n", VGX_MAJOR_VERSION_NUMBER,
                           VGX_MINOR_VERSION_NUMBER,
-                          rpc_message->set_guest_system_info_v.vgxVersionMajorNum,
-                          rpc_message->set_guest_system_info_v.vgxVersionMinorNum);
+                          rpcGetVgpuMessageData(pRpc)->set_guest_system_info_v.vgxVersionMajorNum,
+                          rpcGetVgpuMessageData(pRpc)->set_guest_system_info_v.vgxVersionMinorNum);
                 status = _issueRpcAndWait(pGpu, pRpc);
             }
             else
@@ -8384,8 +9628,8 @@ NV_STATUS RmRpcSetGuestSystemInfo(OBJGPU *pGpu, OBJRPC *pRpc)
                 NV_PRINTF(LEVEL_ERROR,
                           "NVRM_RPC: SetGuestSystemInfo: The host version (%d.%d) is too old.\n"
                           "NVRM_RPC: SetGuestSystemInfo: Minimum required host version is %d.%d.\n",
-                          rpc_message->set_guest_system_info_v.vgxVersionMajorNum,
-                          rpc_message->set_guest_system_info_v.vgxVersionMinorNum,
+                          rpcGetVgpuMessageData(pRpc)->set_guest_system_info_v.vgxVersionMajorNum,
+                          rpcGetVgpuMessageData(pRpc)->set_guest_system_info_v.vgxVersionMinorNum,
                           NV_VGPU_GRIDSW_VERSION_MIN_SUPPORTED_INTERNAL_MAJOR,
                           NV_VGPU_GRIDSW_VERSION_MIN_SUPPORTED_INTERNAL_MINOR);
 
@@ -8401,15 +9645,15 @@ NV_STATUS RmRpcSetGuestSystemInfo(OBJGPU *pGpu, OBJRPC *pRpc)
     {
         if (rpcVgxVersion.majorNum != 0)
         {
-            if (rpcVgxVersion.majorNum != rpc_message->set_guest_system_info_v.vgxVersionMajorNum ||
-                rpcVgxVersion.minorNum != rpc_message->set_guest_system_info_v.vgxVersionMinorNum)
+            if (rpcVgxVersion.majorNum != rpcGetVgpuMessageData(pRpc)->set_guest_system_info_v.vgxVersionMajorNum ||
+                rpcVgxVersion.minorNum != rpcGetVgpuMessageData(pRpc)->set_guest_system_info_v.vgxVersionMinorNum)
             {
                 return NV_ERR_INVALID_STATE;
             }
         }
 
-        rpcVgxVersion.majorNum = rpc_message->set_guest_system_info_v.vgxVersionMajorNum;
-        rpcVgxVersion.minorNum = rpc_message->set_guest_system_info_v.vgxVersionMinorNum;
+        rpcVgxVersion.majorNum = rpcGetVgpuMessageData(pRpc)->set_guest_system_info_v.vgxVersionMajorNum;
+        rpcVgxVersion.minorNum = rpcGetVgpuMessageData(pRpc)->set_guest_system_info_v.vgxVersionMinorNum;
     }
 
 skip_ver_handshake:
@@ -8430,35 +9674,6 @@ skip_ver_handshake:
     return status;
 }
 
-NV_STATUS rpcSetGuestSystemInfoExt_v15_02(OBJGPU *pGpu, OBJRPC *pRpc)
-{
-    NV_STATUS status = NV_OK;
-
-    status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_SET_GUEST_SYSTEM_INFO_EXT,
-                       sizeof(rpc_set_guest_system_info_ext_v15_02));
-    if (status != NV_OK)
-        return status;
-
-    if (sizeof(STRINGIZE(NV_BUILD_BRANCH)) < NV0000_CTRL_CMD_SYSTEM_GET_VGX_SYSTEM_INFO_BUFFER_SIZE)
-    {
-        portStringCopy(rpc_message->set_guest_system_info_ext_v15_02.guestDriverBranch,
-                       sizeof(rpc_message->set_guest_system_info_ext_v15_02.guestDriverBranch),
-                       (const char*)STRINGIZE(NV_BUILD_BRANCH), sizeof(STRINGIZE(NV_BUILD_BRANCH)));
-    }
-    else
-    {
-        return NV_ERR_BUFFER_TOO_SMALL;
-    }
-
-    rpc_message->set_guest_system_info_ext_v15_02.domain = gpuGetDomain(pGpu);
-    rpc_message->set_guest_system_info_ext_v15_02.bus    = gpuGetBus(pGpu);
-    rpc_message->set_guest_system_info_ext_v15_02.device = gpuGetDevice(pGpu);
-
-    status = _issueRpcAndWait(pGpu, pRpc);
-
-    return status;
-}
-
 NV_STATUS rpcSetGuestSystemInfoExt_v25_1B(OBJGPU *pGpu, OBJRPC *pRpc)
 {
     NV_STATUS status = NV_OK;
@@ -8470,8 +9685,8 @@ NV_STATUS rpcSetGuestSystemInfoExt_v25_1B(OBJGPU *pGpu, OBJRPC *pRpc)
 
     if (sizeof(STRINGIZE(NV_BUILD_BRANCH)) < NV0000_CTRL_CMD_SYSTEM_GET_VGX_SYSTEM_INFO_BUFFER_SIZE)
     {
-        portStringCopy(rpc_message->set_guest_system_info_ext_v25_1B.guestDriverBranch,
-                       sizeof(rpc_message->set_guest_system_info_ext_v25_1B.guestDriverBranch),
+        portStringCopy(rpcGetVgpuMessageData(pRpc)->set_guest_system_info_ext_v25_1B.guestDriverBranch,
+                       sizeof(rpcGetVgpuMessageData(pRpc)->set_guest_system_info_ext_v25_1B.guestDriverBranch),
                        (const char*)STRINGIZE(NV_BUILD_BRANCH), sizeof(STRINGIZE(NV_BUILD_BRANCH)));
     }
     else
@@ -8479,11 +9694,45 @@ NV_STATUS rpcSetGuestSystemInfoExt_v25_1B(OBJGPU *pGpu, OBJRPC *pRpc)
         return NV_ERR_BUFFER_TOO_SMALL;
     }
 
-    rpc_message->set_guest_system_info_ext_v25_1B.domain = gpuGetDomain(pGpu);
-    rpc_message->set_guest_system_info_ext_v25_1B.bus    = gpuGetBus(pGpu);
-    rpc_message->set_guest_system_info_ext_v25_1B.device = gpuGetDevice(pGpu);
+    rpcGetVgpuMessageData(pRpc)->set_guest_system_info_ext_v25_1B.domain = gpuGetDomain(pGpu);
+    rpcGetVgpuMessageData(pRpc)->set_guest_system_info_ext_v25_1B.bus    = gpuGetBus(pGpu);
+    rpcGetVgpuMessageData(pRpc)->set_guest_system_info_ext_v25_1B.device = gpuGetDevice(pGpu);
 
-    rpc_message->set_guest_system_info_ext_v25_1B.gridBuildCsp = osGetGridCspSupport();
+    rpcGetVgpuMessageData(pRpc)->set_guest_system_info_ext_v25_1B.gridBuildCsp = osGetGridCspSupport();
+
+    status = _issueRpcAndWait(pGpu, pRpc);
+
+    return status;
+}
+
+NV_STATUS rpcSetGuestSystemInfoExt_v30_06(OBJGPU *pGpu, OBJRPC *pRpc)
+{
+    NV_STATUS status = NV_OK;
+
+    status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_SET_GUEST_SYSTEM_INFO_EXT,
+                       sizeof(rpc_set_guest_system_info_ext_v30_06));
+    if (status != NV_OK)
+        return status;
+
+    if (sizeof(STRINGIZE(NV_BUILD_BRANCH)) < NV0000_CTRL_CMD_SYSTEM_GET_VGX_SYSTEM_INFO_BUFFER_SIZE)
+    {
+        portStringCopy(rpcGetVgpuMessageData(pRpc)->set_guest_system_info_ext_v30_06.guestDriverBranch,
+                       sizeof(rpcGetVgpuMessageData(pRpc)->set_guest_system_info_ext_v30_06.guestDriverBranch),
+                       (const char*)STRINGIZE(NV_BUILD_BRANCH), sizeof(STRINGIZE(NV_BUILD_BRANCH)));
+    }
+    else
+    {
+        return NV_ERR_BUFFER_TOO_SMALL;
+    }
+
+    rpcGetVgpuMessageData(pRpc)->set_guest_system_info_ext_v30_06.domain = gpuGetDomain(pGpu);
+    rpcGetVgpuMessageData(pRpc)->set_guest_system_info_ext_v30_06.bus    = gpuGetBus(pGpu);
+    rpcGetVgpuMessageData(pRpc)->set_guest_system_info_ext_v30_06.device = gpuGetDevice(pGpu);
+
+    rpcGetVgpuMessageData(pRpc)->set_guest_system_info_ext_v30_06.gridBuildCsp =
+        osGetGridCspSupport();
+    rpcGetVgpuMessageData(pRpc)->set_guest_system_info_ext_v30_06.bGuestClkDomainEnumStyleEnabled =
+        NV_VGPU_GUEST_CLK_DOMAIN_ENUM_STYLE_ENABLE;
 
     status = _issueRpcAndWait(pGpu, pRpc);
 
@@ -8501,73 +9750,170 @@ NV_STATUS RmRpcPerfGetCurrentPstate(OBJGPU *pGpu,
     return NV_OK;
 }
 
-NV_STATUS rpcPerfGetLevelInfo_v03_00(OBJGPU *pGpu,
+NV_STATUS rpcPerfGetLevelInfo_v2B_0D(OBJGPU *pGpu,
                                      OBJRPC *pRpc,
                                      NvHandle hClient,
                                      NvHandle hObject,
-                                     NV2080_CTRL_PERF_GET_LEVEL_INFO_PARAMS *pParams,
+                                     NV2080_CTRL_PERF_GET_LEVEL_INFO_PARAMS *params,
                                      NV2080_CTRL_PERF_GET_CLK_INFO *pPerfClkInfos)
 {
     NV_STATUS status = NV_OK;
-    NvU32 i, message_buffer_remaining, paramSize;
-    NvU32 *mbuf_ptr, *param_ptr;
+    NV2080_CTRL_PERF_GET_LEVEL_INFO_V2_PARAMS pParams = {0};
+    rpc_perf_get_level_info_v2B_0D *rpc_buffer_params = &rpcGetVgpuMessageData(pRpc)->perf_get_level_info_v2B_0D;
+    NvU32 i;
 
-    // calculate variable param size
-    paramSize = pParams->perfGetClkInfoListSize * sizeof(NV2080_CTRL_PERF_GET_CLK_INFO);
-
-    message_buffer_remaining = pRpc->maxRpcSize - (sizeof(rpc_message_header_v) +
-                                               sizeof(rpc_perf_get_level_info_v03_00));
-    if (message_buffer_remaining < paramSize)
+    if (params->perfGetClkInfoListSize > NV2080_CTRL_PERF_CLK_MAX_DOMAINS_v2B_0D)
     {
-        // unable to fit all the entries in the message buffer
         NV_PRINTF(LEVEL_ERROR,
-                  "NVRM_RPC: PerfGetLevelInfo : requested %u bytes (but only room for %u)\n",
-                  paramSize, message_buffer_remaining);
-        return NV_ERR_GENERIC;
+                  "NVRM_RPC: PerfGetLevelInfo : List Size Exceeded for perfGetClkInfoList, currentSize:  %u (maxAllowedSize: %u)\n",
+                  params->perfGetClkInfoListSize, NV2080_CTRL_PERF_CLK_MAX_DOMAINS_v2B_0D);
+        status = NV_ERR_OUT_OF_RANGE;
+        goto exit;
     }
 
-    status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_PERF_GET_LEVEL_INFO, sizeof(rpc_perf_get_level_info_v03_00));
+    status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_PERF_GET_LEVEL_INFO, sizeof(rpc_perf_get_level_info_v2B_0D));
     if (status != NV_OK)
-        return status;
+        goto exit;
 
-    rpc_message->perf_get_level_info_v03_00.hClient                = hClient;
-    rpc_message->perf_get_level_info_v03_00.hObject                = hObject;
-    rpc_message->perf_get_level_info_v03_00.level                  = pParams->level;
-    rpc_message->perf_get_level_info_v03_00.flags                  = pParams->flags;
-    rpc_message->perf_get_level_info_v03_00.perfGetClkInfoListSize = pParams->perfGetClkInfoListSize;
-    rpc_message->perf_get_level_info_v03_00.param_size             = paramSize;
+    //Copy params to RPC buffer
+    rpc_buffer_params->hClient                = hClient;
+    rpc_buffer_params->hObject                = hObject;
 
-    mbuf_ptr = &rpc_message->perf_get_level_info_v03_00.params[0];
+    //Copy values to new RmCtrl Params from Old RmCtrl.
+    pParams.level                  = params->level;
+    pParams.flags                  = params->flags;
+    pParams.perfGetClkInfoListSize = params->perfGetClkInfoListSize;
 
-    // copy params into the message buffer
+    //Copy List params to RmCtrl Params.
     if (pPerfClkInfos)
     {
-        param_ptr = (NvU32 *)pPerfClkInfos;
-        for (i = 0; i < (pParams->perfGetClkInfoListSize * sizeof(NV2080_CTRL_PERF_GET_CLK_INFO)); i = i + sizeof(NvU32))
+        for (i = 0; i < params->perfGetClkInfoListSize ; i = i + 1)
         {
-            *mbuf_ptr++ = *param_ptr++;
+            pParams.perfGetClkInfoList[i].flags       = pPerfClkInfos[i].flags;
+            pParams.perfGetClkInfoList[i].domain      = pPerfClkInfos[i].domain;
+            pParams.perfGetClkInfoList[i].currentFreq = pPerfClkInfos[i].currentFreq;
+            pParams.perfGetClkInfoList[i].defaultFreq = pPerfClkInfos[i].defaultFreq;
+            pParams.perfGetClkInfoList[i].minFreq     = pPerfClkInfos[i].minFreq;
+            pParams.perfGetClkInfoList[i].maxFreq     = pPerfClkInfos[i].maxFreq;
         }
     }
+
+    status = serialize_NV2080_CTRL_PERF_GET_LEVEL_INFO_V2_PARAMS_v2B_0D(&pParams, (NvU8 *)&(rpc_buffer_params->params), 0, NULL);
+    if (status != NV_OK)
+        goto exit;
 
     status = _issueRpcAndWait(pGpu, pRpc);
 
     if (status == NV_OK)
     {
-        pParams->flags = rpc_message->perf_get_level_info_v03_00.flags;
-        mbuf_ptr  = &rpc_message->perf_get_level_info_v03_00.params[0];
+        status = deserialize_NV2080_CTRL_PERF_GET_LEVEL_INFO_V2_PARAMS_v2B_0D(&pParams, (NvU8 *)&(rpc_buffer_params->params), 0, NULL);
+        if (status != NV_OK)
+            goto exit;
 
-        // copy message buffer back to params
+        //Update the old RmCtrl Params.
+        params->flags = pParams.flags;
+
+        // copy RmCtrl Values back to List
         if (pPerfClkInfos)
         {
-            param_ptr = (NvU32 *)pPerfClkInfos;
-            for (i = 0; i < (pParams->perfGetClkInfoListSize * sizeof(NV2080_CTRL_PERF_GET_CLK_INFO)); i = i + sizeof(NvU32))
+            for (i = 0; i < (params->perfGetClkInfoListSize ); i = i + 1)
             {
-                *param_ptr++ = *mbuf_ptr++;
+                pPerfClkInfos[i].flags       = pParams.perfGetClkInfoList[i].flags;
+                pPerfClkInfos[i].domain      = pParams.perfGetClkInfoList[i].domain;
+                pPerfClkInfos[i].currentFreq = pParams.perfGetClkInfoList[i].currentFreq;
+                pPerfClkInfos[i].defaultFreq = pParams.perfGetClkInfoList[i].defaultFreq;
+                pPerfClkInfos[i].minFreq     = pParams.perfGetClkInfoList[i].minFreq;
+                pPerfClkInfos[i].maxFreq     = pParams.perfGetClkInfoList[i].maxFreq;
             }
         }
     }
+
+exit:
     return status;
 }
+
+NV_STATUS rpcPerfGetLevelInfo_v30_06(OBJGPU *pGpu,
+                                     OBJRPC *pRpc,
+                                     NvHandle hClient,
+                                     NvHandle hObject,
+                                     NV2080_CTRL_PERF_GET_LEVEL_INFO_PARAMS *params,
+                                     NV2080_CTRL_PERF_GET_CLK_INFO *pPerfClkInfos)
+{
+    NV_STATUS status = NV_OK;
+    NV2080_CTRL_PERF_GET_LEVEL_INFO_V2_PARAMS pParams = {0};
+    rpc_perf_get_level_info_v30_06 *rpc_buffer_params = &rpcGetVgpuMessageData(pRpc)->perf_get_level_info_v30_06;
+    NvU32 i;
+
+    if (params->perfGetClkInfoListSize > NV2080_CTRL_PERF_CLK_MAX_DOMAINS_v2B_0D)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+                  "NVRM_RPC: PerfGetLevelInfo : List Size Exceeded for perfGetClkInfoList, currentSize:  %u (maxAllowedSize: %u)\n",
+                  params->perfGetClkInfoListSize, NV2080_CTRL_PERF_CLK_MAX_DOMAINS_v2B_0D);
+        status = NV_ERR_OUT_OF_RANGE;
+        goto exit;
+    }
+
+    status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_PERF_GET_LEVEL_INFO, sizeof(rpc_perf_get_level_info_v30_06));
+    if (status != NV_OK)
+        goto exit;
+
+    //Copy params to RPC buffer
+    rpc_buffer_params->hClient = hClient;
+    rpc_buffer_params->hObject = hObject;
+
+    //Copy values to new RmCtrl Params from Old RmCtrl.
+    pParams.level                  = params->level;
+    pParams.flags                  = params->flags;
+    pParams.perfGetClkInfoListSize = params->perfGetClkInfoListSize;
+
+    //Copy List params to RmCtrl Params.
+    if (pPerfClkInfos)
+    {
+        for (i = 0; i < params->perfGetClkInfoListSize ; i = i + 1)
+        {
+            pParams.perfGetClkInfoList[i].flags       = pPerfClkInfos[i].flags;
+            pParams.perfGetClkInfoList[i].domain      = pPerfClkInfos[i].domain;
+            pParams.perfGetClkInfoList[i].currentFreq = pPerfClkInfos[i].currentFreq;
+            pParams.perfGetClkInfoList[i].defaultFreq = pPerfClkInfos[i].defaultFreq;
+            pParams.perfGetClkInfoList[i].minFreq     = pPerfClkInfos[i].minFreq;
+            pParams.perfGetClkInfoList[i].maxFreq     = pPerfClkInfos[i].maxFreq;
+        }
+    }
+
+    status = serialize_NV2080_CTRL_PERF_GET_LEVEL_INFO_V2_PARAMS_v30_06(&pParams, (NvU8 *)&(rpc_buffer_params->params), 0, NULL);
+    if (status != NV_OK)
+        goto exit;
+
+    status = _issueRpcAndWait(pGpu, pRpc);
+
+    if (status == NV_OK)
+    {
+        status = deserialize_NV2080_CTRL_PERF_GET_LEVEL_INFO_V2_PARAMS_v30_06(&pParams, (NvU8 *)&(rpc_buffer_params->params), 0, NULL);
+        if (status != NV_OK)
+            goto exit;
+
+        //Update the old RmCtrl Params.
+        params->flags = pParams.flags;
+
+        // copy RmCtrl Values back to List
+        if (pPerfClkInfos)
+        {
+            for (i = 0; i < (params->perfGetClkInfoListSize ); i = i + 1)
+            {
+                pPerfClkInfos[i].flags       = pParams.perfGetClkInfoList[i].flags;
+                pPerfClkInfos[i].domain      = pParams.perfGetClkInfoList[i].domain;
+                pPerfClkInfos[i].currentFreq = pParams.perfGetClkInfoList[i].currentFreq;
+                pPerfClkInfos[i].defaultFreq = pParams.perfGetClkInfoList[i].defaultFreq;
+                pPerfClkInfos[i].minFreq     = pParams.perfGetClkInfoList[i].minFreq;
+                pPerfClkInfos[i].maxFreq     = pParams.perfGetClkInfoList[i].maxFreq;
+            }
+        }
+    }
+
+exit:
+    return status;
+}
+
 
 NV_STATUS rpcSetSurfaceProperties_v07_07(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient,
                NVA080_CTRL_VGPU_DISPLAY_SET_SURFACE_PROPERTIES *pParams, NvBool bSkipCompare)
@@ -8575,7 +9921,7 @@ NV_STATUS rpcSetSurfaceProperties_v07_07(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hC
     NV_STATUS status = NV_OK;
     OBJVGPU *pVgpu = GPU_GET_VGPU(pGpu);
 
-    NVA080_CTRL_VGPU_DISPLAY_SET_SURFACE_PROPERTIES_v07_07 *rpc_params = &rpc_message->set_surface_properties_v07_07.params;
+    NVA080_CTRL_VGPU_DISPLAY_SET_SURFACE_PROPERTIES_v07_07 *rpc_params = &rpcGetVgpuMessageData(pRpc)->set_surface_properties_v07_07.params;
 
     /* return if vnc support is disabled */
     if (pVgpu && !pVgpu->bVncSupported)
@@ -8603,7 +9949,7 @@ NV_STATUS rpcSetSurfaceProperties_v07_07(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hC
     if (status != NV_OK)
         return status;
 
-    rpc_message->set_surface_properties_v07_07.hClient = hClient;
+    rpcGetVgpuMessageData(pRpc)->set_surface_properties_v07_07.hClient = hClient;
 
     rpc_params->headIndex          = pParams->headIndex;
     rpc_params->isPrimary          = pParams->isPrimary;
@@ -8641,18 +9987,20 @@ done:
     return status;
 }
 
-NV_STATUS rpcCleanupSurface_v03_00(OBJGPU *pGpu, OBJRPC *pRpc, NVA080_CTRL_VGPU_DISPLAY_CLEANUP_SURFACE_PARAMS *pParams)
+NV_STATUS rpcCleanupSurface_v03_00(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient,
+                                   NVA080_CTRL_VGPU_DISPLAY_CLEANUP_SURFACE_PARAMS *pParams)
 {
     NV_STATUS status = NV_OK;
     OBJVGPU *pVgpu = GPU_GET_VGPU(pGpu);
 
-    NVA080_CTRL_VGPU_DISPLAY_CLEANUP_SURFACE_PARAMS_v03_00 *rpc_params = &rpc_message->cleanup_surface_v03_00.params;
+    NVA080_CTRL_VGPU_DISPLAY_CLEANUP_SURFACE_PARAMS_v03_00 *rpc_params = &rpcGetVgpuMessageData(pRpc)->cleanup_surface_v03_00.params;
 
     /* return if vnc support is disabled */
     if (pVgpu && !pVgpu->bVncSupported)
         return status;
 
-    if (pVgpu && (pVgpu->last_surface_info.last_surface.headIndex == pParams->headIndex))
+    if (pVgpu && (pVgpu->last_surface_info.last_surface.headIndex == pParams->headIndex) &&
+                 (pVgpu->last_surface_info.hClient == hClient))
     {
         /* remove last surface information */
         portMemSet((void *)&(pVgpu->last_surface_info), 0, sizeof (pVgpu->last_surface_info));
@@ -8692,9 +10040,9 @@ NV_STATUS rpcUnloadingGuestDriver_v1F_07(OBJGPU *pGpu, OBJRPC *pRpc, NvBool bInP
     status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_UNLOADING_GUEST_DRIVER, sizeof(rpc_unloading_guest_driver_v1F_07));
     if (status != NV_OK)
         return status;
-    rpc_message->unloading_guest_driver_v1F_07.bInPMTransition = bInPMTransition;
-    rpc_message->unloading_guest_driver_v1F_07.bGc6Entering = bGc6Entering;
-    rpc_message->unloading_guest_driver_v1F_07.newLevel = newPMLevel;
+    rpcGetVgpuMessageData(pRpc)->unloading_guest_driver_v1F_07.bInPMTransition = bInPMTransition;
+    rpcGetVgpuMessageData(pRpc)->unloading_guest_driver_v1F_07.bGc6Entering = bGc6Entering;
+    rpcGetVgpuMessageData(pRpc)->unloading_guest_driver_v1F_07.newLevel = newPMLevel;
 
     status = _issueRpcAndWait(pGpu, pRpc);
 
@@ -8721,7 +10069,7 @@ cliresCtrlCmdDiagDumpRpc_IMPL
 
         while (i < pRpcDumpParams->firstEntryOffset)
         {
-            NV_ASSERT_OR_RETURN(rpcDumpRec.pHead, NV_ERR_INVALID_ARGUMENT);
+            NV_CHECK_OR_RETURN(LEVEL_ERROR, rpcDumpRec.pHead, NV_ERR_INVALID_ARGUMENT);
             rpcDumpRec.pHead = rpcDumpRec.pHead->pNext;
             i++;
         }
@@ -8849,45 +10197,45 @@ NV_STATUS rpcGpuExecRegOps_v12_01(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, 
     if (status != NV_OK)
         return status;
 
-    rpc_message->gpu_exec_reg_ops_v12_01.hClient = hClient;
-    rpc_message->gpu_exec_reg_ops_v12_01.hObject = hObject;
+    rpcGetVgpuMessageData(pRpc)->gpu_exec_reg_ops_v12_01.hClient = hClient;
+    rpcGetVgpuMessageData(pRpc)->gpu_exec_reg_ops_v12_01.hObject = hObject;
 
     // copy params into the message buffer
-    rpc_message->gpu_exec_reg_ops_v12_01.params.reg_op_params.hClientTarget     = pParams->hClientTarget;
-    rpc_message->gpu_exec_reg_ops_v12_01.params.reg_op_params.hChannelTarget    = pParams->hChannelTarget;
-    rpc_message->gpu_exec_reg_ops_v12_01.params.reg_op_params.regOpCount        = pParams->regOpCount;
-    rpc_message->gpu_exec_reg_ops_v12_01.params.reg_op_params.grRouteInfo.flags = pParams->grRouteInfo.flags;
-    rpc_message->gpu_exec_reg_ops_v12_01.params.reg_op_params.grRouteInfo.route = pParams->grRouteInfo.route;
+    rpcGetVgpuMessageData(pRpc)->gpu_exec_reg_ops_v12_01.params.reg_op_params.hClientTarget     = pParams->hClientTarget;
+    rpcGetVgpuMessageData(pRpc)->gpu_exec_reg_ops_v12_01.params.reg_op_params.hChannelTarget    = pParams->hChannelTarget;
+    rpcGetVgpuMessageData(pRpc)->gpu_exec_reg_ops_v12_01.params.reg_op_params.regOpCount        = pParams->regOpCount;
+    rpcGetVgpuMessageData(pRpc)->gpu_exec_reg_ops_v12_01.params.reg_op_params.grRouteInfo.flags = pParams->grRouteInfo.flags;
+    rpcGetVgpuMessageData(pRpc)->gpu_exec_reg_ops_v12_01.params.reg_op_params.grRouteInfo.route = pParams->grRouteInfo.route;
 
     while (regOpsExecuted < pParams->regOpCount){
         for (i = 0, j = regOpsExecuted; i < VGPU_MAX_REGOPS_PER_RPC && j < pParams->regOpCount; i++, j++)
         {
-            rpc_message->gpu_exec_reg_ops_v12_01.params.operations[i].regOp           = pRegOps[j].regOp;
-            rpc_message->gpu_exec_reg_ops_v12_01.params.operations[i].regType         = pRegOps[j].regType;
-            rpc_message->gpu_exec_reg_ops_v12_01.params.operations[i].regStatus       = pRegOps[j].regStatus;
-            rpc_message->gpu_exec_reg_ops_v12_01.params.operations[i].regQuad         = pRegOps[j].regQuad;
-            rpc_message->gpu_exec_reg_ops_v12_01.params.operations[i].regGroupMask    = pRegOps[j].regGroupMask;
-            rpc_message->gpu_exec_reg_ops_v12_01.params.operations[i].regSubGroupMask = pRegOps[j].regSubGroupMask;
-            rpc_message->gpu_exec_reg_ops_v12_01.params.operations[i].regOffset       = pRegOps[j].regOffset;
-            rpc_message->gpu_exec_reg_ops_v12_01.params.operations[i].regValueHi      = pRegOps[j].regValueHi;
-            rpc_message->gpu_exec_reg_ops_v12_01.params.operations[i].regValueLo      = pRegOps[j].regValueLo;
-            rpc_message->gpu_exec_reg_ops_v12_01.params.operations[i].regAndNMaskHi   = pRegOps[j].regAndNMaskHi;
-            rpc_message->gpu_exec_reg_ops_v12_01.params.operations[i].regAndNMaskLo   = pRegOps[j].regAndNMaskLo;
+            rpcGetVgpuMessageData(pRpc)->gpu_exec_reg_ops_v12_01.params.operations[i].regOp           = pRegOps[j].regOp;
+            rpcGetVgpuMessageData(pRpc)->gpu_exec_reg_ops_v12_01.params.operations[i].regType         = pRegOps[j].regType;
+            rpcGetVgpuMessageData(pRpc)->gpu_exec_reg_ops_v12_01.params.operations[i].regStatus       = pRegOps[j].regStatus;
+            rpcGetVgpuMessageData(pRpc)->gpu_exec_reg_ops_v12_01.params.operations[i].regQuad         = pRegOps[j].regQuad;
+            rpcGetVgpuMessageData(pRpc)->gpu_exec_reg_ops_v12_01.params.operations[i].regGroupMask    = pRegOps[j].regGroupMask;
+            rpcGetVgpuMessageData(pRpc)->gpu_exec_reg_ops_v12_01.params.operations[i].regSubGroupMask = pRegOps[j].regSubGroupMask;
+            rpcGetVgpuMessageData(pRpc)->gpu_exec_reg_ops_v12_01.params.operations[i].regOffset       = pRegOps[j].regOffset;
+            rpcGetVgpuMessageData(pRpc)->gpu_exec_reg_ops_v12_01.params.operations[i].regValueHi      = pRegOps[j].regValueHi;
+            rpcGetVgpuMessageData(pRpc)->gpu_exec_reg_ops_v12_01.params.operations[i].regValueLo      = pRegOps[j].regValueLo;
+            rpcGetVgpuMessageData(pRpc)->gpu_exec_reg_ops_v12_01.params.operations[i].regAndNMaskHi   = pRegOps[j].regAndNMaskHi;
+            rpcGetVgpuMessageData(pRpc)->gpu_exec_reg_ops_v12_01.params.operations[i].regAndNMaskLo   = pRegOps[j].regAndNMaskLo;
         }
-        rpc_message->gpu_exec_reg_ops_v12_01.params.reg_op_params.regOpCount = i;
+        rpcGetVgpuMessageData(pRpc)->gpu_exec_reg_ops_v12_01.params.reg_op_params.regOpCount = i;
 
         status = _issueRpcAndWait(pGpu, pRpc);
 
         if (status == NV_OK)
         {
-            status = vgpu_rpc_message_header_v->rpc_result_private;
+            status = rpcGetVgpuMessageHeader(pRpc)->rpc_result_private;
             if (status == NV_OK)
             {
                 for (i = 0, j = regOpsExecuted; i < VGPU_MAX_REGOPS_PER_RPC && j < pParams->regOpCount; i++, j++)
                 {
-                    pRegOps[j].regStatus  = rpc_message->gpu_exec_reg_ops_v12_01.params.operations[i].regStatus;
-                    pRegOps[j].regValueHi = rpc_message->gpu_exec_reg_ops_v12_01.params.operations[i].regValueHi;
-                    pRegOps[j].regValueLo = rpc_message->gpu_exec_reg_ops_v12_01.params.operations[i].regValueLo;
+                    pRegOps[j].regStatus  = rpcGetVgpuMessageData(pRpc)->gpu_exec_reg_ops_v12_01.params.operations[i].regStatus;
+                    pRegOps[j].regValueHi = rpcGetVgpuMessageData(pRpc)->gpu_exec_reg_ops_v12_01.params.operations[i].regValueHi;
+                    pRegOps[j].regValueLo = rpcGetVgpuMessageData(pRpc)->gpu_exec_reg_ops_v12_01.params.operations[i].regValueLo;
                 }
             }
             else
@@ -8904,96 +10252,6 @@ NV_STATUS rpcGpuExecRegOps_v12_01(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClient, 
 NV_STATUS rpcGetConsolidatedStaticInfo_v1A_05(OBJGPU *pGpu, OBJRPC *pRpc)
 {
     return NV_ERR_NOT_SUPPORTED;
-}
-
-NV_STATUS rpcGetStaticData_v25_0E(OBJGPU *pGpu, OBJRPC *pRpc)
-{
-    NV_STATUS status;
-    NvU32 headerLength;
-    NvU32 offset = 0, remainedBytes = 0;
-    NvU32 size = 0, maxPayloadSize = 0, totalRpcSize = 0;
-    NvU8 *pRpcPayload = NULL;
-
-    headerLength = sizeof(rpc_message_header_v) + sizeof(rpc_get_static_data_v25_0E);
-    if (headerLength > pRpc->maxRpcSize)
-    {
-        NV_PRINTF(LEVEL_ERROR,
-                  "vGPU static data parameters size (0x%x) exceed message_buffer "
-                  "size (0x%x)\n", headerLength, pRpc->maxRpcSize);
-        return NV_ERR_INSUFFICIENT_RESOURCES;
-    }
-
-    status = getStaticDataRpcBufferSize(pGpu, &pRpc->rpcStructureCopy, &totalRpcSize);
-    maxPayloadSize = pRpc->maxRpcSize - headerLength;
-
-    remainedBytes = totalRpcSize;
-
-    // Create a temporary buffer
-    pRpcPayload = portMemAllocNonPaged(totalRpcSize);
-    if (pRpcPayload == NULL)
-    {
-        NV_PRINTF(LEVEL_ERROR, "no memory for temporary buffer\n");
-        return NV_ERR_INSUFFICIENT_RESOURCES;
-    }
-
-    offset = 0;
-    while (remainedBytes)
-    {
-        if (remainedBytes > maxPayloadSize)
-        {
-            size = maxPayloadSize;
-        }
-        else
-        {
-            size = remainedBytes;
-        }
-
-        status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_GET_STATIC_DATA,
-                                      sizeof(rpc_get_static_data_v25_0E) + size);
-        if (status != NV_OK)
-            goto exit;
-
-        rpc_message->get_static_data_v25_0E.offset = offset;
-        rpc_message->get_static_data_v25_0E.size   = size;
-
-        status = _issueRpcAndWait(pGpu, pRpc);
-
-        if (status == NV_OK)
-        {
-            portMemCopy(pRpcPayload + offset, size, rpc_message->get_static_data_v25_0E.payload, size);
-            offset += size;
-            remainedBytes -= size;
-        }
-        else
-        {
-            goto exit;
-        }
-    }
-
-    if (status == NV_OK)
-    {
-        VGPU_STATIC_INFO *pVSI = GPU_GET_STATIC_INFO(pGpu);
-
-        status = copyPayloadToStaticData(pGpu, &pRpc->rpcStructureCopy, pRpcPayload, totalRpcSize, pVSI);
-        if (status != NV_OK)
-        {
-            NV_PRINTF(LEVEL_ERROR,
-                      "Failed to copy the data from RPC to Static Info buffer. Status :%x\n", status);
-            goto exit;
-        }
-
-        NV_RM_RPC_GET_CONSOLIDATED_GR_STATIC_INFO(pGpu, status);
-        if (status != NV_OK)
-        {
-            NV_PRINTF(LEVEL_ERROR, "NVRM_RPC: GET_CONSOLIDATED_GR_STATIC_INFO failed.\n");
-            goto exit;
-        }
-    }
-
-exit :
-    portMemFree(pRpcPayload);
-
-    return status;
 }
 
 NV_STATUS
@@ -9053,13 +10311,13 @@ rpcGetStaticData_v27_01(OBJGPU *pGpu, OBJRPC *pRpc)
         if (status != NV_OK)
             goto exit;
 
-        rpc_message->get_static_data_v27_01.offset = offset;
-        rpc_message->get_static_data_v27_01.size   = size;
+        rpcGetVgpuMessageData(pRpc)->get_static_data_v27_01.offset = offset;
+        rpcGetVgpuMessageData(pRpc)->get_static_data_v27_01.size   = size;
         status = _issueRpcAndWait(pGpu, pRpc);
         if (status != NV_OK)
             goto exit;
 
-        portMemCopy(pRpcPayload + offset, size, rpc_message->get_static_data_v27_01.payload, size);
+        portMemCopy(pRpcPayload + offset, size, rpcGetVgpuMessageData(pRpc)->get_static_data_v27_01.payload, size);
         offset += size;
         remainedBytes -= size;
     }
@@ -9069,6 +10327,124 @@ rpcGetStaticData_v27_01(OBJGPU *pGpu, OBJRPC *pRpc)
     {
         NV_PRINTF(LEVEL_ERROR,
                   "Failed to copy the data from RPC to Static Info buffer. Status :%x\n", status);
+        goto exit;
+    }
+
+    NV_RM_RPC_GET_CONSOLIDATED_GR_STATIC_INFO(pGpu, status);
+    if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR, "NVRM_RPC: GET_CONSOLIDATED_GR_STATIC_INFO failed.\n");
+        goto exit;
+    }
+
+exit :
+    portMemFree(pRpcPayload);
+    return status;
+}
+
+NV_STATUS
+rpcGetStaticData_v2D_00(OBJGPU *pGpu, OBJRPC *pRpc)
+{
+    NV_STATUS           status;
+    NvU32               headerLength;
+    NvU32               offset          = 0;
+    NvU32               remainedBytes   = 0;
+    NvU32               size            = 0;
+    NvU32               maxPayloadSize  = 0;
+    NvU32               totalRpcSize    = 0;
+    NvU8               *pRpcPayload     = NULL;
+    VGPU_STATIC_INFO   *pVSI            = GPU_GET_STATIC_INFO(pGpu);
+    OBJGRIDDISPLAYLESS *pGridDisplayless = GPU_GET_GRIDDISPLAYLESS(pGpu);
+
+    headerLength = sizeof(rpc_message_header_v) + sizeof(rpc_get_static_data_v2D_00);
+    if (headerLength > pRpc->maxRpcSize)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+                  "vGPU static data parameters size (0x%x) exceed message_buffer "
+                  "size (0x%x)\n", headerLength, pRpc->maxRpcSize);
+        return NV_ERR_INSUFFICIENT_RESOURCES;
+    }
+
+    status = getStaticDataRpcBufferSize(pGpu, &pRpc->rpcStructureCopy, &totalRpcSize);
+    if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+                  "getStaticDataRpcBufferSize is failed. status: 0x%x\n", status);
+        return status;
+    }
+
+    maxPayloadSize = pRpc->maxRpcSize - headerLength;
+    remainedBytes = totalRpcSize;
+    // Create a temporary buffer
+    pRpcPayload = portMemAllocNonPaged(totalRpcSize);
+    if (pRpcPayload == NULL)
+    {
+        NV_PRINTF(LEVEL_ERROR, "no memory for temporary buffer\n");
+        return NV_ERR_INSUFFICIENT_RESOURCES;
+    }
+
+    offset = 0;
+    while (remainedBytes)
+    {
+        if (remainedBytes > maxPayloadSize)
+        {
+            size = maxPayloadSize;
+        }
+        else
+        {
+            size = remainedBytes;
+        }
+
+        status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_GET_STATIC_DATA,
+                                      sizeof(rpc_get_static_data_v2D_00) + size);
+        if (status != NV_OK)
+            goto exit;
+
+        rpcGetVgpuMessageData(pRpc)->get_static_data_v2D_00.offset = offset;
+        rpcGetVgpuMessageData(pRpc)->get_static_data_v2D_00.size   = size;
+        status = _issueRpcAndWait(pGpu, pRpc);
+        if (status != NV_OK)
+            goto exit;
+
+        portMemCopy(pRpcPayload + offset, size, rpcGetVgpuMessageData(pRpc)->get_static_data_v2D_00.payload, size);
+        offset += size;
+        remainedBytes -= size;
+    }
+
+    status = copyPayloadToStaticData(pGpu, &pRpc->rpcStructureCopy, pRpcPayload, totalRpcSize, pVSI);
+    if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+                  "Failed to copy the data from RPC to Static Info buffer. Status :%x\n", status);
+        goto exit;
+    }
+
+    status = griddisplaylessUpdateHeadNumInfo(pGridDisplayless,
+                (NVA083_CTRL_VIRTUAL_DISPLAY_GET_NUM_HEADS_PARAMS *)&pVSI->heads);
+    if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+                  "Failed to set the numHeads param in GRIDDISPLAYLESS object. Status :%x\n",
+                  status);
+        goto exit;
+    }
+
+    status = griddisplaylessUpdateMaxResInfo(pGridDisplayless,
+                (NVA083_CTRL_VIRTUAL_DISPLAY_GET_MAX_RESOLUTION_PARAMS *)&pVSI->maxRes);
+    if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+                  "Failed to set maximum allowed resolution param in GRIDDISPLAYLESS "
+                  "object. Status :%x\n", status);
+        goto exit;
+    }
+
+    status = griddisplaylessUpdateMaxPixels(pGridDisplayless, pVSI->vgpuConfig.maxPixels);
+    if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+                  "Failed to set maximum allowed pixel limit param in GRIDDISPLAYLESS "
+                  "object. Status :%x\n", status);
         goto exit;
     }
 
@@ -9134,14 +10510,14 @@ NV_STATUS rpcGetConsolidatedGrStaticInfo_v1B_04(OBJGPU *pGpu, OBJRPC *pRpc)
         if (status != NV_OK)
             goto exit;
 
-        rpc_message->get_consolidated_gr_static_info_v1B_04.offset = offset;
-        rpc_message->get_consolidated_gr_static_info_v1B_04.size   = size;
+        rpcGetVgpuMessageData(pRpc)->get_consolidated_gr_static_info_v1B_04.offset = offset;
+        rpcGetVgpuMessageData(pRpc)->get_consolidated_gr_static_info_v1B_04.size   = size;
 
 
         status = _issueRpcAndWait(pGpu, pRpc);
         if (status == NV_OK)
         {
-            portMemCopy(pConsolidatedRpcPayload + offset, size, rpc_message->get_consolidated_gr_static_info_v1B_04.payload, size);
+            portMemCopy(pConsolidatedRpcPayload + offset, size, rpcGetVgpuMessageData(pRpc)->get_consolidated_gr_static_info_v1B_04.payload, size);
             offset += size;
             remainedBytes -= size;
         }
@@ -9178,7 +10554,7 @@ NV_STATUS rpcGetGspStaticInfo_v14_00(OBJGPU *pGpu, OBJRPC *pRpc)
     {
         NvU32 headerLength;
         GspStaticConfigInfo *pSCI = GPU_GET_GSP_STATIC_INFO(pGpu);
-        GspStaticConfigInfo *rpcInfo = (GspStaticConfigInfo *)&rpc_message->get_gsp_static_info_v14_00.data;
+        GspStaticConfigInfo *rpcInfo = (GspStaticConfigInfo *)&rpcGetVgpuMessageData(pRpc)->get_gsp_static_info_v14_00.data;
 
         NV_ASSERT_OR_RETURN(pSCI, NV_ERR_INVALID_POINTER);
 
@@ -9216,7 +10592,7 @@ NV_STATUS rpcUpdateBarPde_v15_00(OBJGPU *pGpu, OBJRPC *pRpc, NV_RPC_UPDATE_PDE_B
 
     if (IS_GSP_CLIENT(pGpu))
     {
-        UpdateBarPde_v15_00 *rpc_params = &rpc_message->update_bar_pde_v15_00.info;
+        UpdateBarPde_v15_00 *rpc_params = &rpcGetVgpuMessageData(pRpc)->update_bar_pde_v15_00.info;
 
         status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_UPDATE_BAR_PDE,
                                     sizeof(rpc_update_bar_pde_v15_00));
@@ -9239,7 +10615,7 @@ NV_STATUS rpcSetPageDirectory_v1E_05(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClien
                                 NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS *pParams)
 {
     NV_STATUS status = NV_OK;
-    NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS_v1E_05 *rpc_params = &rpc_message->set_page_directory_v1E_05.params;
+    NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS_v1E_05 *rpc_params = &rpcGetVgpuMessageData(pRpc)->set_page_directory_v1E_05.params;
 
     if (hypervisorIsType(OS_HYPERVISOR_HYPERV))
     {
@@ -9254,8 +10630,8 @@ NV_STATUS rpcSetPageDirectory_v1E_05(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hClien
     if (status != NV_OK)
         return status;
 
-    rpc_message->set_page_directory_v1E_05.hClient = hClient;
-    rpc_message->set_page_directory_v1E_05.hDevice = hDevice;
+    rpcGetVgpuMessageData(pRpc)->set_page_directory_v1E_05.hClient = hClient;
+    rpcGetVgpuMessageData(pRpc)->set_page_directory_v1E_05.hDevice = hDevice;
 
     rpc_params->physAddress     = pParams->physAddress;
     rpc_params->numEntries      = pParams->numEntries;
@@ -9275,14 +10651,14 @@ NV_STATUS rpcUnsetPageDirectory_v1E_05(OBJGPU *pGpu, OBJRPC *pRpc, NvHandle hCli
                                        NV0080_CTRL_DMA_UNSET_PAGE_DIRECTORY_PARAMS *pParams)
 {
     NV_STATUS status = NV_OK;
-    NV0080_CTRL_DMA_UNSET_PAGE_DIRECTORY_PARAMS_v1E_05 *rpc_params = &rpc_message->unset_page_directory_v1E_05.params;
+    NV0080_CTRL_DMA_UNSET_PAGE_DIRECTORY_PARAMS_v1E_05 *rpc_params = &rpcGetVgpuMessageData(pRpc)->unset_page_directory_v1E_05.params;
 
     status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_UNSET_PAGE_DIRECTORY, sizeof(rpc_unset_page_directory_v1E_05));
     if (status != NV_OK)
         return status;
 
-    rpc_message->unset_page_directory_v1E_05.hClient = hClient;
-    rpc_message->unset_page_directory_v1E_05.hDevice = hDevice;
+    rpcGetVgpuMessageData(pRpc)->unset_page_directory_v1E_05.hClient = hClient;
+    rpcGetVgpuMessageData(pRpc)->unset_page_directory_v1E_05.hDevice = hDevice;
 
     rpc_params->hVASpace    = pParams->hVASpace;
     rpc_params->subDeviceId = pParams->subDeviceId;
@@ -9508,7 +10884,7 @@ static NV_STATUS _saveHibernationDataNonGsp(OBJGPU *pGpu, OBJRPC *pRpc)
     NvU32 size = 0, maxPayloadSize = 0, totalHibernationDataSize = 0;
     OBJVGPU *pVgpu = GPU_GET_VGPU(pGpu);
     NvU8 *pHibernationData = NULL;
-    rpc_save_hibernation_data_v1E_0E *shd = &rpc_message->save_hibernation_data_v1E_0E;
+    rpc_save_hibernation_data_v1E_0E *shd = &rpcGetVgpuMessageData(pRpc)->save_hibernation_data_v1E_0E;
 
     headerLength = sizeof(rpc_message_header_v) + sizeof(rpc_save_hibernation_data_v1E_0E);
     maxPayloadSize = pRpc->maxRpcSize - headerLength;
@@ -9617,7 +10993,7 @@ static NV_STATUS _restoreHibernationDataNonGsp(OBJGPU *pGpu, OBJRPC *pRpc)
     NvU32 size = 0, maxPayloadSize = 0;
     OBJVGPU *pVgpu = GPU_GET_VGPU(pGpu);
     NvU8 *pHibernationData = pVgpu->hibernationData.buffer;
-    rpc_restore_hibernation_data_v1E_0E *rhd = &rpc_message->restore_hibernation_data_v1E_0E;
+    rpc_restore_hibernation_data_v1E_0E *rhd = &rpcGetVgpuMessageData(pRpc)->restore_hibernation_data_v1E_0E;
 
     headerLength = sizeof(rpc_message_header_v) + sizeof(rpc_restore_hibernation_data_v1E_0E);
     maxPayloadSize = pRpc->maxRpcSize - headerLength;
@@ -9684,12 +11060,19 @@ NV_STATUS rpcSetupHibernationBuffer_v2A_06(OBJGPU *pGpu, OBJRPC *pRpc)
     OBJVGPU *pVgpu = GPU_GET_VGPU(pGpu);
 
     addrBuf = vgpuGspMakeBufferAddress(&pVgpu->gspHibernateShrdBufInfo, pVgpu->gspHibernateShrdBufInfo.pfn);
+    if (addrBuf == VGPU_GSP_BUF_ADDR_V1_VALIDITY_INVALID)
+    {
+        NV_PRINTF(LEVEL_ERROR, "RPC: Failed to construct hibernation buffer address\n");
+        status = NV_ERR_INVALID_ADDRESS;
+        goto exit;
+    }
+
     status  = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_SETUP_HIBERNATION_BUFFER,
                                    sizeof(rpc_setup_hibernation_buffer_v2A_06));
     if (status != NV_OK)
         goto exit;
 
-    rpc_message->setup_hibernation_buffer_v2A_06.bufferAddr = addrBuf;
+    rpcGetVgpuMessageData(pRpc)->setup_hibernation_buffer_v2A_06.bufferAddr = addrBuf;
 
     status = _issueRpcAndWait(pGpu, pRpc);
     if (status != NV_OK)
@@ -9741,11 +11124,11 @@ NV_STATUS rpcGetEngineUtilization_v09_0C_GetPidList(OBJGPU *pGpu,
     if (status != NV_OK)
         return status;
 
-    rpc_message->get_engine_utilization_v.hClient    = hClient;
-    rpc_message->get_engine_utilization_v.hObject    = hObject;
-    rpc_message->get_engine_utilization_v.cmd        = cmd;
+    rpcGetVgpuMessageData(pRpc)->get_engine_utilization_v.hClient    = hClient;
+    rpcGetVgpuMessageData(pRpc)->get_engine_utilization_v.hObject    = hObject;
+    rpcGetVgpuMessageData(pRpc)->get_engine_utilization_v.cmd        = cmd;
 
-    pParams = &rpc_message->get_engine_utilization_v.params;
+    pParams = &rpcGetVgpuMessageData(pRpc)->get_engine_utilization_v.params;
 
     // copy params into the message buffer
     NV0000_CTRL_GPUACCT_GET_ACCOUNTING_PIDS_PARAMS_v *rpcPidStruct = &pParams->getAccountingPidList;
@@ -9770,74 +11153,6 @@ NV_STATUS rpcGetEngineUtilization_v09_0C_GetPidList(OBJGPU *pGpu,
     return status;
 }
 
-NV_STATUS rpcGetEngineUtilization_v09_0C(OBJGPU *pGpu,
-                                         OBJRPC *pRpc,
-                                         NvHandle hClient,
-                                         NvHandle hObject,
-                                         NvU32 cmd,
-                                         void *pParamStructPtr,
-                                         NvU32 paramSize)
-{
-    NV_STATUS                 status;
-    NvU32                     message_buffer_remaining;
-    NvU32                     rpc_param_header_size;
-    vgpuGetEngineUtilization_data_v *pParams;
-
-    NV_ASSERT_OR_RETURN(pParamStructPtr != NULL, NV_ERR_INVALID_PARAMETER);
-
-    if (cmd == NV0000_CTRL_CMD_GPUACCT_GET_ACCOUNTING_PIDS)
-    {
-        return rpcGetEngineUtilization_v09_0C_GetPidList(pGpu,
-                                                         pRpc,
-                                                         hClient,
-                                                         hObject,
-                                                         cmd,
-                                                         pParamStructPtr,
-                                                         paramSize);
-    }
-
-    /*
-     * vgpuGetEngineUtilization_data_v07_01 gives the size of largest member of the union.
-     * Hence for correctly calculating size of rpc data, subtract size of rpc_get_engine_utilization
-     */
-    rpc_param_header_size = sizeof(rpc_get_engine_utilization_v) - sizeof(vgpuGetEngineUtilization_data_v);
-
-    message_buffer_remaining = pRpc->maxRpcSize - (sizeof(rpc_message_header_v) +
-                                               rpc_param_header_size);
-    if (message_buffer_remaining < paramSize)
-    {
-        // unable to fit all the entries in the message buffer
-        NV_PRINTF(LEVEL_ERROR,
-                  "NVRM_RPC: SendDmaControl: requested %u bytes (but only room for %u)\n",
-                  paramSize, message_buffer_remaining);
-        return NV_ERR_INVALID_ARGUMENT;
-    }
-
-    status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_GET_ENGINE_UTILIZATION, rpc_param_header_size + paramSize);
-    if (status != NV_OK)
-        return status;
-
-    rpc_message->get_engine_utilization_v.hClient    = hClient;
-    rpc_message->get_engine_utilization_v.hObject    = hObject;
-    rpc_message->get_engine_utilization_v.cmd        = cmd;
-
-    pParams = &rpc_message->get_engine_utilization_v.params;
-
-    // copy params into the message buffer
-    status = engine_utilization_copy_params_to_rpc_buffer_v09_0C(cmd, pParams, pParamStructPtr);
-    if (status != NV_OK)
-        return status;
-
-    status = _issueRpcAndWait(pGpu, pRpc);
-    if (status == NV_OK)
-    {
-        // copy message buffer back to params
-        status = engine_utilization_copy_params_from_rpc_buffer_v09_0C(cmd, pParamStructPtr, pParams);
-        if (status != NV_OK)
-            return status;
-    }
-    return status;
-}
 
 NV_STATUS rpcGetEngineUtilization_v1F_0E(OBJGPU *pGpu,
                                          OBJRPC *pRpc,
@@ -9891,11 +11206,11 @@ NV_STATUS rpcGetEngineUtilization_v1F_0E(OBJGPU *pGpu,
     if (status != NV_OK)
         return status;
 
-    rpc_message->get_engine_utilization_v1F_0E.hClient    = hClient;
-    rpc_message->get_engine_utilization_v1F_0E.hObject    = hObject;
-    rpc_message->get_engine_utilization_v1F_0E.cmd        = cmd;
+    rpcGetVgpuMessageData(pRpc)->get_engine_utilization_v1F_0E.hClient    = hClient;
+    rpcGetVgpuMessageData(pRpc)->get_engine_utilization_v1F_0E.hObject    = hObject;
+    rpcGetVgpuMessageData(pRpc)->get_engine_utilization_v1F_0E.cmd        = cmd;
 
-    pParams = &rpc_message->get_engine_utilization_v1F_0E.params;
+    pParams = &rpcGetVgpuMessageData(pRpc)->get_engine_utilization_v1F_0E.params;
 
     // Copy params into the message buffer
     status = engine_utilization_copy_params_to_rpc_buffer_v1F_0E(cmd, pParams, pParamStructPtr);
@@ -9927,14 +11242,14 @@ NV_STATUS rpcGetEncoderCapacity_v07_00(OBJGPU *pGpu,
     if (status != NV_OK)
         return status;
 
-    rpc_message->get_encoder_capacity_v07_00.hClient = hClient;
-    rpc_message->get_encoder_capacity_v07_00.hObject = hObject;
+    rpcGetVgpuMessageData(pRpc)->get_encoder_capacity_v07_00.hClient = hClient;
+    rpcGetVgpuMessageData(pRpc)->get_encoder_capacity_v07_00.hObject = hObject;
 
     status = _issueRpcAndWait(pGpu, pRpc);
 
     if (status == NV_OK)
     {
-        *encoderCapacity = rpc_message->get_encoder_capacity_v07_00.encoderCapacity;
+        *encoderCapacity = rpcGetVgpuMessageData(pRpc)->get_encoder_capacity_v07_00.encoderCapacity;
     }
 
     return status;
@@ -9965,7 +11280,7 @@ NV_STATUS rpcDisableChannels_v1E_0B(OBJGPU *pGpu, OBJRPC *pRpc, void *pParamStru
     if (status != NV_OK)
         return status;
 
-    rpc_message->disable_channels_v1E_0B.bDisable = pParams->bDisableActiveChannels;
+    rpcGetVgpuMessageData(pRpc)->disable_channels_v1E_0B.bDisable = pParams->bDisableActiveChannels;
 
     status = _issueRpcAndWait(pGpu, pRpc);
 
@@ -9981,8 +11296,8 @@ NV_STATUS rpcInvalidateTlb_v23_03(OBJGPU *pGpu, OBJRPC *pRpc, NvU64 pdbAddress, 
     if (status != NV_OK)
         return status;
 
-    rpc_message->invalidate_tlb_v23_03.pdbAddress = pdbAddress;
-    rpc_message->invalidate_tlb_v23_03.regVal = regVal;
+    rpcGetVgpuMessageData(pRpc)->invalidate_tlb_v23_03.pdbAddress = pdbAddress;
+    rpcGetVgpuMessageData(pRpc)->invalidate_tlb_v23_03.regVal = regVal;
 
     status = _issueRpcAndWait(pGpu, pRpc);
 
@@ -9990,257 +11305,6 @@ NV_STATUS rpcInvalidateTlb_v23_03(OBJGPU *pGpu, OBJRPC *pRpc, NvU64 pdbAddress, 
     {
         NV_PRINTF(LEVEL_ERROR,
                   "Failed to invaldiate TLB rpc 0x%x\n", status);
-    }
-
-    return status;
-}
-
-/*
- * Tells GSP-RM about the overall system environment, such as what physical
- * memory addresses to use.
- *
- * Note that this is an asynchronous RPC.  It is stuffed into the message queue
- * before the GSP is booted.
- */
-NV_STATUS rpcGspSetSystemInfo_v17_00
-(
-    OBJGPU                *pGpu,
-    OBJRPC                *pRpc
-)
-{
-    NV_STATUS status = NV_ERR_NOT_SUPPORTED;
-
-    if (IS_GSP_CLIENT(pGpu))
-    {
-        OBJSYS *pSys = SYS_GET_INSTANCE();
-        OBJHYPERVISOR *pHypervisor = SYS_GET_HYPERVISOR(pSys);
-        KernelGsp *pKernelGsp = GPU_GET_KERNEL_GSP(pGpu);
-        GspSystemInfo *rpcInfo = (GspSystemInfo *)&rpc_message->gsp_set_system_info_v17_00.data;
-        const NvU32 messageLength = sizeof(rpc_message_header_v) + sizeof(*rpcInfo);
-
-        if (messageLength > pRpc->maxRpcSize)
-        {
-            NV_PRINTF(LEVEL_ERROR,
-                      "GSP_SET_SYSTEM_INFO parameters size (0x%x) exceed message_buffer size (0x%x)\n",
-                      messageLength, pRpc->maxRpcSize);
-
-            NV_ASSERT(0);
-            return NV_ERR_INSUFFICIENT_RESOURCES;
-        }
-
-        status = rpcWriteCommonHeader(pGpu, pRpc,
-                                    NV_VGPU_MSG_FUNCTION_GSP_SET_SYSTEM_INFO,
-                                    sizeof(GspSystemInfo));
-        if (status != NV_OK)
-            return status;
-
-        rpcInfo->gpuPhysAddr           = pGpu->busInfo.gpuPhysAddr;
-        rpcInfo->gpuPhysFbAddr         = pGpu->busInfo.gpuPhysFbAddr;
-        rpcInfo->gpuPhysInstAddr       = pGpu->busInfo.gpuPhysInstAddr;
-        rpcInfo->gpuPhysIoAddr         = pGpu->busInfo.gpuPhysIoAddr;
-        rpcInfo->nvDomainBusDeviceFunc = pGpu->busInfo.nvDomainBusDeviceFunc;
-        rpcInfo->oorArch               = (NvU8)pGpu->busInfo.oorArch;
-
-        // Cache GPU SSID info
-        rpcInfo->PCIDeviceID           = pGpu->idInfo.PCIDeviceID;
-        rpcInfo->PCISubDeviceID        = pGpu->idInfo.PCISubDeviceID;
-        rpcInfo->PCIRevisionID         = pGpu->idInfo.PCIRevisionID;
-
-        KernelBif *pKernelBif = GPU_GET_KERNEL_BIF(pGpu);
-        if (pKernelBif != NULL)
-        {
-            status = kbifGetPciConfigSpacePriMirror_HAL(pGpu, pKernelBif,
-                                                        &rpcInfo->pciConfigMirrorBase,
-                                                        &rpcInfo->pciConfigMirrorSize);
-
-            //
-            // PCIe config space mirror is removed on newer chips, so NV_ERR_NO_SUCH_DOMAIN
-            // is expected.
-            // TODO bug 4886832: eventually, completely remove config space mirror
-            // usage for all chips
-            //
-            NV_ASSERT(status == NV_OK ||
-                      status == NV_ERR_NO_SUCH_DOMAIN);
-
-            // Cache MNOC interface support
-            rpcInfo->bMnocAvailable = pKernelBif->bMnocAvailable;
-
-            // Cache L1SS enablement from chipset side
-            rpcInfo->chipsetL1ssEnable = pKernelBif->chipsetL1ssEnable;
-
-            // Cache FLR and 64b Bar0 support
-            rpcInfo->bFlrSupported     = pKernelBif->getProperty(pKernelBif, PDB_PROP_KBIF_FLR_SUPPORTED);
-            rpcInfo->b64bBar0Supported = pKernelBif->getProperty(pKernelBif, PDB_PROP_KBIF_64BIT_BAR0_SUPPORTED);
-
-            // Cache pcie link capabilities from config space
-            rpcInfo->pcieConfigReg.linkCap = pKernelBif->pcieConfigReg.linkCap;
-        }
-
-        if (IS_SIMULATION(pGpu))
-        {
-            rpcInfo->simAccessBufPhysAddr = memdescGetPhysAddr(pKernelGsp->pMemDesc_simAccessBuf, AT_GPU, 0);
-        }
-        else
-        {
-            rpcInfo->simAccessBufPhysAddr = 0ULL;
-        }
-
-        if (pKernelGsp->pNotifyOpSurfMemDesc != NULL)
-        {
-            rpcInfo->notifyOpSharedSurfacePhysAddr = memdescGetPhysAddr(pKernelGsp->pNotifyOpSurfMemDesc, AT_GPU, 0);
-        }
-        else
-        {
-            rpcInfo->notifyOpSharedSurfacePhysAddr = 0ULL;
-        }
-        rpcInfo->pcieAtomicsOpMask = GPU_GET_KERNEL_BIF(pGpu) ?
-            GPU_GET_KERNEL_BIF(pGpu)->osPcieAtomicsOpMask : 0U;
-        rpcInfo->pcieAtomicsCplDeviceCapMask = GPU_GET_KERNEL_BIF(pGpu) ?
-            GPU_GET_KERNEL_BIF(pGpu)->pcieAtomicsCplDeviceCapMask : 0U;
-        rpcInfo->consoleMemSize = GPU_GET_MEMORY_MANAGER(pGpu)->Ram.ReservedConsoleDispMemSize;
-        rpcInfo->maxUserVa      = osGetMaxUserVa();
-        rpcInfo->bEnableDynamicGranularityPageArrays = GPU_GET_MEMORY_MANAGER(pGpu)->bEnableDynamicGranularityPageArrays;
-
-        OBJCL *pCl = SYS_GET_CL(SYS_GET_INSTANCE());
-        if (pCl != NULL)
-        {
-            clSyncWithGsp(pCl, rpcInfo);
-        }
-
-        rpcInfo->hostPageSize = osGetPageSize();
-
-        // Fill in the cached ACPI method data
-        rpcInfo->acpiMethodData = pGpu->acpiMethodData;
-        rpcInfo->bSystemHasMux = pGpu->bSystemHasMux;
-
-        // Fill in ASPM related GPU flags
-        rpcInfo->bGpuBehindBridge         = pGpu->getProperty(pGpu, PDB_PROP_GPU_BEHIND_BRIDGE);
-        rpcInfo->bUpstreamL0sUnsupported  = pGpu->getProperty(pGpu, PDB_PROP_GPU_UPSTREAM_PORT_L0S_UNSUPPORTED);
-        rpcInfo->bUpstreamL1Unsupported   = pGpu->getProperty(pGpu, PDB_PROP_GPU_UPSTREAM_PORT_L1_UNSUPPORTED);
-        rpcInfo->bUpstreamL1PorSupported  = pGpu->getProperty(pGpu, PDB_PROP_GPU_UPSTREAM_PORT_L1_POR_SUPPORTED);
-        rpcInfo->bUpstreamL1PorMobileOnly = pGpu->getProperty(pGpu, PDB_PROP_GPU_UPSTREAM_PORT_L1_POR_MOBILE_ONLY);
-        rpcInfo->upstreamAddressValid     = pGpu->gpuClData.upstreamPort.addr.valid;
-
-        rpcInfo->hypervisorType           = hypervisorGetHypervisorType(pHypervisor);
-        rpcInfo->bIsPassthru              = pGpu->bIsPassthru;
-
-        // Fill in VF related GPU flags
-        rpcInfo->gspVFInfo.totalVFs           = pGpu->sriovState.totalVFs;
-        rpcInfo->gspVFInfo.firstVFOffset      = pGpu->sriovState.firstVFOffset;
-        rpcInfo->gspVFInfo.FirstVFBar0Address = pGpu->sriovState.firstVFBarAddress[0];
-        rpcInfo->gspVFInfo.FirstVFBar1Address = pGpu->sriovState.firstVFBarAddress[1];
-        rpcInfo->gspVFInfo.FirstVFBar2Address = pGpu->sriovState.firstVFBarAddress[2];
-        rpcInfo->gspVFInfo.b64bitBar0         = pGpu->sriovState.b64bitVFBar0;
-        rpcInfo->gspVFInfo.b64bitBar1         = pGpu->sriovState.b64bitVFBar1;
-        rpcInfo->gspVFInfo.b64bitBar2         = pGpu->sriovState.b64bitVFBar2;
-
-        OBJTMR *pTmr = GPU_GET_TIMER(pGpu);
-        rpcInfo->sysTimerOffsetNs = pTmr->sysTimerOffsetNs;
-
-        rpcInfo->bIsPrimary = pGpu->getProperty(pGpu, PDB_PROP_GPU_PRIMARY_DEVICE);
-
-#if defined(NV_UNIX) && !RMCFG_FEATURE_MODS_FEATURES
-        rpcInfo->isGridBuild = os_is_grid_supported();
-#endif
-        rpcInfo->gridBuildCsp = osGetGridCspSupport();
-        rpcInfo->bPreserveVideoMemoryAllocations = GPU_GET_KERNEL_MEMORY_SYSTEM(pGpu)->bPreserveComptagBackingStoreOnSuspend;
-
-        // Indicate whether the driver supports NV2080_NOTIFIERS_UCODE_RESET event.
-        rpcInfo->bTdrEventSupported = pGpu->getProperty(pGpu, PDB_PROP_GPU_SUPPORTS_TDR_EVENT);
-
-        KernelDisplay *pKernelDisplay = GPU_GET_KERNEL_DISPLAY(pGpu);
-        if (pKernelDisplay != NULL)
-        {
-            rpcInfo->bFeatureStretchVblankCapable = pKernelDisplay->getProperty(pKernelDisplay, PDB_PROP_KDISP_FEATURE_STRETCH_VBLANK_CAPABLE);
-        }
-
-       KernelFsp *pKernelFsp = GPU_GET_KERNEL_FSP(pGpu);
-       if (pKernelFsp != NULL)
-       {
-           rpcInfo->bClockBoostSupported = pKernelFsp->bClockBoostSupported;
-       }
-        status = _issueRpcAsync(pGpu, pRpc);
-    }
-
-    return status;
-}
-
-/*
- * Transfers registry entries from CPU-RM to GSP-RM during init.
- *
- * Note that this is an asynchronous RPC.  It is stuffed into the message queue
- * before the GSP is booted.
- */
-NV_STATUS rpcSetRegistry_v17_00
-(
-    OBJGPU                *pGpu,
-    OBJRPC                *pRpc
-)
-{
-    NV_STATUS status = NV_ERR_NOT_SUPPORTED;
-
-    if (IS_GSP_CLIENT(pGpu))
-    {
-        NvU32 regTableSize = 0;
-        NvU32 totalSize;
-        NvU32 remainingMessageSize;
-        PACKED_REGISTRY_TABLE *pRegTable;
-        rpc_message_header_v *largeRpcBuffer = NULL;
-
-        status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_SET_REGISTRY, 0);
-        if (status != NV_OK)
-            return status;
-
-        remainingMessageSize = pRpc->maxRpcSize - sizeof(rpc_message_header_v);
-
-        // Compute size of registry table
-        status = osPackageRegistry(pGpu, NULL, &regTableSize);
-        if (status != NV_OK)
-            return status;
-
-        //
-        // SET_REGISTRY is async RPC. If registry table exceeds size of
-        // message queue, we won't be able to send complete data and it's
-        // time to evaluate alternate implementations. Some ways to resolve
-        // this issue are use bigger queue, use sync RPC or allocate dedicated
-        // memory for sharing regkey table with GSP-RM.
-        //
-        totalSize = sizeof(rpc_message_header_v) + regTableSize;
-        NV_ASSERT(totalSize < pRpc->pMessageQueueInfo->commandQueueSize);
-
-        // Find out if we need to issue large RPC
-        if (regTableSize > remainingMessageSize)
-        {
-            largeRpcBuffer = portMemAllocNonPaged(totalSize);
-            if (largeRpcBuffer == NULL)
-                return NV_ERR_NO_MEMORY;
-
-            portMemCopy(largeRpcBuffer, totalSize,
-                        vgpu_rpc_message_header_v, sizeof(rpc_message_header_v));
-
-            pRegTable = (PACKED_REGISTRY_TABLE *)(&largeRpcBuffer->rpc_message_data);
-        }
-        else
-        {
-            pRegTable = (PACKED_REGISTRY_TABLE *)&rpc_message;
-        }
-
-        status = osPackageRegistry(pGpu, pRegTable, &regTableSize);
-        if (status != NV_OK)
-            goto fail;
-
-        if (largeRpcBuffer != NULL)
-        {
-            status = _issueRpcAsyncLarge(pGpu, pRpc, totalSize, largeRpcBuffer);
-        }
-        else
-        {
-            vgpu_rpc_message_header_v->length = totalSize;
-            status = _issueRpcAsync(pGpu, pRpc);
-        }
-
-    fail:
-        portMemFree(largeRpcBuffer);
     }
 
     return status;
@@ -10259,7 +11323,7 @@ NV_STATUS rpcDumpProtobufComponent_v18_12
 
     if (IS_GSP_CLIENT(pGpu))
     {
-        rpc_dump_protobuf_component_v18_12 *rpc_params = &rpc_message->dump_protobuf_component_v18_12;
+        rpc_dump_protobuf_component_v18_12 *rpc_params = &rpcGetVgpuMessageData(pRpc)->dump_protobuf_component_v18_12;
         const NvU32 fixed_param_size = sizeof(rpc_message_header_v) + sizeof(*rpc_params);
         NV_ASSERT_OR_RETURN(fixed_param_size <= pRpc->maxRpcSize, NV_ERR_INVALID_STATE);
 
@@ -10375,9 +11439,9 @@ NV_STATUS rpcRmApiControl_GSP
     OBJRPC *pRpc = GPU_GET_RPC(pGpu);
 
     rpc_message_header_v *large_message_copy = NULL;
-    rpc_gsp_rm_control_v03_00 *rpc_params = &rpc_message->gsp_rm_control_v03_00;
+    rpc_gsp_rm_control_v03_00 *rpc_params = NULL;
 
-    const NvU32 fixed_param_size = sizeof(rpc_message_header_v) + sizeof(*rpc_params);
+    const NvU32 fixed_param_size = sizeof(rpc_message_header_v) + sizeof(rpc_gsp_rm_control_v03_00);
     NvU32 message_buffer_remaining = pRpc->maxRpcSize - fixed_param_size;
     NvU32 rpc_params_size;
     NvU32 total_size;
@@ -10387,10 +11451,11 @@ NV_STATUS rpcRmApiControl_GSP
     NvU32 ctrlAccessRight = 0;
     NvBool bCacheable;
 
-    CALL_CONTEXT *pCallContext;
+    CALL_CONTEXT *pCallContext = NULL;
     CALL_CONTEXT newContext;
     NvU32 resCtrlFlags = NVOS54_FLAGS_NONE;
     NvBool bPreSerialized = NV_FALSE;
+    NvBool bFreeSerializeStructures = NV_FALSE;
     void *pOriginalParams = pParamStructPtr;
 
     if (!rmDeviceGpuLockIsOwner(pGpu->gpuInstance))
@@ -10422,7 +11487,8 @@ NV_STATUS rpcRmApiControl_GSP
     if (pCallContext == NULL || pCallContext->bReserialize)
     {
         // This should only happen when using the internal physical RMAPI
-        NV_ASSERT_OR_RETURN(pRmApi == GPU_GET_PHYSICAL_RMAPI(pGpu), NV_ERR_INVALID_STATE);
+        NV_ASSERT_OR_ELSE(pRmApi == GPU_GET_PHYSICAL_RMAPI(pGpu),
+            { status = NV_ERR_INVALID_STATE; goto done; });
 
         portMemSet(&newContext, 0, sizeof(newContext));
         pCallContext = &newContext;
@@ -10440,6 +11506,7 @@ NV_STATUS rpcRmApiControl_GSP
     }
     else
     {
+        bFreeSerializeStructures = NV_TRUE;
         status = serverSerializeCtrlDown(pCallContext, cmd, &pParamStructPtr, &paramsSize, &resCtrlFlags);
         if (status != NV_OK)
             goto done;
@@ -10449,7 +11516,8 @@ NV_STATUS rpcRmApiControl_GSP
     // If this is a serializable API, rpc_params->params is a serialized buffer.
     // otherwise this is a flat API and paramsSize is the param struct size
     //
-    NV_ASSERT_OR_RETURN(!(bCacheable && (resCtrlFlags & NVOS54_FLAGS_FINN_SERIALIZED)), NV_ERR_INVALID_STATE);
+    NV_ASSERT_OR_ELSE(!(bCacheable && (resCtrlFlags & NVOS54_FLAGS_FINN_SERIALIZED)),
+        { status = NV_ERR_INVALID_STATE; goto done; });
 
     if (!(resCtrlFlags & NVOS54_FLAGS_FINN_SERIALIZED))
     {
@@ -10483,7 +11551,7 @@ NV_STATUS rpcRmApiControl_GSP
     }
 
     // Initialize these values now that paramsSize is known
-    rpc_params_size = sizeof(*rpc_params) + paramsSize;
+    rpc_params_size = sizeof(rpc_gsp_rm_control_v03_00) + paramsSize;
     total_size = fixed_param_size + paramsSize;
 
     // Write the header assuming one record.  If continuation records are used,
@@ -10492,6 +11560,7 @@ NV_STATUS rpcRmApiControl_GSP
         rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL, rpc_params_size),
         done);
 
+    rpc_params = &rpcGetVgpuMessageData(pRpc)->gsp_rm_control_v03_00;
     rpc_params->hClient        = hClient;
     rpc_params->hObject        = hObject;
     rpc_params->cmd            = cmd;
@@ -10511,7 +11580,7 @@ NV_STATUS rpcRmApiControl_GSP
     {
         large_message_copy = portMemAllocNonPaged(total_size);
         NV_ASSERT_OR_ELSE(large_message_copy != NULL, {status = NV_ERR_NO_MEMORY; goto done; });
-        portMemCopy(large_message_copy, total_size, vgpu_rpc_message_header_v, fixed_param_size);
+        portMemCopy(large_message_copy, total_size, rpcGetVgpuMessageHeader(pRpc), fixed_param_size);
         rpc_params = &large_message_copy->rpc_message_data->gsp_rm_control_v03_00;
         message_buffer_remaining = total_size - fixed_param_size;
     }
@@ -10635,7 +11704,8 @@ done:
     portMemFree(large_message_copy);
 
     // Free data structures if we serialized/deserialized here
-    if (!bPreSerialized || (pCallContext == &newContext))
+    if ((pCallContext != NULL) &&
+        (bFreeSerializeStructures || (pCallContext == &newContext)))
     {
         serverFreeSerializeStructures(pCallContext, pOriginalParams);
     }
@@ -10659,14 +11729,14 @@ NV_STATUS rpcRmApiAlloc_GSP
     OBJGPU *pGpu = (OBJGPU*)pRmApi->pPrivateContext;
     OBJRPC *pRpc = GPU_GET_RPC(pGpu);
 
-    rpc_gsp_rm_alloc_v03_00 *rpc_params = &rpc_message->gsp_rm_alloc_v03_00;
+    rpc_gsp_rm_alloc_v03_00 *rpc_params = NULL;
     CALL_CONTEXT callContext = {0};
     NvU32 flags = RMAPI_ALLOC_FLAGS_NONE;
     NvU32 paramsSize;
     void *pOriginalParams = pAllocParams;
     NvBool bNullAllowed;
 
-    const NvU32 fixed_param_size = sizeof(rpc_message_header_v) + sizeof(*rpc_params);
+    const NvU32 fixed_param_size = sizeof(rpc_message_header_v) + sizeof(rpc_gsp_rm_alloc_v03_00);
     const NvU32 message_buffer_remaining = pRpc->maxRpcSize - fixed_param_size;
 
     NvU32 gpuMaskRelease = 0;
@@ -10704,6 +11774,7 @@ NV_STATUS rpcRmApiAlloc_GSP
                              sizeof(rpc_gsp_rm_alloc_v03_00)),
         done);
 
+    rpc_params = &rpcGetVgpuMessageData(pRpc)->gsp_rm_alloc_v03_00;
     rpc_params->hClient    = hClient;
     rpc_params->hParent    = hParent;
     rpc_params->hObject    = hObject;
@@ -10777,7 +11848,7 @@ NV_STATUS rpcRmApiDupObject_GSP
 {
     OBJGPU *pGpu = (OBJGPU*)pRmApi->pPrivateContext;
     OBJRPC *pRpc = GPU_GET_RPC(pGpu);
-    NVOS55_PARAMETERS_v03_00 *rpc_params = &rpc_message->dup_object_v03_00.params;
+    NVOS55_PARAMETERS_v03_00 *rpc_params = NULL;
     NV_STATUS status;
     NvU32 gpuMaskRelease = 0;
 
@@ -10794,6 +11865,7 @@ NV_STATUS rpcRmApiDupObject_GSP
     if (status != NV_OK)
         goto done;
 
+    rpc_params = &rpcGetVgpuMessageData(pRpc)->dup_object_v03_00.params;
     rpc_params->hClient     = hClient;
     rpc_params->hParent     = hParent;
     rpc_params->hObject     = *phObject;
@@ -10825,7 +11897,7 @@ NV_STATUS rpcRmApiFree_GSP
 {
     OBJGPU *pGpu = (OBJGPU*)pRmApi->pPrivateContext;
     OBJRPC *pRpc = GPU_GET_RPC(pGpu);
-    NVOS00_PARAMETERS_v03_00 *rpc_params = &rpc_message->free_v03_00.params;
+    NVOS00_PARAMETERS_v03_00 *rpc_params = NULL;
     NV_STATUS status = NV_OK;
     NvU32 gpuMaskRelease = 0;
 
@@ -10842,6 +11914,7 @@ NV_STATUS rpcRmApiFree_GSP
     if (status != NV_OK)
         goto done;
 
+    rpc_params = &rpcGetVgpuMessageData(pRpc)->free_v03_00.params;
     rpc_params->hRoot = hClient;
     rpc_params->hObjectParent = NV01_NULL_OBJECT;
     rpc_params->hObjectOld = hObject;
@@ -10900,7 +11973,7 @@ NV_STATUS rpcCtrlCmdInternalGpuStartFabricProbe_v25_09
     if (status != NV_OK)
         return status;
 
-    rpc_message->ctrl_cmd_internal_gpu_start_fabric_probe_v25_09.bwMode = pParams->bwMode;
+    rpcGetVgpuMessageData(pRpc)->ctrl_cmd_internal_gpu_start_fabric_probe_v25_09.bwMode = pParams->bwMode;
 
     status = _issueRpcAndWait(pGpu, pRpc);
 
@@ -10918,7 +11991,7 @@ NV_STATUS rpcCtrlNvlinkGetInbandReceivedData_v25_0C
 {
     NV_STATUS status = NV_ERR_NOT_SUPPORTED;
 
-    rpc_ctrl_nvlink_get_inband_received_data_v25_0C* params = &rpc_message->ctrl_nvlink_get_inband_received_data_v25_0C;
+    rpc_ctrl_nvlink_get_inband_received_data_v25_0C* params = &rpcGetVgpuMessageData(pRpc)->ctrl_nvlink_get_inband_received_data_v25_0C;
 
     NvU32 rpc_data_size = sizeof(*params) - sizeof(params->payload.data);
 
@@ -10966,7 +12039,7 @@ NV_STATUS rpcCtrlCmdNvlinkInbandSendData_v26_05
 {
     NV_STATUS status = NV_ERR_NOT_SUPPORTED;
 
-    rpc_ctrl_cmd_nvlink_inband_send_data_v26_05* rpc_params = &rpc_message->ctrl_cmd_nvlink_inband_send_data_v26_05;
+    rpc_ctrl_cmd_nvlink_inband_send_data_v26_05* rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_cmd_nvlink_inband_send_data_v26_05;
 
     NvU32 rpc_data_size = sizeof(*rpc_params);
 
@@ -10975,8 +12048,10 @@ NV_STATUS rpcCtrlCmdNvlinkInbandSendData_v26_05
     if (status != NV_OK)
         return status;
 
+    NV_CHECK_OR_RETURN(LEVEL_ERROR, (pParams->dataSize <= sizeof(rpc_params->buffer)), NV_ERR_INVALID_ARGUMENT);
+    portMemCopy(rpc_params->buffer, sizeof(rpc_params->buffer), pParams->buffer, pParams->dataSize);
     rpc_params->dataSize = pParams->dataSize;
-    portMemCopy(rpc_params->buffer, rpc_params->dataSize, pParams->buffer, pParams->dataSize);
+
     status = _issueRpcAndWait(pGpu, pRpc);
 
     return status;
@@ -10994,52 +12069,12 @@ NV_STATUS rpcCtrlCmdInternalControlGspTrace_v28_00
     if (status != NV_OK)
         return status;
 
-    rpc_message->ctrl_cmd_internal_control_gsp_trace_v28_00.tracepointMask = pParams->tracepointMask;
-    rpc_message->ctrl_cmd_internal_control_gsp_trace_v28_00.bufferAddr = pParams->bufferAddr;
-    rpc_message->ctrl_cmd_internal_control_gsp_trace_v28_00.bufferSize = pParams->bufferSize;
-    rpc_message->ctrl_cmd_internal_control_gsp_trace_v28_00.bufferWatermark = pParams->bufferWatermark;
-    rpc_message->ctrl_cmd_internal_control_gsp_trace_v28_00.flag = pParams->flag;
+    rpcGetVgpuMessageData(pRpc)->ctrl_cmd_internal_control_gsp_trace_v28_00.tracepointMask = pParams->tracepointMask;
+    rpcGetVgpuMessageData(pRpc)->ctrl_cmd_internal_control_gsp_trace_v28_00.bufferAddr = pParams->bufferAddr;
+    rpcGetVgpuMessageData(pRpc)->ctrl_cmd_internal_control_gsp_trace_v28_00.bufferSize = pParams->bufferSize;
+    rpcGetVgpuMessageData(pRpc)->ctrl_cmd_internal_control_gsp_trace_v28_00.bufferWatermark = pParams->bufferWatermark;
+    rpcGetVgpuMessageData(pRpc)->ctrl_cmd_internal_control_gsp_trace_v28_00.flag = pParams->flag;
     status = _issueRpcAndWait(pGpu, pRpc);
-    return status;
-}
-
-NV_STATUS rpcCtrlSubdeviceGetVgpuHeapStats_v28_03
-(
-    OBJGPU *pGpu,
-    OBJRPC *pRpc,
-    void *pParams
-)
-{
-    NV_STATUS status = NV_ERR_NOT_SUPPORTED;
-    NV2080_CTRL_CMD_GSP_GET_VGPU_HEAP_STATS_PARAMS *params = (NV2080_CTRL_CMD_GSP_GET_VGPU_HEAP_STATS_PARAMS*) pParams;
-    rpc_ctrl_subdevice_get_vgpu_heap_stats_v28_03 *rpc_params = &rpc_message->ctrl_subdevice_get_vgpu_heap_stats_v28_03;
-
-    if (!IS_VIRTUAL(pGpu) || !IS_VGPU_GSP_PLUGIN_OFFLOAD_ENABLED(pGpu))
-    {
-        return status;
-    }
-
-    // serialize
-    status = serialize_NV2080_CTRL_CMD_GSP_GET_VGPU_HEAP_STATS_PARAMS_v28_03(params, (NvU8 *) &rpc_params->ctrlParams, 0, NULL);
-    if (status != NV_OK)
-        return status;
-
-    status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_CTRL_SUBDEVICE_GET_VGPU_HEAP_STATS,
-                                    sizeof(rpc_ctrl_subdevice_get_vgpu_heap_stats_v28_03));
-
-    if (status != NV_OK)
-        return status;
-
-    portMemSet(&rpc_message->ctrl_subdevice_get_vgpu_heap_stats_v28_03, 0, sizeof(rpc_message->ctrl_subdevice_get_vgpu_heap_stats_v28_03));
-    status = _issueRpcAndWait(pGpu, pRpc);
-    if (status != NV_OK)
-        return status;
-
-    // deserialize
-    status = deserialize_NV2080_CTRL_CMD_GSP_GET_VGPU_HEAP_STATS_PARAMS_v28_03(params, (NvU8 *) &rpc_params->ctrlParams, 0, NULL);
-    if (status != NV_OK)
-        return status;
-
     return status;
 }
 
@@ -11052,7 +12087,7 @@ NV_STATUS rpcCtrlSubdeviceGetVgpuHeapStats_v28_06
 {
     NV_STATUS status = NV_ERR_NOT_SUPPORTED;
     NV2080_CTRL_CMD_GSP_GET_VGPU_HEAP_STATS_PARAMS *params = (NV2080_CTRL_CMD_GSP_GET_VGPU_HEAP_STATS_PARAMS*) pParams;
-    rpc_ctrl_subdevice_get_vgpu_heap_stats_v28_06 *rpc_params = &rpc_message->ctrl_subdevice_get_vgpu_heap_stats_v28_06;
+    rpc_ctrl_subdevice_get_vgpu_heap_stats_v28_06 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_subdevice_get_vgpu_heap_stats_v28_06;
 
     if (!IS_VIRTUAL(pGpu) || !IS_VGPU_GSP_PLUGIN_OFFLOAD_ENABLED(pGpu))
     {
@@ -11070,7 +12105,7 @@ NV_STATUS rpcCtrlSubdeviceGetVgpuHeapStats_v28_06
     if (status != NV_OK)
         return status;
 
-    portMemSet(&rpc_message->ctrl_subdevice_get_vgpu_heap_stats_v28_06, 0, sizeof(rpc_message->ctrl_subdevice_get_vgpu_heap_stats_v28_06));
+    portMemSet(&rpcGetVgpuMessageData(pRpc)->ctrl_subdevice_get_vgpu_heap_stats_v28_06, 0, sizeof(rpcGetVgpuMessageData(pRpc)->ctrl_subdevice_get_vgpu_heap_stats_v28_06));
     status = _issueRpcAndWait(pGpu, pRpc);
     if (status != NV_OK)
         return status;
@@ -11092,7 +12127,7 @@ NV_STATUS rpcCtrlSubdeviceGetLibosHeapStats_v29_02
 {
     NV_STATUS status = NV_ERR_NOT_SUPPORTED;
     NV2080_CTRL_CMD_GSP_GET_LIBOS_HEAP_STATS_PARAMS *params = (NV2080_CTRL_CMD_GSP_GET_LIBOS_HEAP_STATS_PARAMS*) pParams;
-    rpc_ctrl_subdevice_get_libos_heap_stats_v29_02 *rpc_params = &rpc_message->ctrl_subdevice_get_libos_heap_stats_v29_02;
+    rpc_ctrl_subdevice_get_libos_heap_stats_v29_02 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_subdevice_get_libos_heap_stats_v29_02;
 
     if (!IS_VIRTUAL(pGpu) || !IS_VGPU_GSP_PLUGIN_OFFLOAD_ENABLED(pGpu))
     {
@@ -11110,7 +12145,7 @@ NV_STATUS rpcCtrlSubdeviceGetLibosHeapStats_v29_02
     if (status != NV_OK)
         return status;
 
-    portMemSet(&rpc_message->ctrl_subdevice_get_libos_heap_stats_v29_02, 0, sizeof(rpc_message->ctrl_subdevice_get_libos_heap_stats_v29_02));
+    portMemSet(&rpcGetVgpuMessageData(pRpc)->ctrl_subdevice_get_libos_heap_stats_v29_02, 0, sizeof(rpcGetVgpuMessageData(pRpc)->ctrl_subdevice_get_libos_heap_stats_v29_02));
     status = _issueRpcAndWait(pGpu, pRpc);
     if (status != NV_OK)
         return status;
@@ -11118,5 +12153,140 @@ NV_STATUS rpcCtrlSubdeviceGetLibosHeapStats_v29_02
     // deserialize
     status = deserialize_NV2080_CTRL_CMD_GSP_GET_LIBOS_HEAP_STATS_PARAMS_v29_02(params, (NvU8 *) &rpc_params->ctrlParams, 0, NULL);
 
+    return status;
+}
+
+NV_STATUS rpcCtrlCmdInternalGpuCheckCtsIdValid_v2B_12
+(
+    OBJGPU     *pGpu,
+    OBJRPC     *pRpc,
+    NvHandle    hClient,
+    NvHandle    hObject,
+    void        *pParamStructPtr
+)
+{
+    NV_STATUS status;
+    NV2080_CTRL_INTERNAL_GPU_CHECK_CTS_ID_VALID_PARAMS *pParams = (NV2080_CTRL_INTERNAL_GPU_CHECK_CTS_ID_VALID_PARAMS*) pParamStructPtr;
+    rpc_ctrl_cmd_internal_gpu_check_cts_id_valid_v2B_12 *rpc_params = &rpcGetVgpuMessageData(pRpc)->ctrl_cmd_internal_gpu_check_cts_id_valid_v2B_12;
+
+    status = rpcWriteCommonHeader(pGpu,
+                                  pRpc,
+                                  NV_VGPU_MSG_FUNCTION_CTRL_CMD_INTERNAL_GPU_CHECK_CTS_ID_VALID,
+                                  sizeof(rpc_ctrl_cmd_internal_gpu_check_cts_id_valid_v2B_12));
+    if (status != NV_OK)
+        return status;
+
+    rpc_params->hClient = hClient;
+    rpc_params->hObject = hObject;
+
+    status = serialize_NV2080_CTRL_INTERNAL_GPU_CHECK_CTS_ID_VALID_PARAMS_v2B_12(pParams, (NvU8 *) &rpc_params->ctrlParams, 0, NULL);
+    if (status != NV_OK)
+        return status;
+
+    status = _issueRpcAndWait(pGpu, pRpc);
+
+    if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR, "RPC to check CTS ID validity failed with error 0x%x\n", status);
+        return status;
+    }
+
+    status = deserialize_NV2080_CTRL_INTERNAL_GPU_CHECK_CTS_ID_VALID_PARAMS_v2B_12(pParams, (NvU8 *) &rpc_params->ctrlParams, 0, NULL);
+
+    return status;
+}
+
+NV_STATUS rpcInitGspTraceCrashBuffer_v03_00
+(
+    OBJGPU *pGpu,
+    OBJRPC *pRpc,
+    NvU64 pa,
+    NvU32 size,
+    NvU64 libosPa,
+    NvU32 libosSize
+)
+{
+    NV_STATUS status = NV_ERR_NOT_SUPPORTED;
+    if (IS_GSP_CLIENT(pGpu))
+    {
+        status = rpcWriteCommonHeader(pGpu, pRpc, NV_VGPU_MSG_FUNCTION_INIT_GSP_TRACE_CRASH_BUFFER,
+                                        sizeof(rpc_init_gsp_trace_crash_buffer_v03_00));
+        if (status != NV_OK)
+            return status;
+
+        rpcGetVgpuMessageData(pRpc)->init_gsp_trace_crash_buffer_v03_00.pa = pa;
+        rpcGetVgpuMessageData(pRpc)->init_gsp_trace_crash_buffer_v03_00.size = size;
+        rpcGetVgpuMessageData(pRpc)->init_gsp_trace_crash_buffer_v03_00.libosPa = libosPa;
+        rpcGetVgpuMessageData(pRpc)->init_gsp_trace_crash_buffer_v03_00.libosSize = libosSize;
+        status = _issueRpcAndWait(pGpu, pRpc);
+    }
+    return status;
+}
+
+NV_STATUS rpcGMCControl(OBJGPU *pGpu, OBJRPC *pRpc)
+{
+    NV_STATUS status = NV_ERR_NOT_SUPPORTED;
+
+    NvU32 receivedResponseSize = 0;
+
+    NV_ASSERT_OR_RETURN(pGpu != NULL, NV_ERR_INVALID_ARGUMENT);
+    NV_ASSERT_OR_RETURN(pRpc != NULL, NV_ERR_INVALID_ARGUMENT);
+
+    // OBJRPC is protected by the GPU subdevice group lock.
+    {
+        NvU32 unused;
+        NV_ASSERT(rmGpuGroupLockIsOwner(pGpu->gpuInstance, GPU_LOCK_GRP_SUBDEVICE, &unused));
+    }
+
+    if (IS_VIRTUAL(pGpu) && IS_VGPU_GSP_PLUGIN_OFFLOAD_ENABLED(pGpu))
+    {
+        OBJVGPU *pVGpu = GPU_GET_VGPU(pGpu);
+        if (!pVGpu->bGspBuffersInitialized)
+        {
+            NV_PRINTF(LEVEL_ERROR, "NVRM_RPC: RPC buffer not initialized\n");
+            return NV_ERR_INVALID_STATE;
+        }
+    }
+
+    if (!pRpc->bMCTPRpcSupported)
+    {
+        NV_PRINTF(LEVEL_ERROR, "GMC RPC requires MCTP RPC support\n");
+        return NV_ERR_NOT_SUPPORTED;
+    }
+
+    // The caller (gpuSendGmcRpc_KERNEL) has already filled out the GMCAPI
+    // header and validated request/response sizes.
+    GMCAPI_HEADER *gmcHeader = (GMCAPI_HEADER *)pRpc->message_buffer;
+    NvU32 commandId      = GMCAPI_HEADER_COMMAND_ID(gmcHeader->command);
+    NvU32 requestSize    = gmcHeader->size + sizeof(GMCAPI_HEADER);
+    NvU64 sequence = 0;
+
+    // If anything goes wrong here, yell loudly about it but don't throw an assertion.
+    status = _rpcSendMessageGMC_VGPUGSP(pGpu, pRpc, &sequence, requestSize);
+    if(status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR, "Failed to send vGPU GSP GMC command 0x%x: 0x%x\n", commandId, status);
+        goto done;
+    }
+
+    status = _rpcRecvPollGMC_VGPUGSP(pGpu, pRpc, commandId, sequence, &receivedResponseSize);
+    if(status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR, "Failed to receive vGPU GSP GMC command 0x%x: 0x%x\n", commandId, status);
+        goto done;
+    }
+
+    // The only thing we check here is that the received response size is large enough to cover
+    // the response data in the header.  The actual copy out happens in the caller.
+    if (gmcHeader->response.status == NV_OK)
+    {
+        NvU64 gmcResponseSize = gmcHeader->size;
+        if ((gmcResponseSize + sizeof(GMCAPI_HEADER)) > receivedResponseSize)
+        {
+            NV_PRINTF(LEVEL_ERROR, "Received response size %u is too small for command 0x%x: %llu\n", receivedResponseSize, commandId, gmcResponseSize);
+            status = NV_ERR_GMCAPI_INTERNAL_RM_ERROR;
+        }
+    }
+done:
     return status;
 }

@@ -16,7 +16,7 @@ extern "C" {
 #endif
 
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -56,7 +56,8 @@ extern "C" {
 #include "containers/btree.h"
 #include "ctrl/ctrl0073/ctrl0073dfp.h"
 #include "kernel/diagnostics/xid_context.h"
-
+#include "utils/nvbitvector.h"
+TYPEDEF_BITVECTOR(MC_ENGINE_BITVECTOR);
 /* ------------------------ SDK & Interface Includes ------------------------ */
 #include "nvsecurityinfo.h"
 #include "nvacpitypes.h"
@@ -64,21 +65,17 @@ extern "C" {
 #include "nvi2c.h"          // TODO - should move from sdk to resman/interface
 
 /* ------------------------ OS Includes ------------------------------------- */
-#include "os/nv_memory_type.h"
-#include "os/nv_memory_area.h"
 #include "os/capability.h"
+#include "os/nv_memory_area.h"
+#include "os/nv_memory_type.h"
+#include "os/workitem.h"
 
 /* ------------------------ Forward Declarations ---------------------------- */
-
 struct OBJOS;
 
-#ifndef __NVOC_CLASS_OBJOS_TYPEDEF__
-#define __NVOC_CLASS_OBJOS_TYPEDEF__
-typedef struct OBJOS OBJOS;
-#endif /* __NVOC_CLASS_OBJOS_TYPEDEF__ */
-
 #ifndef __nvoc_class_id_OBJOS
-#define __nvoc_class_id_OBJOS 0xaa1d70
+#define __nvoc_class_id_OBJOS 0xaa1d70u
+typedef struct OBJOS OBJOS;
 #endif /* __nvoc_class_id_OBJOS */
 
 
@@ -210,9 +207,15 @@ typedef struct RM_PAGEABLE_SECTION {
         "Display Underflow"                 \
     }
 
-// Flags needed by OSAllocPagesNode
+// Flags needed by osAllocPagesNode
 #define OS_ALLOC_PAGES_NODE_NONE                0x0
 #define OS_ALLOC_PAGES_NODE_SKIP_RECLAIM        0x1
+#define OS_ALLOC_PAGES_NODE_DO_ACCOUNT          0x2
+
+// Flags needed by osGetCurrentProccessFlags
+#define OS_CURRENT_PROCESS_FLAG_NONE            0x0
+#define OS_CURRENT_PROCESS_FLAG_KERNEL_THREAD   0x1
+#define OS_CURRENT_PROCESS_FLAG_EXITING         0x2
 
 //
 // Structures for osPackageRegistry and osUnpackageRegistry
@@ -295,129 +298,116 @@ typedef struct {
 } OS_DRIVER_BLOCK;
 
 // Basic OS interface functions
-typedef NvU32      OSSetEvent(OBJGPU *, NvP64);
-typedef NV_STATUS  OSEventNotification(OBJGPU *, PEVENTNOTIFICATION, NvU32, void *, NvU32);
-typedef NV_STATUS  OSEventNotificationWithInfo(OBJGPU *, PEVENTNOTIFICATION, NvU32, NvU32, NvU16, void *, NvU32);
-typedef NV_STATUS  OSObjectEventNotification(NvHandle, NvHandle, NvU32, PEVENTNOTIFICATION, NvU32, void *, NvU32);
-typedef NV_STATUS  NV_FORCERESULTCHECK OSAllocPages(MEMORY_DESCRIPTOR *);
-typedef NV_STATUS  NV_FORCERESULTCHECK OSAllocPagesInternal(MEMORY_DESCRIPTOR *);
-typedef void       OSFreePages(MEMORY_DESCRIPTOR *);
-typedef void       OSFreePagesInternal(MEMORY_DESCRIPTOR *);
-typedef NV_STATUS  NV_FORCERESULTCHECK OSLockMem(MEMORY_DESCRIPTOR *);
-typedef NV_STATUS  OSUnlockMem(MEMORY_DESCRIPTOR *);
-typedef NV_STATUS  NV_FORCERESULTCHECK OSMapGPU(OBJGPU *, RS_PRIV_LEVEL, NvU64, NvU64, NvU32, NvP64 *, NvP64 *);
-typedef void       OSUnmapGPU(OS_GPU_INFO *, RS_PRIV_LEVEL, NvP64, NvU64, NvP64);
-typedef NV_STATUS  NV_FORCERESULTCHECK OSNotifyEvent(OBJGPU *, PEVENTNOTIFICATION, NvU32, NvU32, NV_STATUS);
-typedef NV_STATUS  OSReadRegistryString(OBJGPU *, const char *, NvU8 *, NvU32 *);
-typedef NV_STATUS  OSWriteRegistryBinary(OBJGPU *, const char *, NvU8 *, NvU32);
-typedef NV_STATUS  OSWriteRegistryVolatile(OBJGPU *, const char *, NvU8 *, NvU32);
-typedef NV_STATUS  OSReadRegistryVolatile(OBJGPU *, const char *, NvU8 *, NvU32);
-typedef NV_STATUS  OSReadRegistryVolatileSize(OBJGPU *, const char *, NvU32 *);
-typedef NV_STATUS  OSReadRegistryBinary(OBJGPU *, const char *, NvU8 *, NvU32 *);
-typedef NV_STATUS  OSWriteRegistryDword(OBJGPU *, const char *, NvU32);
-typedef NV_STATUS  OSReadRegistryDword(OBJGPU *, const char *, NvU32 *);
-typedef NV_STATUS  OSReadRegistryDwordBase(OBJGPU *, const char *, NvU32 *);
-typedef NV_STATUS  OSReadRegistryStringBase(OBJGPU *, const char *, NvU8 *, NvU32 *);
-typedef NV_STATUS  OSPackageRegistry(OBJGPU *, PACKED_REGISTRY_TABLE *, NvU32 *);
-typedef NV_STATUS  OSUnpackageRegistry(PACKED_REGISTRY_TABLE *);
-typedef NvBool     OSQueueDpc(OBJGPU *);
-typedef void       OSFlushCpuWriteCombineBuffer(void);
-typedef NV_STATUS  OSNumaMemblockSize(NvU64 *);
-typedef NvBool     OSNumaOnliningEnabled(OS_GPU_INFO *);
-typedef NV_STATUS  OSAllocPagesNode(NvS32, NvLength, NvU32, NvU64 *);
-typedef void       OSAllocAcquirePage(NvU64, NvU32);
-typedef void       OSAllocReleasePage(NvU64, NvU32);
-typedef NvU32      OSGetPageRefcount(NvU64);
-typedef NvU32      OSCountTailPages(NvU64);
-typedef NvU64      OSGetPageSize(void);
-typedef NvU8       OSGetPageShift(void);
+NvU32      osSetEvent(OBJGPU *, NvP64);
+NV_STATUS  osEventNotification(OBJGPU *, PEVENTNOTIFICATION, NvU32, void *, NvU32);
+NV_STATUS  osEventNotificationWithInfo(OBJGPU *, PEVENTNOTIFICATION, NvU32, NvU32, NvU16, void *, NvU32);
+NV_STATUS  osObjectEventNotification(NvHandle, NvHandle, NvU32, PEVENTNOTIFICATION, NvU32, void *, NvU32);
+NV_STATUS  NV_FORCERESULTCHECK osAllocPages(MEMORY_DESCRIPTOR *);
+NV_STATUS  NV_FORCERESULTCHECK osAllocPagesInternal(MEMORY_DESCRIPTOR *);
+void       osFreePages(MEMORY_DESCRIPTOR *);
+void       osFreePagesInternal(MEMORY_DESCRIPTOR *);
+NV_STATUS  NV_FORCERESULTCHECK osLockMem(MEMORY_DESCRIPTOR *);
+NV_STATUS  osUnlockMem(MEMORY_DESCRIPTOR *);
+NV_STATUS  NV_FORCERESULTCHECK osMapGPU(OBJGPU *, RS_PRIV_LEVEL, NvU64, NvU64, NvU32, NvP64 *, NvP64 *);
+void       osUnmapGPU(OS_GPU_INFO *, RS_PRIV_LEVEL, NvP64, NvU64, NvP64);
+NV_STATUS  NV_FORCERESULTCHECK osNotifyEvent(OBJGPU *, PEVENTNOTIFICATION, NvU32, NvU32, NV_STATUS, NvBool);
+NV_STATUS  osReadRegistryString(OBJGPU *, const char *, NvU8 *, NvU32 *);
+NV_STATUS  osWriteRegistryBinary(OBJGPU *, const char *, NvU8 *, NvU32);
+NV_STATUS  osWriteRegistryVolatile(OBJGPU *, const char *, NvU8 *, NvU32);
+NV_STATUS  osReadRegistryVolatile(OBJGPU *, const char *, NvU8 *, NvU32);
+NV_STATUS  osReadRegistryVolatileSize(OBJGPU *, const char *, NvU32 *);
+NV_STATUS  osReadRegistryBinary(OBJGPU *, const char *, NvU8 *, NvU32 *);
+NV_STATUS  osWriteRegistryDword(OBJGPU *, const char *, NvU32);
+NV_STATUS  osReadRegistryDword(OBJGPU *, const char *, NvU32 *);
+NV_STATUS  osReadRegistryDwordBase(OBJGPU *, const char *, NvU32 *);
+NV_STATUS  osReadRegistryStringBase(OBJGPU *, const char *, NvU8 *, NvU32 *);
+NV_STATUS  osPackageRegistry(OBJGPU *, PACKED_REGISTRY_TABLE *, NvU32 *);
+NV_STATUS  osUnpackageRegistry(PACKED_REGISTRY_TABLE *);
+void       osFlushCpuWriteCombineBuffer(void);
+NV_STATUS  osNumaMemblockSize(NvU64 *);
+NvBool     osNumaOnliningEnabled(OS_GPU_INFO *);
+NV_STATUS  osAllocPagesNode(NvS32, NvLength, NvU32, NvU64 *);
+void       osAllocAcquirePage(NvU64, NvU32);
+void       osAllocReleasePage(NvU64, NvU32);
+NvU32      osGetPageRefcount(NvU64);
+NvU32      osCountTailPages(NvU64);
+NvU64      osGetPageSize(void);
+NvU64      osGetSupportedSysmemPageSizeMask(void);
+NvU8       osGetPageShift(void);
 
-typedef NV_STATUS  NV_FORCERESULTCHECK OSAcquireRmSema(void *);
-typedef NvBool     NV_FORCERESULTCHECK OSIsRmSemaOwner(void *);
-typedef NV_STATUS  NV_FORCERESULTCHECK OSCondAcquireRmSema(void *);
-typedef NvU32      OSReleaseRmSema(void *, OBJGPU *);
+typedef enum
+{
+    CGROUP_IMPL_NONE,
+    CGROUP_IMPL_FALLBACK,
+    CGROUP_IMPL_OS
+} NvCgroupImpl;
+NvCgroupImpl osCgroupImplementation(void);
+typedef NvP64 ClientGroupID;
+ClientGroupID osClientGroupID(NvU64 process, void *pidInfo); // from osGetCurrentProcess or equivalent
+void *osCgroupRegisterRegion(OBJGPU *pGpu, NvU64 size, NvU64 precharge, void **prechargePool);
+void osCgroupUnregisterRegion(void *region, void *prechargePool, NvU64 precharge);
+NV_STATUS osMemacctTryCharge(void *pRegion, NvLength size, void **ppPool, void **limitPool);
+void osMemacctReleaseCharge(void *pool, NvLength size);
+void osMemacctPoolStatePut(void *pool);
+void *osCgroupGetFromFd(NvS32 fd);
+void osCgroupPut(void *cgroup);
+void *osCgroupParent(void *cgroup);
+NvBool osCgroupCanEvict(void *limitPool, void *testPool);
+
+NV_STATUS  NV_FORCERESULTCHECK osAcquireRmSema(void *);
+NV_STATUS  NV_FORCERESULTCHECK osCondAcquireRmSema(void *);
+void       osReleaseRmSema(void *, OBJGPU *);
 
 #define DPC_RELEASE_ALL_GPU_LOCKS                       (1)
 #define DPC_RELEASE_SINGLE_GPU_LOCK                     (2)
 
-typedef NV_STATUS   OSGpuLocksQueueRelease(OBJGPU *pGpu, NvU32 dpcGpuLockRelease);
-typedef NvU32       OSApiLockAcquireConfigureFlags(NvU32 flags);
+#define osGpuLocksQueueRelease(...)
+#define osApiLockAcquireConfigureFlags(flags) (flags)
 
-typedef NvU32      OSGetCpuCount(void);
-typedef NvU32      OSGetMaximumCoreCount(void);
-typedef NvU32      OSGetCurrentProcessorNumber(void);
-typedef NV_STATUS  OSDelay(NvU32);
-typedef NV_STATUS  OSDelayUs(NvU32);
-typedef NV_STATUS  OSDelayNs(NvU32);
-typedef void       OSSpinLoop(void);
-typedef NvU64      OSGetMaxUserVa(void);
-typedef NvU32      OSGetCpuVaAddrShift(void);
-typedef NvU32      OSGetCurrentProcess(void);
-typedef void       OSGetCurrentProcessName(char *, NvU32);
-typedef NvU32      OSGetCurrentPasid(void);
-typedef NV_STATUS  OSGetCurrentThread(OS_THREAD_HANDLE *);
-typedef NV_STATUS  OSAttachToProcess(void **, NvU32);
-typedef void       OSDetachFromProcess(void*);
-typedef NV_STATUS  OSVirtualToPhysicalAddr(MEMORY_DESCRIPTOR *, NvP64, RmPhysAddr *);
-typedef NV_STATUS  NV_FORCERESULTCHECK OSMapPciMemoryUser(OS_GPU_INFO *, RmPhysAddr, NvU64, NvU32, NvP64 *, NvP64 *, NvU32);
-typedef NV_STATUS  NV_FORCERESULTCHECK OSMapPciMemoryAreaUser(OS_GPU_INFO *, MemoryArea, NvU32, NvU32, NvP64 *, NvP64 *);
-typedef void       OSUnmapPciMemoryUser(OS_GPU_INFO *, NvP64, NvU64, NvP64);
-typedef NV_STATUS  NV_FORCERESULTCHECK OSMapPciMemoryKernelOld(OBJGPU *, RmPhysAddr, NvU64, NvU32, void **, NvU32);
-typedef void       OSUnmapPciMemoryKernelOld(OBJGPU *, void *);
-typedef NV_STATUS  NV_FORCERESULTCHECK OSMapPciMemoryKernel64(OBJGPU *, RmPhysAddr, NvU64, NvU32, NvP64 *, NvU32);
-typedef void       OSUnmapPciMemoryKernel64(OBJGPU *, NvP64);
-typedef NV_STATUS  NV_FORCERESULTCHECK OSMapSystemMemory(MEMORY_DESCRIPTOR *, NvU64, NvU64, NvBool, NvU32, NvP64*, NvP64*);
-typedef void       OSUnmapSystemMemory(MEMORY_DESCRIPTOR *, NvBool, NvU32, NvP64, NvP64);
-typedef NvBool     OSLockShouldToggleInterrupts(OBJGPU *);
-typedef NV_STATUS  OSGetPerformanceCounter(NvU64 *);
-NvBool  osDbgBreakpointEnabled(void);
-typedef NV_STATUS  OSAttachGpu(OBJGPU *, void *);
-typedef NV_STATUS  OSDpcAttachGpu(OBJGPU *, void *);
-typedef void       OSDpcDetachGpu(OBJGPU *);
-typedef NV_STATUS  OSHandleGpuLost(OBJGPU *);
-typedef void       OSHandleGpuSurpriseRemoval(OBJGPU *);
-typedef void       OSInitScalabilityOptions(OBJGPU *, void *);
-typedef void       OSHandleDeferredRecovery(OBJGPU *);
-typedef NvBool     OSIsSwPreInitOnly(OS_GPU_INFO *);
+NvU32      osGetCpuCount(void);
+NvU32      osGetMaximumCoreCount(void);
+NvU32      osGetCurrentProcessorNumber(void);
+NV_STATUS  osDelay(NvU32);
+NV_STATUS  osDelayUs(NvU32);
+NV_STATUS  osDelayNs(NvU32);
+void       osSpinLoop(void);
+NvU64      osGetMaxUserVa(void);
+NvU32      osGetCpuVaAddrShift(void);
+NvBool     osTdispIsEnabled(OBJGPU *pGpu);
+NvBool     osTdispIsTdiInRunState(OBJGPU *pGpu);
+NvU32      osGetCurrentProcess(void);
+void       osGetCurrentProcessName(char *, NvU32);
+NvU32      osGetCurrentPasid(void);
+NV_STATUS  osGetCurrentThread(OS_THREAD_HANDLE *);
+NV_STATUS  osAttachToProcess(void **, NvU32);
+void       osDetachFromProcess(void*);
+NV_STATUS  osKernVirtualToPhysicalAddr(MEMORY_DESCRIPTOR *, NvP64, RmPhysAddr *);
+NV_STATUS  NV_FORCERESULTCHECK osMapPciMemoryUser(OS_GPU_INFO *, RmPhysAddr, NvU64, NvU32, NvP64 *, NvP64 *, NvU32);
+NV_STATUS  NV_FORCERESULTCHECK osMapPciMemoryAreaUser(OS_GPU_INFO *, MemoryArea, NvU32, NvU32, NvP64 *, NvP64 *);
+void       osUnmapPciMemoryUser(OS_GPU_INFO *, NvP64, NvU64, NvP64);
+NV_STATUS  NV_FORCERESULTCHECK osMapPciMemoryKernelOld(OBJGPU *, RmPhysAddr, NvU64, NvU32, void **, NvU32);
+void       osUnmapPciMemoryKernelOld(OBJGPU *, void *);
+NV_STATUS  NV_FORCERESULTCHECK osMapPciMemoryKernel64(OBJGPU *, RmPhysAddr, NvU64, NvU32, NvP64 *, NvU32);
+void       osUnmapPciMemoryKernel64(OBJGPU *, NvP64);
+NV_STATUS  NV_FORCERESULTCHECK osMapSystemMemory(MEMORY_DESCRIPTOR *, NvU64, NvU64, NvBool, NvU32, NvP64*, NvP64*);
+void       osUnmapSystemMemory(MEMORY_DESCRIPTOR *, NvBool, NvP64, NvP64);
+NvBool     osLockShouldToggleInterrupts(OBJGPU *);
+NV_STATUS  osGetPerformanceCounter(NvU64 *);
+NvBool     osDbgBreakpointEnabled(void);
+NV_STATUS  osAttachGpu(OBJGPU *, void *);
+NV_STATUS  osDpcAttachGpu(OBJGPU *, void *);
+void       osDpcDetachGpu(OBJGPU *);
+NV_STATUS  osHandleGpuLost(OBJGPU *, NvBool);
+void       osHandleGpuSurpriseRemoval(OBJGPU *);
+void       osHandleDeferredRecovery(OBJGPU *);
+NvBool     osIsSwPreInitOnly(OS_GPU_INFO *);
 
-typedef void       OSGetTimeoutParams(OBJGPU *, NvU32 *, NvU32 *, NvU32 *);
-typedef NvBool     OSIsRaisedIRQL(void);
-typedef NvBool     OSIsISR(void);
-typedef NV_STATUS  OSGetDriverBlock(OS_GPU_INFO *, OS_DRIVER_BLOCK *);
-typedef NvBool     OSIsEqualGUID(void *, void *);
+void       osGetTimeoutParams(OBJGPU *, NvU32 *, NvU32 *, NvU32 *);
+NvBool     osIsRaisedIRQL(void);
+NvBool     osIsISR(void);
+NV_STATUS  osGetDriverBlock(OS_GPU_INFO *, OS_DRIVER_BLOCK *);
+NvBool     osIsEqualGUID(void *, void *);
 
-#define OS_QUEUE_WORKITEM_FLAGS_NONE                         0x00000000
-#define OS_QUEUE_WORKITEM_FLAGS_DONT_FREE_PARAMS             NVBIT(0)
-#define OS_QUEUE_WORKITEM_FLAGS_FALLBACK_TO_DPC              NVBIT(1)
-//
-// Lock flags:
-// Only one of the LOCK_GPU flags should be provided. If multiple are,
-// the priority ordering should be GPUS > GROUP_DEVICE > GROUP_SUBDEVICE
-//
-#define OS_QUEUE_WORKITEM_FLAGS_LOCK_SEMA                    NVBIT(8)
-#define OS_QUEUE_WORKITEM_FLAGS_LOCK_API_RW                  NVBIT(9)
-#define OS_QUEUE_WORKITEM_FLAGS_LOCK_API_RO                  NVBIT(10)
-#define OS_QUEUE_WORKITEM_FLAGS_LOCK_GPUS                    NVBIT(11)
-#define OS_QUEUE_WORKITEM_FLAGS_LOCK_GPU_GROUP_DEVICE        NVBIT(12)
-#define OS_QUEUE_WORKITEM_FLAGS_LOCK_GPU_GROUP_SUBDEVICE     NVBIT(13)
-//
-// Perform a GPU full power sanity after getting GPU locks.
-// One of the above LOCK_GPU flags must be provided when using this flag.
-//
-#define OS_QUEUE_WORKITEM_FLAGS_FULL_GPU_SANITY              NVBIT(14)
-#define OS_QUEUE_WORKITEM_FLAGS_FOR_PM_RESUME                NVBIT(15)
-
-#define OS_QUEUE_WORKITEM_FLAGS_DROP_ON_UNLOAD_QUEUE_FLUSH   NVBIT(16)
-typedef void       OSWorkItemFunction(NvU32 gpuInstance, void *);
-typedef void       OSSystemWorkItemFunction(void *);
-NV_STATUS  osQueueWorkItemWithFlags(OBJGPU *, OSWorkItemFunction, void *, NvU32);
-
-static NV_INLINE NV_STATUS osQueueWorkItem(OBJGPU *pGpu, OSWorkItemFunction pFunction, void *pParams)
-{
-    return osQueueWorkItemWithFlags(pGpu, pFunction, pParams, OS_QUEUE_WORKITEM_FLAGS_NONE);
-}
-
-NV_STATUS  osQueueSystemWorkItem(OSSystemWorkItemFunction, void *);
 
 // MXM ACPI calls
 NV_STATUS  osCallACPI_MXMX(OBJGPU *, NvU32, NvU8 *);
@@ -453,7 +443,7 @@ NV_STATUS  osGetUefiVariable(const char *, LPGUID, NvU8 *, NvU32 *);
 
 // The following functions are also implemented in WinNT
 void       osQADbgRegistryInit(void);
-typedef NV_STATUS  OSGetVersionDump(void *);
+NV_STATUS  osGetVersionDump(void *);
 // End of WinNT
 
 NvU32      osNv_rdcr4(void);
@@ -466,9 +456,8 @@ NV_STATUS       osSimEscapeWriteBuffer(OBJGPU *, const char *path, NvU32 Index, 
 NV_STATUS       osSimEscapeRead(OBJGPU *, const char *path, NvU32 Index, NvU32 Size, NvU32 *Value);
 NV_STATUS       osSimEscapeReadBuffer(OBJGPU *, const char *path, NvU32 Index, NvU32 Size, void* pBuffer);
 NvU32           osGetSimulationMode(void);
-typedef void            OSLogString(const char*, ...);
-typedef void            OSFlushLog(void);
-typedef void            OSSetSurfaceName(void *pDescriptor, char *name);
+void            osFlushLog(void);
+void            osSetSurfaceName(void *pDescriptor, char *name);
 
 // End of MODS functions
 
@@ -490,31 +479,32 @@ void            osInternalReserveFreeCallback(NvU64 offset, NvU32 gpuId);
 
 NV_STATUS          osRmInitRm(void);
 
-typedef NvU32           OSPollHotkeyState(OBJGPU *);
+NvU32           osPollHotkeyState(OBJGPU *);
 
-typedef void            OSSyncWithRmDestroy(void);
-typedef void            OSSyncWithGpuDestroy(NvBool);
+void            osSyncWithRmDestroy(void);
+void            osSyncWithGpuDestroy(NvBool);
 
-typedef void            OSModifyGpuSwStatePersistence(OS_GPU_INFO *, NvBool);
+void            osModifyGpuSwStatePersistence(OS_GPU_INFO *, NvBool);
 
-typedef NV_STATUS       OSGetCarveoutInfo(NvU64*, NvU64*);
-typedef NV_STATUS       OSGetVPRInfo(NvU64*, NvU64*);
-typedef NV_STATUS       OSAllocInVPR(MEMORY_DESCRIPTOR*);
-typedef NV_STATUS       OSGetGenCarveout(NvU64*, NvU64 *, NvU32, NvU64);
-typedef NV_STATUS       OSGetSysmemInfo(OBJGPU *, NvU64*, NvU64*);
+NV_STATUS       osGetCarveoutInfo(NvU64*, NvU64*);
+NV_STATUS       osGetVPRInfo(NvU64*, NvU64*);
+NV_STATUS       osAllocInVPR(MEMORY_DESCRIPTOR*);
+NV_STATUS       osGetGenCarveout(NvU64*, NvU64 *, NvU32, NvU64);
+NV_STATUS       osGetSysmemInfo(OBJGPU *, NvU64*, NvU64*);
 
-typedef NV_STATUS       OSI2CClosePorts(OS_GPU_INFO *, NvU32);
-typedef NV_STATUS       OSWriteI2CBufferDirect(OBJGPU *, NvU32, NvU8, void *, NvU32, void *, NvU32);
-typedef NV_STATUS       OSReadI2CBufferDirect(OBJGPU *, NvU32, NvU8, void *, NvU32, void *, NvU32);
-typedef NV_STATUS       OSI2CTransfer(OBJGPU *, NvU32, NvU8, nv_i2c_msg_t *, NvU32);
-typedef NV_STATUS       OSSetGpuRailVoltage(OBJGPU *, NvU32, NvU32*);
-typedef NV_STATUS       OSGetGpuRailVoltage(OBJGPU *, NvU32*);
-typedef NV_STATUS       OSGetGpuRailVoltageInfo(OBJGPU *, NvU32 *, NvU32 *, NvU32 *);
+NV_STATUS       osI2CClosePorts(OS_GPU_INFO *, NvU32);
+NV_STATUS       osWriteI2CBufferDirect(OBJGPU *, NvU32, NvU8, void *, NvU32, void *, NvU32);
+NV_STATUS       osReadI2CBufferDirect(OBJGPU *, NvU32, NvU8, void *, NvU32, void *, NvU32);
+NV_STATUS       osI2CTransfer(OBJGPU *, NvU32, NvU8, nv_i2c_msg_t *, NvU32);
+NV_STATUS       osSetGpuRailVoltage(OBJGPU *, NvU32, NvU32*);
+NV_STATUS       osGetGpuRailVoltage(OBJGPU *, NvU32*);
+NV_STATUS       osGetGpuRailVoltageInfo(OBJGPU *, NvU32 *, NvU32 *, NvU32 *);
 
-typedef NV_STATUS       OSGC6PowerControl(OBJGPU *, NvU32, NvU32 *);
+NV_STATUS       osGC6PowerControl(OBJGPU *, NvU32, NvU32 *);
 
 RmPhysAddr      osPageArrayGetPhysAddr(OS_GPU_INFO *pOsGpuInfo, void* pPageData, NvU32 pageIndex);
-typedef NV_STATUS       OSGetChipInfo(OBJGPU *, NvU32*, NvU32*, NvU32*, NvU32*);
+NV_STATUS       osGetChipInfo(OBJGPU *, NvU32*, NvU32*, NvU32*, NvU32*);
+NvBool          osIsGridSupported(OBJGPU *);
 
 typedef enum
 {
@@ -526,7 +516,7 @@ RC_CALLBACK_STATUS osRCCallback(OBJGPU *, NvHandle, NvHandle, NvHandle, NvHandle
 NvBool          osCheckCallback(OBJGPU *);
 RC_CALLBACK_STATUS osRCCallback_v2(OBJGPU *, NvHandle, NvHandle, NvHandle, NvHandle, NvU32, NvU32, NvBool, NvU32 *, void *);
 NvBool          osCheckCallback_v2(OBJGPU *);
-typedef NV_STATUS       OSReadPFPciConfigInVF(NvU32, NvU32*);
+NV_STATUS       osReadPFPciConfigInVF(NvU32, NvU32*);
 
 // Actual definition of the OBJOS structure
 
@@ -560,23 +550,15 @@ struct OBJOS {
     struct Object *__nvoc_pbase_Object;    // obj super
     struct OBJOS *__nvoc_pbase_OBJOS;    // os
 
-    // 13 PDB properties
-    NvBool PDB_PROP_OS_PAT_UNSUPPORTED;
-    NvBool PDB_PROP_OS_SLI_ALLOWED;
-    NvBool PDB_PROP_OS_SYSTEM_EVENTS_SUPPORTED;
-    NvBool PDB_PROP_OS_ONDEMAND_VBLANK_CONTROL_ENABLE_DEFAULT;
+    // 6 PDB properties
     NvBool PDB_PROP_OS_WAIT_FOR_ACPI_SUBSYSTEM;
     NvBool PDB_PROP_OS_UNCACHED_MEMORY_MAPPINGS_NOT_SUPPORTED;
     NvBool PDB_PROP_OS_CACHED_MEMORY_MAPPINGS_FOR_ACPI_TABLE;
     NvBool PDB_PROP_OS_LIMIT_GPU_RESET;
-    NvBool PDB_PROP_OS_SUPPORTS_TDR;
-    NvBool PDB_PROP_OS_GET_ACPI_TABLE_FROM_UEFI;
-    NvBool PDB_PROP_OS_SUPPORTS_DISPLAY_REMAPPER;
     NvBool PDB_PROP_OS_DOES_NOT_ALLOW_DIRECT_PCIE_MAPPINGS;
     NvBool PDB_PROP_OS_NO_PAGED_SEGMENT_ACCESS;
 
     // Data members
-    NvU32 dynamicPowerSupportGpuMask;
     NvBool bIsSimMods;
 };
 
@@ -587,13 +569,9 @@ struct NVOC_METADATA__OBJOS {
     const struct NVOC_METADATA__Object metadata__Object;
 };
 
-#ifndef __NVOC_CLASS_OBJOS_TYPEDEF__
-#define __NVOC_CLASS_OBJOS_TYPEDEF__
-typedef struct OBJOS OBJOS;
-#endif /* __NVOC_CLASS_OBJOS_TYPEDEF__ */
-
 #ifndef __nvoc_class_id_OBJOS
-#define __nvoc_class_id_OBJOS 0xaa1d70
+#define __nvoc_class_id_OBJOS 0xaa1d70u
+typedef struct OBJOS OBJOS;
 #endif /* __nvoc_class_id_OBJOS */
 
 // Casting support
@@ -610,57 +588,77 @@ extern const struct NVOC_CLASS_DEF __nvoc_class_def_OBJOS;
 #endif //__nvoc_os_h_disabled
 
 // Property macros
-#define PDB_PROP_OS_SUPPORTS_DISPLAY_REMAPPER_BASE_CAST
-#define PDB_PROP_OS_SUPPORTS_DISPLAY_REMAPPER_BASE_NAME PDB_PROP_OS_SUPPORTS_DISPLAY_REMAPPER
-#define PDB_PROP_OS_NO_PAGED_SEGMENT_ACCESS_BASE_CAST
-#define PDB_PROP_OS_NO_PAGED_SEGMENT_ACCESS_BASE_NAME PDB_PROP_OS_NO_PAGED_SEGMENT_ACCESS
 #define PDB_PROP_OS_WAIT_FOR_ACPI_SUBSYSTEM_BASE_CAST
 #define PDB_PROP_OS_WAIT_FOR_ACPI_SUBSYSTEM_BASE_NAME PDB_PROP_OS_WAIT_FOR_ACPI_SUBSYSTEM
 #define PDB_PROP_OS_UNCACHED_MEMORY_MAPPINGS_NOT_SUPPORTED_BASE_CAST
 #define PDB_PROP_OS_UNCACHED_MEMORY_MAPPINGS_NOT_SUPPORTED_BASE_NAME PDB_PROP_OS_UNCACHED_MEMORY_MAPPINGS_NOT_SUPPORTED
-#define PDB_PROP_OS_LIMIT_GPU_RESET_BASE_CAST
-#define PDB_PROP_OS_LIMIT_GPU_RESET_BASE_NAME PDB_PROP_OS_LIMIT_GPU_RESET
-#define PDB_PROP_OS_ONDEMAND_VBLANK_CONTROL_ENABLE_DEFAULT_BASE_CAST
-#define PDB_PROP_OS_ONDEMAND_VBLANK_CONTROL_ENABLE_DEFAULT_BASE_NAME PDB_PROP_OS_ONDEMAND_VBLANK_CONTROL_ENABLE_DEFAULT
-#define PDB_PROP_OS_PAT_UNSUPPORTED_BASE_CAST
-#define PDB_PROP_OS_PAT_UNSUPPORTED_BASE_NAME PDB_PROP_OS_PAT_UNSUPPORTED
-#define PDB_PROP_OS_SLI_ALLOWED_BASE_CAST
-#define PDB_PROP_OS_SLI_ALLOWED_BASE_NAME PDB_PROP_OS_SLI_ALLOWED
-#define PDB_PROP_OS_DOES_NOT_ALLOW_DIRECT_PCIE_MAPPINGS_BASE_CAST
-#define PDB_PROP_OS_DOES_NOT_ALLOW_DIRECT_PCIE_MAPPINGS_BASE_NAME PDB_PROP_OS_DOES_NOT_ALLOW_DIRECT_PCIE_MAPPINGS
 #define PDB_PROP_OS_CACHED_MEMORY_MAPPINGS_FOR_ACPI_TABLE_BASE_CAST
 #define PDB_PROP_OS_CACHED_MEMORY_MAPPINGS_FOR_ACPI_TABLE_BASE_NAME PDB_PROP_OS_CACHED_MEMORY_MAPPINGS_FOR_ACPI_TABLE
-#define PDB_PROP_OS_SUPPORTS_TDR_BASE_CAST
-#define PDB_PROP_OS_SUPPORTS_TDR_BASE_NAME PDB_PROP_OS_SUPPORTS_TDR
-#define PDB_PROP_OS_GET_ACPI_TABLE_FROM_UEFI_BASE_CAST
-#define PDB_PROP_OS_GET_ACPI_TABLE_FROM_UEFI_BASE_NAME PDB_PROP_OS_GET_ACPI_TABLE_FROM_UEFI
-#define PDB_PROP_OS_SYSTEM_EVENTS_SUPPORTED_BASE_CAST
-#define PDB_PROP_OS_SYSTEM_EVENTS_SUPPORTED_BASE_NAME PDB_PROP_OS_SYSTEM_EVENTS_SUPPORTED
+#define PDB_PROP_OS_LIMIT_GPU_RESET_BASE_CAST
+#define PDB_PROP_OS_LIMIT_GPU_RESET_BASE_NAME PDB_PROP_OS_LIMIT_GPU_RESET
+#define PDB_PROP_OS_DOES_NOT_ALLOW_DIRECT_PCIE_MAPPINGS_BASE_CAST
+#define PDB_PROP_OS_DOES_NOT_ALLOW_DIRECT_PCIE_MAPPINGS_BASE_NAME PDB_PROP_OS_DOES_NOT_ALLOW_DIRECT_PCIE_MAPPINGS
+#define PDB_PROP_OS_NO_PAGED_SEGMENT_ACCESS_BASE_CAST
+#define PDB_PROP_OS_NO_PAGED_SEGMENT_ACCESS_BASE_NAME PDB_PROP_OS_NO_PAGED_SEGMENT_ACCESS
 
-NV_STATUS __nvoc_objCreateDynamic_OBJOS(OBJOS**, Dynamic*, NvU32, va_list);
+
+NV_STATUS __nvoc_objCreateDynamic_OBJOS(Dynamic**, Dynamic*, NvU32, va_list);
 
 NV_STATUS __nvoc_objCreate_OBJOS(OBJOS**, Dynamic*, NvU32);
-#define __objCreate_OBJOS(ppNewObj, pParent, createFlags) \
-    __nvoc_objCreate_OBJOS((ppNewObj), staticCast((pParent), Dynamic), (createFlags))
+#define __objCreate_OBJOS(__nvoc_ppNewObj, __nvoc_pParent, __nvoc_createFlags) \
+    __nvoc_objCreate_OBJOS((__nvoc_ppNewObj), staticCast((__nvoc_pParent), Dynamic), (__nvoc_createFlags))
 
 
-// Wrapper macros
+// Wrapper macros for implementation functions
+
+// Wrapper macros for halified functions
 
 // Dispatch functions
+// Virtual method declarations and/or inline definitions
+// Exported method declarations and/or inline definitions
+// HAL method declarations without bodies
+// Inline HAL method definitions
+// Static dispatch method declarations
+// Static inline method definitions
 #undef PRIVATE_FIELD
 
 
 NV_STATUS       addProbe(OBJGPU *, NvU32);
 
 
-typedef NV_STATUS  OSFlushCpuCache(void);
+NV_STATUS  osFlushCpuCache(void);
 
-typedef void       OSAddRecordForCrashLog(void *, NvU32);
-typedef void       OSDeleteRecordForCrashLog(void *);
+void       osAddRecordForCrashLog(void *, NvU32);
+void       osDeleteRecordForCrashLog(void *);
 
-OSFlushCpuCache                  osFlushCpuCache;
-OSAddRecordForCrashLog           osAddRecordForCrashLog;
-OSDeleteRecordForCrashLog        osDeleteRecordForCrashLog;
+//
+// Fetch the realm-cached device attestation certificate for this GPU.
+//
+// On a CCA/TDISP realm guest the host caches per-device attestation objects
+// (certificate, measurements, interface report). This reads back the device
+// certificate object via the RSI/RHI host-call ABI. The hypercall itself and
+// the host-shared memory it needs live in the Unix/Linux OS layer; portable RM
+// only supplies the destination buffer.
+//
+// On entry *pBufferSize is the capacity of pBuffer in bytes; on return it holds
+// the certificate's actual size. Returns NV_ERR_BUFFER_TOO_SMALL (with
+// *pBufferSize set to the required size) when the certificate does not fit.
+//
+NV_STATUS osReadDeviceCertificate(OBJGPU *pGpu, NvU8 *pBuffer, NvU32 *pBufferSize);
+
+//
+// Fetch the TSM's digest of the device certificate and hash pCertChain with the
+// algorithm the TSM reports, so the caller can compare the two. On entry
+// *pDigestSize is the capacity of each digest buffer; on return it holds the
+// digest size actually used (32, 48 or 64). Both buffers must hold
+// *pDigestSize bytes.
+//
+NV_STATUS osReadDeviceCertDigests(OBJGPU     *pGpu,
+                                  const NvU8 *pCertChain,
+                                  NvU32       certChainSize,
+                                  NvU8       *pTsmDigest,
+                                  NvU8       *pLocalDigest,
+                                  NvU32      *pDigestSize);
 
 NV_STATUS osTegraSocPowerManagement(OS_GPU_INFO *pOsGpuInfo,
                                     NvBool bInPMTransition,
@@ -682,7 +680,8 @@ NV_STATUS osTegraSocBpmpSendMrq(OBJGPU      *pGpu,
                                 NvS32       *pRet,
                                 NvS32       *pApiRet);
 NV_STATUS osMapGsc(NvU64 gsc_base, NvU64 *va);
-NV_STATUS osTegraSocGetImpImportData(TEGRA_IMP_IMPORT_DATA *pTegraImpImportData);
+NV_STATUS osTegraSocGetImpImportData(OBJGPU *pGpu, TEGRA_IMP_IMPORT_DATA *pTegraImpImportData);
+NV_STATUS osTegraSocGetImpUefiData(OS_GPU_INFO *pOsGpuInfo, NvU32 *pIsoBwKbps, NvU32 *pFloorBwKbps);
 NV_STATUS osTegraSocEnableDisableRfl(OS_GPU_INFO *pOsGpuInfo, NvBool bEnable);
 NV_STATUS osTegraAllocateDisplayBandwidth(OS_GPU_INFO *pOsGpuInfo,
                                           NvU32 averageBandwidthKBPS,
@@ -691,11 +690,17 @@ NV_STATUS osTegraAllocateDisplayBandwidth(OS_GPU_INFO *pOsGpuInfo,
 NV_STATUS osGetCurrentProcessGfid(NvU32 *pGfid);
 NvBool osIsAdministrator(void);
 NvBool osCheckAccess(RsAccessRight accessRight);
-NV_STATUS osGetCurrentTime(NvU32 *pSec,NvU32 *puSec);
-NvU64 osGetCurrentTick(void);
-NvU64 osGetTickResolution(void);
+NV_STATUS osGetSystemTime(NvU32 *pSec,NvU32 *puSec);
+NvU64 osGetMonotonicTimeNs(void);
 NvU64 osGetTimestamp(void);
 NvU64 osGetTimestampFreq(void);
+
+#ifndef NSEC_PER_SEC
+#define NSEC_PER_SEC 1000000000ULL
+#endif
+#ifndef NSEC_PER_MSEC
+#define NSEC_PER_MSEC 1000000ULL
+#endif
 
 NV_STATUS osDeferredIsr(OBJGPU *pGpu);
 
@@ -741,6 +746,8 @@ NvS32 osImexChannelCount(void);
 
 NV_STATUS osGetRandomBytes(NvU8 *pBytes, NvU16 numBytes);
 
+NvU32 osGetCurrentProcessFlags(void);
+
 NV_STATUS osAllocWaitQueue(OS_WAIT_QUEUE **ppWq);
 void      osFreeWaitQueue(OS_WAIT_QUEUE *pWq);
 void      osWaitUninterruptible(OS_WAIT_QUEUE *pWq);
@@ -753,6 +760,7 @@ void osUnrefGpuAccessNeeded(OS_GPU_INFO *pOsGpuInfo);
 NV_STATUS osRefGpuAccessNeeded(OS_GPU_INFO *pOsGpuInfo);
 
 NvU32 osGetGridCspSupport(void);
+NvBool osReadAdminProfilingRegkey(OBJGPU *pGpu, NvU32 *pData32);
 
 NV_STATUS osIovaMap(PIOVAMAPPING pIovaMapping);
 void osIovaUnmap(PIOVAMAPPING pIovaMapping);
@@ -765,12 +773,21 @@ NV_STATUS osGetAtsTargetAddressRange(OBJGPU *pGpu,
                                      NvU32   peerIndex);
 NV_STATUS osGetFbNumaInfo(OBJGPU *pGpu,
                           NvU64  *pAddrPhys,
+                          NvU64  *pSizePhys,
                           NvU64  *pAddrRsvdPhys,
                           NvS32  *pNodeId);
 NV_STATUS osGetEgmInfo(OBJGPU *pGpu,
                        NvU64  *pPhysAddr,
                        NvU64  *pSize,
                        NvS32  *pNodeId);
+NV_STATUS osInitSysmemWindowForFabricAccess(OBJGPU *pGpu,
+                                            NvU64   alignment,
+                                            NvU64  *pDmaAddr,
+                                            NvU64  *pDmaSize,
+                                            NvBool *pbDmaIdentity);
+void  osDestroySysmemWindowForFabricAccess(OBJGPU *pGpu,
+                                           NvU64   dmaAddr,
+                                           NvU64   dmaSize);
 NV_STATUS osGetForcedNVLinkConnection(OBJGPU *pGpu,
                                       NvU32   maxLinks,
                                       NvU32   *pLinkConnection);
@@ -820,12 +837,20 @@ NV_STATUS osUnmapViewFromSection(OS_GPU_INFO  *pArg1,
                                  void *pAddress,
                                  NvBool bIommuEnabled);
 
-NV_STATUS osOpenTemporaryFile(void **ppFile);
+NV_STATUS osAllocateTemporaryFile(void **ppFile, NvU64 size);
 void osCloseFile(void *pFile);
 NV_STATUS osWriteToFile(void *pFile, NvU8  *buffer,
                         NvU64 size, NvU64 offset);
 NV_STATUS osReadFromFile(void *pFile, NvU8 *buffer,
                          NvU64 size, NvU64 offset);
+
+typedef void *OS_FILE_HANDLE;
+
+NV_STATUS osBindataOpenFile(const char *pFilePath, OS_FILE_HANDLE *pFileHandle);
+void osBindataCloseFile(OS_FILE_HANDLE fileHandle);
+NV_STATUS osBindataGetFileSize(OS_FILE_HANDLE fileHandle, NvU32 *pFileSize);
+NV_STATUS osBindataReadFile(OS_FILE_HANDLE fileHandle, NvU8 *pBuffer,
+                            NvU32 bufferSize, NvU32 *pBytesRead);
 
 NV_STATUS osSrPinSysmem(OS_GPU_INFO  *pArg1,
                         NvU64 commitSize,
@@ -855,6 +880,10 @@ NV_STATUS osTegraDceRegisterIpcClient(NvU32 interfaceType, void *usrCtx,
 NV_STATUS osTegraDceClientIpcSendRecv(NvU32 clientId, void *msg,
                                       NvU32 msgLength);
 NV_STATUS osTegraDceUnregisterIpcClient(NvU32 clientId);
+NV_STATUS osTegraSocGetDispClockRates(OS_GPU_INFO *pOsGpuInfo,
+                                      NvU32 *pMaxDispClkRateDisppll,
+                                      NvU32 *pMaxDispClkRateSppllClkouta,
+                                      NvU32 *pMaxHubClkRateSppllClkoutb);
 
 //
 // Define OS-layer specific type instead of #include "clk_domains.h" for
@@ -886,6 +915,36 @@ NV_STATUS osTegraSocParseFixedModeTimings(OS_GPU_INFO *pOsGpuInfo,
                                           NV0073_CTRL_DFP_GET_FIXED_MODE_TIMING_PARAMS *pTimingsPerStream,
                                           NvU8 *pNumTimings);
 
+NV_STATUS osTegraiGpuPerfBoost(OBJGPU *pGpu, NvBool enable, NvU32 duration, int boost_type);
+
+#define OS_MAJ_IS_WIN10         10  // wddm2 based windows version
+#define OS_MAJ_IS_VISTA         6   // wddm based windows version
+#define OS_MAJ_IS_2K_XP_NET     5
+#define OS_MIN_IS_WINXP         1
+#define OS_MIN_IS_WINXP_AMD64   2
+#define OS_MIN_IS_VISTA         0   // VISTA   is 6.0
+#define OS_MIN_IS_WIN7          1   // WIN7    is 6.1
+#define OS_MIN_IS_WIN8          2   // WIN8    is 6.2
+#define OS_MIN_IS_WIN8_1        3   // WIN8.1  is 6.3
+#define OS_MIN_IS_WIN10         4   // WIN10   is 6.4: TO BE REMOVED
+#define OS_MIN_IS_WIN10_0       0   // WIN10   is 10.0
+
+// NVOS_ProductType definitions
+#define OS_PT_IS_WORKSTATION        1
+#define OS_PT_IS_DOMAIN_CONTROLLER  2
+#define OS_PT_IS_SERVER             3
+
+// NVOS_SP_Maj definitions
+#define OS_SP_MAJ_IS_NONE           0
+#define OS_SP_MAJ_IS_SP1            1
+#define OS_SP_MAJ_IS_SP2            2
+#define OS_SP_MAJ_IS_SP3            3
+#define OS_SP_MAJ_IS_UNKNOWN        0xFFFF
+
+// NVOS_SP_Min definitions
+#define OS_SP_MIN_IS_NONE           0
+#define OS_SP_MIN_IS_UNKNOWN        0xFFFF
+
 NV_STATUS osGetVersion(NvU32 *pMajorVer,
                        NvU32 *pMinorVer,
                        NvU32 *pBuildNum,
@@ -893,6 +952,14 @@ NV_STATUS osGetVersion(NvU32 *pMajorVer,
                        NvU16 *pProductType);
 
 NV_STATUS osGetIsOpenRM(NvBool *bOpenRm);
+
+NvBool osIsBifResetSupported(OS_GPU_INFO *pOsGpuInfo);
+/* Temporary alias. Will be removed when init-on-probe becomes the default in the future. */
+#define osIsInitOnProbeEnabled(x) (!osIsBifResetSupported(x))
+
+/* Backward-compatibility tracking for legacy persistence mode under init-on-probe */
+void osSetCachedPersistenceMode(OS_GPU_INFO *pOsGpuInfo, NvBool bEnable);
+NvBool osGetCachedPersistenceMode(OS_GPU_INFO *pOsGpuInfo);
 
 NvBool osGrService(OS_GPU_INFO *pOsGpuInfo, NvU32 grIdx, NvU32 intr, NvU32 nstatus, NvU32 addr, NvU32 dataLo);
 
@@ -983,6 +1050,8 @@ NV_STATUS osDestroyNanoTimer(OS_GPU_INFO *pArg1,
 NV_STATUS osGetValidWindowHeadMask(OS_GPU_INFO *pArg1,
                                    NvU64 *pWindowHeadMask);
 
+NV_STATUS osGetSorLanePolarityEnableStatus(OS_GPU_INFO *pArg1);
+
 NV_STATUS osSchedule(void);
 
 void osDmaSetAddressSize(OS_GPU_INFO *pArg1,
@@ -1042,21 +1111,22 @@ NV_STATUS osTegraSocResetMipiCal(OS_GPU_INFO *pArg1);
 NV_STATUS osGetTegraNumDpAuxInstances(OS_GPU_INFO *pArg1,
                                  NvU32 *pArg2);
 
-NvU32     osTegraSocFuseRegRead(NvU32 addr);
+NvU32     osTegraSocFuseRegRead(OBJGPU *pGpu, NvU32 addr);
+NV_STATUS osTegraKfuseReadReg(OBJGPU *pGpu, NvU64 base, NvU32 offset, NvU32 size, NvU32 *val);
 
 typedef void (*osTegraTsecCbFunc)(void*, void*);
 
-NvU32 osTegraSocTsecSendCmd(void* cmd, osTegraTsecCbFunc cbFunc, void* cbContext);
+NvU32 osTegraSocTsecSendCmd(OBJGPU *pGpu, void* cmd, osTegraTsecCbFunc cbFunc, void* cbContext);
 
-NvU32 osTegraSocTsecEventRegister(osTegraTsecCbFunc cbFunc, void* cbContext, NvBool isInitEvent);
+NvU32 osTegraSocTsecEventRegister(OBJGPU *pGpu, osTegraTsecCbFunc cbFunc, void* cbContext, NvBool isInitEvent);
 
-NvU32 osTegraSocTsecEventUnRegister(NvBool isInitEvent);
+NvU32 osTegraSocTsecEventUnRegister(OBJGPU *pGpu, NvBool isInitEvent);
 
-void* osTegraSocTsecAllocMemDesc(NvU32 numBytes, NvU32 *flcnAddr);
+void* osTegraSocTsecAllocMemDesc(OBJGPU *pGpu, NvU32 numBytes, NvU32 *flcnAddr);
 
-void  osTegraSocTsecFreeMemDesc(void *memDesc);
+void  osTegraSocTsecFreeMemDesc(OBJGPU *pGpu, void *memDesc);
 
-NV_STATUS osTegraSocHspSemaphoreAcquire(NvU32 ownerId, NvBool bAcquire, NvU64 timeout);
+NV_STATUS osTegraSocHspSemaphoreAcquire(OBJGPU *pGpu, NvU32 ownerId, NvBool bAcquire, NvU64 timeout);
 
 NV_STATUS osTegraSocDpUphyPllInit(OS_GPU_INFO *pArg1, NvU32, NvU32);
 
@@ -1086,14 +1156,16 @@ void osInitOSHwInfo(OBJGPU *pGpu);
 
 void osDestroyOSHwInfo(OBJGPU *pGpu);
 
-NV_STATUS osUserHandleToKernelPtr(NvU32 hClient,
-                                  NvP64 Handle,
-                                  NvP64 *pHandle);
+NV_STATUS osGetAndRefEventFromUserHandle(NvU32 hClient,
+                                         NvP64 Handle,
+                                         NvP64 *pHandle);
 
 NV_STATUS osGetSmbiosTable(void **pBaseVAddr, NvU64 *pLength,
                            NvU64 *pNumSubTypes, NvU32 *pVersion);
 
 void osPutSmbiosTable(void *pBaseVAddr, NvU64 length);
+
+NvBool osIsRunningInsideVM(void);
 
 NvBool osIsNvswitchPresent(void);
 
@@ -1169,6 +1241,8 @@ NV_STATUS osSanityTestIsr(OBJGPU *pGpu);
 
 void osAllocatedRmClient(void* pOSInfo);
 
+NvBool osIsNonPreemptableDebuggerSessionActive(OBJGPU *pGpu);
+
 NV_STATUS osConfigurePcieReqAtomics(OS_GPU_INFO *pOsGpuInfo, NvU32 *pMask);
 NV_STATUS osGetPcieCplAtomicsCaps(OS_GPU_INFO *pOsGpuInfo, NvU32 *pMask);
 
@@ -1203,6 +1277,8 @@ static NV_INLINE NV_STATUS isrWrapper(NvBool testIntr, OBJGPU *pGpu)
 #define OS_PCIE_CAP_MASK_REQ_ATOMICS_64    NVBIT(1)
 #define OS_PCIE_CAP_MASK_REQ_ATOMICS_128   NVBIT(2)
 
+NvU64 osGetReclaimableMemoryUsage(void);
+
 void osGetNumaMemoryUsage(NvS32 numaId, NvU64 *free_memory_bytes, NvU64 *total_memory_bytes);
 
 NV_STATUS osNumaAddGpuMemory(OS_GPU_INFO *pOsGpuInfo, NvU64 offset,
@@ -1234,6 +1310,10 @@ NV_STATUS osDoFunctionLevelReset(OBJGPU *pGpu);
 
 void      osDisableConsoleManagement(OBJGPU *pGpu);
 
+NV_STATUS osDoCxlReset(OBJGPU *pGpu);
+void osCxlSetCaching(OBJGPU *pGpu, NvBool bEnableCache);
+NvBool osGpuIsCxlDevice(OBJGPU *pGpu);
+
 void vgpuDevWriteReg032(
         OBJGPU  *pGpu,
         NvU32    thisAddress,
@@ -1253,118 +1333,12 @@ void  osDbgBugCheckOnAssert(void);
 
 NvBool osBugCheckOnTimeoutEnabled(void);
 
-//
-// TODO: to clean-up the rest of the list
-//
-OSAttachGpu                      osAttachGpu;
-OSDpcAttachGpu                   osDpcAttachGpu;
-OSDpcDetachGpu                   osDpcDetachGpu;
-OSHandleGpuLost                  osHandleGpuLost;
-OSHandleGpuSurpriseRemoval       osHandleGpuSurpriseRemoval;
-OSInitScalabilityOptions         osInitScalabilityOptions;
-OSQueueDpc                       osQueueDpc;
-OSSetEvent                       osSetEvent;
-OSEventNotification              osEventNotification;
-OSEventNotificationWithInfo      osEventNotificationWithInfo;
-OSObjectEventNotification        osObjectEventNotification;
-OSNotifyEvent                    osNotifyEvent;
-OSFlushCpuWriteCombineBuffer     osFlushCpuWriteCombineBuffer;
-OSDelay                          osDelay;
-OSSpinLoop                       osSpinLoop;
-OSDelayUs                        osDelayUs;
-OSDelayNs                        osDelayNs;
-OSGetCpuCount                    osGetCpuCount;
-OSGetMaximumCoreCount            osGetMaximumCoreCount;
-OSGetCurrentProcessorNumber      osGetCurrentProcessorNumber;
-OSGetVersionDump                 osGetVersionDump;
-
-OSGetMaxUserVa                   osGetMaxUserVa;
-OSGetCpuVaAddrShift              osGetCpuVaAddrShift;
-
-OSAllocPagesInternal             osAllocPagesInternal;
-OSFreePagesInternal              osFreePagesInternal;
-
-OSGetPageSize                    osGetPageSize;
-OSGetPageShift                   osGetPageShift;
-OSNumaMemblockSize               osNumaMemblockSize;
-OSNumaOnliningEnabled            osNumaOnliningEnabled;
-OSAllocPagesNode                 osAllocPagesNode;
-OSAllocAcquirePage               osAllocAcquirePage;
-OSAllocReleasePage               osAllocReleasePage;
-OSGetPageRefcount                osGetPageRefcount;
-OSCountTailPages                 osCountTailPages;
-OSVirtualToPhysicalAddr          osKernVirtualToPhysicalAddr;
-OSLockMem                        osLockMem;
-OSUnlockMem                      osUnlockMem;
-OSMapSystemMemory                osMapSystemMemory;
-OSUnmapSystemMemory              osUnmapSystemMemory;
-OSWriteRegistryDword             osWriteRegistryDword;
-OSReadRegistryDword              osReadRegistryDword;
-OSReadRegistryString             osReadRegistryString;
-OSWriteRegistryBinary            osWriteRegistryBinary;
-OSWriteRegistryVolatile          osWriteRegistryVolatile;
-OSReadRegistryVolatile           osReadRegistryVolatile;
-OSReadRegistryVolatileSize       osReadRegistryVolatileSize;
-OSReadRegistryBinary             osReadRegistryBinary;
-OSReadRegistryDwordBase          osReadRegistryDwordBase;
-OSReadRegistryStringBase         osReadRegistryStringBase;
-OSPackageRegistry                osPackageRegistry;
-OSUnpackageRegistry              osUnpackageRegistry;
 NV_STATUS osDestroyRegistry(void);
 nv_reg_entry_t* osGetRegistryList(void);
 NV_STATUS osSetRegistryList(nv_reg_entry_t *pRegList);
-OSMapPciMemoryUser               osMapPciMemoryUser;
-OSMapPciMemoryAreaUser           osMapPciMemoryAreaUser;
-OSUnmapPciMemoryUser             osUnmapPciMemoryUser;
-OSMapPciMemoryKernelOld          osMapPciMemoryKernelOld;
-OSMapPciMemoryKernel64           osMapPciMemoryKernel64;
-OSUnmapPciMemoryKernelOld        osUnmapPciMemoryKernelOld;
-OSUnmapPciMemoryKernel64         osUnmapPciMemoryKernel64;
-OSMapGPU                         osMapGPU;
-OSUnmapGPU                       osUnmapGPU;
-OSLockShouldToggleInterrupts     osLockShouldToggleInterrupts;
-
-OSGetPerformanceCounter          osGetPerformanceCounter;
-
-OSI2CClosePorts                  osI2CClosePorts;
-OSWriteI2CBufferDirect           osWriteI2CBufferDirect;
-OSReadI2CBufferDirect            osReadI2CBufferDirect;
-OSI2CTransfer                    osI2CTransfer;
-OSSetGpuRailVoltage              osSetGpuRailVoltage;
-OSGetGpuRailVoltage              osGetGpuRailVoltage;
-OSGetChipInfo                    osGetChipInfo;
-OSGetGpuRailVoltageInfo          osGetGpuRailVoltageInfo;
-
-OSGetCurrentProcess              osGetCurrentProcess;
-OSGetCurrentProcessName          osGetCurrentProcessName;
-OSGetCurrentThread               osGetCurrentThread;
-OSAttachToProcess                osAttachToProcess;
-OSDetachFromProcess              osDetachFromProcess;
-OSPollHotkeyState                osPollHotkeyState;
-
-OSIsRaisedIRQL                   osIsRaisedIRQL;
-OSIsISR                          osIsISR;
-OSGetDriverBlock                 osGetDriverBlock;
-
-OSSyncWithRmDestroy              osSyncWithRmDestroy;
-OSSyncWithGpuDestroy             osSyncWithGpuDestroy;
-
-OSModifyGpuSwStatePersistence    osModifyGpuSwStatePersistence;
-
-OSHandleDeferredRecovery         osHandleDeferredRecovery;
-OSIsSwPreInitOnly                osIsSwPreInitOnly;
-OSGetCarveoutInfo                osGetCarveoutInfo;
-OSGetVPRInfo                     osGetVPRInfo;
-OSAllocInVPR                     osAllocInVPR;
-OSGetGenCarveout                 osGetGenCarveout;
-OSGetSysmemInfo                  osGetSysmemInfo;
-OSGC6PowerControl                osGC6PowerControl;
-OSReadPFPciConfigInVF            osReadPFPciConfigInVF;
-
-OSAcquireRmSema                  osAcquireRmSema;
-OSAcquireRmSema                  osAcquireRmSemaForced;
-OSCondAcquireRmSema              osCondAcquireRmSema;
-OSReleaseRmSema                  osReleaseRmSema;
+#if defined(DEBUG) || defined(DEVELOP)
+NV_STATUS osValidateRegistryKeyPrefix(const char *regParmStr);
+#endif
 
 //
 // When the new basic lock model is enabled then the following legacy RM
@@ -1378,15 +1352,16 @@ OSReleaseRmSema                  osReleaseRmSema;
 #define osAcquireRmSemaForced(s) osAcquireRmSema(s)
 #define osGpuLockSetOwner(s,t)   (NV_OK)
 
-OSApiLockAcquireConfigureFlags   osApiLockAcquireConfigureFlags;
-OSGpuLocksQueueRelease           osGpuLocksQueueRelease;
-
-OSFlushLog                       osFlushLog;
-OSSetSurfaceName                 osSetSurfaceName;
-
 #define MODS_ARCH_ERROR_PRINTF(format, ...)
 #define MODS_ARCH_INFO_PRINTF(format, ...)
 #define MODS_ARCH_REPORT(event, format, ...)
+
+// Define dummy enum values so macro arguments compile in non-MODS builds
+#define MODSDRV_ERROR_SEVERITY_UNKNOWN         0
+#define MODSDRV_ERROR_SEVERITY_INFORMATIONAL   1
+#define MODSDRV_ERROR_SEVERITY_CORRECTED       2
+#define MODSDRV_ERROR_SEVERITY_RECOVERABLE     3
+#define MODSDRV_ERROR_SEVERITY_FATAL           4
 
 
 #define osAllocPages(a)     osAllocPagesInternal(a)
@@ -1394,8 +1369,6 @@ OSSetSurfaceName                 osSetSurfaceName;
 
 extern NV_STATUS constructObjOS(struct OBJOS *);
 extern void osInitObjOS(struct OBJOS *);
-
-extern OSGetTimeoutParams   osGetTimeoutParams;
 
 //
 // NV OS simulation mode defines
@@ -1408,6 +1381,7 @@ extern OSGetTimeoutParams   osGetTimeoutParams;
 #define NV_SIM_MODE_CMODEL              2U
 #define NV_SIM_MODE_MODS_AMODEL         3U
 #define NV_SIM_MODE_TEGRA_FPGA          4U
+#define NV_SIM_MODE_VGPU_SIM            5U
 #define NV_SIM_MODE_INVALID         (~0x0U)
 #endif
 
@@ -1442,15 +1416,15 @@ extern OSGetTimeoutParams   osGetTimeoutParams;
 #pragma once
 #include "os_custom.h"
 
-#define NV_SEMA_RELEASE_SUCCEED         0   // lock released, no waiting thread to notify
-#define NV_SEMA_RELEASE_FAILED          1   // failed to lock release
-#define NV_SEMA_RELEASE_NOTIFIED        2   // lock released, notify waiting thread
-#define NV_SEMA_RELEASE_DPC_QUEUED      3   // lock released, queue DPC to notify waiting thread
-#define NV_SEMA_RELEASE_DPC_FAILED      4   // lock released, but failed to queue a DPC to notify waiting thread
-
     #define ADD_PROBE(pGpu, probeId)
 
 #define IS_SIM_MODS(pOS)            (pOS->bIsSimMods)
+
+struct nv_gpu_op_event;
+typedef struct nv_gpu_op_event nv_gpu_op_event_t;
+
+NV_STATUS osEmitTracepointGpuOpEvent(OBJGPU                   *pGpu,
+                                     const nv_gpu_op_event_t  *pEvent);
 
 #endif // _OS_H_
 

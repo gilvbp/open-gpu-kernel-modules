@@ -26,14 +26,15 @@
 
 #if defined(NV_DRM_AVAILABLE)
 
-#if defined(NV_LINUX_SYNC_FILE_H_PRESENT)
 #include <linux/file.h>
 #include <linux/sync_file.h>
-#endif
-
 #include <linux/vmalloc.h>
 #include <linux/sched.h>
 #include <linux/device.h>
+
+#if defined(NVCPU_AARCH64)
+#include <asm/page.h>
+#endif
 
 #include "nv-mm.h"
 
@@ -41,8 +42,10 @@
 #include <drm/drmP.h>
 #endif
 
-bool nv_drm_modeset_module_param = false;
+bool nv_drm_modeset_module_param = true;
 bool nv_drm_fbdev_module_param = true;
+bool nv_drm_vblank_module_param = false;
+bool nv_drm_color_pipeline_module_param = true;
 
 void *nv_drm_calloc(size_t nmemb, size_t size)
 {
@@ -66,22 +69,8 @@ void nv_drm_free(void *ptr)
     kfree(ptr);
 }
 
-char *nv_drm_asprintf(const char *fmt, ...)
-{
-    va_list ap;
-    char *p;
-
-    va_start(ap, fmt);
-    p = kvasprintf(GFP_KERNEL, fmt, ap);
-    va_end(ap);
-
-    return p;
-}
-
 #if defined(NVCPU_X86) || defined(NVCPU_X86_64)
   #define WRITE_COMBINE_FLUSH()    asm volatile("sfence":::"memory")
-#elif defined(NVCPU_PPC64LE)
-  #define WRITE_COMBINE_FLUSH()    asm volatile("sync":::"memory")
 #else
   #define WRITE_COMBINE_FLUSH()    mb()
 #endif
@@ -231,15 +220,24 @@ unsigned long nv_drm_timer_now(void)
     return jiffies;
 }
 
+/* Return milliseconds since boot. Linux jiffies starts at INITIAL_JIFFIES
+ * (not 0); FreeBSD doesn't define it and starts at 0. */
+NvU64 nv_drm_get_time_since_boot_ms(void)
+{
+#ifdef INITIAL_JIFFIES
+    return (NvU64)(jiffies - INITIAL_JIFFIES) * 1000 / HZ;
+#else
+    return (NvU64)jiffies * 1000 / HZ;
+#endif
+}
+
 unsigned long nv_drm_timeout_from_ms(NvU64 relative_timeout_ms)
 {
     return jiffies + msecs_to_jiffies(relative_timeout_ms);
 }
 
-#if defined(NV_DRM_FENCE_AVAILABLE)
-int nv_drm_create_sync_file(nv_dma_fence_t *fence)
+int nv_drm_create_sync_file(struct dma_fence *fence)
 {
-#if defined(NV_LINUX_SYNC_FILE_H_PRESENT)
     struct sync_file *sync;
     int fd = get_unused_fd_flags(O_CLOEXEC);
 
@@ -258,25 +256,36 @@ int nv_drm_create_sync_file(nv_dma_fence_t *fence)
     fd_install(fd, sync->file);
 
     return fd;
-#else /* defined(NV_LINUX_SYNC_FILE_H_PRESENT) */
-    return -EINVAL;
-#endif  /* defined(NV_LINUX_SYNC_FILE_H_PRESENT) */
 }
 
-nv_dma_fence_t *nv_drm_sync_file_get_fence(int fd)
+struct dma_fence *nv_drm_sync_file_get_fence(int fd)
 {
-#if defined(NV_SYNC_FILE_GET_FENCE_PRESENT)
     return sync_file_get_fence(fd);
-#else /* defined(NV_SYNC_FILE_GET_FENCE_PRESENT) */
-    return NULL;
-#endif  /* defined(NV_SYNC_FILE_GET_FENCE_PRESENT) */
 }
-#endif /* defined(NV_DRM_FENCE_AVAILABLE) */
 
 void nv_drm_yield(void)
 {
     set_current_state(TASK_INTERRUPTIBLE);
     schedule_timeout(1);
 }
+
+#if defined(NVCPU_AARCH64)
+/*
+ * Check if a given pfn is kernel managed system memory on aarch64.
+ */
+NvBool nv_aarch64_pfn_is_map_memory(unsigned long pfn)
+{
+    /*
+     * pfn_is_map_memory() was added by commit id 873ba463914c ("arm64:
+     * decouple check whether pfn is in linear map from pfn_valid()") in
+     * 5.14 (2021-08-29) for aarch64. Prior to that, pfn_valid() was used.
+     */
+#if defined(NV_PFN_IS_MAP_MEMORY_PRESENT)
+    return pfn_is_map_memory(pfn);
+#else
+    return pfn_valid(pfn);
+#endif /* defined(NV_PFN_IS_MAP_MEMORY_PRESENT) */
+}
+#endif /* defined(NVCPU_AARCH64) */
 
 #endif /* NV_DRM_AVAILABLE */

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -66,7 +66,12 @@ static nv_cap_table_entry_t g_nv_cap_mig_table[] =
 
 static nv_cap_table_entry_t g_nv_cap_sys_table[] =
 {
-    {"/driver/nvidia/capabilities/fabric-imex-mgmt"}
+    {"/driver/nvidia/capabilities/fabric-imex-mgmt"},
+    {"/driver/nvidia/capabilities/profiler-device"},
+    {"/driver/nvidia/capabilities/profiler-context"},
+    {"/driver/nvidia/capabilities/trace-device"},
+    {"/driver/nvidia/capabilities/wpps-access"},
+    {"/driver/nvidia/capabilities/mncc-mgmt"},
 };
 
 #define NV_CAP_MIG_CI_ENTRIES(_gi)  \
@@ -503,15 +508,45 @@ static nv_proc_ops_t g_nv_cap_procfs_fops = {
 /* forward declaration of g_nv_cap_drv_fops */
 static struct file_operations g_nv_cap_drv_fops;
 
+#if NV_FILESYSTEM_ACCESS_AVAILABLE
+static int nv_cap_validate_file(const nv_cap_t *cap, struct file *file)
+{
+    struct inode *inode = NULL;
+    dev_t rdev = 0;
+
+    if ((cap == NULL) || (file == NULL))
+    {
+        return -1;
+    }
+
+    inode = NV_FILE_INODE(file);
+    if (inode == NULL)
+    {
+        return -1;
+    }
+
+    /* Make sure the fd belongs to the nv-cap-drv */
+    if (file->f_op != &g_nv_cap_drv_fops)
+    {
+        return -1;
+    }
+
+    /* Make sure the fd has the expected capability */
+    rdev = inode->i_rdev;
+    if (MINOR(rdev) != cap->minor)
+    {
+        return -1;
+    }
+
+    return 0;
+}
+#endif
+
 int NV_API_CALL nv_cap_validate_and_dup_fd(const nv_cap_t *cap, int fd)
 {
 #if NV_FILESYSTEM_ACCESS_AVAILABLE
     struct file *file;
     int dup_fd;
-    struct inode *inode = NULL;
-    dev_t rdev = 0;
-    struct files_struct *files = current->files;
-    struct fdtable *fdt;
 
     if (cap == NULL)
     {
@@ -524,48 +559,15 @@ int NV_API_CALL nv_cap_validate_and_dup_fd(const nv_cap_t *cap, int fd)
         return -1;
     }
 
-    inode = NV_FILE_INODE(file);
-    if (inode == NULL)
+    if (nv_cap_validate_file(cap, file) < 0)
     {
         goto err;
     }
 
-    /* Make sure the fd belongs to the nv-cap-drv */
-    if (file->f_op != &g_nv_cap_drv_fops)
-    {
-        goto err;
-    }
-
-    /* Make sure the fd has the expected capability */
-    rdev = inode->i_rdev;
-    if (MINOR(rdev) != cap->minor)
-    {
-        goto err;
-    }
-
-    dup_fd = NV_GET_UNUSED_FD_FLAGS(O_CLOEXEC);
+    dup_fd = get_unused_fd_flags(O_CLOEXEC);
     if (dup_fd < 0)
     {
-        dup_fd = NV_GET_UNUSED_FD();
-        if (dup_fd < 0)
-        {
-            goto err;
-        }
-
-        /*
-         * Set CLOEXEC before installing the FD.
-         *
-         * If fork() happens in between, the opened unused FD will have
-         * a NULL struct file associated with it, which is okay.
-         *
-         * The only well known bug here is the race with dup(2), which is
-         * already documented in the kernel, see fd_install()'s description.
-         */
-
-        spin_lock(&files->file_lock);
-        fdt = files_fdtable(files);
-        __set_bit(dup_fd, fdt->close_on_exec);
-        spin_unlock(&files->file_lock);
+        goto err;
     }
 
     fd_install(dup_fd, file);
@@ -579,9 +581,37 @@ err:
 #endif
 }
 
+int NV_API_CALL nv_cap_validate_fd(const nv_cap_t *cap, int fd)
+{
+#if NV_FILESYSTEM_ACCESS_AVAILABLE
+    struct file *file;
+    int ret = -1;
+
+    if (cap == NULL)
+    {
+        return -1;
+    }
+
+    file = fget(fd);
+    if (file == NULL)
+    {
+        return -1;
+    }
+
+    ret = nv_cap_validate_file(cap, file);
+    fput(file);
+    return ret;
+#else
+    return -1;
+#endif
+}
+
 void NV_API_CALL nv_cap_close_fd(int fd)
 {
 #if NV_FILESYSTEM_ACCESS_AVAILABLE
+    struct file *file;
+    NvBool is_nv_cap_fd;
+
     if (fd == -1)
     {
         return;
@@ -595,6 +625,30 @@ void NV_API_CALL nv_cap_close_fd(int fd)
 
     /* Nothing to do, we are in exit path */
     if (current->files == NULL)
+    {
+        task_unlock(current);
+        return;
+    }
+
+    file = fget(fd);
+    if (file == NULL)
+    {
+        task_unlock(current);
+        return;
+    }
+
+    /* Make sure the fd belongs to the nv-cap-drv */
+    is_nv_cap_fd = (file->f_op == &g_nv_cap_drv_fops);
+
+    fput(file);
+
+    /*
+     * In some cases, we may be in shutdown path and execute
+     * in context of unrelated process. In that case we should
+     * not access any 'current' state, but instead let kernel
+     * clean up capability files on its own.
+     */
+    if (!is_nv_cap_fd)
     {
         task_unlock(current);
         return;

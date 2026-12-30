@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -23,13 +23,25 @@
 
 #include "gpu/hwpm/profiler_v2.h"
 #include "gpu/hwpm/kern_hwpm.h"
+#include "gpu/device/device.h"
+#include "gpu/subdevice/subdevice.h"
+#include "rmapi/rs_utils.h"
 #include "vgpu/rpc.h"
+#include "kernel/gpu/fifo/kernel_channel_group_api.h"
+#include "kernel/gpu/fifo/kernel_channel_group.h"
+#include "class/clb0cd.h"
+#include "class/clb0ce.h"
+#include "class/clcdcd.h"
 
 static NV_INLINE NvBool
-_isNonAdminProfilingPermitted(OBJGPU *pGpu)
+_isAllTelemetryPermitted
+(
+    OBJGPU *pGpu, 
+    API_SECURITY_INFO *pSecInfo
+)
 {
-    // Any non-priv clients with RS_ACCESS_PERFMON capability are allowed
-    if (osCheckAccess(RS_ACCESS_PERFMON))
+    // Admins are always allowed to access device profiling
+    if (pSecInfo->privLevel >= RS_PRIV_LEVEL_USER_ROOT)
     {
         return NV_TRUE;
     }
@@ -40,25 +52,150 @@ _isNonAdminProfilingPermitted(OBJGPU *pGpu)
         return NV_TRUE;
     }
 
+    // Any non-priv clients with RS_ACCESS_PERFMON capability are allowed
+    if (osCheckAccess(RS_ACCESS_PERFMON))
+    {
+        return NV_TRUE;
+    }
+
     return NV_FALSE;
 }
 
 static NV_INLINE NvBool
-_isProfilingPermitted(OBJGPU *pGpu, ProfilerBase *pProf, API_SECURITY_INFO *pSecInfo)
+_isDevTracingPermitted
+(
+    OBJGPU *pGpu, 
+    ProfilerBase *pProf, 
+    NVB2CC_ALLOC_PARAMETERS *pUserParams,
+    API_SECURITY_INFO *pSecInfo,
+    ProfilerBase *pProfBase,
+    RmClient *pRmClient
+)
 {
-    // Admins are always allowed to access device profiling
-    if (pSecInfo->privLevel >= RS_PRIV_LEVEL_USER_ROOT)
+    if (_isAllTelemetryPermitted(pGpu, pSecInfo))
     {
         return NV_TRUE;
     }
 
-    // Non-priv clients may device profile only in special cases
-    if (_isNonAdminProfilingPermitted(pGpu))
+    if (rmclientIsCapable(pRmClient, NV_RM_CAP_SYS_TRACE_DEVICE))
     {
         return NV_TRUE;
     }
 
     return NV_FALSE;
+}
+
+static NV_INLINE NvBool
+_isDevProfilingPermitted
+(
+    OBJGPU *pGpu, 
+    ProfilerBase *pProf, 
+    NVB2CC_ALLOC_PARAMETERS *pUserParams,
+    API_SECURITY_INFO *pSecInfo,
+    ProfilerBase *pProfBase,
+    RmClient *pRmClient
+)
+{
+    if (_isAllTelemetryPermitted(pGpu, pSecInfo))
+    {
+        return NV_TRUE;
+    }
+
+    // RS_ACCESS_PERMON is only allowed for granting context profiling 
+    // permission when GLOBAL_FEATURE_GR3292_NVIDIA_CAP_FOR_PROFILING is enabled.
+    if (rmclientIsCapable(pRmClient, NV_RM_CAP_SYS_PROFILER_DEVICE))
+    {
+        return NV_TRUE;
+    }
+
+    return NV_FALSE;
+}
+
+static NV_INLINE NvBool
+_isContextProfilingPermitted
+(
+    OBJGPU *pGpu, 
+    ProfilerBase *pProf, 
+    NVB2CC_ALLOC_PARAMETERS *pUserParams,
+    API_SECURITY_INFO *pSecInfo,
+    ProfilerBase *pProfBase,
+    RmClient *pRmClient
+)
+{
+    
+    if (_isAllTelemetryPermitted(pGpu, pSecInfo))
+    {
+        return NV_TRUE;
+    }
+
+    if (rmclientIsCapable(pRmClient, NV_RM_CAP_SYS_PROFILER_CONTEXT))
+    {
+        return NV_TRUE;
+    }
+
+    return NV_FALSE;
+}
+
+static NvBool _isExclusiveMemoryPartition(OBJGPU *pGpu, ProfilerBase *pProf, Device *pDevice, KernelMIGManager *pKernelMIGManager)
+{
+    MIG_INSTANCE_REF ref;
+    Subdevice *pSubdevice;
+    NVC637_CTRL_EXEC_PARTITIONS_GET_PROFILE_CAPACITY_PARAMS capacityParams = {0};
+    NvU32 i;
+    NvU32 ciCount = 0;
+    NvU32 computeSize;
+
+    if (subdeviceGetByInstance(RES_GET_CLIENT(pProf), RES_GET_HANDLE(pDevice),
+                              0, &pSubdevice) != NV_OK)
+    {
+        return NV_FALSE;
+    }
+
+    if (kmigmgrGetInstanceRefFromDevice(pGpu, pKernelMIGManager, pDevice, &ref) != NV_OK)
+    {
+        return NV_FALSE;
+    }
+
+    if (!kmigmgrIsMIGReferenceValid(&ref))
+    {
+        return NV_FALSE;
+    }
+
+    NV_ASSERT_OR_RETURN((ref.pKernelMIGGpuInstance != NULL) &&
+                        (ref.pMIGComputeInstance != NULL), NV_FALSE);
+
+    for (i = 0; i < NV_ARRAY_ELEMENTS(ref.pKernelMIGGpuInstance->MIGComputeInstance); i++)
+    {
+        if (ref.pKernelMIGGpuInstance->MIGComputeInstance[i].bValid)
+        {
+            ciCount++;
+        }
+    }
+
+    // Already shared -> deny
+    NV_ASSERT_OR_RETURN(ciCount != 0, NV_FALSE);
+    if (ciCount > 1)
+    {
+        return NV_FALSE;
+    }
+
+    // If even the smallest CI cannot fit, nothing else can share this GI
+    computeSize = kmigmgrSmallestComputeProfileSize(pGpu, pKernelMIGManager);
+    NV_ASSERT_OR_RETURN(computeSize != KMIGMGR_COMPUTE_SIZE_INVALID, NV_FALSE);
+
+    capacityParams.computeSize = computeSize;
+    if (kmigmgrComputeProfileGetCapacity(pGpu, pKernelMIGManager,
+            ref.pKernelMIGGpuInstance->pProfile,
+            ref.pKernelMIGGpuInstance,
+            RES_GET_CLIENT_HANDLE(pProf),
+            RES_GET_HANDLE(pSubdevice),
+            &capacityParams) != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR, "Failed to get compute profile capacity.\n");
+        return NV_FALSE;
+    }
+
+    return (capacityParams.profileCount == 0);
 }
 
 static NvBool
@@ -68,20 +205,10 @@ _isMemoryProfilingPermitted(OBJGPU *pGpu, ProfilerBase *pProf)
     KernelMIGManager *pKernelMIGManager = GPU_GET_KERNEL_MIG_MANAGER(pGpu);
     Device *pDevice = GPU_RES_GET_DEVICE(pProf);
 
-    if (bSmcGpuPartitioningEnabled && !kmigmgrIsDeviceUsingDeviceProfiling(pGpu, pKernelMIGManager, pDevice))
+    if (bSmcGpuPartitioningEnabled &&
+        !kmigmgrIsDeviceUsingDeviceProfiling(pGpu, pKernelMIGManager, pDevice))
     {
-        MIG_INSTANCE_REF ref;
-
-        if (kmigmgrGetInstanceRefFromDevice(pGpu, pKernelMIGManager, pDevice, &ref) != NV_OK)
-            return NV_FALSE;
-
-        if (!kmigmgrIsMIGReferenceValid(&ref))
-            return NV_FALSE;
-
-        NV_ASSERT_OR_RETURN((ref.pKernelMIGGpuInstance != NULL) && (ref.pMIGComputeInstance != NULL), NV_FALSE);
-        return (ref.pKernelMIGGpuInstance->resourceAllocation.gpcCount ==
-                ref.pMIGComputeInstance->resourceAllocation.gpcCount);
-
+        return _isExclusiveMemoryPartition(pGpu, pProf, pDevice, pKernelMIGManager);
     }
 
     return NV_TRUE;
@@ -274,9 +401,15 @@ profilerBaseDestructState_VF
 
         if (pProf->pPmaStreamList[pmaChIdx].pNumBytesCpuAddr != NvP64_NULL )
         {
-            memdescUnmap(pProf->pPmaStreamList[pmaChIdx].pNumBytesBufDesc, NV_TRUE, osGetCurrentProcess(),
+            memdescUnmap(pProf->pPmaStreamList[pmaChIdx].pNumBytesBufDesc, NV_TRUE,
                          pProf->pPmaStreamList[pmaChIdx].pNumBytesCpuAddr,
                          pProf->pPmaStreamList[pmaChIdx].pNumBytesCpuAddrPriv);
+            //
+            // Clear the CPU mapping pointers right after unmap so a stale,
+            // non-NULL address can't be dereferenced by a later teardown/free.
+            //
+            pProf->pPmaStreamList[pmaChIdx].pNumBytesCpuAddr = NvP64_NULL;
+            pProf->pPmaStreamList[pmaChIdx].pNumBytesCpuAddrPriv = NvP64_NULL;
         }
 
         if (pProf->pPmaStreamList[pmaChIdx].pNumBytesBufDesc != NULL )
@@ -289,7 +422,6 @@ profilerBaseDestructState_VF
     }
 
     portMemFree(pProf->pPmaStreamList);
-    portMemFree(pProf->pBindPointAllocated);
 }
 
 NV_STATUS
@@ -316,16 +448,14 @@ profilerDevConstruct_IMPL
         NV_CHECK_OR_RETURN(LEVEL_NOTICE, rmStatus == NV_OK, rmStatus);
     }
 
-    if (!profilerBaseQueryCapabilities_HAL(pProfBase, pCallContext, pParams,
-                                            &clientPermissions))
-    {
-        return NV_ERR_INSUFFICIENT_PERMISSIONS;
-    }
+    // Capture capabilities only; per-resource privilege enforcement happens later at reservation time.
+    NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
+        profilerBaseQueryCapabilities_HAL(pProfBase, pCallContext, pParams, &clientPermissions));
 
     return profilerDevConstructState_HAL(pProfDev, pCallContext, pParams, clientPermissions);
 }
 
-NvBool
+NV_STATUS
 profilerBaseQueryCapabilities_IMPL
 (
     ProfilerBase *pProfBase,
@@ -336,38 +466,61 @@ profilerBaseQueryCapabilities_IMPL
 {
     OBJGPU              *pGpu                   = GPU_RES_GET_GPU(pProfBase);
     API_SECURITY_INFO   *pSecInfo               = pParams->pSecInfo;
-    NvBool               bAnyProfilingPermitted = NV_FALSE;
-    KernelHwpm *pKernelHwpm = GPU_GET_KERNEL_HWPM(pGpu);
+    RmClient *pRmClient = dynamicCast(RES_GET_CLIENT(pProfBase), RmClient);
+    NVB2CC_ALLOC_PARAMETERS *pUserParams = pParams->pAllocParams;
 
-    // SYS memory profiling is permitted if video memory profiling is permitted.
+    NV_ASSERT_OR_RETURN(NULL != pRmClient, NV_ERR_INVALID_CLIENT);
+
+    // SYS memory profiling and Async CE profiling is permitted if video memory profiling is permitted.
     pClientPermissions->bVideoMemoryProfilingPermitted = _isMemoryProfilingPermitted(pGpu, pProfBase);
     pClientPermissions->bSysMemoryProfilingPermitted = pClientPermissions->bVideoMemoryProfilingPermitted;
+    pClientPermissions->bAsyncCeProfilingPermitted = pClientPermissions->bVideoMemoryProfilingPermitted;
 
-    //
-    // bAdminProfilingPermitted controls access to privileged profiling registers.
-    // This is admin-only; no exceptions, not even CAP_PERFMON
-    //
-    pClientPermissions->bAdminProfilingPermitted = NV_FALSE;
-    if (pSecInfo->privLevel >= RS_PRIV_LEVEL_USER_ROOT)
+    if (_isDevProfilingPermitted(pGpu, pProfBase, pUserParams, pSecInfo, pProfBase, pRmClient))
     {
-        bAnyProfilingPermitted = NV_TRUE;
-        pClientPermissions->bAdminProfilingPermitted = NV_TRUE;
+        pClientPermissions->bDevProfilingPermitted = NV_TRUE;
     }
 
-    pClientPermissions->bDevProfilingPermitted = _isProfilingPermitted(pGpu, pProfBase, pSecInfo);
-    pClientPermissions->bCtxProfilingPermitted = _isProfilingPermitted(pGpu, pProfBase, pSecInfo);
-
-    if (pClientPermissions->bDevProfilingPermitted || pClientPermissions->bCtxProfilingPermitted)
+    if (_isContextProfilingPermitted(pGpu, pProfBase, pUserParams, pSecInfo, pProfBase, pRmClient))
     {
-        bAnyProfilingPermitted = NV_TRUE;
+        pClientPermissions->bCtxProfilingPermitted = NV_TRUE;
     }
 
-    if (pKernelHwpm->getProperty(pKernelHwpm, PDB_PROP_KHWPM_HES_CWD_SUPPORTED) && !IS_VIRTUAL(pGpu))
+    if (_isDevTracingPermitted(pGpu, pProfBase, pUserParams, pSecInfo, pProfBase, pRmClient))
     {
-        bAnyProfilingPermitted = NV_TRUE;
+        pClientPermissions->bDevTracingPermitted = NV_TRUE;
     }
 
-    return bAnyProfilingPermitted;
+    return NV_OK;
+}
+
+NV_STATUS
+profilerBaseCtrlCmdPermissionQuery_IMPL
+(
+    ProfilerBase *pProfiler,
+    NVB0CC_CTRL_PERMISSION_QUERY_PARAMS *pParams
+)
+{
+    OBJGPU            *pGpu         = GPU_RES_GET_GPU(pProfiler);
+    CALL_CONTEXT      *pCallContext = resservGetTlsCallContext();
+    RmClient          *pRmClient    = dynamicCast(RES_GET_CLIENT(pProfiler), RmClient);
+    API_SECURITY_INFO *pSecInfo;
+
+    NV_ASSERT_OR_RETURN(pCallContext != NULL, NV_ERR_INVALID_STATE);
+    NV_ASSERT_OR_RETURN(pRmClient != NULL, NV_ERR_INVALID_CLIENT);
+
+    pSecInfo = &pCallContext->secInfo;
+
+    portMemSet(pParams, 0, sizeof(*pParams));
+
+    pParams->bDevProfilingPermitted =
+        _isDevProfilingPermitted(pGpu, pProfiler, NULL, pSecInfo, pProfiler, pRmClient);
+    pParams->bCtxProfilingPermitted =
+        _isContextProfilingPermitted(pGpu, pProfiler, NULL, pSecInfo, pProfiler, pRmClient);
+    pParams->bDevTracingPermitted =
+        _isDevTracingPermitted(pGpu, pProfiler, NULL, pSecInfo, pProfiler, pRmClient);
+
+    return NV_OK;
 }
 
 /*
@@ -377,7 +530,7 @@ profilerBaseQueryCapabilities_IMPL
  * Initialize pPmaStreamList on guest to store details PMA stream
  */
 static NV_STATUS
-_profilerDevConstructVgpuGuest
+_profilerBaseConstructVgpuGuest
 (
     ProfilerBase *pProfBase,
     RS_RES_ALLOC_PARAMS_INTERNAL *pParams
@@ -385,7 +538,6 @@ _profilerDevConstructVgpuGuest
 {
     OBJGPU *pGpu = GPU_RES_GET_GPU(pProfBase);
     HWPM_PMA_STREAM *pPmaStreamList = NULL;
-    NvBool *pBindPointAllocated = NULL;
 
     // Allocate the pPmaStreamList to store info about memaddr buffer CPU mapping
     pPmaStreamList = portMemAllocNonPaged(sizeof(HWPM_PMA_STREAM) * GPU_GET_KERNEL_HWPM(pGpu)->maxPmaChannels);
@@ -396,17 +548,7 @@ _profilerDevConstructVgpuGuest
 
     portMemSet(pPmaStreamList, 0, sizeof(HWPM_PMA_STREAM) * GPU_GET_KERNEL_HWPM(pGpu)->maxPmaChannels);
 
-    pBindPointAllocated = portMemAllocNonPaged(sizeof(NvBool) * GPU_GET_KERNEL_HWPM(pGpu)->maxPmaChannels);
-    if (pBindPointAllocated == NULL)
-    {
-        portMemFree(pPmaStreamList);
-        return NV_ERR_NO_MEMORY;
-    }
-
-    portMemSet(pBindPointAllocated, NV_FALSE, sizeof(NvBool) * GPU_GET_KERNEL_HWPM(pGpu)->maxPmaChannels);
-
     pProfBase->pPmaStreamList = pPmaStreamList;
-    pProfBase->pBindPointAllocated = pBindPointAllocated;
 
     return NV_OK;
 }
@@ -425,7 +567,7 @@ profilerDevConstructState_VF
     NV_STATUS        rmStatus   = NV_OK;
 
     NV_ASSERT_OK_OR_GOTO(rmStatus,
-                         _profilerDevConstructVgpuGuest(pProfBase, pParams),
+                         _profilerBaseConstructVgpuGuest(pProfBase, pParams),
                          profilerDevConstruct_VF_exit);
 
     // Issue RPC to allocate Profiler object on vGPU host as well
@@ -501,8 +643,10 @@ profilerDevConstructStateInterlude_IMPL
     NVB0CC_CTRL_INTERNAL_PERMISSIONS_INIT_PARAMS params = {0};
 
     params.bDevProfilingPermitted = clientPermissions.bDevProfilingPermitted;
-    params.bAdminProfilingPermitted = clientPermissions.bAdminProfilingPermitted;
+    params.bCtxProfilingPermitted = clientPermissions.bCtxProfilingPermitted;
+    params.bDevTracePermitted = clientPermissions.bDevTracingPermitted;
     params.bVideoMemoryProfilingPermitted = clientPermissions.bVideoMemoryProfilingPermitted;
+    params.bAsyncCeProfilingPermitted = clientPermissions.bAsyncCeProfilingPermitted;
     params.bSysMemoryProfilingPermitted = clientPermissions.bSysMemoryProfilingPermitted;
 
     return pRmApi->Control(pRmApi,
@@ -529,8 +673,8 @@ profilerCtxConstructStateInterlude_IMPL
     NVB0CC_CTRL_INTERNAL_PERMISSIONS_INIT_PARAMS params = {0};
 
     params.bCtxProfilingPermitted = clientPermissions.bCtxProfilingPermitted;
-    params.bAdminProfilingPermitted = clientPermissions.bAdminProfilingPermitted;
     params.bVideoMemoryProfilingPermitted = clientPermissions.bVideoMemoryProfilingPermitted;
+    params.bAsyncCeProfilingPermitted = clientPermissions.bAsyncCeProfilingPermitted;
     params.bSysMemoryProfilingPermitted = clientPermissions.bSysMemoryProfilingPermitted;
 
     return pRmApi->Control(pRmApi,
@@ -548,12 +692,9 @@ profilerDevConstructStateEpilogue_FWCLIENT
     RS_RES_ALLOC_PARAMS_INTERNAL *pParams
 )
 {
-    ProfilerBase *pProfBase = staticCast(pProfDev, ProfilerBase);
     RsResourceRef *pParentRef = pCallContext->pResourceRef->pParentRef;
 
     NV_ASSERT_OR_RETURN((pParentRef->internalClassId == classId(Subdevice)), NV_ERR_INVALID_OBJECT_PARENT);
-
-    pProfBase->hSubDevice = pParentRef->hResource;
 
     return NV_OK;
 }
@@ -590,6 +731,37 @@ profilerDevDestructState_FWCLIENT
 }
 
 NV_STATUS
+profilerCtxConstructState_VF
+(
+    ProfilerCtx *pProfCtx,
+    CALL_CONTEXT *pCallContext,
+    RS_RES_ALLOC_PARAMS_INTERNAL *pParams,
+    PROFILER_CLIENT_PERMISSIONS clientPermissions
+)
+{
+    OBJGPU          *pGpu       = GPU_RES_GET_GPU(pProfCtx);
+    ProfilerBase    *pProfBase  = staticCast(pProfCtx, ProfilerBase);
+    NV_STATUS        rmStatus   = NV_OK;
+
+    NV_ASSERT_OK_OR_GOTO(rmStatus,
+                         _profilerBaseConstructVgpuGuest(pProfBase, pParams),
+                         profilerCtxConstruct_VF_exit);
+
+    // Issue RPC to allocate Profiler object on vGPU host as well
+    NV_RM_RPC_ALLOC_OBJECT(pGpu,
+                           pCallContext->pClient->hClient,
+                           pCallContext->pResourceRef->pParentRef->hResource,
+                           pCallContext->pResourceRef->hResource,
+                           MAXWELL_PROFILER_CONTEXT,
+                           pParams->pAllocParams,
+                           pParams->paramsSize,
+                           rmStatus);
+
+profilerCtxConstruct_VF_exit:
+    return rmStatus;
+}
+
+NV_STATUS
 profilerCtxConstructState_IMPL
 (
     ProfilerCtx *pProfCtx,
@@ -615,13 +787,46 @@ profilerCtxConstruct_IMPL
     RS_RES_ALLOC_PARAMS_INTERNAL *pParams
 )
 {
-    ProfilerBase      *pProfBase  = staticCast(pProfCtx, ProfilerBase);
+    OBJGPU            *pGpu        = GPU_RES_GET_GPU(pProfCtx);
+    KernelHwpm        *pKernelHwpm = GPU_GET_KERNEL_HWPM(pGpu);
+    ProfilerBase      *pProfBase   = staticCast(pProfCtx, ProfilerBase);
+    RsResourceRef     *pParentRef  = pCallContext->pResourceRef->pParentRef;
+    RmClient          *pClient     = dynamicCast(pCallContext->pClient, RmClient);
     PROFILER_CLIENT_PERMISSIONS clientPermissions = {0};
 
-    if (!profilerBaseQueryCapabilities_HAL(pProfBase, pCallContext, pParams,
-                                            &clientPermissions))
+    if (!pKernelHwpm->getProperty(pKernelHwpm, PDB_PROP_KHWPM_PROFILING_B1CC_SUPPORTED))
     {
-        return NV_ERR_INSUFFICIENT_PERMISSIONS;
+        NV_PRINTF(LEVEL_ERROR, "Context level profiler is not supported\n");
+        return NV_ERR_NOT_SUPPORTED;
+    }
+
+    // Capture capabilities only; per-resource privilege enforcement happens later at reservation time.
+    NV_CHECK_OK_OR_RETURN(LEVEL_ERROR, 
+        profilerBaseQueryCapabilities_HAL(pProfBase, pCallContext, pParams, &clientPermissions));
+
+    //
+    // Bug: 5225901
+    // Restrict B1CC HES the profiler session to user with profiling permission
+    // when TSG is shared between multiple processes (MPS mode).
+    //
+    if (pParentRef->internalClassId == classId(KernelChannelGroupApi) && pClient)
+    {
+        API_SECURITY_INFO   *pSecInfo   = pParams->pSecInfo;
+
+        if (!_isDevProfilingPermitted(pGpu, pProfBase, NULL, pSecInfo, pProfBase, pClient))
+        {
+            CHANNEL_NODE   *pChanNode;
+            KernelChannelGroupApi *pKernelChannelGroupApi = dynamicCast(pParentRef->pResource,
+                                                                KernelChannelGroupApi);
+            KernelChannelGroup *pKernelChannelGroup = pKernelChannelGroupApi->pKernelChannelGroup;
+
+            for (pChanNode = pKernelChannelGroup->pChanList->pHead; pChanNode; pChanNode = pChanNode->pNext)
+            {
+                KernelChannel *pChannel = pChanNode->pKernelChannel;
+
+                NV_CHECK_OR_RETURN(LEVEL_NOTICE, (pClient->ProcID == pChannel->ProcessID),  NV_ERR_INSUFFICIENT_PERMISSIONS);
+            }
+        }
     }
 
     return profilerCtxConstructState(pProfCtx, pCallContext, pParams, clientPermissions);

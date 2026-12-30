@@ -263,7 +263,7 @@ NvBool nvAllocNvPushDevice(NVDevEvoPtr pDevEvo)
     params.pImports = &NvKmsNvPushImports;
     params.clientHandle = nvEvoGlobal.clientHandle;
     params.subDevice[0].deviceHandle = pDevEvo->deviceHandle;
-    params.numSubDevices = pDevEvo->numSubDevices;
+    params.numSubDevices = 1;
 
     params.numClasses = pDevEvo->numClasses;
     params.supportedClasses = pDevEvo->supportedClasses;
@@ -274,7 +274,7 @@ NvBool nvAllocNvPushDevice(NVDevEvoPtr pDevEvo)
 
     params.amodel.config = NV_AMODEL_NONE;
     params.isTegra = FALSE;
-    params.subDevice[0].gpuVASpace = pDevEvo->nvkmsGpuVASpace;
+    params.subDevice[0].gpuVASpaceCtxDma = pDevEvo->nvkmsGpuVASpace;
 
     ct_assert(sizeof(params.handlePool) ==
               sizeof(pDevEvo->nvPush.handlePool));

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -128,6 +128,7 @@ void kgmmuFmtInitPdeMulti_GH10X(KernelGmmu                *pKernelGmmu,
     NV_ASSERT_OR_RETURN_VOID(version == GMMU_FMT_VERSION_3);
 
     // Dual PDE - big part.
+    pPdeBig->mode = GMMU_FMT_MODE_PTR;
     pPdeBig->version = GMMU_FMT_VERSION_3;
     INIT_FIELD_APERTURE(&pPdeBig->fldAperture, NV_MMU_VER3_DUAL_PDE_APERTURE_BIG,
                         pPdeApertures);
@@ -136,6 +137,7 @@ void kgmmuFmtInitPdeMulti_GH10X(KernelGmmu                *pKernelGmmu,
     INIT_FIELD_DESC32(&pPdeBig->fldPdePcf, NV_MMU_VER3_DUAL_PDE_PCF_BIG);
 
     // Dual PDE - small part.
+    pPdeSmall->mode = GMMU_FMT_MODE_PTR;
     pPdeSmall->version = GMMU_FMT_VERSION_3;
     INIT_FIELD_APERTURE(&pPdeSmall->fldAperture, NV_MMU_VER3_DUAL_PDE_APERTURE_SMALL,
                         pPdeApertures);
@@ -151,6 +153,7 @@ void kgmmuFmtInitPde_GH10X(KernelGmmu *pKernelGmmu,
 {
     NV_ASSERT_OR_RETURN_VOID(version == GMMU_FMT_VERSION_3);
 
+    pPde->mode = GMMU_FMT_MODE_PTR;
     pPde->version = GMMU_FMT_VERSION_3;
     INIT_FIELD_APERTURE(&pPde->fldAperture, NV_MMU_VER3_PDE_APERTURE, pPdeApertures);
     INIT_FIELD_DESC32(&pPde->fldPdePcf, NV_MMU_VER3_PDE_PCF);
@@ -165,14 +168,18 @@ void kgmmuFmtInitPte_GH10X(KernelGmmu *pKernelGmmu,
 {
     NV_ASSERT_OR_RETURN_VOID(version == GMMU_FMT_VERSION_3);
 
+    pPte->mode = GMMU_FMT_MODE_PTR;
     pPte->version = GMMU_FMT_VERSION_3;
     INIT_FIELD_BOOL(&pPte->fldValid, NV_MMU_VER3_PTE_VALID);
     INIT_FIELD_APERTURE(&pPte->fldAperture, NV_MMU_VER3_PTE_APERTURE, pPteApertures);
     INIT_FIELD_DESC32(&pPte->fldPeerIndex, NV_MMU_VER3_PTE_PEER_ID);
     INIT_FIELD_DESC32(&pPte->fldKind, NV_MMU_VER3_PTE_KIND);
     INIT_FIELD_DESC32(&pPte->fldPtePcf, NV_MMU_VER3_PTE_PCF);
-
-    INIT_FIELD_ADDRESS(&pPte->fldAddrVidmem, NV_MMU_VER3_PTE_ADDRESS_VID, NV_MMU_VER3_PTE_ADDRESS_SHIFT);
-    INIT_FIELD_ADDRESS(&pPte->fldAddrPeer, NV_MMU_VER3_PTE_ADDRESS_PEER, NV_MMU_VER3_PTE_ADDRESS_SHIFT);
-    INIT_FIELD_ADDRESS(&pPte->fldAddrSysmem, NV_MMU_VER3_PTE_ADDRESS_SYS, NV_MMU_VER3_PTE_ADDRESS_SHIFT);
+    //
+    // MMU v3 deprecated old definitions and used the new static PTE Addr
+    // range NV_MMU_VER3_PTE_ADDRESS because v3 doesn't have comptagline in the PTE.
+    //
+    INIT_FIELD_ADDRESS(&pPte->fldAddrVidmem, NV_MMU_VER3_PTE_ADDRESS, NV_MMU_VER3_PTE_ADDRESS_SHIFT);
+    INIT_FIELD_ADDRESS(&pPte->fldAddrPeer, NV_MMU_VER3_PTE_ADDRESS, NV_MMU_VER3_PTE_ADDRESS_SHIFT);
+    INIT_FIELD_ADDRESS(&pPte->fldAddrSysmem, NV_MMU_VER3_PTE_ADDRESS, NV_MMU_VER3_PTE_ADDRESS_SHIFT);
 }

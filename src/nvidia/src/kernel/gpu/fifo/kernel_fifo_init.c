@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -24,6 +24,7 @@
 #include "kernel/gpu/fifo/kernel_fifo.h"
 #include "kernel/gpu/fifo/kernel_channel_group.h"
 #include "kernel/gpu/rc/kernel_rc.h"
+#include "kernel/gpu/bus/kern_bus.h"
 
 #include "vgpu/rpc.h"
 #include "vgpu/vgpu_events.h"
@@ -77,6 +78,7 @@ kfifoStateLoad_IMPL
 )
 {
     NV_STATUS status = NV_OK;
+
     if (
         (IS_VIRTUAL_WITH_FULL_SRIOV(pGpu) && (flags & GPU_STATE_FLAGS_PRESERVING)) ||
         (IS_GSP_CLIENT(pGpu) && (flags & GPU_STATE_FLAGS_PM_TRANSITION)))
@@ -158,7 +160,8 @@ _kfifoPreConstructRegistryOverrides
         pKernelFifo->bUserdMapDmaSupported = NV_TRUE;
     }
 
-
+    pKernelFifo->bReplayableFaultsOverride = NV_FALSE;
+    
     return;
 }
 
@@ -173,6 +176,13 @@ kfifoDestruct_IMPL
     // Free all outstanding callback entries
     listDestroy(&pKernelFifo->postSchedulingEnableHandlerList);
     listDestroy(&pKernelFifo->preSchedulingDisableHandlerList);
+
+    // Destroy the Runlist write lock.
+    if (pKernelFifo->pLockRunlistWriteVfs != NULL)
+    {
+        portSyncSpinlockDestroy(pKernelFifo->pLockRunlistWriteVfs);
+        pKernelFifo->pLockRunlistWriteVfs = NULL;
+    }
 
     portMemFree(pEngineInfo->engineInfoList);
     pEngineInfo->engineInfoList = NULL;
@@ -193,6 +203,7 @@ kfifoStateInitLocked_IMPL
     if (kfifoIsPerRunlistChramSupportedInHw(pKernelFifo) &&
         !pKernelFifo->bPerRunlistChramOverride)
     {
+
         //
         // On production platforms. SRIOV gets enabled
         // only on host RM for SR-IOV capable SKUs (See gpuInitRegistryOverrides).
@@ -205,22 +216,12 @@ kfifoStateInitLocked_IMPL
             NV_PRINTF(LEVEL_INFO, "%s per runlist channel RAM in guest RM\n",
                       pVSI->bPerRunlistChannelRamEnabled ? "Enabling" : "Disabling");
         }
-        else
+        else if (gpuIsSriovEnabled(pGpu))
         {
-            if (gpuIsSriovEnabled(pGpu))
-            {
-                NV_PRINTF(LEVEL_INFO, "Enabling per runlist channel RAM on host RM\n");
-                pKernelFifo->bUsePerRunlistChram = NV_TRUE;
-            }
+            NV_PRINTF(LEVEL_INFO, "Enabling per runlist channel RAM on host RM\n");
+            pKernelFifo->bUsePerRunlistChram = NV_TRUE;
         }
     }
-
-    //
-    // If bUsePerRunlistChram is set, RM cannot feasibly pre-allocate USERD for
-    // such a large number of channels. We expect clients to have already
-    // migrated to using client allocated USERD.
-    //
-    pKernelFifo->bDisablePreAllocatedUserD = pKernelFifo->bUsePerRunlistChram;
 
     NV_ASSERT_OK_OR_RETURN(kfifoConstructUsermodeMemdescs_HAL(pGpu, pKernelFifo));
 
@@ -291,6 +292,8 @@ kfifoStateDestroy_IMPL
     // Free up allocated memory.
     //
     kfifoChidMgrDestruct(pKernelFifo);
+
+    kfifoUnmapVfPage(pGpu, pKernelFifo);
 
     // Destroy regardless of NULL, if pointers are null, is just a NOP
     memdescDestroy(pKernelFifo->pRegVF);

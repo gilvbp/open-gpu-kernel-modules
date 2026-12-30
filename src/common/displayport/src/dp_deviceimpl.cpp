@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -65,8 +65,10 @@ DeviceImpl::~DeviceImpl()
 
     // Unlink this node from its children
     for (unsigned int i = 0; i < sizeof(children)/sizeof(*children); i++)
-        if (children[i])
-            children[i]->parent = 0;
+        if (children[i]) {
+            children[i]->parent = NULL;
+            children[i]->setDscDecompressionDevice(false /* bDscCapBasedOnParent */);
+        }
 
     // Unlink this node from its parent when it's there
     if (parent && (parent->children[this->address.tail()] == this))
@@ -86,6 +88,7 @@ DeviceImpl::DeviceImpl(DPCDHAL * hal, ConnectorImpl * connector, DeviceImpl * pa
       plugged(false),
       friendlyAux(this),
       isHDCPCap(False),
+      isHdcp2XCap(False),
       isDeviceHDCPDetectionAlive(false),
       deviceHDCPDetection(0),
       vrrEnablement(0),
@@ -100,12 +103,16 @@ DeviceImpl::DeviceImpl(DPCDHAL * hal, ConnectorImpl * connector, DeviceImpl * pa
       maxModeBwRequired(0)
 {
     bandwidth.enum_path.dataValid = false;
+    bandwidth.enum_path.availablePbnUpdated = false;
     shadow.plugged = false;
     shadow.zombie = false;
     shadow.cableOk = true;
     shadow.hdcpCapDone = false;
     shadow.highestAssessedLC = connector->highestAssessedLC;
     dpMemZero(rawDscCaps, sizeof(rawDscCaps));
+    dpMemZero(&dscCaps, sizeof(dscCaps));
+    panelFwSwRevision       = 0;
+    bPanelFwSwRevisionValid = false;
 }
 
 bool DeviceImpl::isZombie()
@@ -273,7 +280,7 @@ bool DeviceImpl::getI2cData(unsigned offset, NvU8 * buffer, unsigned sizeRequest
 
         if (status != AuxBus::success)
         {
-            DP_PRINTF(DP_ERROR, "DPDEV> %s: Failed read transaction", __FUNCTION__);
+            DP_PRINTF(DP_ERROR, "DPDEV> Failed read transaction");
             break;
         }
 
@@ -319,7 +326,7 @@ bool DeviceImpl::setI2cData(unsigned offset, NvU8 * buffer, unsigned sizeRequest
 
         if (status != AuxBus::success)
         {
-            DP_PRINTF(DP_ERROR, "DPDEV> %s: Failed write transaction", __FUNCTION__);
+            DP_PRINTF(DP_ERROR, "DPDEV> Failed write transaction");
             return false;
         }
         *sizeCompleted = dataCompleted;
@@ -482,6 +489,59 @@ bool DeviceImpl::setRawDscCaps(const NvU8 *buffer, NvU32 bufferSize)
     return parseDscCaps(&rawDscCaps[0], sizeof(rawDscCaps));
 }
 
+bool DeviceImpl::setValidatedRawDscCaps(NvU8 *buffer, NvU32 bufferSize)
+{
+     // DSC decompression support DPCD 0x60[0] should not be disabled
+     if ((buffer[0x0] & 0x1) == 0)
+         return false;
+
+     // DPCD 0X61h - DSC major version should be 1 and minor version can be either 1 or 2
+     if (!((buffer[0x1] & 0x1) && ((buffer[0x1] & 0x10) || (buffer[0x1] & 0x20))))
+         return false;
+
+     // DPCD 0x64h - DSC Slice Capabilities should not be 0
+     if (buffer[0x4] == 0)
+         return false;
+
+     // DPCD 0x65h - Line buffer bit depth can be less than equal to 8
+     if ((buffer[0x5] & 0xf) > 8)
+         return false;
+
+     // DPCD 0x69h - DSC Decoder Color format Capability should not be 0
+     if ((buffer[0x9] & 0xF) == 0)
+         return false;
+
+     // DPCD 0x6Ah - DSC Decoder Color Depth Capability should not be 0
+     if ((buffer[0xa] & 0x7) == 0)
+         return false;
+
+     // DPCD 0x6Bh - Either DSC peak throughput mode 0 or mode 1 should be non-zero
+     if (!((buffer[0xb] & 0xf) || (buffer[0xb] & 0xf0)))
+         return false;
+
+     // DPCD 0x6Ch - max slice width should not be 0
+     if ((buffer[0xc] & 0xff) == 0)
+         return false;
+
+     // DPCD 0x6fh - Bits per pixel Increment value should be less than 5
+     if ((buffer[0xf] & 0x7) > 4)
+         return false;
+
+     return setRawDscCaps(buffer, bufferSize);
+}
+
+bool DeviceImpl::validatePPSData(DSCPPSDATA *pPps)
+{
+    NVT_STATUS result = DSC_ValidatePPSData(pPps);
+    if (result != NVT_STATUS_SUCCESS)
+    {
+        DP_PRINTF(DP_ERROR, "DPDEV> DSC PPS data validation failed!");
+        return false;
+    }
+    return true;
+}
+
+
 AuxBus::status DeviceImpl::transaction(Action action, Type type, int address,
                                        NvU8 * buffer, unsigned sizeRequested,
                                        unsigned * sizeCompleted,
@@ -535,6 +595,9 @@ AuxBus::status DeviceImpl::transaction(Action action, Type type, int address,
                 DP_PRINTF(DP_ERROR, "DPDEV> DPCD Read return more data than requested.  Clamping buffer to requested size!");
                 *sizeCompleted = sizeRequested;
             }
+            if (*sizeCompleted > REMOTE_READ_BUFFER_SIZE) {
+                *sizeCompleted = REMOTE_READ_BUFFER_SIZE;
+            }
 
             dpMemCopy(buffer, read.replyGetData(), *sizeCompleted);
 
@@ -581,8 +644,11 @@ AuxBus::status DeviceImpl::transaction(Action action, Type type, int address,
                 DP_PRINTF(DP_ERROR, "DPDEV> I2C Read return more data than requested.  Clamping buffer to requested size!");
                 *sizeCompleted = sizeRequested;
             }
+            if (*sizeCompleted > REMOTE_READ_BUFFER_SIZE) {
+                *sizeCompleted = REMOTE_READ_BUFFER_SIZE;
+            }
 
-            dpMemCopy(buffer, remoteI2cRead.replyGetI2CData(sizeCompleted), *sizeCompleted);
+            dpMemCopy(buffer, remoteI2cRead.replyGetData(), *sizeCompleted);
 
             return AuxBus::success;
         }
@@ -654,7 +720,7 @@ unsigned DeviceImpl::transactionSize()
     //  Remote (DP 1.2) sinks can read much larger chunks at once due to messaging.
     //
     if (this->address.size() >= 2)
-        return 255;
+        return REMOTE_READ_BUFFER_SIZE;
     else
         return this->connector->auxBus->transactionSize();
 }
@@ -1130,17 +1196,42 @@ bool DeviceImpl::getSDPExtnForColorimetrySupported()
 
 bool DeviceImpl::getPanelFwRevision(NvU16 *revision)
 {
-    NvU8 fwRevisionMajor   = 0;
-    NvU8 fwRevisionMinor   = 0;
-    unsigned size          = 0;
-    unsigned nakReason     = NakUndefined;
-
     if (!revision)
     {
         return false;
     }
 
     *revision = 0;
+
+    //
+    // Return the value cached on the first successful read 
+    // instead of reading DPCD 0x040A/0x040B on every VRR enable
+    //
+    if (bPanelFwSwRevisionValid)
+    {
+        *revision = panelFwSwRevision;
+        return true;
+    }
+    else
+    {
+        // In case read during discovery was not successful, re-reading here
+        if (readPanelFwSwRevision())
+        {
+            *revision = panelFwSwRevision;
+            bPanelFwSwRevisionValid = true;
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool DeviceImpl::readPanelFwSwRevision()
+{
+    NvU8 fwRevisionMajor = 0;
+    NvU8 fwRevisionMinor = 0;
+    unsigned size        = 0;
+    unsigned nakReason   = NakUndefined;
 
     //
     // On faked mux devices, we cannot check if the device has
@@ -1163,8 +1254,7 @@ bool DeviceImpl::getPanelFwRevision(NvU16 *revision)
         return false;
     }
 
-    *revision = (fwRevisionMajor << 8) | fwRevisionMinor;
-
+    panelFwSwRevision       = (NvU16)((fwRevisionMajor << 8) | fwRevisionMinor);
     return true;
 }
 
@@ -1325,11 +1415,54 @@ TriState DeviceImpl::hdcpAvailableHop()
     return this->isHDCPCap;
 }
 
+bool DeviceImpl::isHdcp1XCapable()
+{
+    bool hdcp1xCap = false;
+    NvU8 Bcaps = (NvU8)(this->nvBCaps[0]);
+    if ((FLD_TEST_DRF(_DPCD, _HDCP_BCAPS_OFFSET, _HDCP_CAPABLE, _YES, Bcaps)) &&
+        (this->isHDCPCap == True))
+    {
+        hdcp1xCap = true;
+    }
+    return hdcp1xCap;
+}
+
+bool DeviceImpl::isHdcp2XCapable()
+{
+    bool hdcp2xCap = false;
+    NvU8 Bcaps = (NvU8)(this->nvBCaps[0]);
+    if ((FLD_TEST_DRF(_DPCD, _HDCP_BCAPS_OFFSET, _HDCP_CAPABLE, _YES, Bcaps)) &&
+        (this->isHDCPCap == True) && (this->isHdcp2XCap))
+    {
+        hdcp2xCap = true;
+    }
+    return hdcp2xCap;
+}
+
+
 TriState DeviceImpl::hdcpAvailable()
 {
     if (isNativeDPCD())
     {
         return this->hdcpAvailableHop();
+    }
+    else
+    {
+        DeviceImpl *targetDevice = this;
+        while (targetDevice)
+        {
+            if (!targetDevice->hdcpAvailableHop())
+            {
+                return False;
+            }
+            else if (targetDevice->hdcpAvailableHop() == Indeterminate)
+            {
+                return Indeterminate;
+            }
+            targetDevice = targetDevice->parent;
+        }
+
+        return True;
     }
     return False;
 }
@@ -1579,7 +1712,19 @@ bool DeviceImpl::getRawEDID(char * buffer, unsigned size) const
     dpMemCopy(buffer, rawEDID.getBuffer()->getData(), rawEDID.getEdidSize());
     return true;
 }
+unsigned DeviceImpl::getDisplayId2xSize() const
+{
+    return displayId2x.getDisplayId2xSize();
+}
 
+bool DeviceImpl::getDisplayId2x(char * buffer, unsigned size) const
+{
+    if (size < displayId2x.getDisplayId2xSize())
+        return false;
+
+    dpMemCopy(buffer, displayId2x.getBuffer()->getData(), displayId2x.getDisplayId2xSize());
+    return true;
+}
 bool DeviceImpl::startVrrEnablement()
 {
     bool ret = false;
@@ -1629,8 +1774,6 @@ NvBool DeviceImpl::getDSCSupport()
     NvU8 byte          = 0;
     unsigned size      = 0;
     unsigned nakReason = NakUndefined;
-    Address::StringBuffer sb;
-    DP_USED(sb);
 
     dscCaps.bDSCSupported = false;
 
@@ -1649,7 +1792,9 @@ NvBool DeviceImpl::getDSCSupport()
 
     else
     {
-        DP_PRINTF(DP_ERROR, "DP-DEV> DSC Support AUX READ failed for %s!", address.toString(sb));
+        NvU64 packedAddr = (address).pack();
+        DP_PRINTF(DP_ERROR, "DP-DEV> DSC Support AUX READ failed for " DP_ADDR_FMT "!", DP_ADDR_ARGS(packedAddr));
+        DP_USED(packedAddr);
     }
 
     if (dscCaps.bDSCDecompressionSupported || dscCaps.bDSCPassThroughSupported)
@@ -1658,6 +1803,71 @@ NvBool DeviceImpl::getDSCSupport()
     }
 
     return dscCaps.bDSCSupported;
+}
+
+void DeviceImpl::setMaxUncompressedPixelRateValid()
+{
+    NvU8 byte = 0U;
+    unsigned size = 0U;
+    unsigned nakReason = NakUndefined;
+    Address::StringBuffer sb;
+    DP_USED(sb);
+
+    bMaxUncompressedPixelRateValid = false;
+    maxUncompressedPixelRate = 0U;
+
+    if (AuxBus::success == this->getDpcdData(NV_DPCD20_DP_MAX_UNCOMPRESSED_PIXEL_RATE_CAP_2,
+                                             &byte, sizeof(byte), &size, &nakReason))
+    {
+        if (FLD_TEST_DRF(_DPCD20, _DP_MAX_UNCOMPRESSED_PIXEL_RATE_CAP_2, _VALID, _YES, byte))
+        {
+            bMaxUncompressedPixelRateValid = true;
+            maxUncompressedPixelRate = DRF_VAL(_DPCD20, _DP_MAX_UNCOMPRESSED_PIXEL_RATE_CAP_2,
+                                               _VAL, byte);
+            maxUncompressedPixelRate = maxUncompressedPixelRate << 8U;
+
+            byte = 0U;
+            size = 0U;
+            nakReason = NakUndefined;
+
+            if (AuxBus::success == this->getDpcdData(NV_DPCD20_DP_MAX_UNCOMPRESSED_PIXEL_RATE_CAP_1,
+                                                     &byte, sizeof(byte), &size, &nakReason))
+            {
+                maxUncompressedPixelRate = maxUncompressedPixelRate | DRF_VAL(_DPCD20, _DP_MAX_UNCOMPRESSED_PIXEL_RATE_CAP_1,
+                                                                              _VAL, byte);
+            }
+            else
+            {
+                DP_PRINTF(DP_ERROR, "DP-DEV> MAX UNCOMPRESSED PIXEL RATE Support AUX READ failed for %s!", address.toString(sb));
+                bMaxUncompressedPixelRateValid = false;
+                maxUncompressedPixelRate = 0U;
+            }
+        }
+    }
+    else
+    {
+        DP_PRINTF(DP_ERROR, "DP-DEV> MAX UNCOMPRESSED PIXEL RATE Support AUX READ failed for %s!", address.toString(sb));
+    }
+}
+
+NvBool DeviceImpl::getMaxUncompressedPixelRateValid()
+{
+    return bMaxUncompressedPixelRateValid;
+}
+
+NvU64 DeviceImpl::getMaxUncompressedPixelRate()
+{
+    return maxUncompressedPixelRate;
+}
+
+NvBool DeviceImpl::isPixelClockWithinMaxUncompressedRate(NvU64 pixelClockHz)
+{
+    if (!getMaxUncompressedPixelRateValid())
+    {
+        return true;
+    }
+
+    return ((getMaxUncompressedPixelRate() * PCLK_MHZ_TO_HZ) >= pixelClockHz);
 }
 
 bool DeviceImpl::isPanelReplaySupported()
@@ -2212,11 +2422,32 @@ NvBool DeviceImpl::enableAdaptiveSyncSdp(NvBool bEnable)
     return true;
 }
 
+void DeviceImpl::resetDscAndFecCaps()
+{
+    dpMemZero(&dscCaps, sizeof(dscCaps));
+    dpMemZero(rawDscCaps, sizeof(rawDscCaps));
+    bDSCPossible = false;
+    devDoingDscDecompression = NULL;
+    bFECSupported = false;
+    bFECUncorrectedSupported = false;
+    bFECCorrectedSupported = false;
+    bFECBitSupported = false;
+    bFECParityBlockSupported = false;
+    bFECParitySupported = false;
+}
+
 bool DeviceImpl::getFECSupport()
 {
     NvU8 byte          = 0;
     unsigned size      = 0;
     unsigned nakReason = NakUndefined;
+
+    if (connector->disableFecOnEdp())
+    {
+        DP_PRINTF(DP_NOTICE, "DP-DEV> Disabling FEC on eDP as regkey is set");
+        bFECSupported = false;
+        return false;
+    }
 
     if(this->address.size() > 1)
     {
@@ -2469,13 +2700,13 @@ bool DeviceImpl::readAndParseDSCCaps()
 
     unsigned sizeCompleted  = 0;
     unsigned nakReason      = NakUndefined;
-    Address::StringBuffer sb;
-    DP_USED(sb);
 
     if(AuxBus::success != this->getDpcdData(NV_DPCD14_DSC_SUPPORT,
         &rawDscCaps[0], sizeof(rawDscCaps), &sizeCompleted, &nakReason))
     {
-        DP_PRINTF(DP_ERROR, "DP-DEV> Error querying DSC Caps on %s!", this->address.toString(sb));
+        NvU64 packedAddr = (this->address).pack();
+        DP_PRINTF(DP_ERROR, "DP-DEV> Error querying DSC Caps on " DP_ADDR_FMT "!", DP_ADDR_ARGS(packedAddr));
+        DP_USED(packedAddr);
         return false;
     }
 
@@ -2503,8 +2734,6 @@ void DeviceImpl::queryGUID2()
 {
     unsigned sizeCompleted  = 0;
     unsigned nakReason      = NakUndefined;
-    Address::StringBuffer sb;
-    DP_USED(sb);
 
     if(AuxBus::success == this->getDpcdData(NV_DPCD14_GUID_2, &this->guid2.data[0],
                                             DPCD_GUID_SIZE, &sizeCompleted, &nakReason))
@@ -2516,7 +2745,9 @@ void DeviceImpl::queryGUID2()
     }
     else
     {
-        DP_PRINTF(DP_ERROR, "DP-DEV> Error querying GUID2 on %s!", this->address.toString(sb));
+        NvU64 packedAddr = (this->address).pack();
+        DP_PRINTF(DP_ERROR, "DP-DEV> Error querying GUID2 on " DP_ADDR_FMT "!", DP_ADDR_ARGS(packedAddr));
+        DP_USED(packedAddr);
     }
 }
 
@@ -2568,6 +2799,18 @@ void DeviceImpl::setDscDecompressionDevice(bool bDscCapBasedOnParent)
             {
                 this->bDSCPossible = true;
                 this->devDoingDscDecompression = this;
+            }
+            else
+            {
+                //
+                // This condition takes care of sink devices not capable of DSC
+                // but parent is capable of DSC decompression.
+                //
+                if (this->parent && this->parent->isDSCDecompressionSupported())
+                {
+                    this->bDSCPossible = true;
+                    this->devDoingDscDecompression = this->parent;
+                }
             }
         }
         else
@@ -2661,8 +2904,6 @@ bool DeviceImpl::setDscEnable(bool enable)
     bool bDscPassThrough = false;
     AuxBus::status dscEnableStatus      = AuxBus::success;
     AuxBus::status dscPassThroughStatus = AuxBus::success;
-    Address::StringBuffer buffer;
-    DP_USED(buffer);
 
     if (!this->isDSCPossible() || !this->devDoingDscDecompression ||
         !this->devDoingDscDecompression->plugged)
@@ -2699,20 +2940,26 @@ bool DeviceImpl::setDscEnable(bool enable)
         if(bDscPassThrough)
         {
             dscPassthroughByte = FLD_SET_DRF(_DPCD20, _DSC_ENABLE, _PASS_THROUGH, _YES, dscPassthroughByte);
-            DP_PRINTF(DP_NOTICE, "DP-DEV> Enabling DSC Pass through on branch device - %s",
-                      this->parent->getTopologyAddress().toString(buffer));
+            NvU64 packedAddr = (this->parent->getTopologyAddress()).pack();
+            DP_PRINTF(DP_NOTICE, "DP-DEV> Enabling DSC Pass through on branch device - " DP_ADDR_FMT,
+                      DP_ADDR_ARGS(packedAddr));
+            DP_USED(packedAddr);
         }
 
         if (!bCurrDscEnable)
         {
             dscEnableByte = FLD_SET_DRF(_DPCD14, _DSC_ENABLE, _DECOMPRESSION, _YES, dscEnableByte);
-            DP_PRINTF(DP_NOTICE, "DP-DEV> Enabling DSC decompression on device - %s",
-                      this->devDoingDscDecompression->getTopologyAddress().toString(buffer));
+            NvU64 packedAddr = (this->devDoingDscDecompression->getTopologyAddress()).pack();
+            DP_PRINTF(DP_NOTICE, "DP-DEV> Enabling DSC decompression on device - " DP_ADDR_FMT,
+                      DP_ADDR_ARGS(packedAddr));
+            DP_USED(packedAddr);
         }
         else
         {
-            DP_PRINTF(DP_NOTICE, "DP-DEV> DSC decompression is already enabled on device - %s",
-                      this->devDoingDscDecompression->getTopologyAddress().toString(buffer));
+            NvU64 packedAddr = (this->devDoingDscDecompression->getTopologyAddress()).pack();
+            DP_PRINTF(DP_NOTICE, "DP-DEV> DSC decompression is already enabled on device - " DP_ADDR_FMT,
+                      DP_ADDR_ARGS(packedAddr));
+            DP_USED(packedAddr);
         }
     }
     else
@@ -2720,20 +2967,26 @@ bool DeviceImpl::setDscEnable(bool enable)
         if(bDscPassThrough)
         {
             dscPassthroughByte = FLD_SET_DRF(_DPCD20, _DSC_ENABLE, _PASS_THROUGH, _NO, dscPassthroughByte);
-            DP_PRINTF(DP_NOTICE, "DP-DEV> Disabling DSC Pass through on branch device - %s",
-                      this->parent->getTopologyAddress().toString(buffer));
+            NvU64 packedAddr = (this->parent->getTopologyAddress()).pack();
+            DP_PRINTF(DP_NOTICE, "DP-DEV> Disabling DSC Pass through on branch device - " DP_ADDR_FMT,
+                      DP_ADDR_ARGS(packedAddr));
+            DP_USED(packedAddr);
         }
 
         if (bCurrDscEnable)
         {
             dscEnableByte = FLD_SET_DRF(_DPCD14, _DSC_ENABLE, _DECOMPRESSION, _NO, dscEnableByte);
-            DP_PRINTF(DP_NOTICE, "DP-DEV> Disabling DSC decompression on device - %s",
-                      this->devDoingDscDecompression->getTopologyAddress().toString(buffer));
+            NvU64 packedAddr = (this->devDoingDscDecompression->getTopologyAddress()).pack();
+            DP_PRINTF(DP_NOTICE, "DP-DEV> Disabling DSC decompression on device - " DP_ADDR_FMT,
+                      DP_ADDR_ARGS(packedAddr));
+            DP_USED(packedAddr);
         }
         else
         {
-            DP_PRINTF(DP_NOTICE, "DP-DEV> DSC decompression is already disabled on device - %s",
-                      this->devDoingDscDecompression->getTopologyAddress().toString(buffer));
+            NvU64 packedAddr = (this->devDoingDscDecompression->getTopologyAddress()).pack();
+            DP_PRINTF(DP_NOTICE, "DP-DEV> DSC decompression is already disabled on device - " DP_ADDR_FMT,
+                      DP_ADDR_ARGS(packedAddr));
+            DP_USED(packedAddr);
         }
     }
 
@@ -2743,8 +2996,10 @@ bool DeviceImpl::setDscEnable(bool enable)
                                    &dscPassthroughByte, sizeof dscPassthroughByte, &size, &nakReason);
         if (dscPassThroughStatus != AuxBus::success)
         {
-            DP_PRINTF(DP_ERROR, "DP-DEV> Setting DSC Passthrough on parent branch %s failed",
-                      this->parent->getTopologyAddress().toString(buffer));
+            NvU64 packedAddr = (this->parent->getTopologyAddress()).pack();
+        DP_PRINTF(DP_ERROR, "DP-DEV> Setting DSC Passthrough on parent branch " DP_ADDR_FMT " failed",
+                      DP_ADDR_ARGS(packedAddr));
+            DP_USED(packedAddr);
         }
     }
 
@@ -2754,8 +3009,10 @@ bool DeviceImpl::setDscEnable(bool enable)
                               &dscEnableByte, sizeof dscEnableByte, &size, &nakReason);
         if (dscEnableStatus != AuxBus::success)
         {
-            DP_PRINTF(DP_ERROR, "DP-DEV> Setting DSC Enable on sink %s failed",
-                      this->devDoingDscDecompression->getTopologyAddress().toString(buffer));
+            NvU64 packedAddr = (this->devDoingDscDecompression->getTopologyAddress()).pack();
+            DP_PRINTF(DP_ERROR, "DP-DEV> Setting DSC Enable on sink " DP_ADDR_FMT " failed",
+                      DP_ADDR_ARGS(packedAddr));
+            DP_USED(packedAddr);
 
         }
     }
@@ -2778,13 +3035,13 @@ bool DeviceImpl::setDscEnableDPToHDMIPCON(bool bDscEnable, bool bEnablePassThrou
     unsigned size                   = 0;
     unsigned nakReason              = NakUndefined;
     AuxBus::status dscEnableStatus  = AuxBus::success;
-    Address::StringBuffer buffer;
-    DP_USED(buffer);
 
     if (!this->isDSCPossible())
     {
-        DP_PRINTF(DP_ERROR, "DP-DEV> DSC is not supported on DP to HDMI PCON - %s",
-                  this->getTopologyAddress().toString(buffer));
+        NvU64 packedAddr = (this->getTopologyAddress()).pack();
+        DP_PRINTF(DP_ERROR, "DP-DEV> DSC is not supported on DP to HDMI PCON - " DP_ADDR_FMT,
+                  DP_ADDR_ARGS(packedAddr));
+        DP_USED(packedAddr);
         return false;
     }
 
@@ -2793,14 +3050,18 @@ bool DeviceImpl::setDscEnableDPToHDMIPCON(bool bDscEnable, bool bEnablePassThrou
         if(bEnablePassThroughForPCON)
         {
             dscEnableByte = FLD_SET_DRF(_DPCD20, _DSC_ENABLE, _PASS_THROUGH, _YES, dscEnableByte);
-            DP_PRINTF(DP_NOTICE, "DP-DEV> Enabling DSC Pass through on DP to HDMI PCON device - %s",
-                      this->getTopologyAddress().toString(buffer));
+            NvU64 packedAddr = (this->getTopologyAddress()).pack();
+            DP_PRINTF(DP_NOTICE, "DP-DEV> Enabling DSC Pass through on DP to HDMI PCON device - " DP_ADDR_FMT,
+                      DP_ADDR_ARGS(packedAddr));
+            DP_USED(packedAddr);
         }
         else
         {
             dscEnableByte = FLD_SET_DRF(_DPCD14, _DSC_ENABLE, _DECOMPRESSION, _YES, dscEnableByte);
-            DP_PRINTF(DP_NOTICE, "DP-DEV> Enabling DSC decompression on DP to HDMI PCON device - %s",
-                      this->getTopologyAddress().toString(buffer));
+            NvU64 packedAddr = (this->getTopologyAddress()).pack();
+            DP_PRINTF(DP_NOTICE, "DP-DEV> Enabling DSC decompression on DP to HDMI PCON device - " DP_ADDR_FMT,
+                      DP_ADDR_ARGS(packedAddr));
+            DP_USED(packedAddr);
         }
 
     }
@@ -2810,8 +3071,10 @@ bool DeviceImpl::setDscEnableDPToHDMIPCON(bool bDscEnable, bool bEnablePassThrou
 
     if (dscEnableStatus != AuxBus::success)
     {
-        DP_PRINTF(DP_ERROR, "DP-DEV> Setting DSC Enable on DP to HDMI PCON %s failed",
-                  this->getTopologyAddress().toString(buffer));
+        NvU64 packedAddr = (this->getTopologyAddress()).pack();
+        DP_PRINTF(DP_ERROR, "DP-DEV> Setting DSC Enable on DP to HDMI PCON " DP_ADDR_FMT " failed",
+                  DP_ADDR_ARGS(packedAddr));
+        DP_USED(packedAddr);
         return false;
 
     }
@@ -3077,7 +3340,7 @@ bool DeviceImpl::getIgnoreMSACap()
         {
             if(FLD_TEST_DRF(_DPCD, _DOWN_STREAM_PORT, _MSA_TIMING_PAR_IGNORED, _YES, byte))
             {
-                if (this->parent && this->parent->isVirtualPeerDevice())
+                if (this->parent)
                 {
                     byte = 0;
                     size = 0;
@@ -3253,6 +3516,8 @@ bool DeviceImpl::setModeList(DisplayPort::DpModesetParams *modeList, unsigned nu
 
     maxModeBwRequired = 0;
 
+    DP_PRINTF(DP_NOTICE, "DP-DEV> setModeList: numModes: %d", numModes);
+
     for (unsigned modeItr = 0; modeItr < numModes; modeItr++)
     {
         connector->beginCompoundQuery();
@@ -3280,11 +3545,77 @@ bool DeviceImpl::setModeList(DisplayPort::DpModesetParams *modeList, unsigned nu
         connector->endCompoundQuery();
     }
 
-    DP_PRINTF(DP_INFO, "Computed Max mode BW: %d Mbps", maxModeBwRequired / (1000 * 1000));
+    DP_PRINTF(DP_INFO, "Computed Max mode BW: %" NvU64_fmtu " Mbps", maxModeBwRequired / (1000 * 1000));
 
-    connector->updateDpTunnelBwAllocation();
+    return connector->updateDpTunnelBwAllocation();
 
-    return true;
+}
+
+void
+DeviceHDCPDetection::beginCallback(void)
+{
+    callbackDepth++;
+}
+
+void
+DeviceHDCPDetection::endCallback(void)
+{
+    DP_ASSERT(callbackDepth > 0);
+    if (callbackDepth > 0)
+    {
+        callbackDepth--;
+    }
+
+    if (bDestroying && (callbackDepth == 0))
+    {
+        destroyNow();
+    }
+}
+
+void
+DeviceHDCPDetection::destroy(void)
+{
+    if (parent)
+    {
+        parent->isDeviceHDCPDetectionAlive = false;
+        if (parent->deviceHDCPDetection == this)
+        {
+            parent->deviceHDCPDetection = NULL;
+        }
+        parent = NULL;
+    }
+
+    requestDestroy();
+}
+
+void
+DeviceHDCPDetection::requestDestroy(void)
+{
+    if (bDestroying)
+    {
+        return;
+    }
+
+    bDestroying = true;
+    if (callbackDepth == 0)
+    {
+        destroyNow();
+    }
+}
+
+void
+DeviceHDCPDetection::destroyNow(void)
+{
+    if (parent)
+    {
+        parent->isDeviceHDCPDetectionAlive = false;
+        if (parent->deviceHDCPDetection == this)
+        {
+            parent->deviceHDCPDetection = NULL;
+        }
+    }
+
+    delete this;
 }
 
 void
@@ -3298,51 +3629,48 @@ DeviceHDCPDetection::start()
         }
         else
         {
-            parent->isHDCPCap = False;
-            waivePendingHDCPCapDoneNotification();
-            return;
+            goto NativeDPCDHDCPCAPRead;
         }
 
 NativeDPCDHDCPCAPRead:
 
         BCaps bCaps = {0};
+        unsigned char hdcp22BCAPS[HDCP22_BCAPS_SIZE];
 
-        parent->hal->getBCaps(bCaps, parent->BCAPS);
-        *(parent->nvBCaps) = *(parent->BCAPS);
-
+        // Check if hdcp2.x only device and probe hdcp22Bcaps.
+        parent->hal->getHdcp22BCaps(bCaps, hdcp22BCAPS);
         if (bCaps.HDCPCapable)
         {
-            NvU8 tempBKSV[HDCP_KSV_SIZE] = {0};
-            if (parent->hal->getBKSV(tempBKSV))
-            {
-                if (hdcpValidateKsv(tempBKSV, HDCP_KSV_SIZE))
-                {
-                    for (unsigned i=0; i<HDCP_KSV_SIZE; i++)
-                        parent->BKSV[i] = tempBKSV[i];
-                }
-            }
+            parent->nvBCaps[0] = FLD_SET_DRF_NUM(_DPCD, _HDCP_BCAPS_OFFSET,
+                                               _HDCP_CAPABLE, bCaps.HDCPCapable,
+                                               parent->nvBCaps[0]) |
+                                 FLD_SET_DRF_NUM(_DPCD, _HDCP_BCAPS_OFFSET, _HDCP_REPEATER,
+                                               bCaps.repeater, parent->nvBCaps[0]);
+
+            //
+            // No need to validate 1.x bksv here and hdcp22 authentication would
+            // validate certificate with bksv in uproc.
+            //
             parent->isHDCPCap = True;
+            parent->isHdcp2XCap = True;
             waivePendingHDCPCapDoneNotification();
             return;
         }
         else
         {
-            unsigned char hdcp22BCAPS[HDCP22_BCAPS_SIZE];
-
-            // Check if hdcp2.x only device and probe hdcp22Bcaps.
-            parent->hal->getHdcp22BCaps(bCaps, hdcp22BCAPS);
-            if (bCaps.HDCPCapable)
-            {
-                parent->nvBCaps[0] = FLD_SET_DRF_NUM(_DPCD, _HDCP_BCAPS_OFFSET,
-                                                   _HDCP_CAPABLE, bCaps.HDCPCapable,
-                                                   parent->nvBCaps[0]) |
-                                   FLD_SET_DRF_NUM(_DPCD, _HDCP_BCAPS_OFFSET, _HDCP_REPEATER,
-                                                   bCaps.repeater, parent->nvBCaps[0]);
-
-                //
-                // No need to validate 1.x bksv here and hdcp22 authentication would
-                // validate certificate with bksv in uproc.
-                //
+           parent->hal->getBCaps(bCaps, parent->BCAPS);
+           *(parent->nvBCaps) = *(parent->BCAPS);
+           if (bCaps.HDCPCapable)
+           {
+                NvU8 tempBKSV[HDCP_KSV_SIZE] = {0};
+                if (parent->hal->getBKSV(tempBKSV))
+                {
+                    if (hdcpValidateKsv(tempBKSV, HDCP_KSV_SIZE))
+                    {
+                        for (unsigned i=0; i<HDCP_KSV_SIZE; i++)
+                            parent->BKSV[i] = tempBKSV[i];
+                    }
+                }
                 parent->isHDCPCap = True;
                 waivePendingHDCPCapDoneNotification();
                 return;
@@ -3354,8 +3682,16 @@ NativeDPCDHDCPCAPRead:
     }
     else
     {
-        parent->isHDCPCap = False;
-        waivePendingHDCPCapDoneNotification();
+        parent->isHDCPCap = Indeterminate;
+        Address parentAddress = parent->address.parent();
+        //For DP1.4 atomic messaging, HDCP detection can be delayed, so lowering the priority.
+        remote22BCapsReadMessage.setMessagePriority(NV_DP_SBMSG_PRIORITY_LEVEL_DEFAULT);
+        remote22BCapsReadMessage.set(parentAddress, parent->address.tail(), NV_DPCD_HDCP22_BCAPS_OFFSET, HDCP22_BCAPS_SIZE);
+        bCapsReadCompleted = false;
+        bBCapsReadMessagePending = true;
+        messageManager->post(&remote22BCapsReadMessage, this);
+        if (parent->connector)
+            parent->connector->incPendingRemoteHdcpDetection();
     }
 }
 
@@ -3374,24 +3710,105 @@ DeviceHDCPDetection::messageCompleted
 }
 
 void
+DeviceHDCPDetection::readRemoteHdcp1xCaps
+(
+    void
+)
+{
+    Address parentAddress = parent->address.parent();
+    //For DP1.4 atomic messaging, HDCP detection can be delayed, so lowering the priority.
+    remoteBKSVReadMessage.setMessagePriority(NV_DP_SBMSG_PRIORITY_LEVEL_DEFAULT);
+    remoteBKSVReadMessage.set(parentAddress, parent->address.tail(), NV_DPCD_HDCP_BKSV_OFFSET, HDCP_KSV_SIZE);
+    bksvReadCompleted = false;
+    bBKSVReadMessagePending = true;
+    messageManager->post(&remoteBKSVReadMessage, this);
+    //For DP1.4 atomic messaging, HDCP detection can be delayed, so lowering the priority.
+    remoteBCapsReadMessage.setMessagePriority(NV_DP_SBMSG_PRIORITY_LEVEL_DEFAULT);
+    remoteBCapsReadMessage.set(parentAddress, parent->address.tail(), NV_DPCD_HDCP_BCAPS_OFFSET, HDCP_BCAPS_SIZE);
+    bCapsReadCompleted = false;
+    bBCapsReadMessagePending = true;
+    messageManager->post(&remoteBCapsReadMessage, this);
+}
+
+
+void
 DeviceHDCPDetection::handleRemoteDpcdReadDownReply
 (
     MessageManager::Message *from
 )
 {
+    if (bDestroying)
+    {
+        return;
+    }
+
+    CallbackGuard callbackGuard(this);
+
     NvU8 i2cBcaps;
     unsigned dataCompleted;
     unsigned defaultReason;
-    Address::StringBuffer sb;
-    DP_USED(sb);
 
-    if (from == &remoteBKSVReadMessage)
+    if (from == &remote22BCapsReadMessage)
+    {
+        bCapsReadCompleted = true;
+        bBCapsReadMessagePending = false;
+        NvU64 packedAddr = (parent->address).pack();
+        DP_PRINTF(DP_NOTICE, "DP-QM> REMOTE_DPCD_READ(22BCaps) {%p} at '" DP_ADDR_FMT "' completed",
+            (MessageManager::Message *)&remote22BCapsReadMessage,
+            DP_ADDR_ARGS(packedAddr));
+        DP_USED(packedAddr);
+
+        if (remote22BCapsReadMessage.replyNumOfBytesReadDPCD() != HDCP22_BCAPS_SIZE)
+        {
+            DP_ASSERT(0 && "Incomplete 22BCaps in remote DPCD read message");
+            parent->isHDCPCap = False;
+
+            // Destruct only when no message is pending
+            if (!(bBKSVReadMessagePending || bBCapsReadMessagePending))
+            {
+                requestDestroy();
+            }
+            return;
+        }
+
+        DP_ASSERT(remote22BCapsReadMessage.replyPortNumber() == parent->address.tail());
+        if (!!(*remote22BCapsReadMessage.replyGetData() & 0x2))
+        {
+            unsigned char hdcp22BCAPS;
+            bksvReadCompleted = true;
+            bBKSVReadMessagePending = false;
+
+            hdcp22BCAPS = *remote22BCapsReadMessage.replyGetData();
+
+            parent->nvBCaps[0] = FLD_SET_DRF_NUM(_DPCD, _HDCP_BCAPS_OFFSET,
+                _HDCP_CAPABLE, (hdcp22BCAPS & 0x2) ? 1 : 0,
+                parent->nvBCaps[0]) |
+                FLD_SET_DRF_NUM(_DPCD, _HDCP_BCAPS_OFFSET, _HDCP_REPEATER,
+                (hdcp22BCAPS & 0x1) ? 1 : 0, parent->nvBCaps[0]);
+
+            // hdcp22 will validate certificate's bksv directly.
+            isBCapsHDCP = isValidBKSV = true;
+            parent->isHdcp2XCap = True;
+
+            NvU64 packedAddr = (parent->address).pack();
+            DP_PRINTF(DP_NOTICE, "DP-QM> Device at '" DP_ADDR_FMT "' is with valid 22BCAPS : %x",
+                DP_ADDR_ARGS(packedAddr), *remote22BCapsReadMessage.replyGetData());
+            DP_USED(packedAddr);
+        }
+        else
+        {
+            readRemoteHdcp1xCaps();
+        }
+    }
+    else if (from == &remoteBKSVReadMessage)
     {
         bksvReadCompleted = true;
         bBKSVReadMessagePending = false;
-        DP_PRINTF(DP_NOTICE, "DP-QM> REMOTE_DPCD_READ(BKSV) {%p} at '%s' completed",
+        NvU64 packedAddr = (parent->address).pack();
+        DP_PRINTF(DP_NOTICE, "DP-QM> REMOTE_DPCD_READ(BKSV) {%p} at '" DP_ADDR_FMT "' completed",
                   (MessageManager::Message *)&remoteBKSVReadMessage,
-                  parent->address.toString(sb));
+                  DP_ADDR_ARGS(packedAddr));
+        DP_USED(packedAddr);
 
         if (remoteBKSVReadMessage.replyNumOfBytesReadDPCD() != HDCP_KSV_SIZE)
         {
@@ -3401,8 +3818,7 @@ DeviceHDCPDetection::handleRemoteDpcdReadDownReply
             // Destruct only when no message is pending
             if (!(bBKSVReadMessagePending || bBCapsReadMessagePending))
             {
-                parent->isDeviceHDCPDetectionAlive = false;
-                delete this;
+                requestDestroy();
             }
             return;
         }
@@ -3414,17 +3830,21 @@ DeviceHDCPDetection::handleRemoteDpcdReadDownReply
             for (unsigned i=0; i<HDCP_KSV_SIZE; i++)
                 parent->BKSV[i] = (remoteBKSVReadMessage.replyGetData())[i];
 
-            DP_PRINTF(DP_NOTICE, "DP-QM> Device at '%s' is with valid BKSV.",
-                  parent->address.toString(sb));
+            NvU64 packedAddr = (parent->address).pack();
+            DP_PRINTF(DP_NOTICE, "DP-QM> Device at '" DP_ADDR_FMT "' is with valid BKSV.",
+                  DP_ADDR_ARGS(packedAddr));
+            DP_USED(packedAddr);
         }
     }
     else if (from == &remoteBCapsReadMessage)
     {
         bCapsReadCompleted = true;
         bBCapsReadMessagePending = false;
-        DP_PRINTF(DP_NOTICE, "DP-QM> REMOTE_DPCD_READ(BCaps) {%p} at '%s' completed",
+        NvU64 packedAddr = (parent->address).pack();
+        DP_PRINTF(DP_NOTICE, "DP-QM> REMOTE_DPCD_READ(BCaps) {%p} at '" DP_ADDR_FMT "' completed",
                   (MessageManager::Message *)&remoteBCapsReadMessage,
-                  parent->address.toString(sb));
+                  DP_ADDR_ARGS(packedAddr));
+        DP_USED(packedAddr);
 
         if (remoteBCapsReadMessage.replyNumOfBytesReadDPCD() != HDCP_BCAPS_SIZE)
         {
@@ -3434,8 +3854,7 @@ DeviceHDCPDetection::handleRemoteDpcdReadDownReply
             // Destruct only when no message is pending
             if (!(bBKSVReadMessagePending || bBCapsReadMessagePending))
             {
-                parent->isDeviceHDCPDetectionAlive = false;
-                delete this;
+                requestDestroy();
             }
             return;
         }
@@ -3446,22 +3865,34 @@ DeviceHDCPDetection::handleRemoteDpcdReadDownReply
             *(parent->nvBCaps) = *(parent->BCAPS) = *remoteBCapsReadMessage.replyGetData();
             isBCapsHDCP = true;
 
-            DP_PRINTF(DP_NOTICE, "DP-QM> Device at '%s' is with valid BCAPS : %x",
-                  parent->address.toString(sb), *remoteBCapsReadMessage.replyGetData());
+            NvU64 packedAddr = (parent->address).pack();
+            DP_PRINTF(DP_NOTICE, "DP-QM> Device at '" DP_ADDR_FMT "' is with valid BCAPS : %x",
+                  DP_ADDR_ARGS(packedAddr), *remoteBCapsReadMessage.replyGetData());
+            DP_USED(packedAddr);
         }
         else
         {
             if (isValidBKSV)
             {
-                DP_PRINTF(DP_WARNING, "DP-QM> Device at '%s' is with valid BKSV but Invalid BCAPS : %x",
-                      parent->address.toString(sb), *remoteBCapsReadMessage.replyGetData());
+                NvU64 packedAddr = (parent->address).pack();
+                DP_PRINTF(DP_WARNING, "DP-QM> Device at '" DP_ADDR_FMT "' is with valid BKSV but Invalid BCAPS : %x",
+                      DP_ADDR_ARGS(packedAddr), *remoteBCapsReadMessage.replyGetData());
+                DP_USED(packedAddr);
 
                 // Read the BCAPS DDC offset
                 parent->transaction(AuxBus::read, AuxBus::i2cMot, HDCP_I2C_CLIENT_ADDR, &i2cBcaps,
                                  1, &dataCompleted, &defaultReason, HDCP_BCAPS_DDC_OFFSET, 1);
 
-                DP_PRINTF(DP_NOTICE, "DP-QM> Device at '%s' is with DDC BACPS: %x",
-                      parent->address.toString(sb), i2cBcaps);
+                if (bDestroying)
+                {
+                    return;
+                }
+
+                NvU64 packedAddr2 = (parent->address).pack();
+                DP_PRINTF(DP_NOTICE, "DP-QM> Device at '" DP_ADDR_FMT "' is with DDC BACPS: %x",
+                      DP_ADDR_ARGS(packedAddr2), i2cBcaps);
+                DP_USED(packedAddr2);
+
 
                 // If the Reserved Bit is SET, Device supports HDCP
                 if (i2cBcaps & HDCP_BCAPS_DDC_EN_BIT)
@@ -3472,59 +3903,6 @@ DeviceHDCPDetection::handleRemoteDpcdReadDownReply
                     *(parent->nvBCaps) = *(parent->BCAPS);
                 }
             }
-            else
-            {
-                DP_PRINTF(DP_NOTICE, "DP-QM> Device at '%s' is without valid BKSV and BCAPS, thus try 22BCAPS", parent->address.toString(sb));
-
-                Address parentAddress = parent->address.parent();
-                remote22BCapsReadMessage.setMessagePriority(NV_DP_SBMSG_PRIORITY_LEVEL_DEFAULT);
-                remote22BCapsReadMessage.set(parentAddress, parent->address.tail(), NV_DPCD_HDCP22_BCAPS_OFFSET, HDCP22_BCAPS_SIZE);
-                bCapsReadCompleted = false;
-                bBCapsReadMessagePending = true;
-                messageManager->post(&remote22BCapsReadMessage, this);
-            }
-        }
-    }
-    else if (from == &remote22BCapsReadMessage)
-    {
-        bCapsReadCompleted = true;
-        bBCapsReadMessagePending = false;
-        DP_PRINTF(DP_NOTICE, "DP-QM> REMOTE_DPCD_READ(22BCaps) {%p} at '%s' completed",
-                  (MessageManager::Message *)&remote22BCapsReadMessage,
-                  parent->address.toString(sb));
-
-        if (remote22BCapsReadMessage.replyNumOfBytesReadDPCD() != HDCP22_BCAPS_SIZE)
-        {
-            DP_ASSERT(0 && "Incomplete 22BCaps in remote DPCD read message");
-            parent->isHDCPCap = False;
-
-            // Destruct only when no message is pending
-            if (!(bBKSVReadMessagePending || bBCapsReadMessagePending))
-            {
-                parent->isDeviceHDCPDetectionAlive = false;
-                delete this;
-            }
-            return;
-        }
-
-        DP_ASSERT(remote22BCapsReadMessage.replyPortNumber() == parent->address.tail());
-        if (!!(*remote22BCapsReadMessage.replyGetData() & 0x2))
-        {
-            unsigned char hdcp22BCAPS;
-
-            hdcp22BCAPS = *remote22BCapsReadMessage.replyGetData();
-
-            parent->nvBCaps[0] = FLD_SET_DRF_NUM(_DPCD, _HDCP_BCAPS_OFFSET,
-                                               _HDCP_CAPABLE, (hdcp22BCAPS & 0x2) ? 1 : 0,
-                                               parent->nvBCaps[0]) |
-                               FLD_SET_DRF_NUM(_DPCD, _HDCP_BCAPS_OFFSET, _HDCP_REPEATER,
-                                               (hdcp22BCAPS & 0x1) ? 1 : 0, parent->nvBCaps[0]);
-
-            // hdcp22 will validate certificate's bksv directly.
-            isBCapsHDCP = isValidBKSV = true;
-
-            DP_PRINTF(DP_NOTICE, "DP-QM> Device at '%s' is with valid 22BCAPS : %x",
-                  parent->address.toString(sb), *remote22BCapsReadMessage.replyGetData());
         }
     }
 
@@ -3549,8 +3927,8 @@ DeviceHDCPDetection::handleRemoteDpcdReadDownReply
         // Destruct only when no message is pending
         if (!(bBKSVReadMessagePending || bBCapsReadMessagePending))
         {
-            parent->isDeviceHDCPDetectionAlive = false;
-            delete this;
+            requestDestroy();
+            return;
         }
     }
     else
@@ -3597,6 +3975,13 @@ DeviceHDCPDetection::messageFailed
     NakData *nakData
 )
 {
+    if (bDestroying)
+    {
+        return;
+    }
+
+    CallbackGuard callbackGuard(this);
+
     if (from == &remoteBKSVReadMessage)
     {
         if ((retriesRemoteBKSVReadMessage < DPCD_REMOTE_DPCD_READ_MESSAGE_RETRIES) &&
@@ -3641,26 +4026,59 @@ DeviceHDCPDetection::messageFailed
             timer->queueCallback(this, "22BCaps", DPCD_REMOTE_DPCD_READ_MESSAGE_COOLDOWN_BKSV);
             return;
         }
-        //
-        // If message failed is called after all retries have expired or due to
-        // any other reason then reset the bBCapsReadMessagePending flag
-        //
-        bBCapsReadMessagePending = false;
+        else
+        {
+            //
+            // If message failed is called after all retries have expired (or) due to
+            // any other reason like NakNoResources/NakUndefined/NakDpcdFail etc
+            // then reset the bBCapsReadMessagePending flag and try to read HDCP1X
+            // capability
+            //
+            NvU64 packedAddr = (parent->address).pack();
+            DP_PRINTF(DP_ERROR, "DP-QM> Message REMOTE_DPC_READ(22BCaps) {%p} at '" DP_ADDR_FMT "' failed.",
+              from, DP_ADDR_ARGS(packedAddr));
+            DP_USED(packedAddr);
+            bBCapsReadMessagePending = false;
+            tryRemote1XCaps = true;
+            timer->queueCallback(this, "22BCaps-Try1X", DPCD_REMOTE_DPCD_READ_MESSAGE_COOLDOWN_BKSV);
+            return;
+        }
     }
 
     parent->isHDCPCap = False;
-    Address::StringBuffer sb;
-    DP_USED(sb);
-    DP_PRINTF(DP_ERROR, "DP-QM> Message %s {%p} at '%s' failed. Device marked as not HDCP support.",
-              from == &remoteBKSVReadMessage ? "REMOTE_DPCD_READ(BKSV)" :
-              from == &remoteBCapsReadMessage ? "REMOTE_DPC_READ(BCaps)" :
-              from == &remote22BCapsReadMessage ? "REMOTE_DPC_READ(22BCaps)" : "???",
-              from, parent->address.toString(sb));
+    if (from == &remoteBKSVReadMessage)
+    {
+        NvU64 packedAddr = (parent->address).pack();
+        DP_PRINTF(DP_ERROR, "DP-QM> Message REMOTE_DPCD_READ(BKSV) {%p} at '" DP_ADDR_FMT "' failed. Device marked as not HDCP support.",
+                  from, DP_ADDR_ARGS(packedAddr));
+        DP_USED(packedAddr);
+    }
+    else if (from == &remoteBCapsReadMessage)
+    {
+        NvU64 packedAddr = (parent->address).pack();
+        DP_PRINTF(DP_ERROR, "DP-QM> Message REMOTE_DPC_READ(BCaps) {%p} at '" DP_ADDR_FMT "' failed. Device marked as not HDCP support.",
+                  from, DP_ADDR_ARGS(packedAddr));
+        DP_USED(packedAddr);
+    }
+    else if (from == &remote22BCapsReadMessage)
+    {
+        NvU64 packedAddr = (parent->address).pack();
+        DP_PRINTF(DP_ERROR, "DP-QM> Message REMOTE_DPC_READ(22BCaps) {%p} at '" DP_ADDR_FMT "' failed. Device marked as not HDCP support.",
+                  from, DP_ADDR_ARGS(packedAddr));
+        DP_USED(packedAddr);
+    }
+    else
+    {
+        NvU64 packedAddr = (parent->address).pack();
+        DP_PRINTF(DP_ERROR, "DP-QM> Message ??? {%p} at '" DP_ADDR_FMT "' failed. Device marked as not HDCP support.",
+                  from, DP_ADDR_ARGS(packedAddr));
+        DP_USED(packedAddr);
+    }
 
     // Destruct only when no message is pending
     if (!(bBKSVReadMessagePending || bBCapsReadMessagePending))
     {
-        parent->isDeviceHDCPDetectionAlive = false;
+        // Becareful below is ! ..
 
         // Complete remote HDCP probe and check if can power down again.
         if (parent->connector)
@@ -3669,7 +4087,7 @@ DeviceHDCPDetection::messageFailed
             parent->connector->isNoActiveStreamAndPowerdown();
         }
 
-        delete this;
+        requestDestroy();
     }
 }
 
@@ -3679,6 +4097,13 @@ DeviceHDCPDetection::expired
     const void *tag
 )
 {
+    if (bDestroying)
+    {
+        return;
+    }
+
+    CallbackGuard callbackGuard(this);
+
     // Clear stale HDCP states when monitor instance is already destroyed
     if (!parent->plugged)
     {
@@ -3697,11 +4122,16 @@ DeviceHDCPDetection::expired
             retryRemote22BCapsReadMessage = false;
             bBCapsReadMessagePending = false;
         }
+        else if (tryRemote1XCaps)
+        {
+            tryRemote1XCaps = false;
+            bBKSVReadMessagePending = false;
+            bBCapsReadMessagePending = false;
+        }
 
         if (!(bBKSVReadMessagePending || bBCapsReadMessagePending))
         {
-            parent->isDeviceHDCPDetectionAlive = false;
-            delete this;
+            requestDestroy();
         }
         return;
     }
@@ -3710,13 +4140,15 @@ DeviceHDCPDetection::expired
     {
         Address parentAddress = parent->address.parent();
 
-        Address::StringBuffer sb;
-        DP_USED(sb);
-        DP_PRINTF(DP_NOTICE, "DP-QM> Requeing REMOTE_DPCD_READ_MESSAGE(BKSV) to %s", parentAddress.toString(sb));
+        NvU64 packedAddr = (parentAddress).pack();
+        DP_PRINTF(DP_NOTICE, "DP-QM> Requeing REMOTE_DPCD_READ_MESSAGE(BKSV) to " DP_ADDR_FMT, DP_ADDR_ARGS(packedAddr));
+        DP_USED(packedAddr);
 
         retryRemoteBKSVReadMessage = false;
         remoteBKSVReadMessage.set(parentAddress, parent->address.tail(), NV_DPCD_HDCP_BKSV_OFFSET, HDCP_KSV_SIZE);
-        DP_PRINTF(DP_NOTICE, "DP-QM> Get BKSV (remotely) for '%s' sent REMOTE_DPCD_READ {%p}", parent->address.toString(sb), &remoteBKSVReadMessage);
+        NvU64 packedAddr2 = (parent->address).pack();
+        DP_PRINTF(DP_NOTICE, "DP-QM> Get BKSV (remotely) for '" DP_ADDR_FMT "' sent REMOTE_DPCD_READ {%p}", DP_ADDR_ARGS(packedAddr2), &remoteBKSVReadMessage);
+        DP_USED(packedAddr2);
 
         bBKSVReadMessagePending = true;
         messageManager->post(&remoteBKSVReadMessage, this);
@@ -3726,13 +4158,15 @@ DeviceHDCPDetection::expired
     {
         Address parentAddress = parent->address.parent();
 
-        Address::StringBuffer sb;
-        DP_USED(sb);
-        DP_PRINTF(DP_NOTICE, "DP-QM> Requeing REMOTE_DPCD_READ_MESSAGE(BCAPS) to %s", parentAddress.toString(sb));
+        NvU64 packedAddr = (parentAddress).pack();
+        DP_PRINTF(DP_NOTICE, "DP-QM> Requeing REMOTE_DPCD_READ_MESSAGE(BCAPS) to " DP_ADDR_FMT, DP_ADDR_ARGS(packedAddr));
+        DP_USED(packedAddr);
 
         retryRemoteBCapsReadMessage = false;
         remoteBCapsReadMessage.set(parentAddress, parent->address.tail(), NV_DPCD_HDCP_BCAPS_OFFSET, HDCP_BCAPS_SIZE);
-        DP_PRINTF(DP_NOTICE, "DP-QM> Get BCaps (remotely) for '%s' sent REMOTE_DPCD_READ {%p}", parent->address.toString(sb), &remoteBCapsReadMessage);
+        NvU64 packedAddr2 = (parent->address).pack();
+        DP_PRINTF(DP_NOTICE, "DP-QM> Get BCaps (remotely) for '" DP_ADDR_FMT "' sent REMOTE_DPCD_READ {%p}", DP_ADDR_ARGS(packedAddr2), &remoteBCapsReadMessage);
+        DP_USED(packedAddr2);
 
         bBCapsReadMessagePending = true;
         messageManager->post(&remoteBCapsReadMessage, this);
@@ -3742,23 +4176,37 @@ DeviceHDCPDetection::expired
     {
         Address parentAddress = parent->address.parent();
 
-        Address::StringBuffer sb;
-        DP_USED(sb);
-        DP_PRINTF(DP_NOTICE, "DP-QM> Requeing REMOTE_DPCD_READ_MESSAGE(22BCAPS) to %s", parentAddress.toString(sb));
+        NvU64 packedAddr = (parentAddress).pack();
+        DP_PRINTF(DP_NOTICE, "DP-QM> Requeing REMOTE_DPCD_READ_MESSAGE(22BCAPS) to " DP_ADDR_FMT, DP_ADDR_ARGS(packedAddr));
+        DP_USED(packedAddr);
 
         retryRemote22BCapsReadMessage = false;
         remote22BCapsReadMessage.set(parentAddress, parent->address.tail(), NV_DPCD_HDCP22_BCAPS_OFFSET, HDCP22_BCAPS_SIZE);
-        DP_PRINTF(DP_NOTICE, "DP-QM> Get 22BCaps (remotely) for '%s' sent REMOTE_DPCD_READ {%p}", parent->address.toString(sb), &remote22BCapsReadMessage);
+        NvU64 packedAddr2 = (parent->address).pack();
+        DP_PRINTF(DP_NOTICE, "DP-QM> Get 22BCaps (remotely) for '" DP_ADDR_FMT "' sent REMOTE_DPCD_READ {%p}", DP_ADDR_ARGS(packedAddr2), &remote22BCapsReadMessage);
+        DP_USED(packedAddr2);
 
         bBCapsReadMessagePending = true;
         messageManager->post(&remote22BCapsReadMessage, this);
     }
 
+    if (tryRemote1XCaps)
+    {
+        tryRemote1XCaps = false;
+        readRemoteHdcp1xCaps();
+    }
 }
 
 DeviceHDCPDetection::~DeviceHDCPDetection()
 {
-    parent->isDeviceHDCPDetectionAlive = false;
+    if (parent)
+    {
+        parent->isDeviceHDCPDetectionAlive = false;
+        if (parent->deviceHDCPDetection == this)
+        {
+            parent->deviceHDCPDetection = NULL;
+        }
+    }
 
     // Clear all pending callbacks/messages
     if (this->timer)
@@ -3771,6 +4219,9 @@ DeviceHDCPDetection::~DeviceHDCPDetection()
         this->messageManager->cancelAll(&remoteBKSVReadMessage);
         this->messageManager->cancelAll(&remoteBCapsReadMessage);
         this->messageManager->cancelAll(&remote22BCapsReadMessage);
+        this->messageManager->clearSink(&remoteBKSVReadMessage);
+        this->messageManager->clearSink(&remoteBCapsReadMessage);
+        this->messageManager->clearSink(&remote22BCapsReadMessage);
     }
 }
 
@@ -3779,6 +4230,6 @@ DeviceHDCPDetection::waivePendingHDCPCapDoneNotification()
 {
     // Waive the pendingHDCPCapDone notification
     parent->shadow.hdcpCapDone = true;
-    parent->isDeviceHDCPDetectionAlive = false;
-    delete this;
+
+    requestDestroy();
 }

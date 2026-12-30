@@ -23,6 +23,7 @@
 
 #include "gpu/mem_mgr/phys_mem_allocator/phys_mem_allocator_util.h"
 #include "gpu/mem_mgr/phys_mem_allocator/phys_mem_allocator.h"
+#include "gpu/mem_mgr/phys_mem_allocator/phys_mem_allocator_private.h"
 #include "gpu/mem_mgr/mem_scrub.h"
 #include "utils/nvprintf.h"
 #include "utils/nvassert.h"
@@ -32,27 +33,28 @@
 #include "os/os.h"
 #else
 #include "pma_test_stubs.h"
+#define DBG_RMMSG_CHECK(level) 1
 
 NV_STATUS scrubCheck(OBJMEMSCRUB *pScrubber, PSCRUB_NODE *ppList, NvU64 *size)
 {
-    return NV_ERR_GENERIC;
+    return NV_OK;
 }
 
 NV_STATUS scrubSubmitPages(OBJMEMSCRUB *pScrubber, NvU64 chunkSize, NvU64* pages,
                            NvU64 pageCount, PSCRUB_NODE *ppList, NvU64 *size, NvU32 flags)
 {
-    return NV_ERR_GENERIC;
+    return NV_OK;
 }
 
 NV_STATUS scrubWaitPages(OBJMEMSCRUB *pScrubber, NvU64 chunkSize, NvU64* pages, NvU32 pageCount)
 {
-    return NV_ERR_GENERIC;
+    return NV_OK;
 }
 
 NV_STATUS scrubCheckAndWaitForSize (OBJMEMSCRUB *pScrubber, NvU64 numPages,
                                     NvU64 pageSize, PSCRUB_NODE *ppList, NvU64 *pSize)
 {
-    return NV_ERR_GENERIC;
+    return NV_OK;
 }
 #endif
 
@@ -78,7 +80,7 @@ findRegionID(PMA *pPma, NvU64 address)
     return 0;
 }
 
-
+#if NV_PRINTF_ENABLED
 void
 pmaPrintBlockStatus(PMA_PAGESTATUS blockStatus)
 {
@@ -126,16 +128,23 @@ pmaPrintBlockStatus(PMA_PAGESTATUS blockStatus)
 
     NV_PRINTF_EX(NV_PRINTF_MODULE, LEVEL_INFO, "\n");
 }
+#endif // NV_PRINTF_ENABLED
 
 void
 pmaRegionPrint(PMA *pPma, PMA_REGION_DESCRIPTOR *pRegion, void *pMap)
 {
+#if NV_PRINTF_ENABLED
     NvU32 i;
     PMA_PAGESTATUS currStatus, blockStatus = STATE_FREE;
     NvU64 addrBase, addrLimit, numFrames, blockStart = 0;
 
     NV_ASSERT(pRegion != NULL);
     NV_ASSERT(pMap != NULL);
+
+    if (DBG_RMMSG_CHECK(LEVEL_INFO) == 0)
+    {
+        return;
+    }
 
     (void)blockStart; //Silence the compiler
 
@@ -166,6 +175,7 @@ pmaRegionPrint(PMA *pPma, PMA_REGION_DESCRIPTOR *pRegion, void *pMap)
     }
     NV_PRINTF(LEVEL_INFO, "%8llx..%8x: ", blockStart, i-1);
     pmaPrintBlockStatus(blockStatus);
+#endif // NV_PRINTF_ENABLED
 }
 
 NvBool
@@ -583,7 +593,7 @@ _pmaEvictPages
         NvU32 flags = 0;
 
         // Localized memory scrub
-        PMA_PAGESTATUS state;
+        PMA_LOCALIZATION_STATUS state;
         NvU32 regId;
         NvU64 frameNum, addrBase;
 
@@ -597,8 +607,8 @@ _pmaEvictPages
             regId = findRegionID(pPma, evictPages[0]);
             addrBase = pPma->pRegDescriptors[regId]->base;
             frameNum = PMA_ADDR2FRAME(evictPages[0], addrBase);
-            state = pPma->pMapInfo->pmaMapRead(pPma->pRegions[regId], frameNum, NV_TRUE);
-            if ((state & ATTRIB_LOCALIZED) != 0)
+            state = pPma->pMapInfo->pmaMapReadLocalizationStatus(pPma->pRegions[regId], frameNum);
+            if ((state & LOCALIZATION_STATE_IS_LOCALIZED) != 0)
             {
                 flags |= SCRUBBER_SUBMIT_FLAGS_LOCALIZED_SCRUB;
             }
@@ -798,6 +808,10 @@ _pmaClearScrubBit
     NvU32 i;
     NvU64 base;
     NvU64 size;
+    NvU64 end;
+    NvU64 frameNum, addrBase;
+    NvU32 regId;
+    void *pMap = NULL;
 
     NV_ASSERT(count > 0);
     portSyncSpinlockAcquire(pPma->pPmaLock);
@@ -808,6 +822,61 @@ _pmaClearScrubBit
         size = pPmaScrubList[i].size;
         NV_ASSERT(size > 0);
         pmaSetBlockStateAttribUnderPmaLock(pPma, base, size, 0, ATTRIB_SCRUBBING);
+
+        //
+        // Localized reclaim:
+        // If this region was marked for reclaim, reclaim it now.
+        // Note that another allocation could have come back in and
+        // re-allocated memory in this region as localized memory.
+        // This is fine, and in this case, the reclaim refcount would be
+        // nonzero, and we won't trigger reclaim
+        //
+
+        // The scrubber may coalesce pages, so check through every localized region
+        // that could have been here
+
+        end = base + size - 1;
+
+        // check every localized region (64MB) - hopefully not bad for perf
+        base = NV_ALIGN_DOWN(base, (PMA_LOCALIZED_MEMORY_ALLOC_STRIDE*2));
+
+        for (; base < end; base += (PMA_LOCALIZED_MEMORY_ALLOC_STRIDE*2) )
+        {
+            PMA_LOCALIZATION_INFO localizationInfo;
+
+            //
+            // if this is the first non-64MB-aligned address, continue
+            // lower region is added first, but also today there is only
+            // one region per PMA.
+            //
+            if (base < pPma->pRegDescriptors[0]->base)
+            {
+                continue;
+            }
+
+            regId = findRegionID(pPma, base);
+            pMap = pPma->pRegions[regId];
+            addrBase = pPma->pRegDescriptors[regId]->base;
+            frameNum = PMA_ADDR2FRAME(base, addrBase);
+
+            localizationInfo = pPma->pMapInfo->pmaMapReadLocalizationInfo(pMap, frameNum);
+    
+            if ((localizationInfo.status & LOCALIZATION_STATE_IS_LOCALIZED) == 0)
+            {
+                //
+                // May have already cleared this region,
+                // but keep going to find any more flagged regions
+                // in the allocation being freed.
+                //
+                continue;
+            }
+
+            if (localizationInfo.allocatedFrameCount == 0)
+            {
+                pPma->pMapInfo->pmaMapChangeLocalizationState(pMap, frameNum, 0, LOCALIZATION_STATE_IS_LOCALIZED);
+            }
+        }
+
     }
     portSyncSpinlockRelease(pPma->pPmaLock);
 }
@@ -1124,6 +1193,11 @@ pmaBuildList
     PRANGELISTTYPE pRangeCurr, pRangeList = NULL;
     NV_STATUS status = NV_OK;
     void *pMap = NULL;
+    
+    if (ppList == NULL)
+    {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
 
     for (regionIdx = 0; regionIdx < pPma->regSize; regionIdx++)
     {
@@ -1243,8 +1317,7 @@ pmaRegisterBlacklistInfo
     PMA                    *pPma,
     NvU64                   physAddrBase,
     PMA_BLACKLIST_ADDRESS  *pBlacklistPageBase,
-    NvU32                   blacklistCount,
-    NvBool                  bBlacklistFromInforom
+    NvU32                   blacklistCount
 )
 {
     NvU32 i;
@@ -1292,34 +1365,24 @@ pmaRegisterBlacklistInfo
         // This is only needed for NUMA systems that auto online NUMA memory.
         // Other systems (e.g., P9) already do blacklisting in nvidia-persistenced.
         //
+        // Page blacklisting is done regardless of whether it will also be done by
+        // CPU RAS_FW via CPER handling (which is done in non-vGPU cases). 
+        // This is fine, because multiple simultaneous calls to page blacklisting
+        // API memory_failure() do not cause any issues.
+        //
         if (pPma->bNuma && pPma->bNumaAutoOnline && pPma->nodeOnlined)
         {
-            //
-            // Only blacklist pages from inforom (i.e., during heap/PMA init) need 
-            // to be blacklisted with kernel here. The blacklist pages stored in 
-            // inforom need to remain blacklisted persistently across GPU resets -
-            // kernel won't automatically blacklist these so RM must do it
-            // explicitly here.
-            //
-            // Blacklist pages not from inforom (i.e., from ECC interrupt handling)
-            // do not need to be blacklisted with kernel. This is because the ECC
-            // interrupt will automatically trigger kernel itself to blacklist the page.
-            //
-            if (bBlacklistFromInforom)
+            NV_STATUS status;
+
+            NV_PRINTF(LEVEL_INFO,
+                      "NUMA enabled - blacklisting page through kernel at address 0x%llx (GPA) 0x%llx (SPA)\n",
+                      pBlacklistPageBase[blacklistEntryIn].physOffset,
+                      pBlacklistPageBase[blacklistEntryIn].physOffset + pPma->coherentCpuFbBase);
+
+            status = osOfflinePageAtAddress(pBlacklistPageBase[blacklistEntryIn].physOffset + pPma->coherentCpuFbBase);
+            if (status != NV_OK)
             {
-                NV_STATUS status;
-
-                // Use physOffset without 64K alignment, because kernel may use a different page size.
-                NV_PRINTF(LEVEL_INFO,
-                          "NUMA enabled - blacklisting page through kernel at address 0x%llx (GPA) 0x%llx (SPA)\n",
-                          pBlacklistPageBase[blacklistEntryIn].physOffset,
-                          pBlacklistPageBase[blacklistEntryIn].physOffset + pPma->coherentCpuFbBase);
-
-                status = osOfflinePageAtAddress(pBlacklistPageBase[blacklistEntryIn].physOffset + pPma->coherentCpuFbBase);
-                if (status != NV_OK)
-                {
-                    NV_PRINTF(LEVEL_ERROR, "osOfflinePageAtAddress() failed with status: %d\n", status);
-                }
+                NV_PRINTF(LEVEL_ERROR, "osOfflinePageAtAddress() failed with status: %d\n", status);
             }
         }
 

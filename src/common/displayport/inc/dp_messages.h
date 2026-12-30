@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2010-2021 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2010-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -99,6 +99,8 @@ namespace DisplayPort
         NV_DP_SBMSG_PRIORITY_LEVEL_1,
     } DPSideBandMessagePriority;
 
+    class GenericUpReplyMessage;
+
     //
     //  CLASS: MessageManager
     //
@@ -115,6 +117,8 @@ namespace DisplayPort
         DownReplyManager    mergerDownReply;
         bool                isBeingDestroyed;
         bool                isPaused;
+        unsigned            sendDepth;
+        bool                bDrainingDeferred;
 
         List                messageReceivers;
         List                notYetSentDownRequest;    // Down Messages yet to be processed
@@ -125,6 +129,7 @@ namespace DisplayPort
         void onDownReplyReceived(bool status, EncodedMessage * message);
         void transmitAwaitingDownRequests();
         void transmitAwaitingUpReplies();
+        void clearOutstandingMessages(List & messageList);
 
         // IncomingTransactionManager
         void messagedReceived(IncomingTransactionManager * from, EncodedMessage * message);
@@ -133,11 +138,15 @@ namespace DisplayPort
         class Message;
         void cancelAllByType(unsigned type);
         void cancelAll(Message * message);
+        void clearSink(Message * message);
 
-        void pause()
-        {
-            isPaused = true;
-        }
+        //
+        // Mark MessageManager paused (e.g. suspendSystem). Outstanding messages
+        // are failed back to their owners, then their sinks/timers are cleared so
+        // discovery retries cannot virtual-call into freed sinks after pause.
+        // See bug 6612564.
+        //
+        void pause();
 
         void clearPendingMsg()
         {
@@ -145,21 +154,79 @@ namespace DisplayPort
         }
         void IRQUpReqest()
         {
+            if (isBeingDestroyed) return;
             mergerUpRequest.mailboxInterrupt();
         }
 
         void IRQDownReply()
         {
+            if (isBeingDestroyed) return;
             mergerDownReply.mailboxInterrupt();
         }
 
+        void clearNotYetSentQSEDownRequest()
+        {
+            for (ListElement * i = notYetSentDownRequest.begin(); i!=notYetSentDownRequest.end(); )
+            {
+                Message * m = (Message *)i;
+                i = i->next;                    // Do this first since we may unlink the current node
+
+                if (m->requestIdentifier ==
+                    NV_DP_SBMSG_REQUEST_ID_QUERY_STREAM_ENCRYPTION_STATUS)
+                {
+                    purgeDeferredForMessage(m);
+                    notYetSentDownRequest.remove(m);
+                    m->parent = 0;
+                }
+            }
+        }
+
+        bool isAnyAwaitingQSEReplyDownRequest()
+        {
+            bool bQSEAwaiting = false;
+
+            for (ListElement * i = awaitingReplyDownRequest.begin(); i!=awaitingReplyDownRequest.end(); )
+            {
+                Message * m = (Message *)i;
+                i = i->next;                    // Do this first since we may unlink the current node
+
+                if (m->requestIdentifier ==
+                    NV_DP_SBMSG_REQUEST_ID_QUERY_STREAM_ENCRYPTION_STATUS)
+                {
+                    // We break because there could be only one outstanding QSE message at any time.
+                    bQSEAwaiting = true;
+                    break;
+                }
+            }
+            return bQSEAwaiting;
+        }
+
+        void clearAwaitingQSEReplyDownRequest()
+        {
+            for (ListElement * i = awaitingReplyDownRequest.begin(); i!=awaitingReplyDownRequest.end(); )
+            {
+                Message * m = (Message *)i;
+                i = i->next;                    // Do this first since we may unlink the current node
+
+                if (m->requestIdentifier ==
+                    NV_DP_SBMSG_REQUEST_ID_QUERY_STREAM_ENCRYPTION_STATUS)
+                {
+                    purgeDeferredForMessage(m);
+                    awaitingReplyDownRequest.remove(m);
+                    m->parent = 0;
+                    break;
+                }
+            }
+        }
         MessageManager(DPCDHAL * hal, Timer * timer)
           : timer(timer), hal(hal),
             splitterDownRequest(hal, timer),
             splitterUpReply(hal, timer),
             mergerUpRequest(hal, timer, Address(0), this),
             mergerDownReply(hal, timer, Address(0), this),
-            isBeingDestroyed(false), isPaused(false)
+            isBeingDestroyed(false), isPaused(false),
+            sendDepth(0), bDrainingDeferred(false),
+            nakUpReply(NULL)
         {
         }
 
@@ -274,6 +341,10 @@ namespace DisplayPort
                 if (parent) {
                     parent->timer->cancelCallbacks(this);
                     parent->splitterDownRequest.cancel(this);
+                    // Detach from up-reply splitter too; avoids UAF when
+                    // a Message is deleted mid-defer on the up-reply path.
+                    parent->splitterUpReply.cancel(this);
+                    parent->purgeDeferredForMessage(this);
                 }
 
                 parent = 0;
@@ -295,6 +366,32 @@ namespace DisplayPort
             }
         };
 
+    private:
+        struct DeferredCompletion : public ListElement
+        {
+            Message *                   message;
+            Message::MessageEventSink * sink;
+            bool                        failed;
+            NakData                     nakData;
+        };
+        List deferredCompletions;
+
+        void processDeferredCompletions();
+        void purgeDeferredForMessage(Message * m);
+
+        // Fire-and-forget sink for unknown-up-request NAK completion.
+        struct NakUpReplyEvtSink : Message::MessageEventSink
+        {
+            virtual void messageFailed(Message * from, NakData * nakData) {}
+            virtual void messageCompleted(Message * from) {}
+        };
+
+        GenericUpReplyMessage * nakUpReply;
+        NakUpReplyEvtSink       nakUpReplyEvtSink;
+
+        void sendNakForUnknownUpRequest(EncodedMessage * message);
+
+    public:
         //
         // Register new receiver for unpair messages
         // (eg. broadcast messages or sink->source messages)
@@ -307,6 +404,12 @@ namespace DisplayPort
         void cancel(Message * message);
 
         bool send(Message * message, NakData & nakData);
+
+        bool isPollingEnabledForDpMstDetection()
+        {
+            return hal->isPollingEnabledForDpMstDetection();
+        }
+        bool send(Message * message, Message::MessageEventSink * sink);
         friend class Message;
         ~MessageManager();
     };

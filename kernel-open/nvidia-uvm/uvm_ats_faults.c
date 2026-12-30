@@ -22,10 +22,12 @@
 
 #include "uvm_api.h"
 #include "uvm_tools.h"
+#include "uvm_va_block_types.h"
 #include "uvm_va_range.h"
 #include "uvm_ats.h"
 #include "uvm_ats_faults.h"
 #include "uvm_migrate_pageable.h"
+#include "uvm_va_space.h"
 #include <linux/nodemask.h>
 #include <linux/mempolicy.h>
 #include <linux/mmu_notifier.h>
@@ -84,11 +86,25 @@ static NV_STATUS service_ats_requests(uvm_gpu_va_space_t *gpu_va_space,
         .fail_on_unresolved_sto_errors      = !is_fault_service_type || is_prefetch_faults,
     };
 
+    // CDMM pageable migration path goes through the HMM migration path.
+    // This path is only enabled when the driver is in NUMA mode.
+    UVM_ASSERT(!va_space->pageable.cdmm_enabled);
+    UVM_ASSERT(!gpu_va_space->gpu->parent->cdmm_enabled);
+
     if (is_fault_service_type) {
         uvm_migrate_args.populate_permissions = (write ? UVM_POPULATE_PERMISSIONS_WRITE : UVM_POPULATE_PERMISSIONS_ANY);
 
         // If we're faulting, let the GPU access special vmas
         uvm_migrate_args.populate_flags |= UVM_POPULATE_PAGEABLE_FLAG_ALLOW_SPECIAL;
+
+        if (ats_context->client_type == UVM_FAULT_CLIENT_TYPE_GPC)
+            uvm_migrate_args.cause = UVM_MAKE_RESIDENT_CAUSE_REPLAYABLE_FAULT;
+        else
+            uvm_migrate_args.cause = UVM_MAKE_RESIDENT_CAUSE_NON_REPLAYABLE_FAULT;
+    }
+    else {
+        uvm_migrate_args.cause = UVM_MAKE_RESIDENT_CAUSE_ACCESS_COUNTER;
+        uvm_migrate_args.access_counters_buffer_index = ats_context->access_counters.buffer_index;
     }
 
     UVM_ASSERT(uvm_ats_can_service_faults(gpu_va_space, mm));
@@ -107,10 +123,10 @@ static NV_STATUS service_ats_requests(uvm_gpu_va_space_t *gpu_va_space,
     return status;
 }
 
-static void flush_tlb_va_region(uvm_gpu_va_space_t *gpu_va_space,
-                                NvU64 addr,
-                                size_t size,
-                                uvm_fault_client_type_t client_type)
+void uvm_flush_tlb_va_region(uvm_gpu_va_space_t *gpu_va_space,
+                             NvU64 addr,
+                             size_t size,
+                             uvm_fault_client_type_t client_type)
 {
     uvm_ats_fault_invalidate_t *ats_invalidate;
 
@@ -133,67 +149,76 @@ static void ats_batch_select_residency(uvm_gpu_va_space_t *gpu_va_space,
 {
     uvm_gpu_t *gpu = gpu_va_space->gpu;
     int residency;
+    // CDMM pageable migration path goes through the HMM migration path.
+    // This path is only enabled when the driver is in NUMA mode.
+    UVM_ASSERT(!gpu_va_space->va_space->pageable.cdmm_enabled);
+    UVM_ASSERT(!gpu->parent->cdmm_enabled);
 
-    UVM_ASSERT(gpu->mem_info.numa.enabled);
-    residency = uvm_gpu_numa_node(gpu);
-
-#if defined(NV_MEMPOLICY_HAS_UNIFIED_NODES)
-    struct mempolicy *vma_policy = vma_policy(vma);
-    unsigned short mode;
-
-    ats_context->prefetch_state.has_preferred_location = false;
-
-    // It's safe to read vma_policy since the mmap_lock is held in at least read
-    // mode in this path.
-    uvm_assert_mmap_lock_locked(vma->vm_mm);
-
-    if (!vma_policy)
-        goto done;
-
-    mode = vma_policy->mode;
-
-    if ((mode == MPOL_BIND)
-#if defined(NV_MPOL_PREFERRED_MANY_PRESENT)
-         || (mode == MPOL_PREFERRED_MANY)
-#endif
-         || (mode == MPOL_PREFERRED)) {
-        int home_node = NUMA_NO_NODE;
-
-#if defined(NV_MEMPOLICY_HAS_HOME_NODE)
-        if ((mode != MPOL_PREFERRED) && (vma_policy->home_node != NUMA_NO_NODE))
-            home_node = vma_policy->home_node;
-#endif
-
-        // Prefer home_node if set. Otherwise, prefer the faulting GPU if it's
-        // in the list of preferred nodes, else prefer the closest_cpu_numa_node
-        // to the GPU if closest_cpu_numa_node is in the list of preferred
-        // nodes. Fallback to the faulting GPU if all else fails.
-        if (home_node != NUMA_NO_NODE) {
-            residency = home_node;
-        }
-        else if (!node_isset(residency, vma_policy->nodes)) {
-            int closest_cpu_numa_node = gpu->parent->closest_cpu_numa_node;
-
-            if ((closest_cpu_numa_node != NUMA_NO_NODE) && node_isset(closest_cpu_numa_node, vma_policy->nodes))
-                residency = gpu->parent->closest_cpu_numa_node;
-            else
-                residency = first_node(vma_policy->nodes);
-        }
-
-        if (!nodes_empty(vma_policy->nodes))
-            ats_context->prefetch_state.has_preferred_location = true;
+    if (gpu->parent->is_integrated_gpu) {
+        residency = gpu->parent->closest_cpu_numa_node;
+    }
+    else {
+        UVM_ASSERT(gpu->mem_info.numa.enabled);
+        residency = uvm_gpu_numa_node(gpu);
     }
 
-    // Update gpu if residency is not the faulting gpu.
-    if (residency != uvm_gpu_numa_node(gpu))
-        gpu = uvm_va_space_find_gpu_with_memory_node_id(gpu_va_space->va_space, residency);
-
-done:
-#else
     ats_context->prefetch_state.has_preferred_location = false;
+
+#if defined(NV_MEMPOLICY_HAS_UNIFIED_NODES)
+    {
+        struct mempolicy *vma_policy = vma_policy(vma);
+        unsigned short mode;
+
+        // It's safe to read vma_policy since the mmap_lock is held in at least
+        // read mode in this path.
+        uvm_assert_mmap_lock_locked(vma->vm_mm);
+
+        if (vma_policy) {
+            mode = vma_policy->mode;
+
+            if ((mode == MPOL_BIND)
+#if defined(NV_MPOL_PREFERRED_MANY_PRESENT)
+                 || (mode == MPOL_PREFERRED_MANY)
+#endif
+                 || (mode == MPOL_PREFERRED)) {
+                int home_node = NUMA_NO_NODE;
+
+#if defined(NV_MEMPOLICY_HAS_HOME_NODE)
+                if ((mode != MPOL_PREFERRED) && (vma_policy->home_node != NUMA_NO_NODE))
+                    home_node = vma_policy->home_node;
 #endif
 
-    ats_context->residency_id = gpu ? gpu->id : UVM_ID_CPU;
+                // Prefer home_node if set. Otherwise, prefer the faulting GPU
+                // if it's in the list of preferred nodes, else prefer the
+                // closest_cpu_numa_node to the GPU if closest_cpu_numa_node is
+                // in the list of preferred nodes. Fallback to the faulting GPU
+                // if all else fails.
+                if (home_node != NUMA_NO_NODE) {
+                    residency = home_node;
+                }
+                else if (!node_isset(residency, vma_policy->nodes)) {
+                    int closest_cpu_numa_node = gpu->parent->closest_cpu_numa_node;
+
+                    if ((closest_cpu_numa_node != NUMA_NO_NODE) &&
+                        node_isset(closest_cpu_numa_node, vma_policy->nodes))
+                        residency = gpu->parent->closest_cpu_numa_node;
+                    else
+                        residency = first_node(vma_policy->nodes);
+                }
+
+                if (!nodes_empty(vma_policy->nodes))
+                    ats_context->prefetch_state.has_preferred_location = true;
+            }
+
+            // Update gpu if residency is not the faulting gpu.
+            if (residency != uvm_gpu_numa_node(gpu))
+                gpu = uvm_va_space_find_gpu_with_memory_node_id(gpu_va_space->va_space, residency);
+
+        }
+    }
+#endif
+
+    ats_context->residency_id = gpu && !gpu->parent->is_integrated_gpu ? gpu->id : UVM_ID_CPU;
     ats_context->residency_node = residency;
 }
 
@@ -546,7 +571,7 @@ static NV_STATUS uvm_ats_service_faults_region(uvm_gpu_va_space_t *gpu_va_space,
     // RW transitions for all page sizes. See the uvm_ats_smmu_invalidate_tlbs()
     // call above.
     if (PAGE_SIZE == UVM_PAGE_SIZE_4K || (UVM_ATS_SMMU_WAR_REQUIRED() && access_type == UVM_FAULT_ACCESS_TYPE_WRITE)) {
-        flush_tlb_va_region(gpu_va_space, start, length, ats_context->client_type);
+        uvm_flush_tlb_va_region(gpu_va_space, start, length, ats_context->client_type);
     }
     else {
         // ARM requires TLB invalidations on RO -> RW, but not all architectures
@@ -579,13 +604,23 @@ NV_STATUS uvm_ats_service_faults(uvm_gpu_va_space_t *gpu_va_space,
     UVM_ASSERT(gpu_va_space->ats.enabled);
     UVM_ASSERT(uvm_gpu_va_space_state(gpu_va_space) == UVM_GPU_VA_SPACE_STATE_ACTIVE);
 
+    // CDMM pageable migration path goes through the HMM migration path.
+    // This path is only enabled when the driver is in NUMA mode.
+    UVM_ASSERT(!gpu_va_space->va_space->pageable.cdmm_enabled);
+    UVM_ASSERT(!gpu_va_space->gpu->parent->cdmm_enabled);
+
     uvm_assert_mmap_lock_locked(vma->vm_mm);
     uvm_assert_rwsem_locked(&gpu_va_space->va_space->lock);
 
     uvm_page_mask_zero(faults_serviced_mask);
     uvm_page_mask_zero(reads_serviced_mask);
 
-    if (!(vma->vm_flags & VM_READ))
+    // If the VMA doesn't have read or write permissions then all faults are
+    // fatal so we exit early.
+    // TODO: Bug 5451843: This fix brings to light potential issues in the ATS
+    // fault handling path as described in the bug. Those need to be handled
+    // to avoid any potential permission issues.
+    if (!(vma->vm_flags & (VM_READ | VM_WRITE)))
         return NV_OK;
 
     if (!(vma->vm_flags & VM_WRITE)) {
@@ -737,6 +772,11 @@ NV_STATUS uvm_ats_service_access_counters(uvm_gpu_va_space_t *gpu_va_space,
     UVM_ASSERT(gpu_va_space);
     UVM_ASSERT(gpu_va_space->ats.enabled);
     UVM_ASSERT(uvm_gpu_va_space_state(gpu_va_space) == UVM_GPU_VA_SPACE_STATE_ACTIVE);
+
+    // CDMM pageable migration path goes through the HMM migration path.
+    // This path is only enabled when the driver is in NUMA mode.
+    UVM_ASSERT(!gpu_va_space->va_space->pageable.cdmm_enabled);
+    UVM_ASSERT(!gpu_va_space->gpu->parent->cdmm_enabled);
 
     uvm_page_mask_zero(&ats_context->access_counters.migrated_mask);
 

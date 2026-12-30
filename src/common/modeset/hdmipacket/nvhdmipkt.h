@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2012-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -19,10 +19,10 @@
  * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  * DEALINGS IN THE SOFTWARE.
- *
- * File:      nvhdmipkt.h
- *
- * Purpose:   This file is a common header for all HDMI Library Clients
+ */
+
+/** @file  nvhdmipkt.h
+ ** @brief This file is a common header for all HDMI Library Clients
  */
 
 #ifndef _NVHDMIPKT_H_
@@ -291,7 +291,7 @@ typedef struct _tagNVHDMIPKT_CALLBACK
  * flipId   - client to provide if FID mode of operation, 0 otherwise *
  * lineNum  - if infoframe is sent at line border specify lineNum. 0 is default *
  *                                                                                              *
- * T239 chip more infoframe support *
+ * More infoframe support on C8 display class *
   ************************************************************************************************/
 typedef struct tagADVANCED_INFOFRAME
 {
@@ -317,6 +317,18 @@ typedef struct tagADVANCED_INFOFRAME
     NvU32                      highAudioPriority        :  1;       // set if client wants high priority for audio. Default 0 = audio low priority
     NvU32                      reserved                 : 24;
 } ADVANCED_INFOFRAME;
+
+/*
+ * ADVANCED_INFOFRAME_CTRL
+ *
+ * Wrapper structure for advanced infoframe control operations.
+ * Adds enable/disable control without modifying the base ADVANCED_INFOFRAME structure.
+ */
+typedef struct tagADVANCED_INFOFRAME_CTRL
+{
+    NvBool                     enable;      // NV_TRUE to enable infoframe, NV_FALSE to disable
+    ADVANCED_INFOFRAME         infoframe;   // Infoframe configuration
+} ADVANCED_INFOFRAME_CTRL;
 
 /*********************** HDMI Library interface to write hdmi ctrl/packet ***********************/
 typedef void* NvHdmiPkt_Handle;
@@ -401,6 +413,26 @@ NvHdmiPkt_SetupAdvancedInfoframe(NvHdmiPkt_Handle          libHandle,
                                  NvU32                     head,
                                  NVHDMIPKT_TYPE            packetReg,
                                  ADVANCED_INFOFRAME const *pInfoframe);
+
+/************************************************************************************************
+ * NvHdmiPkt_AdvancedPacketCtrl - Returns HDMI NVHDMIPKT_RESULT.                               *
+ *                                                                                              *
+ * Updates control registers for advanced infoframe without modifying packet data.             *
+ * Used for control-only operations like changing FID, runmode, or disabling.                  *
+ *                                                                                              *
+ * Parameters:                                                                                  *
+ * libHandle       - Hdmi library handle, provided on initializing the library.                *
+ * subDevice       - Sub Device ID.                                                            *
+ * head            - Head number.                                                              *
+ * packetType      - One of the NVHDMIPKT_TYPE types.                                          *
+ * pInfoframeCtrl  - Control structure with enable flag and infoframe configuration            *
+ ************************************************************************************************/
+NVHDMIPKT_RESULT
+NvHdmiPkt_AdvancedPacketCtrl(NvHdmiPkt_Handle                  libHandle,
+                             NvU32                             subDevice,
+                             NvU32                             head,
+                             NVHDMIPKT_TYPE                    packetType,
+                             ADVANCED_INFOFRAME_CTRL const    *pInfoframeCtrl);
 
 
 /***************************** Interface to initialize HDMI Library *****************************/

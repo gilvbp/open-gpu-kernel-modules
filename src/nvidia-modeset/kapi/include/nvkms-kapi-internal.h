@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2014-2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2014-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -100,12 +100,14 @@ struct NvKmsKapiDevice {
     NvKmsDispHandle hKmsDisp;
     NvU32 dispIdx;
 
-    NvU32 subDeviceMask;
-
     NvBool isSOC;
+    NvBool isSOCDisplay;
+    NvBool isSocDgpuDisplayNeedingWar;
     NvKmsDispIOCoherencyModes isoIOCoherencyModes;
     NvKmsDispIOCoherencyModes nisoIOCoherencyModes;
     NvBool supportsSyncpts;
+
+    NvBool coherentGpuMemory;
 
     /* SMG state */
 
@@ -128,10 +130,10 @@ struct NvKmsKapiDevice {
         NvU32 maxCursorSizeInPixels;
 
         NvU8  genericPageKind;
-        NvBool requiresVrrSemaphores;
 
-        NvBool supportsInputColorSpace;
-        NvBool supportsInputColorRange;
+        NvBool supportsColorPassthrough;
+
+        NvBool supportsFlipSynchronizedInfoframes;
     } caps;
 
     NvU64 supportedSurfaceMemoryFormats[NVKMS_KAPI_LAYER_MAX];
@@ -166,10 +168,17 @@ struct NvKmsKapiMemory {
     struct NvKmsKapiPrivSurfaceParams surfaceParams;
 
     NvBool isVidmem;
+    NvBool isContiguous;
+    /* Whether memory can be updated directly on the screen */
+    NvBool noDisplayCaching;
 };
 
 struct NvKmsKapiSurface {
     NvKmsSurfaceHandle hKmsHandle;
+};
+
+struct NvKmsKapiVblankIntrCallback {
+    NvKmsVblankIntrCallbackHandle hKmsHandle;
 };
 
 static inline void *nvKmsKapiCalloc(size_t nmem, size_t size)

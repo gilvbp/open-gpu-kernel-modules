@@ -24,6 +24,7 @@
 #include "uvm_api.h"
 #include "uvm_ats.h"
 #include "uvm_global.h"
+#include "uvm_conf_computing.h"
 #include "uvm_gpu_replayable_faults.h"
 #include "uvm_mem.h"
 #include "uvm_perf_events.h"
@@ -40,26 +41,27 @@
 #include "uvm_gpu_access_counters.h"
 #include "uvm_va_space_mm.h"
 #include "nv_uvm_interface.h"
+#include "uvm_devmem.h"
 
 uvm_global_t g_uvm_global;
-static struct UvmOpsUvmEvents g_exported_uvm_ops;
+
+static struct UvmEventsLinux g_exported_uvm_events =
+{
+    .isrTopHalf = uvm_isr_top_half_entry,
+    .suspend = uvm_suspend_entry,
+    .resume = uvm_resume_entry,
+    .drainP2P = uvm_suspend_and_drainP2P_entry,
+    .resumeP2P = uvm_resumeP2P_entry,
+};
+
 static bool g_ops_registered = false;
 
 static NV_STATUS uvm_register_callbacks(void)
 {
     NV_STATUS status = NV_OK;
 
-    g_exported_uvm_ops.suspend = uvm_suspend_entry;
-    g_exported_uvm_ops.resume = uvm_resume_entry;
-    g_exported_uvm_ops.startDevice = NULL;
-    g_exported_uvm_ops.stopDevice  = NULL;
-    g_exported_uvm_ops.isrTopHalf  = uvm_isr_top_half_entry;
-
-    g_exported_uvm_ops.drainP2P = uvm_suspend_and_drainP2P_entry;
-    g_exported_uvm_ops.resumeP2P = uvm_resumeP2P_entry;
-
     // Register the UVM callbacks with the main GPU driver:
-    status = uvm_rm_locked_call(nvUvmInterfaceRegisterUvmCallbacks(&g_exported_uvm_ops));
+    status = uvm_rm_locked_call(nvUvmInterfaceRegisterUvmEvents(&g_exported_uvm_events));
     if (status != NV_OK)
         return status;
 
@@ -71,7 +73,7 @@ static NV_STATUS uvm_register_callbacks(void)
 static void uvm_unregister_callbacks(void)
 {
     if (g_ops_registered) {
-        uvm_rm_locked_call_void(nvUvmInterfaceDeRegisterUvmOps());
+        uvm_rm_locked_call_void(nvUvmInterfaceDeRegisterUvmEvents());
         g_ops_registered = false;
     }
 }
@@ -93,6 +95,7 @@ NV_STATUS uvm_global_init(void)
     INIT_LIST_HEAD(&g_uvm_global.va_spaces.list);
     uvm_mutex_init(&g_uvm_global.devmem_ranges.lock, UVM_LOCK_ORDER_LEAF);
     INIT_LIST_HEAD(&g_uvm_global.devmem_ranges.list);
+    INIT_LIST_HEAD(&g_uvm_global.pci_p2pdma_devices.list);
 
     status = uvm_kvmalloc_init();
     if (status != NV_OK) {
@@ -115,16 +118,32 @@ NV_STATUS uvm_global_init(void)
     status = uvm_rm_locked_call(nvUvmInterfaceSessionCreate(&g_uvm_global.rm_session_handle, &platform_info));
     if (status != NV_OK) {
         UVM_ERR_PRINT("nvUvmInterfaceSessionCreate() failed: %s\n", nvstatusToString(status));
-        return status;
+        goto error;
     }
 
     uvm_ats_init(&platform_info);
+
+    g_uvm_global.cdmm_enabled = platform_info.cdmmEnabled;
+
     g_uvm_global.num_simulated_devices = 0;
-    g_uvm_global.conf_computing_enabled = platform_info.confComputingEnabled;
+
+    status = uvm_conf_computing_init(&platform_info);
+    if (status != NV_OK) {
+        UVM_ERR_PRINT("uvm_conf_computing_init() failed: %s\n", nvstatusToString(status));
+        goto error;
+    }
+
+    g_uvm_global.have_non_ats_devices = platform_info.nonAtsDevicePresent;
 
     status = uvm_processor_mask_cache_init();
     if (status != NV_OK) {
         UVM_ERR_PRINT("uvm_processor_mask_cache_init() failed: %s\n", nvstatusToString(status));
+        goto error;
+    }
+
+    status = uvm_devmem_global_init();
+    if (status != NV_OK) {
+        UVM_ERR_PRINT("uvm_devmem_global_init() failed: %s\n", nvstatusToString(status));
         goto error;
     }
 
@@ -161,12 +180,6 @@ NV_STATUS uvm_global_init(void)
     status = uvm_va_range_init();
     if (status != NV_OK) {
         UVM_ERR_PRINT("uvm_va_range_init() failed: %s\n", nvstatusToString(status));
-        goto error;
-    }
-
-    status = uvm_range_group_init();
-    if (status != NV_OK) {
-        UVM_ERR_PRINT("uvm_range_group_init() failed: %s\n", nvstatusToString(status));
         goto error;
     }
 
@@ -235,13 +248,14 @@ void uvm_global_exit(void)
     uvm_perf_heuristics_exit();
     uvm_perf_events_exit();
     uvm_migrate_exit();
-    uvm_range_group_exit();
     uvm_va_range_exit();
     uvm_va_policy_exit();
     uvm_mem_global_exit();
     uvm_pmm_sysmem_exit();
-    uvm_pmm_devmem_exit();
+    uvm_devmem_exit();
+    uvm_devmem_pci_p2pdma_cache_exit();
     uvm_gpu_exit();
+    uvm_devmem_global_deinit();
     uvm_processor_mask_cache_exit();
 
     if (g_uvm_global.rm_session_handle != 0)
@@ -314,10 +328,7 @@ static NV_STATUS uvm_suspend(void)
         // guarantees that all user channels have been preempted before
         // uvm_suspend() is called, which implies that no user channels can be
         // stalled on faults when this point is reached.
-        if (gpu->parent->replayable_faults_supported)
-            uvm_gpu_fault_buffer_flush(gpu);
-
-        // TODO: Bug 2535118: flush the non-replayable fault buffer
+        uvm_gpu_replayable_buffer_flush(gpu);
 
         // Stop access counter interrupt processing for the duration of this
         // sleep cycle to defend against potential interrupt storms in

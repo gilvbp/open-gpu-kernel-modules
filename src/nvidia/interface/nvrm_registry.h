@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1997-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1997-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -31,6 +31,46 @@
 
 #include "nvtypes.h"
 
+#define NV_REG_STR_PCIPOWERCONTROL_MAX_LENGTH                                34
+#define NV_REG_STR_PCIPOWERCONTROL_CHIPSET_LENGTH                            34
+#define NV_REG_STR_PCIPOWERCONTROL_CHIPSET_GPU_LENGTH                        51
+#define NV_REG_STR_ENABLE_PCIPOWERCONTROL_WITH_SUFFIX                        "PCIEPowerControl_"
+#define NV_REG_STR_ENABLE_PCIPOWERCONTROL_WITHOUT_SUFFIX                     "PCIEPowerControl"
+
+#define NVPCIE_POWER_CONTROL_REGKEY_ENABLE                      0:0
+#define NVPCIE_POWER_CONTROL_REGKEY_ENABLE_FALSE                (0x00000000)
+#define NVPCIE_POWER_CONTROL_REGKEY_ENABLE_TRUE                 (0x00000001)
+#define NVPCIE_POWER_CONTROL_REGKEY_OVERRIDE_RM                 1:1
+#define NVPCIE_POWER_CONTROL_REGKEY_OVERRIDE_RM_FALSE           (0x00000000)
+#define NVPCIE_POWER_CONTROL_REGKEY_OVERRIDE_RM_TRUE            (0x00000001)
+#define NVPCIE_POWER_CONTROL_REGKEY_OVERRIDE_PLATFORM           2:2
+#define NVPCIE_POWER_CONTROL_REGKEY_OVERRIDE_PLATFORM_FALSE     (0x00000000)
+#define NVPCIE_POWER_CONTROL_REGKEY_OVERRIDE_PLATFORM_TRUE      (0x00000001)
+#define NVPCIE_POWER_CONTROL_REGKEY_TURNON_COREPOWER            3:3
+#define NVPCIE_POWER_CONTROL_REGKEY_TURNON_COREPOWER_FALSE      (0x00000000)
+#define NVPCIE_POWER_CONTROL_REGKEY_TURNON_COREPOWER_TRUE       (0x00000001)
+#define NVPCIE_POWER_CONTROL_REGKEY_ASPM_ENABLE                 5:4
+#define NVPCIE_POWER_CONTROL_REGKEY_ASPM_ENABLE_FALSE           (0x00000000)
+#define NVPCIE_POWER_CONTROL_REGKEY_ASPM_ENABLE_L0S             (0x00000001)
+#define NVPCIE_POWER_CONTROL_REGKEY_ASPM_ENABLE_L1              (0x00000002)
+#define NVPCIE_POWER_CONTROL_REGKEY_ASPM_ENABLE_ALL             (0x00000003)
+
+#define NVPCIE_POWER_CONTROL_REGKEY_NOT_IN_REGISTRY             31:31
+#define NVPCIE_POWER_CONTROL_REGKEY_NOT_IN_REGISTRY_FALSE       (0x00000000)
+#define NVPCIE_POWER_CONTROL_REGKEY_NOT_IN_REGISTRY_TRUE        (0x00000000)
+
+// Type BINARY
+// SBIOS hash key for ASPM enablement on DT
+// This has no effect if added in OS registry hive or via MODS
+// Encoding:
+//     Binary Structure:         Description
+//     0:0                   Set to 1 to enable L0s
+//     1:1                   Set to 1 to enable L1
+//     7:2                   Reserved
+#define NV_REG_STR_RM_SBIOS_ENABLE_ASPM_DT                  "RMSbiosEnableASPMDT"
+#define NV_REG_STR_RM_SBIOS_ENABLE_ASPM_DT_L0S              0:0
+#define NV_REG_STR_RM_SBIOS_ENABLE_ASPM_DT_L1               1:1
+
 //
 // Some shared defines with nvReg.h
 //
@@ -57,16 +97,48 @@
 #define NV_REG_STR_GLOBAL_SURFACE_OVERRIDE_RM_ENABLE     3:3
 
 
-#define NV_REG_STR_RM_OVERRIDE_DEFAULT_TIMEOUT         "RmDefaultTimeout"
+//
+// This regkey is experimental and may behave differently on specific platforms.
+// DO NOT rely on it being a stable regkey to change all timeouts at once.
+//
+// Type Dword
+// Change all RM internal timeouts to experiment with Bug 5203024.
+//
+// Some timeouts may still silently clamp to differnt min/max values and this
+// regkey does NOT validate their range.
+//
+#define NV_REG_STR_RM_BUG5203024_OVERRIDE_TIMEOUT        "RmOverrideInternalTimeoutsMs"
+// Timeout value to set in milliseconds
+#define NV_REG_STR_RM_BUG5203024_OVERRIDE_TIMEOUT_VALUE_MS                        23:0
+// Same effect as setting "RmDefaultTimeout" to VALUE_MS
+#define NV_REG_STR_RM_BUG5203024_OVERRIDE_TIMEOUT_FLAGS_SET_RM_DEFAULT_TIMEOUT    31:31
+// Same effect as setting "RmWatchDogTimeOut" to VALUE_MS (converted to seconds)
+#define NV_REG_STR_RM_BUG5203024_OVERRIDE_TIMEOUT_FLAGS_SET_RC_WATCHDOG_TIMEOUT   30:30
+// Same effect as setting "RmEngineContextSwitchTimeoutUs" to VALUE_MS (converted to usec)
+#define NV_REG_STR_RM_BUG5203024_OVERRIDE_TIMEOUT_FLAGS_SET_CTXSW_TIMEOUT         29:29
+// Currently has no effect
+#define NV_REG_STR_RM_BUG5203024_OVERRIDE_TIMEOUT_FLAGS_SET_VIDENG_TIMEOUT        28:28
+// Currently has no effect
+#define NV_REG_STR_RM_BUG5203024_OVERRIDE_TIMEOUT_FLAGS_SET_PMU_INTERNAL_TIMEOUT  27:27
+// Disables FECS watchdog (timeout value is ignored)
+#define NV_REG_STR_RM_BUG5203024_OVERRIDE_TIMEOUT_FLAGS_SET_FECS_WATCHDOG_TIMEOUT 26:26
+
+
+//
 // Type Dword
 // Override default RM timeout.  Measured in milliseconds.
 // Not scaled for emulation
+//
+#define NV_REG_STR_RM_DEFAULT_TIMEOUT_MS                "RmDefaultTimeout"
 
+
+//
+// Type Dword
+// Override default RM timeout flags to either OSDELAY or OSTIMER.
+//
 #define NV_REG_STR_RM_OVERRIDE_DEFAULT_TIMEOUT_FLAGS    "RmDefaultTimeoutFlags"
 #define NV_REG_STR_RM_OVERRIDE_DEFAULT_TIMEOUT_FLAGS_OSTIMER    4
 #define NV_REG_STR_RM_OVERRIDE_DEFAULT_TIMEOUT_FLAGS_OSDELAY    8
-// Type Dword
-// Override default RM timeout flags to either OSDELAY or OSTIMER.
 
 
 #define NV_REG_STR_SUPPRESS_CLASS_LIST "SuppressClassList"
@@ -94,7 +166,7 @@
 #define NV_REG_STR_RM_INST_LOC_2                            "RMInstLoc2"
 #define NV_REG_STR_RM_INST_LOC_3                            "RMInstLoc3"
 #define NV_REG_STR_RM_INST_LOC_4                            "RMInstLoc4"
-
+#define NV_REG_STR_RM_INST_LOC_5                            "RMInstLoc5"
 #define NV_REG_STR_RM_INST_LOC_DEFAULT                      (0x00000000)
 #define NV_REG_STR_RM_INST_LOC_COH                          (0x00000001)
 #define NV_REG_STR_RM_INST_LOC_NCOH                         (0x00000002)
@@ -228,11 +300,7 @@
 #define NV_REG_STR_RM_INST_LOC_2_BAR_CTX_COH                     NV_REG_STR_RM_INST_LOC_COH
 #define NV_REG_STR_RM_INST_LOC_2_BAR_CTX_NCOH                    NV_REG_STR_RM_INST_LOC_NCOH
 #define NV_REG_STR_RM_INST_LOC_2_BAR_CTX_VID                     NV_REG_STR_RM_INST_LOC_VID
-#define NV_REG_STR_RM_INST_LOC_2_PMU_PWR_RAIL_VIDEO_PRED_BUFFER_SURFACE            13:12 // Power Rail Video Prediction
-#define NV_REG_STR_RM_INST_LOC_2_PMU_PWR_RAIL_VIDEO_PRED_BUFFER_SURFACE_DEFAULT    NV_REG_STR_RM_INST_LOC_DEFAULT
-#define NV_REG_STR_RM_INST_LOC_2_PMU_PWR_RAIL_VIDEO_PRED_BUFFER_SURFACE_COH        NV_REG_STR_RM_INST_LOC_COH
-#define NV_REG_STR_RM_INST_LOC_2_PMU_PWR_RAIL_VIDEO_PRED_BUFFER_SURFACE_NCOH       NV_REG_STR_RM_INST_LOC_NCOH
-#define NV_REG_STR_RM_INST_LOC_2_PMU_PWR_RAIL_VIDEO_PRED_BUFFER_SURFACE_VID        NV_REG_STR_RM_INST_LOC_VID
+#define NV_REG_STR_RM_INST_LOC_2_UNUSED                          13:12         // Unused
 #define NV_REG_STR_RM_INST_LOC_2_CTX_PATCH                       15:14         // context patch
 #define NV_REG_STR_RM_INST_LOC_2_CTX_PATCH_DEFAULT               NV_REG_STR_RM_INST_LOC_DEFAULT
 #define NV_REG_STR_RM_INST_LOC_2_CTX_PATCH_COH                   NV_REG_STR_RM_INST_LOC_COH
@@ -248,7 +316,7 @@
 #define NV_REG_STR_RM_INST_LOC_2_MMU_WRITE_COH                   NV_REG_STR_RM_INST_LOC_COH
 #define NV_REG_STR_RM_INST_LOC_2_MMU_WRITE_NCOH                  NV_REG_STR_RM_INST_LOC_NCOH
 #define NV_REG_STR_RM_INST_LOC_2_MMU_WRITE_VID                   NV_REG_STR_RM_INST_LOC_VID
-#define NV_REG_STR_RM_INST_LOC_2_UNUSED                          21:20         // Unused
+#define NV_REG_STR_RM_INST_LOC_2_UNUSED2                         21:20         // Unused
 #define NV_REG_STR_RM_INST_LOC_2_ZCULLCTX                        23:22         // zcull context buffer
 #define NV_REG_STR_RM_INST_LOC_2_ZCULLCTX_DEFAULT                NV_REG_STR_RM_INST_LOC_DEFAULT
 #define NV_REG_STR_RM_INST_LOC_2_ZCULLCTX_COH                    NV_REG_STR_RM_INST_LOC_COH
@@ -470,6 +538,34 @@
 #define NV_REG_STR_RM_INST_LOC_4_VIDEO_ENGINE_BOOTARGS_NCOH       NV_REG_STR_RM_INST_LOC_NCOH
 #define NV_REG_STR_RM_INST_LOC_4_VIDEO_ENGINE_BOOTARGS_VID        NV_REG_STR_RM_INST_LOC_VID
 
+//
+// Overrides for handle PDE allocation
+//
+#define NV_REG_STR_RM_INST_LOC_4_HANDLE_PDE                      29:28
+#define NV_REG_STR_RM_INST_LOC_4_HANDLE_PDE_DEFAULT              NV_REG_STR_RM_INST_LOC_DEFAULT
+#define NV_REG_STR_RM_INST_LOC_4_HANDLE_PDE_COH                  NV_REG_STR_RM_INST_LOC_COH
+#define NV_REG_STR_RM_INST_LOC_4_HANDLE_PDE_NCOH                 NV_REG_STR_RM_INST_LOC_NCOH
+#define NV_REG_STR_RM_INST_LOC_4_HANDLE_PDE_VID                  NV_REG_STR_RM_INST_LOC_VID
+
+//
+// Overrides for handle PTE allocation
+//
+#define NV_REG_STR_RM_INST_LOC_4_HANDLE_PTE                      31:30
+#define NV_REG_STR_RM_INST_LOC_4_HANDLE_PTE_DEFAULT              NV_REG_STR_RM_INST_LOC_DEFAULT
+#define NV_REG_STR_RM_INST_LOC_4_HANDLE_PTE_COH                  NV_REG_STR_RM_INST_LOC_COH
+#define NV_REG_STR_RM_INST_LOC_4_HANDLE_PTE_NCOH                 NV_REG_STR_RM_INST_LOC_NCOH
+#define NV_REG_STR_RM_INST_LOC_4_HANDLE_PTE_VID                  NV_REG_STR_RM_INST_LOC_VID
+
+
+//
+// Overrides for the GTA WORK QUEUE buffer
+//
+#define NV_REG_STR_RM_INST_LOC_5_GTA_WORK_QUEUE            1:0             // GTA WORK QUEUE buffer
+#define NV_REG_STR_RM_INST_LOC_5_GTA_WORK_QUEUE_DEFAULT    NV_REG_STR_RM_INST_LOC_DEFAULT
+#define NV_REG_STR_RM_INST_LOC_5_GTA_WORK_QUEUE_COH        NV_REG_STR_RM_INST_LOC_COH
+#define NV_REG_STR_RM_INST_LOC_5_GTA_WORK_QUEUE_NCOH       NV_REG_STR_RM_INST_LOC_NCOH
+#define NV_REG_STR_RM_INST_LOC_5_GTA_WORK_QUEUE_VID        NV_REG_STR_RM_INST_LOC_VID
+
 #define NV_REG_STR_RM_GSP_STATUS_QUEUE_SIZE         "RmGspStatusQueueSize"
 // TYPE DWORD
 // Set the GSP status queue size in KB (for GSP to CPU RPC status and event communication)
@@ -561,6 +657,15 @@
 #define NV_REG_STR_RM_EXTERNAL_FABRIC_MGMT_MODE_ENABLE   (0x00000001)
 #define NV_REG_STR_RM_EXTERNAL_FABRIC_MGMT_MODE_DISABLE  (0x00000000)
 
+//
+// Type DWORD
+// This regkey controls whether the default behavior is to allocate fabric memory as sparse.
+// 0 - Fabric VA is set to invalid on allocation
+// 1 - Fabric VA is set to sparse on allocation
+//
+#define NV_REG_STR_RM_ALLOC_FABRIC_AS_SPARSE                "RMAllocFabricAsSparse"
+#define NV_REG_STR_RM_ALLOC_FABRIC_AS_SPARSE_ENABLE         (0x00000001)
+#define NV_REG_STR_RM_ALLOC_FABRIC_AS_SPARSE_DISABLE        (0x00000000)
 
 //
 // Type DWORD
@@ -749,6 +854,16 @@
 #define NV_REG_STR_RM_OVERRIDE_TO_GMK_BL24          (0x00000004)
 #define NV_REG_STR_RM_OVERRIDE_TO_GMK_ALL           (0x00000007)
 
+//
+// Type: DWORD
+// This regkey disables compressible PTE kinds.
+// 0 - No override
+// 1 - Override compressible PTE kinds to non compressible PTE kinds
+#define NV_REG_STR_RM_DISABLE_COMPRESSIBLE_PTE_KINDS               "RMDisableCompressiblePteKinds"
+#define NV_REG_STR_RM_DISABLE_COMPRESSIBLE_PTE_KINDS_FALSE         (0x00000000)
+#define NV_REG_STR_RM_DISABLE_COMPRESSIBLE_PTE_KINDS_TRUE          (0x00000001)
+#define NV_REG_STR_RM_DISABLE_COMPRESSIBLE_PTE_KINDS_DEFAULT       NV_REG_STR_RM_DISABLE_COMPRESSIBLE_PTE_KINDS_FALSE
+
 // Enable backtrace dumping at assertion failure.
 // If physical RM or RCDB is unavailable, then this regkey controls the behaviour of backtrace
 // printing.
@@ -832,6 +947,36 @@
 #define NV_REG_STR_RM_INCREASE_RSVD_MEMORY_SIZE_MB             "RMIncreaseRsvdMemorySizeMB"
 #define NV_REG_STR_RM_INCREASE_RSVD_MEMORY_SIZE_MB_DEFAULT     0x0
 
+//
+// TYPE DWORD
+// This regkey overrides the max context size (used to determine the reserved memory size) to a user-specified value.
+// Exposed to clients for bug 5201785. For internal use only.
+// The value must be greater than 0 and less than the calculated max context size for the regkey to take effect.    .
+//
+#define NV_REG_STR_RM_OVERRIDE_MAX_CONTEXT_SIZE_RSVD_MEMORY_MB             "RMOverrideMaxContextSizeRsvdMemoryMB"
+#define NV_REG_STR_RM_OVERRIDE_MAX_CONTEXT_SIZE_RSVD_MEMORY_MB_DEFAULT     0
+
+//
+// TYPE DWORD
+// Overrides the size of the RM internal heap. The heap is
+// reserved for driver's use and is not available to applications. Its default
+// size is dynamically computed to support worst-case resource allocation
+// patterns, but targeted workloads can use these keys to reduce or increase it.
+//
+// Kernel-RM and GSP-RM have separate heaps and keys. Values are absolute sizes
+// in megabytes. A value of 0 keeps the computed size. RM does not check the
+// value against FB size.
+//
+// Undersizing or oversizing the heap can cause allocation or driver
+// initialization failures.
+// NVIDIA does not support setting these keys and requires bugs observed with
+// them set to be reproducible with the defaults.
+//
+#define NV_REG_STR_RM_RSVD_HEAP_SIZE_KERNEL_MB                 "RmRsvdHeapSizeKernelMB"
+#define NV_REG_STR_RM_RSVD_HEAP_SIZE_KERNEL_MB_DEFAULT         0
+#define NV_REG_STR_RM_RSVD_HEAP_SIZE_GSP_MB                    "RmRsvdHeapSizeGspMB"
+#define NV_REG_STR_RM_RSVD_HEAP_SIZE_GSP_MB_DEFAULT            0
+
 // TYPE Dword
 // Determines whether or not RM reserved space should be increased.
 // 1 - Increases RM reserved space
@@ -846,6 +991,11 @@
 // Type DWORD
 // Encoding 0 (default) - Enable Fast Scrubber
 //          1           - Disable Fast Scrubber
+
+// Type DWORD
+// Encoding 0 (default) - Asynchronous sysmem scrub-on-free
+//          1           - Synchronous sysmem scrub-on-free
+#define NV_REG_STR_RM_DISABLE_ASYNC_SYSMEM_SCRUB         "RMDisableAsyncSysmemScrub"
 
 //
 // Type DWORD
@@ -913,11 +1063,14 @@
 #define NV_REG_STR_RM_INST_VPR_MMU_WRITE_FALSE              (0x00000000)
 #define NV_REG_STR_RM_INST_VPR_MMU_WRITE_TRUE               (0x00000001)
 
-#define NV_REG_STR_RM_GPU_SURPRISE_REMOVAL                   "RMGpuSurpriseRemoval"
 // Type DWORD
 // Encoding boolean
-// If set, this will cause RM mark GPU as lost when it detects 0xFF from register
-// access.
+// 0 - Prevent RM from marking GPU as lost when it detects register reads are not working
+// 1 - (default) RM will mark GPU as lost when it detects register reads are not working
+#define NV_REG_STR_RM_GPU_SURPRISE_REMOVAL                   "RMGpuSurpriseRemoval"
+#define NV_REG_STR_RM_GPU_SURPRISE_REMOVAL_DISABLE           0x00000000
+#define NV_REG_STR_RM_GPU_SURPRISE_REMOVAL_ENABLE            0x00000001
+#define NV_REG_STR_RM_GPU_SURPRISE_REMOVAL_DEFAULT           NV_REG_STR_RM_GPU_SURPRISE_REMOVAL_ENABLE
 
 #define NV_REG_STR_RM_BLACKLIST_ADDRESSES                "RmBlackListAddresses"
 // Type BINARY:
@@ -1117,7 +1270,6 @@
 #define NV_REG_STR_RM_FORCE_STATIC_BAR1_ENABLE                    0x00000001
 #define NV_REG_STR_RM_FORCE_STATIC_BAR1_AUTO                      0x00000002
 #define NV_REG_STR_RM_FORCE_STATIC_BAR1_MAX                       0x00000003
-#define NV_REG_STR_RM_FORCE_STATIC_BAR1_DEFAULT                   NV_REG_STR_RM_FORCE_STATIC_BAR1_DISABLE
 
 #define NV_REG_STR_RM_BAR2_APERTURE_SIZE_MB                  "RMBar2ApertureSizeMB"
 // Type DWORD
@@ -1140,6 +1292,125 @@
 #define NV_REG_STR_RM_LPWR_C2C_STATE_CL4_DISABLE    0
 #define NV_REG_STR_RM_LPWR_C2C_STATE_CL4_ENABLE     1
 #define NV_REG_STR_RM_LPWR_C2C_STATE_CL4_DEFAULT    NV_REG_STR_RM_LPWR_C2C_STATE_CL4_DISABLE
+
+#define NV_REG_STR_RM_N1X_GPU_PPS_OVERRIDE               "N1xGpuPpsOverride"
+#define NV_REG_STR_RM_LPWR_C2C_PPS_OVERRIDE          "RmLpwrC2cPpsOverride"
+#define NV_REG_STR_RM_LPWR_C2C_PPS_OVERRIDE_DECOPULE_MODE             0:0
+#define NV_REG_STR_RM_LPWR_C2C_PPS_OVERRIDE_DECOPULE_MODE_ENABLE      0x1
+#define NV_REG_STR_RM_LPWR_C2C_PPS_OVERRIDE_DECOPULE_MODE_DISABLE     0x0
+#define NV_REG_STR_RM_LPWR_C2C_PPS_OVERRIDE_CL3_PPSINDEX              7:1
+#define NV_REG_STR_RM_LPWR_C2C_PPS_OVERRIDE_CL4_PPSINDEX              15:8
+//
+// Coupling support of PPS with PMU LowPower.
+// if SUPPORT == DISABLED, PMU will not vote for PPS.
+// if SUPPORT == ENABLE, PMU will follow the VBIOS Settings
+//
+#define NV_REG_STR_RM_LPWR_C2C_PPS_OVERRIDE_PMU_COUPLED_SUPPORT          17:16
+#define NV_REG_STR_RM_LPWR_C2C_PPS_OVERRIDE_PMU_COUPLED_SUPPORT_ENABLE   0x3
+#define NV_REG_STR_RM_LPWR_C2C_PPS_OVERRIDE_PMU_COUPLED_SUPPORT_DISABLE  0x1
+#define NV_REG_STR_RM_LPWR_C2C_PPS_OVERRIDE_PMU_COUPLED_SUPPORT_DEFAULT  0x0
+//
+// Coupling support of PPS with C2C LowPower.
+// if SUPPORT == DISABLED, C2C CL3/CL4 will not vote for PPS.
+// if SUPPORT == ENABLE, it will follow the VBIOS Settings
+//
+#define NV_REG_STR_RM_LPWR_C2C_PPS_OVERRIDE_COUPLING_SUPPORT          31:31
+#define NV_REG_STR_RM_LPWR_C2C_PPS_OVERRIDE_COUPLING_SUPPORT_DISABLE  0x1
+#define NV_REG_STR_RM_LPWR_C2C_PPS_OVERRIDE_COUPLING_SUPPORT_ENABLE   0x0
+
+//
+// Type DWORD:
+// This regkey overrides PPS vote configuration.
+//
+// OVERRIDE:
+//      Override bits are defined for WOT_PPSINDEX, DEEP_PPSINDEX, and
+//      CTRL_MODE. Each bit controls whether RM should apply the corresponding
+//      field from this regkey instead of the default/VBIOS setting.
+//      WOT_PPSINDEX_OVERRIDE  - Override wake-on-traffic PPS index.
+//      DEEP_PPSINDEX_OVERRIDE - Override deepest PPS index.
+//      CTRL_MODE_OVERRIDE     - Override PPS control mode.
+// WOT_PPSINDEX:
+//      PPS index which has wake-on-traffic support.
+// DEEP_PPSINDEX:
+//      PPS index referring to the deepest PPS state allowed while iGPU is active.
+// CTRL_MODE:
+//      DISABLED    - iGPU blocks PPS permanently by voting PPS0.
+//      NO_VOTE     - iGPU does not vote for PPS and keeps PPS in default state.
+//      ALL_ALLOWED - iGPU allows all PPS states.
+//      PMU         - PPS voting is controlled by PMU.
+//      C2C         - PPS voting is controlled by C2C LowPower states.
+//
+#define NV_REG_STR_RM_GPU_PPS_OVERRIDE                              "GpuPpsOverride"
+#define NV_REG_STR_RM_LPWR_PPS_OVERRIDE                             "RmLpwrPpsOverride"
+#define NV_REG_STR_RM_LPWR_PPS_OVERRIDE_WOT_PPSINDEX_OVERRIDE        0:0
+#define NV_REG_STR_RM_LPWR_PPS_OVERRIDE_WOT_PPSINDEX_OVERRIDE_NO     0x0
+#define NV_REG_STR_RM_LPWR_PPS_OVERRIDE_WOT_PPSINDEX_OVERRIDE_YES    0x1
+#define NV_REG_STR_RM_LPWR_PPS_OVERRIDE_DEEP_PPSINDEX_OVERRIDE       1:1
+#define NV_REG_STR_RM_LPWR_PPS_OVERRIDE_DEEP_PPSINDEX_OVERRIDE_NO    0x0
+#define NV_REG_STR_RM_LPWR_PPS_OVERRIDE_DEEP_PPSINDEX_OVERRIDE_YES   0x1
+#define NV_REG_STR_RM_LPWR_PPS_OVERRIDE_CTRL_MODE_OVERRIDE           2:2
+#define NV_REG_STR_RM_LPWR_PPS_OVERRIDE_CTRL_MODE_OVERRIDE_NO        0x0
+#define NV_REG_STR_RM_LPWR_PPS_OVERRIDE_CTRL_MODE_OVERRIDE_YES       0x1
+#define NV_REG_STR_RM_LPWR_PPS_OVERRIDE_WOT_PPSINDEX                 11:4
+#define NV_REG_STR_RM_LPWR_PPS_OVERRIDE_WOT_PPSINDEX_DEFAULT         0x0
+#define NV_REG_STR_RM_LPWR_PPS_OVERRIDE_DEEP_PPSINDEX                19:12
+#define NV_REG_STR_RM_LPWR_PPS_OVERRIDE_DEEP_PPSINDEX_DEFAULT        0x0
+#define NV_REG_STR_RM_LPWR_PPS_OVERRIDE_CTRL_MODE                    22:20
+#define NV_REG_STR_RM_LPWR_PPS_OVERRIDE_CTRL_MODE_DEFAULT            0x0
+#define NV_REG_STR_RM_LPWR_PPS_OVERRIDE_CTRL_MODE_DISABLED           0x1
+#define NV_REG_STR_RM_LPWR_PPS_OVERRIDE_CTRL_MODE_NO_VOTE            0x2
+#define NV_REG_STR_RM_LPWR_PPS_OVERRIDE_CTRL_MODE_ALL_ALLOWED        0x3
+#define NV_REG_STR_RM_LPWR_PPS_OVERRIDE_CTRL_MODE_PMU                0x4
+#define NV_REG_STR_RM_LPWR_PPS_OVERRIDE_CTRL_MODE_C2C                0x5
+
+
+//
+// Type DWORD:
+// This regkey overrides C2C CL3/CL4 Default state for given client
+//
+// At present this interface only support Display Client Override.
+// Other clients are VBIOS Controlled and can not be overriden
+//
+#define NV_REG_STR_RM_LPWR_C2C_CLIENT_VOTE_OVERRIDE          "RmLpwrC2cClientDisableOverride"
+#define NV_REG_STR_RM_LPWR_C2C_CLIENT_VOTE_OVERRIDE_CL3                 0:0
+#define NV_REG_STR_RM_LPWR_C2C_CLIENT_VOTE_OVERRIDE_CL3_ENABLE          0x1
+#define NV_REG_STR_RM_LPWR_C2C_CLIENT_VOTE_OVERRIDE_CL3_DISABLE         0x0
+#define NV_REG_STR_RM_LPWR_C2C_CLIENT_VOTE_OVERRIDE_CL4                 1:1
+#define NV_REG_STR_RM_LPWR_C2C_CLIENT_VOTE_OVERRIDE_CL4_ENABLE          0x1
+#define NV_REG_STR_RM_LPWR_C2C_CLIENT_VOTE_OVERRIDE_CL4_DISABLE         0x0
+#define NV_REG_STR_RM_LPWR_C2C_CLIENT_VOTE_OVERRIDE_DISPLAY             2:2
+#define NV_REG_STR_RM_LPWR_C2C_CLIENT_VOTE_OVERRIDE_DISPLAY_ENABLE      0x1
+#define NV_REG_STR_RM_LPWR_C2C_CLIENT_VOTE_OVERRIDE_DISPLAY_DIABLE      0x0
+#define NV_REG_STR_RM_LPWR_C2C_CLIENT_VOTE_OVERRIDE_GPU_LPWR            3:3
+#define NV_REG_STR_RM_LPWR_C2C_CLIENT_VOTE_OVERRIDE_GPU_LPWR_ENABLE     0x1
+#define NV_REG_STR_RM_LPWR_C2C_CLIENT_VOTE_OVERRIDE_GPU_LPWR_DIABLE     0x0
+
+//
+// Type DWORD:
+// This regkey overrides C2C CL3/CL4 Coupling with GPU MS LowPower Feature
+//
+//
+#define NV_REG_STR_RM_LPWR_C2C_CLX_STATE_COUPLING          "RmLpwrC2cClxStateCoupling"
+#define NV_REG_STR_RM_LPWR_C2C_CLX_STATE_COUPLING_OVERRIDE              0:0
+#define NV_REG_STR_RM_LPWR_C2C_CLX_STATE_COUPLING_OVERRIDE_ENABLED      0x1
+#define NV_REG_STR_RM_LPWR_C2C_CLX_STATE_COUPLING_OVERRIDE_DISABLED     0x0
+#define NV_REG_STR_RM_LPWR_C2C_CLX_STATE_COUPLING_CL3_MS_LTC            2:1
+#define NV_REG_STR_RM_LPWR_C2C_CLX_STATE_COUPLING_CL3_MS_LTC_DEFUALT    0x0
+#define NV_REG_STR_RM_LPWR_C2C_CLX_STATE_COUPLING_CL3_MS_LTC_DISABLED   0x1
+#define NV_REG_STR_RM_LPWR_C2C_CLX_STATE_COUPLING_CL3_MS_LTC_ENABLED    0x3
+#define NV_REG_STR_RM_LPWR_C2C_CLX_STATE_COUPLING_CL4_MS_LTC            4:3
+#define NV_REG_STR_RM_LPWR_C2C_CLX_STATE_COUPLING_CL4_MS_LTC_DEFUALT    0x0
+#define NV_REG_STR_RM_LPWR_C2C_CLX_STATE_COUPLING_CL4_MS_LTC_DISABLED   0x1
+#define NV_REG_STR_RM_LPWR_C2C_CLX_STATE_COUPLING_CL4_MS_LTC_ENABLED    0x3
+#define NV_REG_STR_RM_LPWR_C2C_CLX_STATE_COUPLING_CL3_MS_PG             6:5
+#define NV_REG_STR_RM_LPWR_C2C_CLX_STATE_COUPLING_CL3_MS_PG_DEFUALT     0x0
+#define NV_REG_STR_RM_LPWR_C2C_CLX_STATE_COUPLING_CL3_MS_PG_DISABLED    0x1
+#define NV_REG_STR_RM_LPWR_C2C_CLX_STATE_COUPLING_CL3_MS_PG_ENABLED     0x3
+#define NV_REG_STR_RM_LPWR_C2C_CLX_STATE_COUPLING_CL4_MS_PG             8:7
+#define NV_REG_STR_RM_LPWR_C2C_CLX_STATE_COUPLING_CL4_MS_PG_DEFUALT     0x0
+#define NV_REG_STR_RM_LPWR_C2C_CLX_STATE_COUPLING_CL4_MS_PG_DISABLED    0x1
+#define NV_REG_STR_RM_LPWR_C2C_CLX_STATE_COUPLING_CL4_MS_PG_ENABLED     0x3
+
 
 //
 // Type DWORD:
@@ -1230,6 +1501,15 @@
 #define NV_REG_STR_FERMI_BIG_PAGE_SIZE_128KB            (128 * 1024)
 
 //
+// Type: DWORD
+// Regkey to enable/disable sysmem allocation retry.
+//
+#define NV_REG_STR_RM_ENABLE_LARGE_PAGE_SYSMEM_DEFAULT                  "RmEnableLargePageSizeSysmemDefault"
+#define NV_REG_STR_RM_ENABLE_LARGE_PAGE_SYSMEM_DEFAULT_DEFAULT          NV_REG_STR_RM_ENABLE_LARGE_PAGE_SYSMEM_DEFAULT_DISABLE
+#define NV_REG_STR_RM_ENABLE_LARGE_PAGE_SYSMEM_DEFAULT_ENABLE           (0x00000001)
+#define NV_REG_STR_RM_ENABLE_LARGE_PAGE_SYSMEM_DEFAULT_DISABLE          (0x00000000)
+
+//
 // TYPE DWORD
 // This setting will disable big page size per address space
 //
@@ -1275,6 +1555,29 @@
 // 0 - Disable (default)
 // 1 - Enable
 
+// Type DWORD: Enable reserved-heap trim.GSP-RM and Kernel-RM are toggled
+//             independently
+// Encoding :
+//   Bit 0:0 - GSP-RM reserved-heap trim
+//             0 -- DISABLE
+//             1 -- ENABLE (default)
+//   Bit 1:1 - Kernel-RM reserved-heap trim
+//             0 -- DISABLE (default)
+//             1 -- ENABLE
+#define NV_REG_STR_RM_RSVD_HEAP_TRIM                        "RmRsvdHeapTrim"
+#define NV_REG_STR_RM_RSVD_HEAP_TRIM_GSP                    0:0
+#define NV_REG_STR_RM_RSVD_HEAP_TRIM_GSP_DISABLE            0x00000000
+#define NV_REG_STR_RM_RSVD_HEAP_TRIM_GSP_ENABLE             0x00000001
+#define NV_REG_STR_RM_RSVD_HEAP_TRIM_GSP_DEFAULT            NV_REG_STR_RM_RSVD_HEAP_TRIM_GSP_ENABLE
+#define NV_REG_STR_RM_RSVD_HEAP_TRIM_KERNEL                 1:1
+#define NV_REG_STR_RM_RSVD_HEAP_TRIM_KERNEL_DISABLE         0x00000000
+#define NV_REG_STR_RM_RSVD_HEAP_TRIM_KERNEL_ENABLE          0x00000001
+#define NV_REG_STR_RM_RSVD_HEAP_TRIM_KERNEL_DEFAULT         NV_REG_STR_RM_RSVD_HEAP_TRIM_KERNEL_DISABLE
+
+// Type DWORD: Increase the GSP reserved-heap trim margin (extra headroom kept for
+//             post-trim allocations) in MB
+#define NV_REG_STR_RM_GSP_INCREASE_RSVD_HEAP_TRIM_MARGIN_MB  "RmGspIncreaseRsvdHeapTrimMarginMB"
+
 // Type DWORD: Disables HW fault buffers on Pascal+ chips
 // Encoding : 1 -- TRUE
 //          : 0 -- False
@@ -1283,6 +1586,17 @@
 #define NV_REG_STR_RM_DISABLE_HW_FAULT_BUFFER_TRUE        0x00000001
 #define NV_REG_STR_RM_DISABLE_HW_FAULT_BUFFER_FALSE       0x00000000
 #define NV_REG_STR_RM_DISABLE_HW_FAULT_BUFFER_DEFAULT     0x00000000
+
+// Type DWORD: When set on a vGPU guest,
+// NV2080_CTRL_CMD_FIFO_VGPU_SWRUNLIST_CHANNEL_UPDATE/SUBMIT
+// falls back to the legacy CPU-vgpu-plugin RPC
+// path instead of the VF-scratch+doorbell bypass.
+// Encoding : 1 -- bypass disabled (legacy RPC)
+//          : 0 -- bypass enabled (default)
+#define NV_REG_STR_RM_DISABLE_VGPU_HWS_BYPASS             "RmDisableVgpuHwsBypass"
+#define NV_REG_STR_RM_DISABLE_VGPU_HWS_BYPASS_FALSE       0x00000000
+#define NV_REG_STR_RM_DISABLE_VGPU_HWS_BYPASS_TRUE        0x00000001
+#define NV_REG_STR_RM_DISABLE_VGPU_HWS_BYPASS_DEFAULT     0x00000000
 
 //
 // Type: DWORD
@@ -1350,6 +1664,28 @@
 #define NV_REG_INTERNAL_PANEL_DISCONNECTED_ENABLE   0x00000001
 #define NV_REG_INTERNAL_PANEL_DISCONNECTED_DEFAULT  RM_REG_INTERNAL_PANEL_DISCONNECTED_DISABLE
 
+// Type DWORD
+// Linux only. Override the eDP PWM generator bit count used for AUX
+// brightness: physical RM replaces the panel's 0x725 (Pn Min) and 0x726
+// (Pn Max) caps with this value, so DPCD 0x722/0x723 is scaled to 2^N-1.
+// For TCONs whose advertised bit count does not match the width they
+// apply (bug 6925782). Read by CPU-RM, passed to GSP-RM in
+// INIT_BRIGHTC_STATE_LOAD.
+// 0    - Default (use panel caps)
+// 1~16 - bit count (AUX brightness supports at most 16 bits)
+#define NV_REG_STR_RM_EDP_PWMGEN_BIT_COUNT_OVERRIDE             "RMEdpPwmGenBitCountOverride"
+#define NV_REG_STR_RM_EDP_PWMGEN_BIT_COUNT_OVERRIDE_DEFAULT     (0x00000000)
+
+#define NV_REG_STR_RM_ENABLE_AGGRESSIVE_VBLANK          "RmEnableAggressiveVblank"
+// Type DWORD
+// Encoding Boolean
+// Enable/Disable Aggressive Vblank Handling
+// 0 -- Don't enable
+// 1 -- Do enable
+#define NV_REG_STR_RM_ENABLE_AGGRESSIVE_VBLANK_DISABLE (0)
+#define NV_REG_STR_RM_ENABLE_AGGRESSIVE_VBLANK_ENABLE (1)
+#define NV_REG_STR_RM_ENABLE_AGGRESSIVE_VBLANK_DEFAULT (NV_REG_STR_RM_ENABLE_AGGRESSIVE_VBLANK_DISABLE)
+
 #define NV_REG_STR_RM_PER_INTR_DPC_QUEUING        "RMDisablePerIntrDPCQueueing"
 // Type DWORD
 // This regkey is used to disable per interrupt DPC queuing.
@@ -1363,20 +1699,31 @@
 // "stuck."
 // Default - See INTR_STUCK_THRESHOLD
 
-
-#define NV_REG_PROCESS_NONSTALL_INTR_IN_LOCKLESS_ISR  "RMProcessNonStallIntrInLocklessIsr"
-
-// Type: DWORD
-// Enables/Disables processing of non-stall interrupts in lockless ISR for
-// Linux only.
-// Non-stall interrupts are processed by the function
-// intrServiceNonStall_HAL(pIntr,pGpu, TRUE /* bProcess*/); where bProcess is TRUE which
-// means that event list will be traversed to notify clients registered for it.
-// Disabled by default
 //
+// Type: DWORD
+// Sets the Initial runlist Context switch timeout value in base 2 microseconds
+// (1024 nanosecond timer ticks).
+// Default: 0x003fffff base2 usec ~ 4.3 seconds
+//
+// The lower 31 bits have these limits
+// Min: 0x00000002
+// Max: 0x7fffffff
+// A value of 0 means CTXSW timeout is disabled entirely.
+//
+// It is possible for a privileged client to change this value for all engines
+// using a ctrl call.
+//
+// If MSB (bit 31) is set, then the timeout value set will be "locked" and the
+// ctrl call to change it will fail.
+//
+#define NV_REG_STR_RM_CTXSW_TIMEOUT                         "RmEngineContextSwitchTimeoutUs"
+#define NV_REG_STR_RM_CTXSW_TIMEOUT_DEFAULT                 0x003fffff
+#define NV_REG_STR_RM_CTXSW_TIMEOUT_TIME                    30:0
+#define NV_REG_STR_RM_CTXSW_TIMEOUT_TIME_DISABLE            0x00000000
+#define NV_REG_STR_RM_CTXSW_TIMEOUT_LOCK                    31:31
+#define NV_REG_STR_RM_CTXSW_TIMEOUT_LOCK_FALSE              0x0
+#define NV_REG_STR_RM_CTXSW_TIMEOUT_LOCK_TRUE               0x1
 
-#define NV_REG_PROCESS_NONSTALL_INTR_IN_LOCKLESS_ISR_DISABLE      0x00000000
-#define NV_REG_PROCESS_NONSTALL_INTR_IN_LOCKLESS_ISR_ENABLE       0x00000001
 
 #define NV_REG_STR_RM_ROBUST_CHANNELS                       "RmRobustChannels"
 #define NV_REG_STR_RM_ROBUST_CHANNELS_ENABLE                 0x00000001
@@ -1389,21 +1736,21 @@
 #define NV_REG_STR_RM_RC_WATCHDOG_DEFAULT                   NV_REG_STR_RM_RC_WATCHDOG_ENABLE
 
 #define NV_REG_STR_RM_WATCHDOG_TIMEOUT                      "RmWatchDogTimeOut"
-#define NV_REG_STR_RM_WATCHDOG_TIMEOUT_LOW                   0x00000007
-#define NV_REG_STR_RM_WATCHDOG_TIMEOUT_HI                    0x0000000C
-#define NV_REG_STR_RM_WATCHDOG_TIMEOUT_DEFAULT               NV_REG_STR_RM_WATCHDOG_TIMEOUT_LOW
+#define NV_REG_STR_RM_WATCHDOG_TIMEOUT_LOW                  5
+#define NV_REG_STR_RM_WATCHDOG_TIMEOUT_HI                   60
+#define NV_REG_STR_RM_WATCHDOG_TIMEOUT_DEFAULT              7
 
-#define NV_REG_STR_RM_WATCHDOG_INTERVAL                      "RmWatchDogInterval"
-#define NV_REG_STR_RM_WATCHDOG_INTERVAL_LOW                   0x00000007
-#define NV_REG_STR_RM_WATCHDOG_INTERVAL_HI                    0x0000000C
-#define NV_REG_STR_RM_WATCHDOG_INTERVAL_DEFAULT               NV_REG_STR_RM_WATCHDOG_INTERVAL_LOW
+#define NV_REG_STR_RM_WATCHDOG_INTERVAL                     "RmWatchDogInterval"
+#define NV_REG_STR_RM_WATCHDOG_INTERVAL_LOW                 5
+#define NV_REG_STR_RM_WATCHDOG_INTERVAL_HI                  30
+#define NV_REG_STR_RM_WATCHDOG_INTERVAL_DEFAULT             7
 
 // Enable/Disable watchcat in GSP-RM partition
 // Default is Enabled
 #define NV_REG_STR_TASK_RM_WATCHCAT                          "RmEnableRmTaskWatchcat"
 #define NV_REG_STR_TASK_RM_WATCHCAT_ENABLE                    0x00000001
 #define NV_REG_STR_TASK_RM_WATCHCAT_DISABLE                   0x00000000
-#define NV_REG_STR_TASK_RM_WATCHCAT_DEFAULT                   NV_REG_STR_TASK_RM_WATCHCAT_ENABLE
+#define NV_REG_STR_TASK_RM_WATCHCAT_DEFAULT                   NV_REG_STR_TASK_RM_WATCHCAT_DISABLE
 
 // Enable/Disable watchcat in GSP-Plugin for Guest RPC
 // Default is Enabled
@@ -1418,10 +1765,16 @@
 #define NV_REG_STR_RM_GSP_VGPU_WATCHCAT_TIMEOUT_MIN         0x0000000A
 #define NV_REG_STR_RM_GSP_VGPU_WATCHCAT_TIMEOUT_DEFAULT     NV_REG_STR_RM_GSP_VGPU_WATCHCAT_TIMEOUT_MIN
 
-// Set watchdog timeout value for the libos user task watchdog
-#define NV_REG_STR_RM_GSP_LIBOS_WATCHDOG_TIMEOUT             "RmGspLibosWatchdogTimeOut"
-#define NV_REG_STR_RM_GSP_LIBOS_WATCHDOG_TIMEOUT_MIN         0x00000000
-#define NV_REG_STR_RM_GSP_LIBOS_WATCHDOG_TIMEOUT_DEFAULT     0x00000005
+// Enable/Disable Vgpu Gsp Single VM Mode
+// Default is Disabled
+#define NV_REG_STR_RM_VGPU_GSP_SINGLE_VM_MODE                 "RmEnableVgpuGspSingleVmMode"
+#define NV_REG_STR_RM_VGPU_GSP_SINGLE_VM_MODE_DISABLED        0x00000000
+#define NV_REG_STR_RM_VGPU_GSP_SINGLE_VM_MODE_ENABLED         0x00000001
+#define NV_REG_STR_RM_VGPU_GSP_SINGLE_VM_MODE_DEFAULT         0x00000000
+
+// Set the heartbeat timeout value used to detect hangs in GSPRM in ms
+#define NV_REG_STR_RM_GSP_RM_HEARTBEAT_TIMEOUT             "RmGspRmHeartbeatTimeout"
+#define NV_REG_STR_RM_GSP_RM_HEARTBEAT_TIMEOUT_MIN         0x00000064
 
 #define NV_REG_STR_RM_DO_LOG_RC_EVENTS                      "RmLogonRC"
 // Type Dword
@@ -1488,6 +1841,10 @@
 //
 // FORCE_AUTOCONFIG : Force autoconfig training regardless of chiplib forced config links
 //
+// ASYNC_DISABLE: Disable asynchronous MSETP commands
+//
+// MSE_PERIODIC_LOGS_DISABLE: Disable processing MSE periodic logs
+//
 // FORCE_ENABLE: Force enable NVLINK when the current default is OFF (bringup etc.)
 //
 // PARALLEL_TRAINING: Have the GPU endpoint parallelize link training
@@ -1512,6 +1869,18 @@
 #define NV_REG_STR_RM_NVLINK_CONTROL_FORCE_AUTOCONFIG_NO            (0x00000000)
 #define NV_REG_STR_RM_NVLINK_CONTROL_FORCE_AUTOCONFIG_YES           (0x00000001)
 #define NV_REG_STR_RM_NVLINK_CONTROL_FORCE_AUTOCONFIG_DEFAULT       (NV_REG_STR_RM_NVLINK_CONTROL_FORCE_AUTOCONFIG_NO)
+#define NV_REG_STR_RM_NVLINK_CONTROL_ASYNC_DISABLE                   9:9
+#define NV_REG_STR_RM_NVLINK_CONTROL_ASYNC_DISABLE_NO               (0x00000000)
+#define NV_REG_STR_RM_NVLINK_CONTROL_ASYNC_DISABLE_YES              (0x00000001)
+#define NV_REG_STR_RM_NVLINK_CONTROL_ASYNC_DISABLE_DEFAULT          (NV_REG_STR_RM_NVLINK_CONTROL_ASYNC_DISABLE_NO)
+#define NV_REG_STR_RM_NVLINK_CONTROL_MSE_PERIODIC_LOGS_DISABLE      10:10
+#define NV_REG_STR_RM_NVLINK_CONTROL_MSE_PERIODIC_LOGS_DISABLE_NO   (0x00000000)
+#define NV_REG_STR_RM_NVLINK_CONTROL_MSE_PERIODIC_LOGS_DISABLE_YES  (0x00000001)
+#define NV_REG_STR_RM_NVLINK_CONTROL_MSE_PERIODIC_LOGS_DISABLE_DEFAULT (NV_REG_STR_RM_NVLINK_CONTROL_MSE_PERIODIC_LOGS_DISABLE_NO)
+#define NV_REG_STR_RM_NVLINK_CONTROL_MSE_LINK_TRAINING_TIME_DISABLE  11:11
+#define NV_REG_STR_RM_NVLINK_CONTROL_MSE_LINK_TRAINING_TIME_DISABLE_NO (0x00000000)
+#define NV_REG_STR_RM_NVLINK_CONTROL_MSE_LINK_TRAINING_TIME_DISABLE_YES  (0x00000001)
+#define NV_REG_STR_RM_NVLINK_CONTROL_MSE_LINK_TRAINING_TIME_DISABLE_DEFAULT (NV_REG_STR_RM_NVLINK_CONTROL_MSE_LINK_TRAINING_TIME_DISABLE_NO)
 #define NV_REG_STR_RM_NVLINK_CONTROL_FORCE_ENABLE                   31:31
 #define NV_REG_STR_RM_NVLINK_CONTROL_FORCE_ENABLE_NO                (0x00000000)
 #define NV_REG_STR_RM_NVLINK_CONTROL_FORCE_ENABLE_YES               (0x00000001)
@@ -1642,6 +2011,15 @@
 
 //
 // Type DWORD
+// Force the switch system type for verification on silicon
+//
+#define NV_REG_STR_RM_NVLINK_FORCE_SWITCH_SYSTEM_TYPE                   "RMNvlinkForceSwitchSystemType"
+#define NV_REG_STR_RM_NVLINK_FORCE_SWITCH_SYSTEM_TYPE_INVALID           0x0
+#define NV_REG_STR_RM_NVLINK_FORCE_SWITCH_SYSTEM_TYPE_FRACTAL           0x1
+#define NV_REG_STR_RM_NVLINK_FORCE_SWITCH_SYSTEM_TYPE_STRATA            0x2
+
+//
+// Type DWORD
 // For links that are SYSMEM, use this device type for force configs
 // Choose the value from NV2080_CTRL_NVLINK_DEVICE_INFO_DEVICE_TYPE_*
 //
@@ -1659,6 +2037,20 @@
 #define NV_REG_STR_RM_NVLINK_DISABLE_LINKS                    "RMNvLinkDisableLinks"
 #define NV_REG_STR_RM_NVLINK_DISABLE_LINKS_DISABLE_ALL        (0xFFFFFFFF)
 #define NV_REG_STR_RM_NVLINK_DISABLE_LINKS_DISABLE_NONE       (0x00000000)
+
+//
+// Type DWORD
+// NVLink Disable Link Overrides 2
+// This regkey starts at link 32
+// The supplied value is ANDed with the set of discovered
+// (not necessarily connected) links to remove unwanted links.
+//    A value of DISABLE_ALL removes/disables all links on this device.
+//    A value of DISABLE_NONE removes no links.
+//    If not present, this regkey has no effect.
+//
+#define NV_REG_STR_RM_NVLINK_DISABLE_LINKS2                   "RMNvLinkDisableLinks2"
+#define NV_REG_STR_RM_NVLINK_DISABLE_LINKS2_DISABLE_ALL       (0xFFFFFFFF)
+#define NV_REG_STR_RM_NVLINK_DISABLE_LINKS2_DISABLE_NONE      (0x00000000)
 
 //
 // Type DWORD
@@ -1818,6 +2210,11 @@
 #define NV_REG_STR_RM_DISABLE_FSP                           "RmDisableFsp"
 #define NV_REG_STR_RM_DISABLE_FSP_NO                        (0x00000000)
 #define NV_REG_STR_RM_DISABLE_FSP_YES                       (0x00000001)
+
+#define NV_REG_STR_RM_DISABLE_SEC2                           "RmDisableSec2"
+#define NV_REG_STR_RM_DISABLE_SEC2_NO                        (0x00000000)
+#define NV_REG_STR_RM_DISABLE_SEC2_YES                       (0x00000001)
+
 // Type DWORD (Boolean)
 // Override any other settings and disable FSP
 
@@ -1829,14 +2226,6 @@
 #define NV_REG_STR_RM_DISABLE_COT_CMD_YES                   (0x00000001)
 // Type DWORD (Boolean)
 // Disable the specified commands as part of Chain-Of-Trust feature
-
-#define NV_REG_STR_RM_FSP_USE_MNOC                          "RmFspUseMnoc"
-#define NV_REG_STR_RM_FSP_USE_MNOC_DEFAULT                  (0x00000000)
-#define NV_REG_STR_RM_FSP_USE_MNOC_CPU                      (0x00000001)
-#define NV_REG_STR_RM_FSP_USE_MNOC_GSP                      (0x00000002)
-#define NV_REG_STR_RM_FSP_USE_MNOC_BOTH                     (0x00000003)
-// Type DWORD
-// Use MNOC (mailbox on CPU / MCTP on GSP) interface to communicate with FSP
 
 #define NV_REG_STR_PCI_LATENCY_TIMER_CONTROL                "PciLatencyTimerControl"
 // Type Dword
@@ -1986,6 +2375,10 @@
 //
 #define NV_REG_STR_RM_CLIENT_LIST_DEFERRED_FREE_LIMIT      "RMClientListDeferredFreeLimit"
 
+#define NV_REG_STR_RM_MIG_OVERRIDE_SWIZZID_TO_ZERO               "RMInternalMIGOverrideSwizzIdToZero"
+#define NV_REG_STR_RM_MIG_OVERRIDE_SWIZZID_TO_ZERO_DISABLED       0x00000000
+#define NV_REG_STR_RM_MIG_OVERRIDE_SWIZZID_TO_ZERO_ENABLED        0x00000001
+
 //
 // TYPE Dword
 // Determines whether or not to emulate VF MMU TLB Invalidation register range
@@ -1996,6 +2389,17 @@
 #define NV_REG_STR_BUG_3007008_EMULATE_VF_MMU_TLB_INVALIDATE_ENABLE     0x00000001
 #define NV_REG_STR_BUG_3007008_EMULATE_VF_MMU_TLB_INVALIDATE_DISABLE    0x00000000
 #define NV_REG_STR_BUG_3007008_EMULATE_VF_MMU_TLB_INVALIDATE_DEFAULT    NV_REG_STR_BUG_3007008_EMULATE_VF_MMU_TLB_INVALIDATE_ENABLE
+
+//
+// TYPE Dword
+// Determines whether or not to enable N:1 vGPU with 64K pagesize
+// Encoding : 0 - Do not enable N:1 vGPU (Default)
+//          : 1 - Enable N:1 vGPU
+//
+#define NV_REG_STR_ENABLE_VGPU_64K_PAGE_SIZE                "RmEnableVgpu64kPageSize"
+#define NV_REG_STR_ENABLE_VGPU_64K_PAGE_SIZE_NO             0x00000000
+#define NV_REG_STR_ENABLE_VGPU_64K_PAGE_SIZE_YES            0x00000001
+#define NV_REG_STR_ENABLE_VGPU_64K_PAGE_SIZE_DEFAULT        NV_REG_STR_ENABLE_VGPU_64K_PAGE_SIZE_NO
 
 #define NV_REG_STR_RM_POWER_FEATURES                        "RMPowerFeature"
 
@@ -2023,6 +2427,13 @@
 #define NV_REG_STR_RM_INFOROM_DISABLE_BBX_PERIODIC_FLUSH                     3:3
 #define NV_REG_STR_RM_INFOROM_DISABLE_BBX_PERIODIC_FLUSH_YES        (0x00000000)
 #define NV_REG_STR_RM_INFOROM_DISABLE_BBX_PERIODIC_FLUSH_NO         (0x00000001)
+
+// Type DWORD
+// The period of logging masked ECC corrected errors in minutes.
+//
+#define NV_REG_STR_RM_INFOROM_ECC_SBE_LOGGING_PERIOD_MIN            "RmEccSbeLoggingPeriodMin"
+#define NV_REG_STR_RM_INFOROM_ECC_SBE_LOGGING_PERIOD_MIN_DEFAULT    10
+#define NV_REG_STR_RM_INFOROM_ECC_SBE_LOGGING_PERIOD_MIN_MIN        1
 
 //
 // Type DWORD (Boolean)
@@ -2053,6 +2464,46 @@
 #define NV_REG_STR_RM_CONFIDENTIAL_COMPUTE_GPUS_READY_CHECK             2:2
 #define NV_REG_STR_RM_CONFIDENTIAL_COMPUTE_GPUS_READY_CHECK_DISABLED    0x00000000
 #define NV_REG_STR_RM_CONFIDENTIAL_COMPUTE_GPUS_READY_CHECK_ENABLED     0x00000001
+#define NV_REG_STR_RM_CONFIDENTIAL_COMPUTE_BMSAI_ENABLED                3:3
+#define NV_REG_STR_RM_CONFIDENTIAL_COMPUTE_BMSAI_ENABLED_NO             0x00000000
+#define NV_REG_STR_RM_CONFIDENTIAL_COMPUTE_BMSAI_ENABLED_YES            0x00000001
+
+//
+// Force GPU to show as BMSAI-capable.
+//
+// 0 - Default behavior
+// 1 - Force BMSAI capable
+//
+#define NV_REG_STR_RM_CONF_COMPUTE_FORCE_BMSAI_CAPABLE                  "RmConfComputeForceBmsaiCapable"
+#define NV_REG_STR_RM_CONF_COMPUTE_FORCE_BMSAI_CAPABLE_DISABLED         0x00000000
+#define NV_REG_STR_RM_CONF_COMPUTE_FORCE_BMSAI_CAPABLE_ENABLED          0x00000001
+
+//
+// Type DWORD
+// RMEDA TDISP override (single-load flow). Field layout migrated here from nv-reg.h so
+// tdispmgrConstructEngine can read it directly via osReadRegistryDword.
+//
+#define NV_REG_STR_RM_TDISP_RMEDA                                       "RmTdispRmeda"
+#define NV_REG_STR_RM_TDISP_RMEDA_ENABLED                               0:0
+#define NV_REG_STR_RM_TDISP_RMEDA_ENABLED_NO                            0x00000000
+#define NV_REG_STR_RM_TDISP_RMEDA_ENABLED_YES                           0x00000001
+#define NV_REG_STR_RM_TDISP_RMEDA_ENABLE_QUAL_MODE                      1:1
+#define NV_REG_STR_RM_TDISP_RMEDA_ENABLE_QUAL_MODE_NO                   0x00000000
+#define NV_REG_STR_RM_TDISP_RMEDA_ENABLE_QUAL_MODE_YES                  0x00000001
+#define NV_REG_STR_RM_TDISP_RMEDA_DISABLE_IDE_TRAFFIC                   2:2
+#define NV_REG_STR_RM_TDISP_RMEDA_DISABLE_IDE_TRAFFIC_NO                0x00000000
+#define NV_REG_STR_RM_TDISP_RMEDA_DISABLE_IDE_TRAFFIC_YES               0x00000001
+
+//
+// Type DWORD (Boolean)
+// Allow GPUDirect RDMA while BMSAI is enabled by keeping BAR1 enabled.
+//
+// 0 - BAR1 is disabled under BMSAI, no GPUDirect RDMA (default)
+// 1 - BAR1 stays enabled under BMSAI to allow GPUDirect RDMA
+//
+#define NV_REG_STR_RM_BMSAI_ALLOW_RDMA                                  "RmBmsaiAllowRdma"
+#define NV_REG_STR_RM_BMSAI_ALLOW_RDMA_NO                               0x00000000
+#define NV_REG_STR_RM_BMSAI_ALLOW_RDMA_YES                              0x00000001
 
 //
 // Enable/disable SPDM feature in Confidential Compute. SPDM-capable profiles
@@ -2120,9 +2571,36 @@
 #define NV_REG_STR_RM_CONF_COMPUTE_KEY_ROTATION_INTERNAL_KEYS_NO   0x00000000
 #define NV_REG_STR_RM_CONF_COMPUTE_KEY_ROTATION_INTERNAL_KEYS_YES  0x00000001
 
-#define NV_REG_STR_RM_CONF_COMPUTE_KEY_ROTATION_ENABLED_ALL        12:0
+// Following new LCEs are for Blackwell and later.
+// Added these to the end to avoid breaking backward compatibility.
+#define NV_REG_STR_RM_CONF_COMPUTE_KEY_ROTATION_LCE10_KEYS         13:13
+#define NV_REG_STR_RM_CONF_COMPUTE_KEY_ROTATION_LCE10_KEYS_NO      0x00000000
+#define NV_REG_STR_RM_CONF_COMPUTE_KEY_ROTATION_LCE10_KEYS_YES     0x00000001
+#define NV_REG_STR_RM_CONF_COMPUTE_KEY_ROTATION_LCE11_KEYS         14:14
+#define NV_REG_STR_RM_CONF_COMPUTE_KEY_ROTATION_LCE11_KEYS_NO      0x00000000
+#define NV_REG_STR_RM_CONF_COMPUTE_KEY_ROTATION_LCE11_KEYS_YES     0x00000001
+#define NV_REG_STR_RM_CONF_COMPUTE_KEY_ROTATION_LCE12_KEYS         15:15
+#define NV_REG_STR_RM_CONF_COMPUTE_KEY_ROTATION_LCE12_KEYS_NO      0x00000000
+#define NV_REG_STR_RM_CONF_COMPUTE_KEY_ROTATION_LCE12_KEYS_YES     0x00000001
+#define NV_REG_STR_RM_CONF_COMPUTE_KEY_ROTATION_LCE13_KEYS         16:16
+#define NV_REG_STR_RM_CONF_COMPUTE_KEY_ROTATION_LCE13_KEYS_NO      0x00000000
+#define NV_REG_STR_RM_CONF_COMPUTE_KEY_ROTATION_LCE13_KEYS_YES     0x00000001
+#define NV_REG_STR_RM_CONF_COMPUTE_KEY_ROTATION_LCE14_KEYS         17:17
+#define NV_REG_STR_RM_CONF_COMPUTE_KEY_ROTATION_LCE14_KEYS_NO      0x00000000
+#define NV_REG_STR_RM_CONF_COMPUTE_KEY_ROTATION_LCE14_KEYS_YES     0x00000001
+#define NV_REG_STR_RM_CONF_COMPUTE_KEY_ROTATION_LCE15_KEYS         18:18
+#define NV_REG_STR_RM_CONF_COMPUTE_KEY_ROTATION_LCE15_KEYS_NO      0x00000000
+#define NV_REG_STR_RM_CONF_COMPUTE_KEY_ROTATION_LCE15_KEYS_YES     0x00000001
+#define NV_REG_STR_RM_CONF_COMPUTE_KEY_ROTATION_LCE16_KEYS         19:19
+#define NV_REG_STR_RM_CONF_COMPUTE_KEY_ROTATION_LCE16_KEYS_NO      0x00000000
+#define NV_REG_STR_RM_CONF_COMPUTE_KEY_ROTATION_LCE16_KEYS_YES     0x00000001
+#define NV_REG_STR_RM_CONF_COMPUTE_KEY_ROTATION_LCE17_KEYS         20:20
+#define NV_REG_STR_RM_CONF_COMPUTE_KEY_ROTATION_LCE17_KEYS_NO      0x00000000
+#define NV_REG_STR_RM_CONF_COMPUTE_KEY_ROTATION_LCE17_KEYS_YES     0x00000001
+
+#define NV_REG_STR_RM_CONF_COMPUTE_KEY_ROTATION_ENABLED_ALL        20:0
 #define NV_REG_STR_RM_CONF_COMPUTE_KEY_ROTATION_ENABLED_ALL_NO     0x00000000
-#define NV_REG_STR_RM_CONF_COMPUTE_KEY_ROTATION_ENABLED_ALL_YES    0x00001fff
+#define NV_REG_STR_RM_CONF_COMPUTE_KEY_ROTATION_ENABLED_ALL_YES    0x001fffff
 
 //
 // Set period for "keep-alive" heartbeat message sent between SPDM Requester and Responder.
@@ -2238,7 +2716,7 @@
 // is used for the WPR heap. The sysmem heap is used for memdescAlloc() calls
 //
 #define NV_REG_STR_GSP_SYSMEM_HEAP_SIZE_MB          "RmGspSysmemHeapSizeMB"
-#define NV_REG_STR_GSP_SYSMEM_HEAP_SIZE_MB_DEFAULT  512
+#define NV_REG_STR_GSP_SYSMEM_HEAP_SIZE_MB_DEFAULT  48
 
 //
 // Type DWORD
@@ -2282,6 +2760,8 @@
 //                           _FLAGS               - determines granularity of GPU partitioning. See NV2080_CTRL_CMD_GPU_SET_PARTITIONS
 //                           _PLACEMENT_LO        - Optional placement span to allocate the partition into. Unused if HI<LO
 //                           _PLACEMENT_HI        - Optional placement span to allocate the partition into. Unused if HI<LO
+//                           _REQ_ALL_MEDIA       - Indicates whether a partition is requesting for exclusive access to all media engines.
+//                                                  0 -> default, 1 -> disable media engine allocation, 2 -> request for all media engines.
 //                           _REQ_DEC_JPG_OFA     - For single slice instances, request at least 1 video decode, jpeg, and optical flow engine
 //
 // RmMIGBootConfigurationCI_N
@@ -2305,6 +2785,7 @@
 #define NV_REG_STR_RM_MIG_BOOT_CONFIGURATION_GI_FLAGS                            7:0
 #define NV_REG_STR_RM_MIG_BOOT_CONFIGURATION_GI_PLACEMENT_LO                     15:8
 #define NV_REG_STR_RM_MIG_BOOT_CONFIGURATION_GI_PLACEMENT_HI                     23:16
+#define NV_REG_STR_RM_MIG_BOOT_CONFIGURATION_GI_REQ_ALL_MEDIA                    30:29
 #define NV_REG_STR_RM_MIG_BOOT_CONFIGURATION_GI_REQ_DEC_JPG_OFA                  31:31
 
 #define NV_REG_STR_RM_MIG_BOOT_CONFIGURATION_CI(n)                               "RmMIGBootConfigurationCI_" #n
@@ -2410,6 +2891,18 @@
 #define NV_REG_STR_RM_PPCIE_ENABLED                         "RmEnableProtectedPcie"
 #define NV_REG_STR_RM_PPCIE_ENABLED_NO                      0x00000000
 #define NV_REG_STR_RM_PPCIE_ENABLED_YES                     0x00000001
+
+//
+// Type: DWORD
+// Encoding:
+// 0 - Omit BAR1 from the TDISP device interface report
+// 1 - Report BAR1 in the TDISP device interface report
+// Debug-only override, ignored in production. When unset, BAR1 is omitted on
+// supported self-hosted systems and reported otherwise.
+//
+#define NV_REG_STR_RM_TDISP_ENABLE_BAR1             "RmTdispEnableBar1"
+#define NV_REG_STR_RM_TDISP_ENABLE_BAR1_NO          0x00000000
+#define NV_REG_STR_RM_TDISP_ENABLE_BAR1_YES         0x00000001
 
 //
 // Type: DWORD
@@ -2546,6 +3039,62 @@
 #define NV_REG_STR_RM_GSP_STACK_PLACEMENT_DMEM      2
 
 //
+// Type DWORD
+// Bitmask controlling which memory section types have paging enabled
+// in GSP firmware. Each bit independently enables paging for a section type.
+// Only effective when the LibOS is built with paging enabled.
+//   Bit 0 - Init task code (executable) sections
+//   Bit 1 - RM task code (executable) sections
+//   Bit 2 - Init task data sections
+//   Bit 3 - RM task data sections
+//   Bit 4 - Init task stack
+//   Bit 5 - RM task stack
+//   Bit 6 - Interrupt handler thread stack
+//   Bit 7 - WPR cached heap and RM bindata section (unused ucodes from
+//           bindata are donated to malloc, so both regions share this bit)
+//
+// Note: When RM stack paging is enabled, the DMEM stack reservation
+// for RM is skipped at boot to give more DMEM to the paging pool. If the
+// LibOS build does not support paging, RM will fall back to the slower
+// FB-backed stack. Expect lower performance in that case.
+//
+#define NV_REG_STR_RM_GSP_PAGING_CONFIG                          "RmGspPagingConfig"
+#define NV_REG_STR_RM_GSP_PAGING_CONFIG_INIT_CODE                0:0
+#define NV_REG_STR_RM_GSP_PAGING_CONFIG_INIT_CODE_ENABLED        0x00000001
+#define NV_REG_STR_RM_GSP_PAGING_CONFIG_INIT_CODE_DISABLED       0x00000000
+#define NV_REG_STR_RM_GSP_PAGING_CONFIG_RM_CODE                  1:1
+#define NV_REG_STR_RM_GSP_PAGING_CONFIG_RM_CODE_ENABLED          0x00000001
+#define NV_REG_STR_RM_GSP_PAGING_CONFIG_RM_CODE_DISABLED         0x00000000
+#define NV_REG_STR_RM_GSP_PAGING_CONFIG_INIT_DATA                2:2
+#define NV_REG_STR_RM_GSP_PAGING_CONFIG_INIT_DATA_ENABLED        0x00000001
+#define NV_REG_STR_RM_GSP_PAGING_CONFIG_INIT_DATA_DISABLED       0x00000000
+#define NV_REG_STR_RM_GSP_PAGING_CONFIG_RM_DATA                  3:3
+#define NV_REG_STR_RM_GSP_PAGING_CONFIG_RM_DATA_ENABLED          0x00000001
+#define NV_REG_STR_RM_GSP_PAGING_CONFIG_RM_DATA_DISABLED         0x00000000
+#define NV_REG_STR_RM_GSP_PAGING_CONFIG_INIT_STACK               4:4
+#define NV_REG_STR_RM_GSP_PAGING_CONFIG_INIT_STACK_ENABLED       0x00000001
+#define NV_REG_STR_RM_GSP_PAGING_CONFIG_INIT_STACK_DISABLED      0x00000000
+#define NV_REG_STR_RM_GSP_PAGING_CONFIG_RM_STACK                 5:5
+#define NV_REG_STR_RM_GSP_PAGING_CONFIG_RM_STACK_ENABLED         0x00000001
+#define NV_REG_STR_RM_GSP_PAGING_CONFIG_RM_STACK_DISABLED        0x00000000
+#define NV_REG_STR_RM_GSP_PAGING_CONFIG_INTR_STACK               6:6
+#define NV_REG_STR_RM_GSP_PAGING_CONFIG_INTR_STACK_ENABLED       0x00000001
+#define NV_REG_STR_RM_GSP_PAGING_CONFIG_INTR_STACK_DISABLED      0x00000000
+#define NV_REG_STR_RM_GSP_PAGING_CONFIG_WPR_HEAP                 7:7
+#define NV_REG_STR_RM_GSP_PAGING_CONFIG_WPR_HEAP_ENABLED         0x00000001
+#define NV_REG_STR_RM_GSP_PAGING_CONFIG_WPR_HEAP_DISABLED        0x00000000
+#define NV_REG_STR_RM_GSP_PAGING_CONFIG_DEFAULT                  0x00000000
+
+//
+// Type DWORD
+// Regkey to enable/disable kernel OOB logging
+//
+#define NV_REG_STR_RM_KERNEL_OOB_LOGGING              "RmKernelOobLogging"
+#define NV_REG_STR_RM_KERNEL_OOB_LOGGING_DEFAULT      1
+#define NV_REG_STR_RM_KERNEL_OOB_LOGGING_ENABLE       1
+#define NV_REG_STR_RM_KERNEL_OOB_LOGGING_DISABLE      0
+
+//
 // Type: Dword
 // This regkey toggles whether to release API lock during initialization to
 // allow multiple GPUS to initialize in parallel
@@ -2559,7 +3108,7 @@
 #define NV_REG_STR_RM_RELAXED_GSP_INIT_LOCKING_DEFAULT      0x00000002
 
 //
-// Regkey to configure Per VM RunList.
+// Regkey to configure Per VM RunList on GR
 // Type Dword
 //  BIT 0:0 - Overall PVMRL enable/disable.
 //   0 - Disable / Default - 1 HW runlist per engine.
@@ -2567,6 +3116,9 @@
 //  BIT 1:1 - Adaptive Round Robin Scheduler
 //   0 - Enable / Default - Use Adaptive Round Robin Scheduler
 //   1 - Disable          - Use Legacy PVMRL
+//  BIT 3:3 - Weighted Scheduler
+//   0 - Enable / Default  - Weighted scheduler
+//   1 - Disable           - Regular timesliced scheduler
 //  BIT 7:4 - PVMRL scheduler to run.
 //   0 - equal share / Default - equal share amongst running vGPUs.
 //   1 - fixed share           - fixed share of the physical GPU.
@@ -2585,10 +3137,10 @@
 #define NV_REG_STR_RM_PVMRL_ENABLE_DEFAULT                        0x00000000
 #define NV_REG_STR_RM_PVMRL_ENABLE_NO                             0x00000000
 #define NV_REG_STR_RM_PVMRL_ENABLE_YES                            0x00000001
-#define NV_REG_STR_RM_PVMRL_ARR_DISABLE                           1:1
-#define NV_REG_STR_RM_PVMRL_ARR_DISABLE_DEFAULT                   0x00000000
-#define NV_REG_STR_RM_PVMRL_ARR_DISABLE_NO                        0x00000000
-#define NV_REG_STR_RM_PVMRL_ARR_DISABLE_YES                       0x00000001
+#define NV_REG_STR_RM_PVMRL_WEIGHTED                              3:3
+#define NV_REG_STR_RM_PVMRL_WEIGHTED_DEFAULT                      0x00000000
+#define NV_REG_STR_RM_PVMRL_WEIGHTED_ENABLE                       0x00000000
+#define NV_REG_STR_RM_PVMRL_WEIGHTED_DISABLE                      0x00000001
 #define NV_REG_STR_RM_PVMRL_SCHED_POLICY                          7:4
 #define NV_REG_STR_RM_PVMRL_SCHED_POLICY_DEFAULT                  0x00000000
 #define NV_REG_STR_RM_PVMRL_SCHED_POLICY_VGPU_EQUAL_SHARE         0x00000000
@@ -2598,13 +3150,159 @@
 #define NV_REG_STR_RM_PVMRL_AVERAGE_FACTOR                        31:24
 
 //
-// Type: Dword
-// This regkey is used to enable Nvlink Encryption. By default it is disabled
+// Regkey to configure Per VM RunList on NVENC
+// Type Dword
+//  BIT 0:0 - Overall PVMRL enable/disable.
+//   0 - Disable - 1 HW runlist per engine.
+//   1 - Enable  - 1 SW runlist per VM for some engines.
+//  BIT 4:4 - PVMRL scheduler to run.
+//   0 - equal share - equal share amongst running vGPUs.
+//   1 - fixed share - fixed share of the physical GPU.
 //
-#define NV_REG_STR_RM_NVLINK_ENCRYPTION                   "RmNvlinkEncryption"
-#define NV_REG_STR_RM_NVLINK_ENCRYPTION_MODE              0:0
-#define NV_REG_STR_RM_NVLINK_ENCRYPTION_MODE_DEFAULT      0x00000000
-#define NV_REG_STR_RM_NVLINK_ENCRYPTION_MODE_ENABLE       0x00000001
+#define NV_REG_STR_RM_PVMRL_NVENC                                 "RmNvencPVMRL"
+#define NV_REG_STR_RM_PVMRL_NVENC_ENABLE                                     0:0
+#define NV_REG_STR_RM_PVMRL_NVENC_ENABLE_NO                           0x00000000
+#define NV_REG_STR_RM_PVMRL_NVENC_ENABLE_YES                          0x00000001
+#define NV_REG_STR_RM_PVMRL_NVENC_SCHED_POLICY                               4:4
+#define NV_REG_STR_RM_PVMRL_NVENC_SCHED_POLICY_VGPU_EQUAL_SHARE       0x00000000
+#define NV_REG_STR_RM_PVMRL_NVENC_SCHED_POLICY_VGPU_FIXED_SHARE       0x00000001
+
+//
+// Regkey to enable and set elastic scheduling
+// The value of the reg-key is used to determine the maximum extra elastic time that can be
+// given to the VMs running on this host.
+// The value consists of 2 parts, the upper 16 bits denote the numrator
+// and the lower 16 bits denote the denominator of the fraction.
+// The num/denum value denotes cap on the percentage of extra engine time that the VM will get
+// if number of currently running VMs is less than the maximum instances of VMs for that profile.
+// This regkey will be ignored in equal share mode of PVMRL, is only applicable for
+// fixed share mode. Also, this regkey will be ignored when weighted scheduling is
+// disabled.
+// There is no minimum or maximum limit on the value of this elastic cap, but the fraction
+// is capped at 32 which is the maximum performance the lowest vGPU profile can request
+// 32:1 profile can request the whole engine time which is 32 times its current weight.
+// Type Dword
+//  BIT 15:0 - Denominator of the max elastic time allocated to VM
+//  BIT 31:16 - Numerator of the max elastic time allocate to VM
+//  e.g.
+//
+//  To set max extra elastic time of 30% => 0.3 times = 3/10 = 0x0003000A or 30/100 = 0x001E0064
+//  To set max extra elastic time of 31 times the current weight => 3100% => 31/1 =  0x001F0001
+//  To set max extra elastic time of 1/3 times the current weight => 0.3333 = 1/3 =  0x00010003
+//
+#define NV_REG_STR_RM_PVMRL_ELASTIC_SCHEDULING_CAP                    "RmPVMRLElasticSchedulingCap"
+#define NV_REG_STR_RM_PVMRL_ELASTIC_SCHEDULING_CAP_DENOMINATOR        15:0
+#define NV_REG_STR_RM_PVMRL_ELASTIC_SCHEDULING_CAP_NUMERATOR          31:16
+
+//
+// Type: Dword
+// This regkey is used to enable/disable Nvlink Encryption
+// BIT 0 - NVLE force enable/disable bit
+//         1. If regkey force enabled on MODS
+//             a. Uses hardcoded NVLE keys for verification on Nvlink loopback
+//             b. Not tied to CC, so CC need not be enabled
+//         2. If regkey force enabled on non-MODS
+//             a. Further checks whether NVLE should be enabled with or without CC
+//             b. No hardcoded NVLE keys, complete production flow is enabled
+//             c. Tracks all Nvlink configurations, not just Nvlink loopback
+// BIT 1 - NVLE Qual mode force enable/disable bit
+//         a. Cannot be enabled together with NVLE mode, either one can be enabled
+//         b. Tracks NVLE verification with hardcoded NVLE keys
+//         c. Qual mode can be enabled with/without CC
+//         d. Qual mode can be enabled on all Nvlink configs, not just loopback
+// BIT 2 - NVLE Selective Encryption force enable/disable bit
+//         a. Selective encryption can be enabled with NVLE mode
+//         b. When disabled, NVLE tracks all encrypted traffic
+//
+#define NV_REG_STR_RM_NVLINK_ENCRYPTION                     "RmNvlinkEncryption"
+#define NV_REG_STR_RM_NVLINK_ENCRYPTION_MODE                0:0
+#define NV_REG_STR_RM_NVLINK_ENCRYPTION_MODE_DEFAULT        0x00000000
+#define NV_REG_STR_RM_NVLINK_ENCRYPTION_MODE_ENABLE         0x00000001
+#define NV_REG_STR_RM_NVLINK_ENCRYPTION_MODE_DISABLE        0x00000000
+#define NV_REG_STR_RM_NVLINK_ENCRYPTION_QUAL_MODE           1:1
+#define NV_REG_STR_RM_NVLINK_ENCRYPTION_QUAL_MODE_DEFAULT   0x00000000
+#define NV_REG_STR_RM_NVLINK_ENCRYPTION_QUAL_MODE_ENABLE    0x00000001
+#define NV_REG_STR_RM_NVLINK_ENCRYPTION_QUAL_MODE_DISABLE   0x00000000
+#define NV_REG_STR_RM_NVLINK_ENCRYPTION_SELECTIVE           2:2
+#define NV_REG_STR_RM_NVLINK_ENCRYPTION_SELECTIVE_DEFAULT   0x00000000
+#define NV_REG_STR_RM_NVLINK_ENCRYPTION_SELECTIVE_ENABLE    0x00000001
+#define NV_REG_STR_RM_NVLINK_ENCRYPTION_SELECTIVE_DISABLE   0x00000000
+
+//
+// Type: Dword
+// This regkey is used to enable/disable Nvlink Encryption with CC
+//
+#define NV_REG_STR_RM_NVLINK_ENCRYPTION_WITH_CC                 "RmNvlinkEncryptionWithCC"
+#define NV_REG_STR_RM_NVLINK_ENCRYPTION_WITH_CC_MODE            0:0
+#define NV_REG_STR_RM_NVLINK_ENCRYPTION_WITH_CC_MODE_DEFAULT    0x00000000
+#define NV_REG_STR_RM_NVLINK_ENCRYPTION_WITH_CC_MODE_ENABLE     0x00000001
+#define NV_REG_STR_RM_NVLINK_ENCRYPTION_WITH_CC_MODE_DISABLE    0x00000000
+
+//
+// Type: Dword
+// This regkey is used to control the NVLE key refresh settings.
+// Note: Irrespective of this regkey setting, NVLE key refresh will be disabled
+//       when Nvlink encryption is disabled. When Nvlink encryption is enabled,
+//       this regkey will take effect.
+// BIT 31:31 - Controls whether NVLE key refresh is enabled or disabled.
+//             Default setting is disabled for now.
+// BIT 30:0  - Sets the NVLE key refresh interval (in seconds). Input should be
+//             between NV_REG_STR_RM_NVLINK_NVLE_KEY_REFRESH_INTERVAL_MIN and
+//             NV_REG_STR_RM_NVLINK_NVLE_KEY_REFRESH_INTERVAL_MAX.
+// .           Default NVLE key refresh interval is 1 hour.
+//
+#define NV_REG_STR_RM_NVLINK_NVLE_KEY_REFRESH                   "RmNvlinkNvleKeyRefresh"
+#define NV_REG_STR_RM_NVLINK_NVLE_KEY_REFRESH_ENABLE            31:31
+#define NV_REG_STR_RM_NVLINK_NVLE_KEY_REFRESH_ENABLE_DEFAULT    0x00000000
+#define NV_REG_STR_RM_NVLINK_NVLE_KEY_REFRESH_ENABLE_YES        0x00000001
+#define NV_REG_STR_RM_NVLINK_NVLE_KEY_REFRESH_ENABLE_NO         0x00000000
+#define NV_REG_STR_RM_NVLINK_NVLE_KEY_REFRESH_INTERVAL          30:0
+#define NV_REG_STR_RM_NVLINK_NVLE_KEY_REFRESH_INTERVAL_DEFAULT  0x00000E10
+#define NV_REG_STR_RM_NVLINK_NVLE_KEY_REFRESH_INTERVAL_MIN      0x0000003C
+#define NV_REG_STR_RM_NVLINK_NVLE_KEY_REFRESH_INTERVAL_MAX      0x00000E10
+
+//
+// Type: Dword
+// This regkey is used to enable/disable Adatpive Bandwidth Mode (ABM)
+//
+#define NV_REG_STR_RM_NVLINK_ADAPTIVE_BW_MODE                   "RmNvlinkAdaptiveBwMode"
+#define NV_REG_STR_RM_NVLINK_ADAPTIVE_BW_MODE_ENABLE            0:0
+#define NV_REG_STR_RM_NVLINK_ADAPTIVE_BW_MODE_ENABLE_DEFAULT    0x00000001
+#define NV_REG_STR_RM_NVLINK_ADAPTIVE_BW_MODE_ENABLE_YES        0x00000001
+#define NV_REG_STR_RM_NVLINK_ADAPTIVE_BW_MODE_ENABLE_NO         0x00000000
+#define NV_REG_STR_RM_NVLINK_ADAPTIVE_BW_MODE_TRAFFIC_QUIESCE    1:1
+#define NV_REG_STR_RM_NVLINK_ADAPTIVE_BW_MODE_TRAFFIC_QUIESCE_DEFAULT 0x00000001
+#define NV_REG_STR_RM_NVLINK_ADAPTIVE_BW_MODE_TRAFFIC_QUIESCE_ENABLE 0x00000001
+#define NV_REG_STR_RM_NVLINK_ADAPTIVE_BW_MODE_TRAFFIC_QUIESCE_DISABLE 0x00000000
+
+//
+// Type: Dword
+// When set, disables the non-disruptive ABM link mask update path
+//
+#define NV_REG_STR_RM_NVLINK_DISABLE_NON_DISRUPTIVE_LINK_MASK              "RmNvlinkDisableNonDisruptiveLinkMask"
+#define NV_REG_STR_RM_NVLINK_DISABLE_NON_DISRUPTIVE_LINK_MASK_DEFAULT      (0x00000000)
+#define NV_REG_STR_RM_NVLINK_DISABLE_NON_DISRUPTIVE_LINK_MASK_TRUE         (0x00000001)
+#define NV_REG_STR_RM_NVLINK_DISABLE_NON_DISRUPTIVE_LINK_MASK_FALSE         (0x00000000)
+
+//
+// Type: Dword
+// This regkey is used to enable/disable Async RBM
+//
+#define NV_REG_STR_RM_NVLINK_ASYNC_RBM                          "RmNvlinkAsyncRbm"
+#define NV_REG_STR_RM_NVLINK_ASYNC_RBM_ENABLE                  0:0
+#define NV_REG_STR_RM_NVLINK_ASYNC_RBM_ENABLE_DEFAULT          0x00000001
+#define NV_REG_STR_RM_NVLINK_ASYNC_RBM_ENABLE_YES              0x00000001
+#define NV_REG_STR_RM_NVLINK_ASYNC_RBM_ENABLE_NO               0x00000000
+
+//
+// Type: Dword
+// This regkey is used to control the PTC clock controls
+//
+#define NV_REG_STR_RM_NVLINK_PTC_CLOCK_CONTROL                  "RmNvlinkPtcClockControl"
+#define NV_REG_STR_RM_NVLINK_PTC_CLOCK_CONTROL_DISABLE          0:0
+#define NV_REG_STR_RM_NVLINK_PTC_CLOCK_CONTROL_DISABLE_DEFAULT  0x00000000
+#define NV_REG_STR_RM_NVLINK_PTC_CLOCK_CONTROL_DISABLE_YES      0x00000001
+#define NV_REG_STR_RM_NVLINK_PTC_CLOCK_CONTROL_DISABLE_NO       0x00000000
 
 //
 // Type: Dword
@@ -2657,17 +3355,17 @@
 //
 // This regkey controls RM User Shared Data polling frequency
 //
-// By default, RUSD polls requested data once every 100ms.
+// By default, RUSD polls requested data once every 250ms.
 // Decreasing this interval will make RUSD update data more often, providing more recent data,
 // but may result in increased GPU power usage.
 //
 // Interval is specified in milliseconds
-// Default - 100
+// Default - 250
 // Minimum - 100
 // Maximum - 1000
 //
 #define NV_REG_STR_RM_RUSD_POLLING_INTERVAL                  "RMRusdPollingInterval"
-#define NV_REG_STR_RM_RUSD_POLLING_INTERVAL_DEFAULT          500
+#define NV_REG_STR_RM_RUSD_POLLING_INTERVAL_DEFAULT          250
 #define NV_REG_STR_RM_RUSD_POLLING_INTERVAL_TESLA            100
 #define NV_REG_STR_RM_RUSD_POLLING_INTERVAL_MIN              100
 #define NV_REG_STR_RM_RUSD_POLLING_INTERVAL_MAX              1000
@@ -2745,6 +3443,22 @@
 
 
 //
+// TYPE DWORD
+// Regkey to override coherent CPU FB memory base address.
+// Address provided should be 4GiB aligned/upper 32 bit.
+//
+#define NV_REG_STR_RM_OVERRIDE_COHERENT_CPU_FB_BASE               "RmOverrideCoherentCpuFbBase"
+
+//
+// TYPE DWORD
+// Regkey to override FLA+sysmem support
+//
+#define NV_REG_STR_RM_FORCE_ENABLE_FLA_SYSMEM                     "RmForceEnableFlaSysmem"
+#define NV_REG_STR_RM_FORCE_ENABLE_FLA_SYSMEM_TRUE                (0x00000001)
+#define NV_REG_STR_RM_FORCE_ENABLE_FLA_SYSMEM_FALSE               (0x00000000)
+#define NV_REG_STR_RM_FORCE_ENABLE_FLA_SYSMEM_DEFAULT             NV_REG_STR_RM_FORCE_ENABLE_FLA_SYSMEM_FALSE
+
+//
 // Type DWORD:
 // Secure bootflow is needed to bootstrap DEVINIT in LS mode where IFR is suppressed
 // This is achieved by executing DEVINIT by SECURE_BOOT command of FWSECLIC
@@ -2756,19 +3470,368 @@
 #define NV_REG_STR_RM_DEVINIT_BY_SECURE_BOOT_DISABLE             0
 
 //
-// Type: DWORD
-// Regkey to enable/disable FB sanity check after FSP secure boot complete
-// _ENABLE: Enable FB sanity check
-// _DISABLE: Disable FB sanity check
-// default is _DISABLE
+// Type DWORD (Boolean)
+// Registry to disable the iGPU DState HFRP command
 //
-#define NV_REG_STR_RM_FB_SANITY_CHECK                             "RmFbSanityCheck"
-#define NV_REG_STR_RM_FB_SANITY_CHECK_ENABLE                      (0x00000001)
-#define NV_REG_STR_RM_FB_SANITY_CHECK_DISABLE                     (0x00000000)
-#define NV_REG_STR_RM_FB_SANITY_CHECK_DEFAULT                     NV_REG_STR_RM_FB_SANITY_CHECK_DISABLE
+#define NV_REG_STR_RM_ENABLE_DSTATE_HFRP                          "RmEnableDStateHfrp"
+#define NV_REG_STR_RM_ENABLE_DSTATE_HFRP_FALSE                    (0x00000000)
+
+//
+// Type DWORD (Boolean)
+// Registry to disable the iGPU HDA DState HFRP command
+//
+#define NV_REG_STR_RM_ENABLE_HDA_DSTATE_HFRP                      "RmEnableHdaDStateHfrp"
+#define NV_REG_STR_RM_ENABLE_HDA_DSTATE_HFRP_FALSE                (0x00000000)
+//
+// TYPE DWORD
+// Regkey to override Non-PASID ATS support
+//
+#define NV_REG_STR_RM_OVERRIDE_NON_PASID_ATS_SUPPORT              "RmOverrideNonPasidAtsSupport"
+#define NV_REG_STR_RM_OVERRIDE_NON_PASID_ATS_SUPPORT_TRUE         (0x00000001)
+#define NV_REG_STR_RM_OVERRIDE_NON_PASID_ATS_SUPPORT_FALSE        (0x00000000)
+#define NV_REG_STR_RM_OVERRIDE_NON_PASID_ATS_SUPPORT_DEFAULT      NV_REG_STR_RM_OVERRIDE_NON_PASID_ATS_SUPPORT_TRUE
+
+//
+// Type: DWORD
+// Regkey to enable LTC probe filter clean on coherent CPU link teardown.
+// Encoding -- 1 - Enable LTC probe filter clean during teardown.
+//          -- 0 - Disable LTC probe filter clean during teardown (default).
+//
+#define NV_REG_STR_RM_ENABLE_LTC_PROBE_FILTER_CLEAN_ON_TEARDOWN           "RmEnableLtcProbeFilterCleanOnTeardown"
+#define NV_REG_STR_RM_ENABLE_LTC_PROBE_FILTER_CLEAN_ON_TEARDOWN_TRUE      (0x00000001)
+#define NV_REG_STR_RM_ENABLE_LTC_PROBE_FILTER_CLEAN_ON_TEARDOWN_FALSE     (0x00000000)
+#define NV_REG_STR_RM_ENABLE_LTC_PROBE_FILTER_CLEAN_ON_TEARDOWN_DEFAULT   NV_REG_STR_RM_ENABLE_LTC_PROBE_FILTER_CLEAN_ON_TEARDOWN_FALSE
+
+//
+// Type: DWORD
+// Regkey to validate BasicVRR and Pulsar cookies SSID and SVID against hardcoded values.
+// These cookies are used on platforms with unknown 4-part IDs and need to be validated.
+// To be removed for bug#5196490 validation.
+// Encoding -- 1 - Pass through BasicVRR and Pulsar cookie validation against 4-part IDs.
+//          -- 0 - Existing behavior: validate BasicVRR and Pulsar cookies based on 4-part IDs.
+//
+#define NV_REG_STR_RM_ALLOW_UNKNOWN_4PART_IDS                   "RmAllowUnknown4PartIds"
+#define NV_REG_STR_RM_ALLOW_UNKNOWN_4PART_IDS_ENABLE            0x00000001
+#define NV_REG_STR_RM_ALLOW_UNKNOWN_4PART_IDS_DISABLE           0x00000000
+#define NV_REG_STR_RM_ALLOW_UNKNOWN_4PART_IDS_DEFAULT           NV_REG_STR_RM_ALLOW_UNKNOWN_4PART_IDS_DISABLE
+
+//
+// Type: DWORD
+// Timeout(in microseconds) value for the reset FSM state transitions between ASSERT -> ASSERTED and DEASSERT -> DEASSERTED
+// This is for presilicon test only.
+//
+#define NV_REG_STR_RM_RESET_FSM_STATE_TRANSITION_TIMEOUT_US     "RmResetFsmStateTimeoutUs"
+
+//
+// Type DWORD
+// Enable GR debug dump for CTXSW timeouts.
+//
+#define NV_REG_STR_RM_CTXSW_TIMEOUT_DEBUG_DUMP                  "RmCtxswTimeoutDebugDump"
+#define NV_REG_STR_RM_CTXSW_TIMEOUT_DEBUG_DUMP_VAL              0:0
+#define NV_REG_STR_RM_CTXSW_TIMEOUT_DEBUG_DUMP_VAL_ENABLE       0x1
+#define NV_REG_STR_RM_CTXSW_TIMEOUT_DEBUG_DUMP_VAL_DISABLE      0x0
+#define NV_REG_STR_RM_CTXSW_TIMEOUT_DEBUG_DUMP_VAL_DEFAULT      NV_REG_STR_RM_CTXSW_TIMEOUT_DEBUG_DUMP_VAL_DISABLE
+
+//
+// Type DWORD
+// Continue NVD protobuf debugdump collection after live GSP component RPCs fail.
+//
+// Values:
+//   0 - Disable
+//   1 - Enable (default)
+//
+#define NV_REG_STR_RM_DEBUG_DUMP_PROTOBUF_BEST_EFFORT           "RmDebugDumpProtobufBestEffort"
+#define NV_REG_STR_RM_DEBUG_DUMP_PROTOBUF_BEST_EFFORT_DISABLE   0x0
+#define NV_REG_STR_RM_DEBUG_DUMP_PROTOBUF_BEST_EFFORT_ENABLE    0x1
+#define NV_REG_STR_RM_DEBUG_DUMP_PROTOBUF_BEST_EFFORT_DEFAULT   NV_REG_STR_RM_DEBUG_DUMP_PROTOBUF_BEST_EFFORT_ENABLE
+
+//
+// Type DWORD
+// Gate the ctxsw-timeout hang-debug dump.
+//
+// Values:
+//   0 - Disable
+//   1 - Enable (default)
+//
+#define NV_REG_STR_RM_GR_CTXSW_TIMEOUT_DUMP                     "RmGrCtxswTimeoutDump"
+#define NV_REG_STR_RM_GR_CTXSW_TIMEOUT_DUMP_ENABLE              0x1
+#define NV_REG_STR_RM_GR_CTXSW_TIMEOUT_DUMP_DISABLE             0x0
+#define NV_REG_STR_RM_GR_CTXSW_TIMEOUT_DUMP_DEFAULT             NV_REG_STR_RM_GR_CTXSW_TIMEOUT_DUMP_ENABLE
+
+//
+// Type DWORD
+// Enable engine state load status logging.
+// Shares the same underlying debug-break gate (pGpu->d3break) as
+// NV_REG_STR_D3_BREAK ("D3Break"); either key enables the power-path bugcheck.
+//
+#define NV_REG_STR_RM_ENGINE_STATE_LOAD_BREAK                  "RmEngineStateLoadBreak"
+#define NV_REG_STR_RM_ENGINE_STATE_LOAD_BREAK_VAL              0:0
+#define NV_REG_STR_RM_ENGINE_STATE_LOAD_BREAK_VAL_ENABLE       0x1
+#define NV_REG_STR_RM_ENGINE_STATE_LOAD_BREAK_VAL_DISABLE      0x0
+#define NV_REG_STR_RM_ENGINE_STATE_LOAD_BREAK_VAL_DEFAULT      NV_REG_STR_RM_ENGINE_STATE_LOAD_BREAK_VAL_DISABLE
+
+#define NV_REG_STR_RM_GSP_STALL_DETECTION                        "RmGspStallDetection"
+#define NV_REG_STR_RM_GSP_STALL_DETECTION_DEFAULT                (0x00000001)
+#define NV_REG_STR_RM_GSP_STALL_DETECTION_ENABLE                 (0x00000001)
+#define NV_REG_STR_RM_GSP_STALL_DETECTION_DISABLE                (0x00000000)
+
+//
+// Type: DWORD
+// Enable/disable the periodic GSP health check.
+//
+// Values:
+//   0 - Disabled (default)
+//   1 - Enabled
+//
+#define NV_REG_STR_RM_GSP_PERIODIC_HEALTHCHECK                   "RmGspPeriodicHealthcheck"
+#define NV_REG_STR_RM_GSP_PERIODIC_HEALTHCHECK_ENABLE            (0x00000001)
+#define NV_REG_STR_RM_GSP_PERIODIC_HEALTHCHECK_DISABLE           (0x00000000)
+#define NV_REG_STR_RM_GSP_PERIODIC_HEALTHCHECK_DEFAULT           NV_REG_STR_RM_GSP_PERIODIC_HEALTHCHECK_DISABLE
+
+#define NV_REG_STR_RM_GSP_GPU_CONTAINMENT_CHECK                   "RmGspGpuContainmentCheck"
+#define NV_REG_STR_RM_GSP_GPU_CONTAINMENT_CHECK_DEFAULT          (0x00000001)
+#define NV_REG_STR_RM_GSP_GPU_CONTAINMENT_CHECK_ENABLE           (0x00000001)
+#define NV_REG_STR_RM_GSP_GPU_CONTAINMENT_CHECK_DISABLE          (0x00000000)
+
+#define NV_REG_STR_RM_GSP_HANG_DEBUG_DUMP                         "RmGspHangDebugDump"
+#define NV_REG_STR_RM_GSP_HANG_DEBUG_DUMP_DEFAULT                (0x00000001)
+#define NV_REG_STR_RM_GSP_HANG_DEBUG_DUMP_ENABLE                 (0x00000001)
+#define NV_REG_STR_RM_GSP_HANG_DEBUG_DUMP_DISABLE                (0x00000000)
+
+#define NV_REG_STR_RM_GSP_PRESERVE_UNLOAD_LOGS                  "RmGspPreserveUnloadLogs"
+#define NV_REG_STR_RM_GSP_PRESERVE_UNLOAD_LOGS_DEFAULT          (0x00000000)
+#define NV_REG_STR_RM_GSP_PRESERVE_UNLOAD_LOGS_DISABLE          (0x00000000)
+#define NV_REG_STR_RM_GSP_PRESERVE_UNLOAD_LOGS_ENABLE_NO_WRAP   (0x00000001)
+#define NV_REG_STR_RM_GSP_PRESERVE_UNLOAD_LOGS_ENABLE_WRAP      (0x00000002)
+#define NV_REG_STR_RM_GSP_PRESERVE_UNLOAD_LOGS_ENABLE_ALL       (0x00000003)
+
+//
+// Type: DWORD
+// This should only be used to rule out GSP logging traffic to sysmem as a contributer to perf issues
+// When LOGGING_DISABLE, kernel RM reports zero-sized libos log regions to GSP-RM so firmware does not map or write logs.
+//
+//   0 - Disable
+//   1 - Enable (default)
+//
+#define NV_REG_STR_RM_GSP_LOGGING                         "RmGspLogging"
+#define NV_REG_STR_RM_GSP_LOGGING_DISABLE                 (0x00000000)
+#define NV_REG_STR_RM_GSP_LOGGING_ENABLE                  (0x00000001)
+#define NV_REG_STR_RM_GSP_LOGGING_DEFAULT                 NV_REG_STR_RM_GSP_LOGGING_ENABLE
+
+#define NV_REG_STR_RM_GSP_TIMEOUT_CLASSIFICATION                 "RmGspTimeoutClassification"
+#define NV_REG_STR_RM_GSP_TIMEOUT_CLASSIFICATION_ENABLE          (0x00000001)
+#define NV_REG_STR_RM_GSP_TIMEOUT_CLASSIFICATION_DISABLE         (0x00000000)
+#define NV_REG_STR_RM_GSP_TIMEOUT_CLASSIFICATION_DEFAULT         NV_REG_STR_RM_GSP_TIMEOUT_CLASSIFICATION_DISABLE
+
+#define NV_REG_STR_RM_GSP_RPC_TIMEOUT_GPU_RESET_THRESHOLD         "RmGspRpcTimeoutGpuResetThreshold"
+#define NV_REG_STR_RM_GSP_RPC_TIMEOUT_GPU_RESET_THRESHOLD_DEFAULT 3
+
+//
+// Type: DWORD
+// Enable/disable CPER (Common Platform Error Record) emission support.
+//
+// Values:
+//   1 - Enabled
+//   0 - Disabled (default)
+//
+#define NV_REG_STR_RM_CPER_EMIT_TO_SYSTEM_LOG                          "RmCperEmitToSystemLog"
+#define NV_REG_STR_RM_CPER_EMIT_TO_SYSTEM_LOG_ENABLED                  0:0
+#define NV_REG_STR_RM_CPER_EMIT_TO_SYSTEM_LOG_ENABLED_TRUE             0x1
+#define NV_REG_STR_RM_CPER_EMIT_TO_SYSTEM_LOG_ENABLED_FALSE            0x0
+#define NV_REG_STR_RM_CPER_EMIT_TO_SYSTEM_LOG_DEFAULT                  NV_REG_STR_RM_CPER_EMIT_TO_SYSTEM_LOG_ENABLED_FALSE
+
+//
+// Type: DWORD
+// Regkey to set GSP-RM Log buffer size for TASK_INIT.
+// Default value: 64KB for stack traces
+//
+#define NV_REG_STR_RM_GSP_LOG_BUFFER_SIZE_TASK_INIT                  "RmGspLogBufferSizeTaskInit"
+#define NV_REG_STR_RM_GSP_LOG_BUFFER_SIZE_TASK_INIT_DEFAULT  0x10000
+
+//
+// Type: DWORD
+// Regkey to set GSP-RM Log buffer size for TASK_INTR.
+// Default value: 256KB ISR debug log on develop/debug builds, 64KB ISR debug log on release builds
+//
+#define NV_REG_STR_RM_GSP_LOG_BUFFER_SIZE_TASK_INTR                  "RmGspLogBufferSizeTaskIntr"
+#if defined(DEBUG) || defined(DEVELOP)
+#define NV_REG_STR_RM_GSP_LOG_BUFFER_SIZE_TASK_INTR_DEFAULT    0x40000
+#else
+#define NV_REG_STR_RM_GSP_LOG_BUFFER_SIZE_TASK_INTR_DEFAULT    0x10000
+#endif
+
+//
+// Type: DWORD
+// Regkey to set GSP-RM Log buffer size for TASK_RM.
+// Default value: 512KB RM debug log on develop/debug builds, 512KB RM debug log on release builds
+//
+#define NV_REG_STR_RM_GSP_LOG_BUFFER_SIZE_TASK_RM                    "RmGspLogBufferSizeTaskRm"
+#if defined(DEBUG) || defined(DEVELOP)
+#define NV_REG_STR_RM_GSP_LOG_BUFFER_SIZE_TASK_RM_DEFAULT    0x80000
+#else
+#define NV_REG_STR_RM_GSP_LOG_BUFFER_SIZE_TASK_RM_DEFAULT    0x80000
+#endif
+
+//
+// Type: DWORD
+// Regkey to set GSP-RM Log buffer size for TASK_MNOC.
+// Default value: 64KB MNOC debug log
+//
+#define NV_REG_STR_RM_GSP_LOG_BUFFER_SIZE_TASK_MNOC                  "RmGspLogBufferSizeTaskMnoc"
+#define NV_REG_STR_RM_GSP_LOG_BUFFER_SIZE_TASK_MNOC_DEFAULT  0x10000
+
+//
+// Type: Dword
+// This regkey toggles whether to enable GSP Trace Crash Logging
+//   0 - Disable        - GSP Trace Crash Logging is disabled.
+//   1 - Enable/Default - GSP Trace Crash Logging is enabled.
+
+#define NV_REG_STR_RM_GSP_TRACE_CRASH_LOGGING                     "RmGspTraceCrashLogging"
+#define NV_REG_STR_RM_GSP_TRACE_CRASH_LOGGING_DISABLE             0x00000000
+#define NV_REG_STR_RM_GSP_TRACE_CRASH_LOGGING_ENABLE              0x00000001
+#define NV_REG_STR_RM_GSP_TRACE_CRASH_LOGGING_DEFAULT             NV_REG_STR_RM_GSP_TRACE_CRASH_LOGGING_ENABLE
+
+//
+// Type: Dword
+// Regkey to set the GSP Trace Crash Logging buffer size in number of records.
+//   50 - Default buffer size.
+//
+#define NV_REG_STR_RM_GSP_TRACE_CRASH_LOGGING_BUFFER_SIZE         "RmGspTraceCrashLoggingBufferSize"
+#define NV_REG_STR_RM_GSP_TRACE_CRASH_LOGGING_BUFFER_SIZE_DEFAULT 50
+#define NV_REG_STR_RM_GSP_TRACE_CRASH_LOGGING_BUFFER_SIZE_MIN     10
+#define NV_REG_STR_RM_GSP_TRACE_CRASH_LOGGING_BUFFER_SIZE_MAX     10000
+
+//
+// Enable WAR for bug 4686457 which will flush CPU cache of page tables
+// after update to ensure cache coherency
+//
+// Type: DWORD
+//
+// 0 - Disable WAR (default)
+// 1 - Enable WAR
+//
+#define NV_REG_STR_RM_BUG_4686457_WAR                           "RMBug4686457War"
+#define NV_REG_STR_RM_BUG_4686457_WAR_ENABLE                    (0x00000001)
+#define NV_REG_STR_RM_BUG_4686457_WAR_DISABLE                   (0x00000000)
+#define NV_REG_STR_RM_BUG_4686457_WAR_DEFAULT                   NV_REG_STR_RM_BUG_4686457_WAR_DISABLE
+
+//
+// Type: Dword
+// Regkey to enable/disable Memory Subsystem Error Detection when GSP times out
+//   1 - Enable/Default - Memory Subsystem Error detection is enabled.
+//
+#define NV_REG_STR_RM_MEMORY_SUBSYSTEM_ERROR_DETECTION            "RmMemSubsystemErrorDetection"
+#define NV_REG_STR_RM_MEMORY_SUBSYSTEM_ERROR_DETECTION_ENABLE     0x00000001
+#define NV_REG_STR_RM_MEMORY_SUBSYSTEM_ERROR_DETECTION_DEFAULT    NV_REG_STR_RM_MEMORY_SUBSYSTEM_ERROR_DETECTION_ENABLE
+
+// Type: DWORD
+// Regkey to enable GSP State Monitor
+//   0 - Disable        - GSP State Monitor is disabled.
+//   1 - Enable/Default - GSP State Monitor is enabled.
+//
+#define NV_REG_STR_RM_ENABLE_STATE_MONITOR                      "RMGspStateMonitor"
+#define NV_REG_STR_RM_ENABLE_STATE_MONITOR_DEFAULT              (0x00000001)
+#define NV_REG_STR_RM_ENABLE_STATE_MONITOR_DISABLE              (0x00000000)
+#define NV_REG_STR_RM_ENABLE_STATE_MONITOR_ENABLE               (0x00000001)
+
+//
+// Type: DWORD
+// Encoding:
+//   0 - OOM diagnostic report is disabled.
+//   1 - (Default) OOM diagnostic report is enabled.
+//
+// When enabled, GSP-RM memory exhaustion triggers a comprehensive diagnostic
+// report including both RM heap statistics, LibOS kernel pool status, active
+// client counts, and a summary of per-class and per-PID resource usage.
+// The report is rate-limited and only fires on actual OOM conditions (heap
+// exhaustion or LibOS kernel pool exhaustion).
+//
+#define NV_REG_STR_RM_OOM_REPORT                                "RmOomReport"
+#define NV_REG_STR_RM_OOM_REPORT_DISABLED                       (0x00000000)
+#define NV_REG_STR_RM_OOM_REPORT_ENABLED                        (0x00000001)
+#define NV_REG_STR_RM_OOM_REPORT_DEFAULT                        NV_REG_STR_RM_OOM_REPORT_ENABLED
+
+//
+// Bug 6383371: Disable GB20X+ full unpause before CILP resume.
+//
+// Type: DWORD
+//
+// 0 - Enable full unpause (default)
+// 1 - Disable full unpause
+//
+#define NV_REG_STR_RM_BUG_6383371_DISABLE_FULL_UNPAUSE         "RmBug6383371DisableFullUnpause"
+#define NV_REG_STR_RM_BUG_6383371_DISABLE_FULL_UNPAUSE_NO      (0x00000000)
+#define NV_REG_STR_RM_BUG_6383371_DISABLE_FULL_UNPAUSE_YES     (0x00000001)
+#define NV_REG_STR_RM_BUG_6383371_DISABLE_FULL_UNPAUSE_DEFAULT NV_REG_STR_RM_BUG_6383371_DISABLE_FULL_UNPAUSE_NO
+
+//
+// This regkey allows users to configure a non-preemptable debugger session on Linux only.
+// If the non-preemptable debugger session is active, the ctxsw timeout interrupt will be ignored
+// and RC recovery will be disabled only for the context associated with the debugger session.
+//
+// Default value is 0, which means do not ignore the timeout interrupt.
+//
+// Type: DWORD
+//
+// 0 - Do not ignore the timeout interrupt
+// 1 - Ignore the timeout interrupt
+//
+#define NV_REG_STR_RM_NON_PREEMTABLE_DEBUGGER_SESSION_ACTIVE                          "EnableDebuggerInterface"
+#define NV_REG_STR_RM_NON_PREEMTABLE_DEBUGGER_SESSION_ACTIVE_ENABLE                    (0x00000001)
+#define NV_REG_STR_RM_NON_PREEMTABLE_DEBUGGER_SESSION_ACTIVE_DISABLE                   (0x00000000)
+#define NV_REG_STR_RM_NON_PREEMTABLE_DEBUGGER_SESSION_ACTIVE_DEFAULT                   NV_REG_STR_RM_NON_PREEMTABLE_DEBUGGER_SESSION_ACTIVE_DISABLE
+
+//
+// Enable WAR for bug 5564443 which will enable PMU SW I2C
+//
+// Type: DWORD
+//
+// 0 - Disable WAR (default)
+// 1 - Enable WAR  (Enable SW I2C)
+//
+// Do not set enabled at the same time as any other RMUse*I2c.
+//
+#define NV_REG_STR_RM_WAR_5564443                        "RMWar5564443"
+#define NV_REG_STR_RM_WAR_5564443_DISABLE                (0x00000000)
+#define NV_REG_STR_RM_WAR_5564443_ENABLE                 (0x00000001)
+#define NV_REG_STR_RM_WAR_5564443_DEFAULT                NV_REG_STR_RM_WAR_5564443_DISABLE
+
+//
+// WAR for bug 5785851. Enables no-op KeSetPriorityThread call on the calling thread
+// around NV2080_CTRL_CMD_FB_GET_MEM_ALIGNMENT control calls.
+// Type: DWORD
+//
+// 0 - Disable WAR (default)
+// 1 - Enable WAR  (emit a no-op KeSetPriorityThread call on the calling thread
+//                  around each NV2080_CTRL_CMD_FB_GET_MEM_ALIGNMENT)
+//
+#define NV_REG_STR_RM_DXGKRNL_NUDGE_BUG_5785851_WAR "RmWar5785851"
+#define NV_REG_STR_RM_DXGKRNL_NUDGE_BUG_5785851_WAR_FALSE (0x00000000)
+#define NV_REG_STR_RM_DXGKRNL_NUDGE_BUG_5785851_WAR_TRUE  (0x00000001)
+#define NV_REG_STR_RM_DXGKRNL_NUDGE_BUG_5785851_WAR_DEFAULT NV_REG_STR_RM_DXGKRNL_NUDGE_BUG_5785851_WAR_FALSE
+
+//
+// Type DWORD
+// Regkey to specify unprotected vidmem size in MBs
+//
+#define NV_REG_STR_RM_CC_UNPROTECTED_VIDMEM_SIZE_IN_MB   "RmCCUnprotectedVidmemSizeInMB"
+
+//
+// Type DWORD
+// Regkey to force fallback memory accounting implementation
+//
+#define NV_REG_STR_MEMACCT_MODE             "RmMemacctMode"
+#define NV_REG_STR_MEMACCT_MODE_NONE        (0x00000000)
+#define NV_REG_STR_MEMACCT_MODE_FALLBACK    (0x00000001)
+#define NV_REG_STR_MEMACCT_MODE_OS          (0x00000002)
+#define NV_REG_STR_MEMACCT_MODE_NO_OVERRIDE (0x00000003)
+#define NV_REG_STR_MEMACCT_FALLBACK_DEFAULT NV_REG_STR_MEMACCT_MODE_NO_OVERRIDE
 
 // Type DWORD
-// If set, RM will Align the circular buffer size up to 64k
-#define NV_REG_STR_RM_64K_BUG_5123775_WAR                         "RM64kBug5123775War"
+// 0 - SEC2 SPDM heartbeat force disabled
+// 1 - SEC2 SPDM heartbeat is allowed to enable (default)
+#define NV_REG_STR_RM_SEC2_SPDM_HEARTBEAT_FORCE_DISABLE       "RmSec2SpdmHeartbeatForceDisable"
+#define NV_REG_STR_RM_SEC2_SPDM_HEARTBEAT_FORCE_DISABLE_NO    (0x00000000)
+#define NV_REG_STR_RM_SEC2_SPDM_HEARTBEAT_FORCE_DISABLE_YES   (0x00000001)
 
 #endif // NVRM_REGISTRY_H

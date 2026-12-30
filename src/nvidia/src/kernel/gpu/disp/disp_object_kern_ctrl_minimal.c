@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -95,15 +95,15 @@ static NV_STATUS getRgConnectedLockpin(OBJGPU *pGpu,
 }
 
 NV_STATUS
-dispobjCtrlCmdGetRgConnectedLockpinStateless_IMPL
+nvdispapiCtrlCmdGetRgConnectedLockpinStateless_IMPL
 (
-    DispObject *pDispObject,
+    NvDispApi *pNvDispApi,
     NV5070_CTRL_GET_RG_CONNECTED_LOCKPIN_STATELESS_PARAMS *pParams
 )
 {
-    OBJGPU         *pGpu = DISPAPI_GET_GPU(pDispObject);
+    OBJGPU         *pGpu = DISPAPI_GET_GPU(pNvDispApi);
     KernelDisplay *pKernelDisplay = GPU_GET_KERNEL_DISPLAY(pGpu);
-    NvHandle        hClient = RES_GET_CLIENT_HANDLE(pDispObject);
+    NvHandle        hClient = RES_GET_CLIENT_HANDLE(pNvDispApi);
     OBJGPU         *pPeerGpu;
 
     NV_ASSERT_OR_RETURN(pParams->head < pKernelDisplay->numHeads, NV_ERR_INVALID_ARGUMENT);
@@ -112,11 +112,11 @@ dispobjCtrlCmdGetRgConnectedLockpinStateless_IMPL
     NV_ASSERT_OK_OR_RETURN(serverutilGetResourceRef(hClient, pParams->peer.hDisplay, &pPeerDisplayRef));
     NV_ASSERT_OR_RETURN(pPeerDisplayRef->pParentRef != NULL, NV_ERR_INVALID_STATE);
     NV_ASSERT_OR_RETURN((dynamicCast(pPeerDisplayRef->pResource, DispCommon) != NULL ||
-                         dynamicCast(pPeerDisplayRef->pResource, DispObject) != NULL), 
+                         dynamicCast(pPeerDisplayRef->pResource, NvDispApi) != NULL),
                          NV_ERR_INVALID_OBJECT);
 
     Subdevice *pPeerSubdevice;
-    NV_ASSERT_OK_OR_RETURN(subdeviceGetByInstance(RES_GET_CLIENT(pDispObject), pPeerDisplayRef->pParentRef->hResource,
+    NV_ASSERT_OK_OR_RETURN(subdeviceGetByInstance(RES_GET_CLIENT(pNvDispApi), pPeerDisplayRef->pParentRef->hResource,
         pParams->peer.subdeviceIndex, &pPeerSubdevice));
     pPeerGpu = GPU_RES_GET_GPU(pPeerSubdevice);
 
@@ -125,4 +125,100 @@ dispobjCtrlCmdGetRgConnectedLockpinStateless_IMPL
 
     return getRgConnectedLockpin(pGpu, pKernelDisplay, pParams->head, pPeerGpu, pParams->peer.head,
         &pParams->masterScanLock, &pParams->slaveScanLock);
+}
+
+NV_STATUS
+nvdispapiCtrlCmdChannelCancelFlip_IMPL
+(
+    NvDispApi *pNvDispApi,
+    NVC370_CTRL_CHANNEL_CANCEL_FLIP_PARAMS *pParams
+)
+{
+    OBJGPU *pGpu = DISPAPI_GET_GPU(pNvDispApi);
+    KernelDisplay *pKernelDisplay = GPU_GET_KERNEL_DISPLAY(pGpu);
+    NvHandle hClient = RES_GET_CLIENT_HANDLE(pNvDispApi);
+    DISPCHNCLASS internalChnClass = dispChnClass_Supported;
+    NvU32 dispChannelNum = 0;
+    NV_STATUS status = NV_OK;
+
+    NV_ASSERT_OR_RETURN(pParams != NULL, NV_ERR_INVALID_ARGUMENT);
+
+    status = kdispGetIntChnClsForHwCls(pKernelDisplay, pParams->channelClass, &internalChnClass);
+    if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_NOTICE, "kdispGetIntChnClsForHwCls failed!\n");
+        return status;
+    }
+
+    //
+    // Any channel is kernel only and has no HW channel / pClientChannelTable entry.
+    // Its channel number (NV_PDISP_CHN_NUM_ANY) is not a valid table index.
+    //
+    if (internalChnClass == dispChnClass_Any)
+    {
+        NV_PRINTF(LEVEL_NOTICE, "Cancel flip not supported on ANY channel!\n");
+        return NV_ERR_INVALID_CHANNEL;
+    }
+
+    if (kdispGetChannelNum_HAL(pKernelDisplay, internalChnClass, pParams->channelInstance, &dispChannelNum) != NV_OK)
+    {
+        NV_PRINTF(LEVEL_NOTICE, "kdispGetChannelNum_HAL failed!\n");
+        return NV_ERR_INVALID_CHANNEL;
+    }
+
+    if (pKernelDisplay->pClientChannelTable[dispChannelNum].bInUse != NV_TRUE)
+    {
+        NV_PRINTF(LEVEL_NOTICE, "disp Channel not allocated by RM yet!\n");
+        return NV_ERR_INVALID_CHANNEL;
+    }
+    else
+    {
+        // Does HW also think the same
+        if (!kdispIsChannelAllocatedHw_HAL(pGpu, pKernelDisplay, internalChnClass, pParams->channelInstance))
+        {
+            NV_PRINTF(LEVEL_NOTICE, "disp Channel not allocated by HW yet!\n");
+            return NV_ERR_INVALID_CHANNEL;
+        }
+    }
+
+    if (internalChnClass == dispChnClass_Core)
+    {
+        // Ensure that only core channel owner can touch it.
+        if (pKernelDisplay->pClientChannelTable[dispChannelNum].pClient->hClient != hClient)
+        {
+            NV_PRINTF(LEVEL_NOTICE, "hClient mismatch\n");
+            NV_ASSERT(0);
+            return NV_ERR_INVALID_OWNER;
+        }
+    }
+
+    if (kdispIsChannelBusyForCheckPendingLoadV_HAL(pGpu, pKernelDisplay, internalChnClass, pParams->channelInstance))
+    {
+        return NV_WARN_MORE_PROCESSING_REQUIRED;
+    }
+
+    kdispSetChannelTrashAndAbortAccel_HAL(pGpu, pKernelDisplay, internalChnClass, pParams->channelInstance, NV_TRUE);
+
+    if (!kdispIsChannelIdle_HAL(pGpu, pKernelDisplay, internalChnClass, pParams->channelInstance))
+    {
+        NV_PRINTF(LEVEL_ERROR, "disp channel not in idle state! %u %u\n", internalChnClass, pParams->channelInstance);
+        NV_ASSERT(0);
+        status = NV_ERR_TIMEOUT;
+    }
+
+    kdispSetChannelTrashAndAbortAccel_HAL(pGpu, pKernelDisplay, internalChnClass, pParams->channelInstance, NV_FALSE);
+
+    return status;
+}
+
+NV_STATUS
+nvdispapiCtrlCmdEventSetNotification_IMPL
+(
+    NvDispApi *pNvDispApi,
+    NVC370_CTRL_EVENT_SET_NOTIFICATION_PARAMS *pSetEventParams
+)
+{
+    DisplayApi *pDisplayApi = staticCast(pNvDispApi, DisplayApi);
+
+    return dispapiCtrlCmdEventSetNotification(pDisplayApi, pSetEventParams);
 }

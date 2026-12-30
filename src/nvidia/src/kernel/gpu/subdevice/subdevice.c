@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -44,8 +44,10 @@
 
 #include "gpu/timer/objtmr.h"
 #include "kernel/gpu/rc/kernel_rc.h"
-#include "Nvcm.h"
+#include "kernel/gpu/gr/kernel_graphics_manager.h"
+#include "ctrl/ctrl2080/ctrl2080internal.h"
 #include "gpu/bus/p2p_api.h"
+#include "gpu/mig_mgr/kernel_mig_manager.h"
 
 NV_STATUS
 subdeviceConstruct_IMPL
@@ -108,10 +110,10 @@ subdeviceConstruct_IMPL
         // If using thwap to generate an allocation failure here, fail the alloc
         // right away
         //
-        KernelRc *pKernelRc = GPU_GET_KERNEL_RC(pPrimaryGpu);
-        if (pKernelRc != NULL &&
-            !krcTestAllowAlloc(pPrimaryGpu, pKernelRc,
-                               NV_ROBUST_CHANNEL_ALLOCFAIL_SUBDEVICE))
+        KernelWatchdog *pKernelWatchdog = gpuGetKernelWatchdogFromDevice(pPrimaryGpu, GPU_RES_GET_DEVICE(pSubdevice));
+        if (pKernelWatchdog != NULL &&
+            !kwdtTestAllowAlloc(pPrimaryGpu, pKernelWatchdog,
+                                NV_ROBUST_CHANNEL_ALLOCFAIL_SUBDEVICE))
         {
             return NV_ERR_GENERIC;
         }
@@ -119,15 +121,19 @@ subdeviceConstruct_IMPL
 
     NV_ASSERT_OK_OR_RETURN(gpuRegisterSubdevice(pGpu, pSubdevice));
 
-    if (IS_VIRTUAL(pGpu) || IS_GSP_CLIENT(pGpu))
+    if (IS_VIRTUAL(pGpu) || IS_FW_CLIENT(pGpu))
     {
         NV_RM_RPC_ALLOC_SUBDEVICE(pPrimaryGpu, pRsClient->hClient, pParentRef->hResource,
                               pResourceRef->hResource, NV20_SUBDEVICE_0,
                               subDeviceInst, status);
-        NV_ASSERT_OK_OR_RETURN(status);
+        if (status != NV_OK)
+        {
+            gpuUnregisterSubdevice(pGpu, pSubdevice);
+            return status;
+        }
     }
 
-    return status;
+    return NV_OK;
 }
 
 //
@@ -176,6 +182,26 @@ subdeviceDestruct_IMPL
     OBJGPU                 *pGpu            = GPU_RES_GET_GPU(pSubdevice);
     NV_STATUS               status          = NV_OK;
 
+    // unregister first so no new notifications can find this subdevice
+    gpuUnregisterSubdevice(pGpu, pSubdevice);
+
+    // wait for all in-flight notifications to complete
+    {
+        NvU32 spinCount = 0;
+        while (portAtomicOrU32(&pSubdevice->notificationRefCount, 0) != 0)
+        {
+            if (spinCount++ < 1000)
+                portUtilSpin();
+            else
+                osDelayUs(10);
+        }
+    }
+
+    if (pSubdevice == pGpu->pCachedSubdevice)
+    {
+        pGpu->pCachedSubdevice = NULL;
+    }
+
     if (pSubdevice->bGcoffDisallowed)
     {
         osClientGcoffDisallowRefcount(pGpu->pOsGpuInfo, NV_FALSE);
@@ -207,7 +233,12 @@ subdeviceDestruct_IMPL
     // Remove NVLink error injection mode request
     subdeviceReleaseNvlinkErrorInjectionMode(pSubdevice, pCallContext);
 
-    subdeviceReleaseComputeModeReservation(pSubdevice, pCallContext);
+    // In MIG mode, we must have already released the reservation
+    // as subscriptions to this Subdevice are already destroyed.
+    if (!IS_MIG_ENABLED(pGpu))
+    {
+        subdeviceReleaseComputeModeReservation(pSubdevice);
+    }
 
 #ifdef DEBUG
     NV_ASSERT(pSubdevice->notifyActions[NV2080_NOTIFIERS_TIMER] == NV2080_CTRL_EVENT_SET_NOTIFICATION_ACTION_DISABLE);
@@ -216,12 +247,13 @@ subdeviceDestruct_IMPL
     subdeviceUnsetGpuDebugMode(pSubdevice);
     subdeviceRestoreWatchdog(pSubdevice);
 
-    if (pResourceRef != NULL && (IS_VIRTUAL(pGpu) || IS_GSP_CLIENT(pGpu)))
+    if (pResourceRef != NULL && (IS_VIRTUAL(pGpu) || IS_FW_CLIENT(pGpu)))
     {
         NV_RM_RPC_FREE(pGpu, pRsClient->hClient,
                        pResourceRef->pParentRef->hResource,
                        pResourceRef->hResource, status);
     }
+
     //
     // Restore sched settings
     //
@@ -232,8 +264,6 @@ subdeviceDestruct_IMPL
             pSubdevice->bSchedPolicySet = NV_FALSE;
         }
     }
-
-    gpuUnregisterSubdevice(pGpu, pSubdevice);
 }
 
 NV_STATUS
@@ -374,22 +404,76 @@ subdeviceUnsetGpuDebugMode_IMPL
     pGpu->bIsDebugModeEnabled = NV_FALSE;
 }
 
-void
-subdeviceReleaseComputeModeReservation_IMPL
+/*
+ * Compute Mode is configurable at per compute instance granularity.
+ * If MIG is disabled, it is tracked in pGpu instead.
+ *
+ * Require pGpu level configuration to be in its initial state (no reservation,
+ * default rules).
+ */
+NV_STATUS
+subdeviceGetComputeModeState_IMPL
 (
-    Subdevice       *pSubdevice,
-    CALL_CONTEXT    *pCallContext
+    Subdevice *pSubdevice,
+    ComputeModeState **ppCMS
 )
 {
-    RsClient *pRsClient = pCallContext->pClient;
-    OBJGPU   *pGpu = GPU_RES_GET_GPU(pSubdevice);
-    GPU_RES_SET_THREAD_BC_STATE(pSubdevice);
+    OBJGPU *pGpu = GPU_RES_GET_GPU(pSubdevice);
+    ComputeModeState *pCMS = &pGpu->computeModeState;
 
+    if (IS_MIG_IN_USE(pGpu))
+    {
+        Device *pDevice = GPU_RES_GET_DEVICE(pSubdevice);
+        KernelMIGManager *pKernelMIGManager = GPU_GET_KERNEL_MIG_MANAGER(pGpu);
+        MIG_INSTANCE_REF ref;
+        NV_STATUS  status;
+
+        status = kmigmgrGetInstanceRefFromDevice(pGpu, pKernelMIGManager, pDevice, &ref);
+
+        // Give out MIG state, only if we are subscribed
+        if ((status == NV_OK) && (ref.pMIGComputeInstance != NULL))
+        {
+            pCMS = &ref.pMIGComputeInstance->computeModeState;
+        }
+        else
+        {
+            // No CMS for unsubscribed subdevice in MIG mode
+            return NV_ERR_INVALID_STATE;
+        }
+    }
+
+    *ppCMS = pCMS;
+
+    return NV_OK;
+}
+
+NV_STATUS
+subdeviceReleaseComputeModeReservation_IMPL
+(
+    Subdevice *pSubdevice
+)
+{
+    NvHandle hClient = RES_GET_CLIENT_HANDLE(pSubdevice);
+    ComputeModeState *pCMS;
+
+    NV_STATUS status = subdeviceGetComputeModeState(pSubdevice, &pCMS);
+    if (status != NV_OK)
+    {
+        return status;
+    }
+
+    //
     // Release the reservation ONLY IF we had the reservation to begin with. Otherwise,
     // leave it alone, because someone else has acquired it:
-    if (pGpu->hComputeModeReservation == pRsClient->hClient)
+    //
+    if (pCMS->hComputeModeReservation == hClient)
     {
-        pGpu->hComputeModeReservation = NV01_NULL_OBJECT;
+        pCMS->hComputeModeReservation = NV01_NULL_OBJECT;
+        return NV_OK;
+    }
+    else
+    {
+        return NV_ERR_STATE_IN_USE;
     }
 }
 
@@ -425,13 +509,43 @@ subdeviceRestoreWatchdog_IMPL
     Subdevice *pSubdevice
 )
 {
-    OBJGPU   *pGpu = GPU_RES_GET_GPU(pSubdevice);
+    OBJGPU *pGpu = GPU_RES_GET_GPU(pSubdevice);
+    KernelGraphicsManager *pKernelGraphicsManager = GPU_GET_KERNEL_GRAPHICS_MANAGER(pGpu);
     KernelRc *pKernelRc;
 
     GPU_RES_SET_THREAD_BC_STATE(pSubdevice);
 
+    //
+    // Restore of RC watchdog test mode if this Subdevice owns it.
+    // This path is to take care unclean teardown (e.g. process death), so
+    // failures from the physical ctrl are tolerated and the CPU-side
+    // bookkeeping is cleared unconditionally to free the slot for a future
+    // client.
+    //
+    if (pKernelGraphicsManager != NULL &&
+        kgrmgrGetRcWatchdogTestMode(pGpu, pKernelGraphicsManager) &&
+        kgrmgrGetRcWatchdogTestClient(pGpu, pKernelGraphicsManager) == RES_GET_CLIENT_HANDLE(pSubdevice) &&
+        kgrmgrGetRcWatchdogTestSubdevice(pGpu, pKernelGraphicsManager) == RES_GET_HANDLE(pSubdevice))
+    {
+        RM_API *pRmApi = GPU_GET_PHYSICAL_RMAPI(pGpu);
+        NV2080_CTRL_INTERNAL_RC_WATCHDOG_SET_TEST_MODE_PARAMS params = {0};
+
+        params.bEnable = NV_FALSE;
+        pRmApi->Control(pRmApi,
+                        RES_GET_CLIENT_HANDLE(pSubdevice),
+                        RES_GET_HANDLE(pSubdevice),
+                        NV2080_CTRL_CMD_INTERNAL_RC_WATCHDOG_SET_TEST_MODE,
+                        &params, sizeof(params));
+
+        kgrmgrSetRcWatchdogTestMode(pGpu, pKernelGraphicsManager, NV_FALSE);
+        kgrmgrSetRcWatchdogTestClient(pGpu, pKernelGraphicsManager, NV01_NULL_OBJECT);
+        kgrmgrSetRcWatchdogTestSubdevice(pGpu, pKernelGraphicsManager, NV01_NULL_OBJECT);
+    }
+
     pKernelRc = GPU_GET_KERNEL_RC(pGpu);
     NV_CHECK_OR_RETURN_VOID(LEVEL_INFO, pKernelRc != NULL);
-    krcWatchdogChangeState(pKernelRc, pSubdevice, RM_CLIENT_DESTRUCTION);
+    // TODO: (Bug 4154640) To be updated to support KernelWatchdog under MIG mode
+    NV_CHECK_OR_RETURN_VOID(LEVEL_INFO, GPU_GET_KERNEL_WATCHDOG(pGpu) != NULL);
+    kwdtWatchdogChangeState(GPU_GET_KERNEL_WATCHDOG(pGpu), pSubdevice, RM_CLIENT_DESTRUCTION);
 }
 

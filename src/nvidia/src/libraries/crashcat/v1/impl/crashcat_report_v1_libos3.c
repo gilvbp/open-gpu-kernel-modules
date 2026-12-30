@@ -74,14 +74,27 @@ void crashcatReportLogSource_V1_LIBOS3(CrashCatReport *pReport)
     NvU8 taskId = crashcatReportV1SourceLibos3TaskId(pReportV1);
     NvCrashCatNvriscvPartition sourcePartition = crashcatReportV1SourcePartition(pReportV1);
     NvCrashCatNvriscvUcodeId sourceUcodeId = crashcatReportV1SourceUcodeId(pReportV1);    
+    NvCrashCatGfid sourceGfid = crashcatReportV1SourceLibos3Gfid(pReportV1);
+    NvCrashCatGfid servingGfid = crashcatReportV1SourceLibos3ServingGfid(pReportV1);
 
-#define CRASHCAT_LOG_LIBOS3_SOURCE(fmt, ...)                                                     \
-    if (taskId == NV_CRASHCAT_REPORT_V1_SOURCE_ID_LIBOS3_TASK_ID_UNSPECIFIED)                    \
-        crashcatEnginePrintf(pReport->pEngine, NV_TRUE, fmt ", partition:%u#%u",                 \
-                             __VA_ARGS__, sourcePartition, sourceUcodeId);                       \
-    else                                                                                         \
-        crashcatEnginePrintf(pReport->pEngine, NV_TRUE, fmt ", partition:%u#%u, task:%u",        \
-                             __VA_ARGS__, sourcePartition, sourceUcodeId, taskId)
+    /*
+     * We use the CRASHCAT_REPORT_LOG_PACKET_TYPE macro to get the correct 
+     * prefix/indentation for the watchdog report 
+     */
+#define CRASHCAT_LOG_LIBOS3_SOURCE(fmt, ...)                                                        \
+    do {                                                                                            \
+        if (crashcatReportIsWatchdog_HAL(pReport))                                                  \
+            crashcatEnginePrintf(pReport->pEngine, 0, fmt ", partition:%u#%u, task:%u, gfid: %u",           \
+                                 ##__VA_ARGS__, sourcePartition, sourceUcodeId, taskId, sourceGfid);            \
+        else if (taskId == NV_CRASHCAT_REPORT_V1_SOURCE_ID_LIBOS3_TASK_ID_UNSPECIFIED)              \
+            crashcatEnginePrintf(pReport->pEngine, CRASHCAT_DEFAULT_XID, fmt ", partition:%u#%u, gfid: %u", \
+                                 ##__VA_ARGS__, sourcePartition, sourceUcodeId, sourceGfid);                    \
+        else                                                                                        \
+            crashcatEnginePrintf(pReport->pEngine, CRASHCAT_DEFAULT_XID, fmt ", partition:%u#%u, task:%u, gfid: %u", \
+                                 ##__VA_ARGS__, sourcePartition, sourceUcodeId, taskId, sourceGfid);                    \
+        if ((servingGfid != NV_CRASHCAT_GFID_UNSPECIFIED) && (servingGfid != 0))                    \
+            CRASHCAT_REPORT_LOG_PACKET_TYPE(pReport, "serving_gfid: %u\n", servingGfid);            \
+    } while(0)
 
     const char *pModeStr = crashcatReportModeToString_LIBOS3(crashcatReportV1SourceMode(pReportV1));
     switch (crashcatReportV1SourceCauseType(pReportV1))
@@ -101,6 +114,13 @@ void crashcatReportLogSource_V1_LIBOS3(CrashCatReport *pReport)
             // Task timeout (no way for libos3 to self-report kernel timeouts)
             CRASHCAT_LOG_LIBOS3_SOURCE(
                 "%s timeout @ pc:0x%" NvU64_fmtx,
+                pModeStr, pReportV1->sourcePc);
+            break;
+        }
+        case NV_CRASHCAT_CAUSE_TYPE_WATCHDOG:
+        {
+            CRASHCAT_LOG_LIBOS3_SOURCE(
+                "%s watchdog timeout @ pc:0x%" NvU64_fmtx,
                 pModeStr, pReportV1->sourcePc);
             break;
         }

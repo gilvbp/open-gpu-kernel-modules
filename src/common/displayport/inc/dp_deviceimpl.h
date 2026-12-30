@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2021 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -34,7 +34,9 @@
 #include "dp_edid.h"
 #include "dp_list.h"
 #include "dp_auxdefs.h"
+#include "dp_qse.h"
 #include "dp_vrr.h"
+#include "dp_displayid2.h"
 
 namespace DisplayPort
 {
@@ -46,7 +48,26 @@ namespace DisplayPort
     #define HDCP_I2C_CLIENT_ADDR  0x74
     #define DEVICE_OUI_SIZE       3
     #define DSC_CAPS_SIZE         16
+    #define PCLK_MHZ_TO_HZ        1000000U
+    #define HDMI2_MAX_TMDS_CLK_RATE_HZ  600000000ULL
 
+    #define CTA861_EXT_TAG                      0x02
+    #define CTA861_EXT_TAG_OFFSET               0x00
+    #define CTA861_EXT_REVISION_OFFSET          0x01
+    #define CTA861_EXT_MIN_REVISION             0x03
+    #define CTA861_EXT_DTD_START_OFFSET         0x02
+    #define CTA861_DATA_BLOCK_START             0x04
+    #define CTA861_DATA_BLOCK_TAG_SHIFT         5
+    #define CTA861_DATA_BLOCK_LEN_MASK          0x1FU
+    #define CTA861_DATA_BLOCK_TAG_VENDOR        0x03
+    #define CTA861_VSDB_OUI_SIZE                3
+    #define CTA861_VSDB_OUI_HDMI_FORUM          0xC45DD8U
+    #define CTA861_VSDB_OUI_HDMI_LLC            0x000C03U
+    #define HF_VSDB_MAX_TMDS_RATE_OFFSET        4
+    #define HF_VSDB_MIN_PAYLOAD_SIZE            5
+    #define HDMI_VSDB_MAX_TMDS_CLK_OFFSET       6
+    #define HDMI_VSDB_MIN_PAYLOAD_SIZE          7
+    #define EDID_TMDS_RATE_UNIT_HZ              5000000ULL
     struct GroupImpl;
     struct ConnectorImpl;
     class DeviceHDCPDetection;
@@ -121,6 +142,8 @@ namespace DisplayPort
         Edid              rawEDID;
         Edid              processedEdid;
         Edid              ddcEdid;
+
+        DisplayID2x       displayId2x;
         DPCDHAL         * hal;
         GroupImpl       * activeGroup;
         ConnectorImpl   * connector;
@@ -154,6 +177,7 @@ namespace DisplayPort
         bool            isPendingHDCPCapDone();
 
         TriState        isHDCPCap;
+        bool            isHdcp2XCap; // if isHDCPCap and isHdcp2XCap both true then nvBCaps is for 2X
         bool            isDeviceHDCPDetectionAlive;
         DeviceHDCPDetection * deviceHDCPDetection;
 
@@ -171,11 +195,15 @@ namespace DisplayPort
         // DSC fields
         NvU8    rawDscCaps[16];
         DscCaps dscCaps;
+        NvBool  bMaxUncompressedPixelRateValid;
+        NvU64   maxUncompressedPixelRate;
 
         // Panel replay Caps
         PanelReplayCaps prCaps;
         // ALPM caps
         AlpmCaps alpmCaps;
+        NvU16 panelFwSwRevision;
+        bool  bPanelFwSwRevisionValid;
         bool bIsFakedMuxDevice;
         bool bIsPreviouslyFakedMuxDevice;
         bool bisMarkedForDeletion;
@@ -202,6 +230,7 @@ namespace DisplayPort
 
         TriState bSdpExtCapable;
         TriState bAsyncSDPCapable;
+
         bool bMSAOverMSTCapable;
         bool bDscPassThroughColorFormatWar;
 
@@ -219,6 +248,8 @@ namespace DisplayPort
         virtual unsigned    getRawEDIDSize() const;
         virtual bool        getRawEDID(char * buffer, unsigned size) const;
 
+        virtual unsigned    getDisplayId2xSize() const;
+        virtual bool        getDisplayId2x(char * buffer, unsigned size) const;
         virtual bool getPCONCaps(PCONCaps *pPCONCaps);
 
         virtual Group * getOwningGroup()
@@ -306,6 +337,8 @@ namespace DisplayPort
 
         virtual TriState hdcpAvailableHop();
         virtual TriState hdcpAvailable();
+        virtual bool     isHdcp1XCapable();
+        virtual bool     isHdcp2XCapable();
 
         virtual bool isMSAOverMSTCapable()
         {
@@ -391,6 +424,10 @@ namespace DisplayPort
             return maxModeBwRequired;
         }
 
+        bool getStuffDummySymbolsFor128b132b() const { return processedEdid.WARData.bStuffDummySymbolsFor128b132b; }
+        bool getStuffDummySymbolsFor8b10b() const { return processedEdid.WARData.bStuffDummySymbolsFor8b10b; }
+        bool getApplyStuffDummySymbolsWAR() const { return processedEdid.WARFlags.bApplyStuffDummySymbolsWAR; }
+
         virtual void queryGUID2();
 
         virtual bool getSDPExtnForColorimetrySupported();
@@ -433,6 +470,8 @@ namespace DisplayPort
         virtual bool    isMarkedForDeletion() {return bisMarkedForDeletion;};
         virtual bool    getRawDscCaps(NvU8 *buffer, NvU32 bufferSize);
         virtual bool    setRawDscCaps(const NvU8 *buffer, NvU32 bufferSize);
+        virtual bool    setValidatedRawDscCaps(NvU8 *buffer, NvU32 bufferSize);
+        virtual bool    validatePPSData(DSCPPSDATA *pPps);
 
         virtual AuxBus::status dscCrcControl(NvBool bEnable, gpuDscCrc *dataGpu, sinkDscCrc *dataSink);
 
@@ -459,6 +498,11 @@ namespace DisplayPort
         bool setPanelReplayConfig(panelReplayConfig prcfg);
         bool getPanelReplayConfig(panelReplayConfig *pPrcfg);
         bool getPanelReplayStatus(PanelReplayStatus *pPrStatus);
+        //
+        // When DP_ENABLE_PANEL_FW_REVISION_CACHE is set, do not
+        // re-read panel firmware revision if it's valid
+        //
+        bool readPanelFwSwRevision(void);
         NvBool isSelectiveUpdateSupported(void);
         NvBool isEarlyRegionTpSupported(void);
         NvBool enableAdaptiveSyncSdp(NvBool enable);
@@ -472,6 +516,11 @@ namespace DisplayPort
         NvBool isAuxLessAlpmSupported(void);
 
         NvBool getDSCSupport();
+        void resetDscAndFecCaps();
+        void   setMaxUncompressedPixelRateValid();
+        NvBool getMaxUncompressedPixelRateValid();
+        NvU64  getMaxUncompressedPixelRate();
+        NvBool isPixelClockWithinMaxUncompressedRate(NvU64 pixelClockHz);
         bool getFECSupport();
         NvBool isDSCPassThroughSupported();
         NvBool isDynamicPPSSupported();
@@ -532,8 +581,35 @@ namespace DisplayPort
             bool                     retryRemoteBKSVReadMessage;
             bool                     retryRemoteBCapsReadMessage;
             bool                     retryRemote22BCapsReadMessage;
+            bool                     tryRemote1XCaps;
             bool                     bBKSVReadMessagePending;
             bool                     bBCapsReadMessagePending;
+            bool                     bDestroying;
+            unsigned                 callbackDepth;
+
+            class CallbackGuard
+            {
+                    DeviceHDCPDetection *owner;
+                    CallbackGuard(const CallbackGuard &) = delete;
+                    CallbackGuard &operator=(const CallbackGuard &) = delete;
+
+                public:
+                    CallbackGuard(DeviceHDCPDetection *owner)
+                        : owner(owner)
+                    {
+                        owner->beginCallback();
+                    }
+
+                    ~CallbackGuard()
+                    {
+                        owner->endCallback();
+                    }
+            };
+
+            void beginCallback(void);
+            void endCallback(void);
+            void requestDestroy(void);
+            void destroyNow(void);
 
         public:
 
@@ -542,8 +618,9 @@ namespace DisplayPort
                   isBCapsHDCP(false), retriesRemoteBKSVReadMessage(0), retriesRemoteBCapsReadMessage(0),
                   retriesRemote22BCapsReadMessage(0), retryRemoteBKSVReadMessage(false),
                   retryRemoteBCapsReadMessage(false), retryRemote22BCapsReadMessage(false),
+                  tryRemote1XCaps(false),
                   bBKSVReadMessagePending(false), bBCapsReadMessagePending(false)
-
+                  ,bDestroying(false), callbackDepth(0)
             {
                 this->parent = parent;
                 this->messageManager = messageManager;
@@ -551,12 +628,14 @@ namespace DisplayPort
             }
 
             ~DeviceHDCPDetection();
+            void destroy(void);
             void expired(const void * tag);
             void start();
             void waivePendingHDCPCapDoneNotification();
 
             bool hdcpValidateKsv(const NvU8 *ksv, NvU32 Size);
             void handleRemoteDpcdReadDownReply(MessageManager::Message * from);
+            void readRemoteHdcp1xCaps(void);
             void messageFailed(MessageManager::Message * from, NakData * nakData);
             void messageCompleted(MessageManager::Message * from);
     };

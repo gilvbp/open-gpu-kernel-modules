@@ -16,7 +16,7 @@ extern "C" {
 #endif
 
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2006-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2006-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -50,6 +50,7 @@ extern "C" {
 #include "kernel/gpu/intr/engine_idx.h"
 #include "kernel/gpu/intr/intr_common.h"
 #include "kernel/gpu/intr/intr_service.h"
+#include "kernel/gpu/fifo/kernel_fifo.h"
 
 #include "ctrl/ctrl2080/ctrl2080internal.h"
 
@@ -101,7 +102,7 @@ typedef struct
     NvU32 intrVectorNonStall;
 } INTR_TABLE_ENTRY;
 
-#define INTR_TABLE_MAX_INTRS_PER_ENTRY       6
+#define INTR_TABLE_MAX_INTRS_PER_ENTRY       10
 
 MAKE_VECTOR(InterruptTable, INTR_TABLE_ENTRY);
 
@@ -160,12 +161,9 @@ interruptEntryIsEmpty(const InterruptEntry *pEntry)
 #define INTR_STUCK_THRESHOLD 1000
 
 // Minimum length of interrupt to log as long-running
-#define LONG_INTR_LOG_LENGTH_NS (1000000LLU) // 1ms
+#define LONG_INTR_LOG_LENGTH_NS (2000000LLU) // 2ms
 // Maximum frequency of long-running interrupt print, per engine
 #define LONG_INTR_LOG_RATELIMIT_NS (10000000000LLU) // 10s
-
-#define INTR_TABLE_INIT_KERNEL (1 << 0)
-#define INTR_TABLE_INIT_PHYSICAL (1 << 1)
 
 /**
  * @brief This enum specifies the type of DPC node
@@ -256,13 +254,9 @@ typedef enum
 
 struct Device;
 
-#ifndef __NVOC_CLASS_Device_TYPEDEF__
-#define __NVOC_CLASS_Device_TYPEDEF__
-typedef struct Device Device;
-#endif /* __NVOC_CLASS_Device_TYPEDEF__ */
-
 #ifndef __nvoc_class_id_Device
-#define __nvoc_class_id_Device 0xe0ac20
+#define __nvoc_class_id_Device 0xe0ac20u
+typedef struct Device Device;
 #endif /* __nvoc_class_id_Device */
 
 
@@ -278,10 +272,9 @@ typedef struct Device Device;
 #endif
 
 
-// Metadata with per-class RTTI and vtable with ancestor(s)
+// Metadata with per-class RTTI with ancestor(s)
 struct NVOC_METADATA__Intr;
 struct NVOC_METADATA__OBJENGSTATE;
-struct NVOC_VTABLE__Intr;
 
 struct __nvoc_inner_struc_Intr_1__ {
     NvU32 intrCount;
@@ -307,27 +300,68 @@ struct Intr {
     struct OBJENGSTATE *__nvoc_pbase_OBJENGSTATE;    // engstate super
     struct Intr *__nvoc_pbase_Intr;    // intr
 
-    // Vtable with 20 per-object function pointers
+    // Vtable with 61 per-object function pointers
+    NV_STATUS (*__intrServiceNonStall__)(OBJGPU *, struct Intr * /*this*/, MC_ENGINE_BITVECTOR *, struct THREAD_STATE_NODE *);  // halified (2 hals) body
+    NvU32 (*__intrGetNonStallEnable__)(OBJGPU *, struct Intr * /*this*/, struct THREAD_STATE_NODE *);  // halified (2 hals) body
+    void (*__intrDisableNonStall__)(OBJGPU *, struct Intr * /*this*/, struct THREAD_STATE_NODE *);  // halified (2 hals) body
+    void (*__intrRestoreNonStall__)(OBJGPU *, struct Intr * /*this*/, NvU32, struct THREAD_STATE_NODE *);  // halified (2 hals) body
+    void (*__intrGetStallInterruptMode__)(OBJGPU *, struct Intr * /*this*/, NvU32 *, NvBool *);  // halified (2 hals) body
+    void (*__intrEncodeStallIntrEn__)(OBJGPU *, struct Intr * /*this*/, NvU32, NvU32 *, NvU32 *);  // halified (2 hals) body
     NvU32 (*__intrDecodeStallIntrEn__)(OBJGPU *, struct Intr * /*this*/, NvU32);  // halified (2 hals) body
-    void (*__intrServiceVirtual__)(OBJGPU *, struct Intr * /*this*/);  // halified (2 hals) body
-    NV_STATUS (*__intrTriggerPrivDoorbell__)(OBJGPU *, struct Intr * /*this*/, NvU32);  // halified (2 hals) body
-    void (*__intrGetLocklessVectorsInRmSubtree__)(OBJGPU *, struct Intr * /*this*/, NvU32 (*)[2]);  // halified (2 hals) body
-    NV_STATUS (*__intrGetPendingLowLatencyHwDisplayIntr__)(OBJGPU *, struct Intr * /*this*/, union MC_ENGINE_BITVECTOR *, struct THREAD_STATE_NODE *);  // halified (2 hals) body
+    NV_STATUS (*__intrCheckAndServiceNonReplayableFault__)(OBJGPU *, struct Intr * /*this*/, struct THREAD_STATE_NODE *);  // halified (2 hals) body
+    void (*__intrEnableLeaf__)(OBJGPU *, struct Intr * /*this*/, NvU32);  // halified (2 hals) body
+    void (*__intrDisableLeaf__)(OBJGPU *, struct Intr * /*this*/, NvU32);  // halified (2 hals) body
+    void (*__intrEnableTopNonstall__)(OBJGPU *, struct Intr * /*this*/, struct THREAD_STATE_NODE *);  // halified (2 hals) body
+    void (*__intrDisableTopNonstall__)(OBJGPU *, struct Intr * /*this*/, struct THREAD_STATE_NODE *);  // halified (2 hals) body
+    void (*__intrSetStall__)(OBJGPU *, struct Intr * /*this*/, NvU32, struct THREAD_STATE_NODE *);  // halified (2 hals) body
+    void (*__intrClearLeafVector__)(OBJGPU *, struct Intr * /*this*/, NvU32, struct THREAD_STATE_NODE *);  // halified (2 hals) body
+    NvBool (*__intrIsPending__)(OBJGPU *, struct Intr * /*this*/, NvU16, NvU32, struct THREAD_STATE_NODE *);  // halified (2 hals) body
+    NvBool (*__intrIsVectorPending__)(OBJGPU *, struct Intr * /*this*/, NvU32, struct THREAD_STATE_NODE *);  // halified (2 hals) body
+    NV_STATUS (*__intrSetStallSWIntr__)(OBJGPU *, struct Intr * /*this*/);  // halified (2 hals) body
+    NV_STATUS (*__intrClearStallSWIntr__)(OBJGPU *, struct Intr * /*this*/);  // halified (2 hals) body
+    void (*__intrEnableStallSWIntr__)(OBJGPU *, struct Intr * /*this*/);  // halified (2 hals) body
+    void (*__intrDisableStallSWIntr__)(OBJGPU *, struct Intr * /*this*/);  // halified (2 hals) body
+    NV_STATUS (*__intrTriggerPrivDoorbell__)(OBJGPU *, struct Intr * /*this*/, NvU32);  // halified (3 hals) body
+    void (*__intrRetriggerTopLevel__)(OBJGPU *, struct Intr * /*this*/);  // halified (2 hals) body
+    void (*__intrGetLocklessVectorsInRmSubtree__)(OBJGPU *, struct Intr * /*this*/, NvU32 (*)[2]);  // halified (3 hals) body
+    NV_STATUS (*__intrGetPendingLowLatencyHwDisplayIntr__)(OBJGPU *, struct Intr * /*this*/, MC_ENGINE_BITVECTOR *, struct THREAD_STATE_NODE *);  // halified (3 hals) body
     void (*__intrSetDisplayInterruptEnable__)(OBJGPU *, struct Intr * /*this*/, NvBool, struct THREAD_STATE_NODE *);  // halified (3 hals) body
     void (*__intrCacheDispIntrVectors__)(OBJGPU *, struct Intr * /*this*/);  // halified (3 hals) body
-    NvU32 (*__intrReadRegTopEnSet__)(OBJGPU *, struct Intr * /*this*/, NvU32, struct THREAD_STATE_NODE *);  // halified (2 hals) body
-    void (*__intrWriteRegTopEnSet__)(OBJGPU *, struct Intr * /*this*/, NvU32, NvU32, struct THREAD_STATE_NODE *);  // halified (2 hals) body
-    void (*__intrWriteRegTopEnClear__)(OBJGPU *, struct Intr * /*this*/, NvU32, NvU32, struct THREAD_STATE_NODE *);  // halified (2 hals) body
-    NvU32 (*__intrGetNumLeaves__)(OBJGPU *, struct Intr * /*this*/);  // halified (2 hals) body
-    NvU32 (*__intrGetLeafSize__)(OBJGPU *, struct Intr * /*this*/);  // halified (2 hals) body
-    NvU64 (*__intrGetIntrTopNonStallMask__)(OBJGPU *, struct Intr * /*this*/);  // halified (2 hals) body
+    void (*__intrDumpState__)(OBJGPU *, struct Intr * /*this*/);  // halified (2 hals) body
+    NV_STATUS (*__intrCacheIntrFields__)(OBJGPU *, struct Intr * /*this*/);  // halified (2 hals) body
+    NvU32 (*__intrReadRegLeafEnSet__)(OBJGPU *, struct Intr * /*this*/, NvU32, struct THREAD_STATE_NODE *);  // halified (2 hals) body
+    NvU32 (*__intrReadRegLeaf__)(OBJGPU *, struct Intr * /*this*/, NvU32, struct THREAD_STATE_NODE *);  // halified (2 hals) body
+    NvU32 (*__intrReadRegTopEnSet__)(OBJGPU *, struct Intr * /*this*/, NvU32, struct THREAD_STATE_NODE *);  // halified (3 hals) body
+    NvU32 (*__intrReadRegTop__)(OBJGPU *, struct Intr * /*this*/, NvU32, struct THREAD_STATE_NODE *);  // halified (2 hals) body
+    void (*__intrWriteRegLeafEnSet__)(OBJGPU *, struct Intr * /*this*/, NvU32, NvU32, struct THREAD_STATE_NODE *);  // halified (2 hals) body
+    void (*__intrWriteRegLeafEnClear__)(OBJGPU *, struct Intr * /*this*/, NvU32, NvU32, struct THREAD_STATE_NODE *);  // halified (2 hals) body
+    void (*__intrWriteRegLeaf__)(OBJGPU *, struct Intr * /*this*/, NvU32, NvU32, struct THREAD_STATE_NODE *);  // halified (2 hals) body
+    void (*__intrWriteRegTopEnSet__)(OBJGPU *, struct Intr * /*this*/, NvU32, NvU32, struct THREAD_STATE_NODE *);  // halified (3 hals) body
+    void (*__intrWriteRegTopEnClear__)(OBJGPU *, struct Intr * /*this*/, NvU32, NvU32, struct THREAD_STATE_NODE *);  // halified (3 hals) body
+    NvU32 (*__intrGetNumLeaves__)(OBJGPU *, struct Intr * /*this*/);  // halified (3 hals) body
+    NvU32 (*__intrGetLeafSize__)(OBJGPU *, struct Intr * /*this*/);  // halified (3 hals) body
+    NvU64 (*__intrGetIntrTopNonStallMask__)(OBJGPU *, struct Intr * /*this*/);  // halified (3 hals) body
+    NvU64 (*__intrGetIntrTopLegacyStallMask__)(struct Intr * /*this*/);  // halified (3 hals) body
+    NvU64 (*__intrGetIntrTopLockedMask__)(struct Intr * /*this*/);  // halified (3 hals) body
     void (*__intrSanityCheckEngineIntrStallVector__)(OBJGPU *, struct Intr * /*this*/, NvU32, NvU16);  // halified (3 hals) body
     void (*__intrSanityCheckEngineIntrNotificationVector__)(OBJGPU *, struct Intr * /*this*/, NvU32, NvU16);  // halified (3 hals) body
-    NV_STATUS (*__intrInitSubtreeMap__)(OBJGPU *, struct Intr * /*this*/);  // halified (3 hals) body
+    NV_STATUS (*__intrStateLoad__)(OBJGPU *, struct Intr * /*this*/, NvU32);  // virtual halified (2 hals) override (engstate) base (engstate) body
+    NV_STATUS (*__intrStateUnload__)(OBJGPU *, struct Intr * /*this*/, NvU32);  // virtual halified (2 hals) override (engstate) base (engstate) body
     NV_STATUS (*__intrInitInterruptTable__)(OBJGPU *, struct Intr * /*this*/);  // halified (2 hals)
-    NV_STATUS (*__intrSetIntrMask__)(OBJGPU *, struct Intr * /*this*/, union MC_ENGINE_BITVECTOR *, struct THREAD_STATE_NODE *);  // halified (2 hals) body
+    NV_STATUS (*__intrGetInterruptTable__)(OBJGPU *, struct Intr * /*this*/, InterruptTable **);  // halified (2 hals) body
+    NV_STATUS (*__intrDestroyInterruptTable__)(OBJGPU *, struct Intr * /*this*/);  // halified (2 hals) body
+    void (*__intrServiceStall__)(OBJGPU *, struct Intr * /*this*/);  // halified (2 hals) body
+    void (*__intrServiceStallList__)(OBJGPU *, struct Intr * /*this*/, MC_ENGINE_BITVECTOR *, NvBool);  // halified (2 hals) body
+    void (*__intrServiceStallSingle__)(OBJGPU *, struct Intr * /*this*/, NvU16, NvBool);  // halified (2 hals) body
+    void (*__intrProcessDPCQueue__)(OBJGPU *, struct Intr * /*this*/);  // halified (2 hals) body
+    NV_STATUS (*__intrSetIntrMask__)(OBJGPU *, struct Intr * /*this*/, MC_ENGINE_BITVECTOR *, struct THREAD_STATE_NODE *);  // halified (2 hals) body
     void (*__intrSetIntrEnInHw__)(OBJGPU *, struct Intr * /*this*/, NvU32, struct THREAD_STATE_NODE *);  // halified (2 hals) body
     NvU32 (*__intrGetIntrEnFromHw__)(OBJGPU *, struct Intr * /*this*/, struct THREAD_STATE_NODE *);  // halified (2 hals) body
+    NV_STATUS (*__intrGetPendingStall__)(OBJGPU *, struct Intr * /*this*/, MC_ENGINE_BITVECTOR *, struct THREAD_STATE_NODE *);  // halified (2 hals) body
+    void (*__intrGetAuxiliaryPendingStall__)(OBJGPU *, struct Intr * /*this*/, MC_ENGINE_BITVECTOR *, NvBool, NvU16, struct THREAD_STATE_NODE *);  // halified (2 hals) body
+    NV_STATUS (*__intrGetPendingStallEngines__)(OBJGPU *, struct Intr * /*this*/, NvBool, NvU32, MC_ENGINE_BITVECTOR *, struct THREAD_STATE_NODE *);  // halified (2 hals) body
+    NV_STATUS (*__intrGetPendingDispLowLatencyAndStaticReg__)(OBJGPU *, struct Intr * /*this*/, NvU32 *, MC_ENGINE_BITVECTOR *, struct THREAD_STATE_NODE *);  // halified (3 hals) body
+    NV_STATUS (*__intrGetRemainingPendingStall__)(OBJGPU *, struct Intr * /*this*/, NvU32, MC_ENGINE_BITVECTOR *, struct THREAD_STATE_NODE *);  // halified (2 hals) body
 
     // 9 PDB properties
     NvBool PDB_PROP_INTR_ENABLE_DETAILED_LOGS;
@@ -338,6 +372,7 @@ struct Intr {
     NvBool PDB_PROP_INTR_DISABLE_PER_INTR_DPC_QUEUEING;
     NvBool PDB_PROP_INTR_USE_INTR_MASK_FOR_LOCKING;
     NvBool PDB_PROP_INTR_MASK_SUPPORTED;
+//  NvBool PDB_PROP_INTR_IS_MISSING inherited from OBJENGSTATE
 
     // Data members
     NvU32 nonStallPmcIntrMask;
@@ -347,63 +382,42 @@ struct Intr {
     NvU32 accessCntrIntrVector;
     NvU32 displayIntrVector;
     NvU32 displayLowLatencyIntrVector;
+    NvU32 tsgPreemptIntrVector[64];
+    NvU32 runlistPreemptIntrVector[64];
     NvU64 intrTopEnMask;
     InterruptTable intrTable;
-    IntrServiceRecord intrServiceTable[179];
+    IntrServiceRecord intrServiceTable[320];
     InterruptEntry *(vectorToMcIdx[1]);
     NvLength vectorToMcIdxCounts[1];
     NvBool bDefaultNonstallNotify;
     NvBool bUseLegacyVectorAssignment;
-    NV2080_INTR_CATEGORY_SUBTREE_MAP subtreeMap[7];
+    NV2080_INTR_CATEGORY_SUBTREE_MAP subtreeMap[8];
+    NvU32 disabledGinMessage;
     NvBool bDpcStarted;
-    union MC_ENGINE_BITVECTOR pmcIntrPending;
+    MC_ENGINE_BITVECTOR pmcIntrPending;
     DPCQUEUE dpcQueue;
     NvU32 intrStuckThreshold;
     INTR_MASK intrMask;
-    union MC_ENGINE_BITVECTOR helperEngineMask;
+    MC_ENGINE_BITVECTOR helperEngineMask;
     NvU32 intrEn0;
     NvU32 intrCachedEn0;
     NvU32 intrCachedEnSet;
     NvU32 intrCachedEnClear;
-    NvU32 intrEn0Orig;
     NvBool halIntrEnabled;
     NvU32 saveIntrEn0;
-    struct __nvoc_inner_struc_Intr_1__ longIntrStats[179];
+    struct __nvoc_inner_struc_Intr_1__ longIntrStats[320];
 };
 
 
-// Vtable with 14 per-class function pointers
-struct NVOC_VTABLE__Intr {
-    NV_STATUS (*__intrConstructEngine__)(OBJGPU *, struct Intr * /*this*/, ENGDESCRIPTOR);  // virtual override (engstate) base (engstate)
-    NV_STATUS (*__intrStatePreInitLocked__)(OBJGPU *, struct Intr * /*this*/);  // virtual override (engstate) base (engstate)
-    NV_STATUS (*__intrStateInitUnlocked__)(OBJGPU *, struct Intr * /*this*/);  // virtual override (engstate) base (engstate)
-    NV_STATUS (*__intrStateInitLocked__)(OBJGPU *, struct Intr * /*this*/);  // virtual override (engstate) base (engstate)
-    void (*__intrStateDestroy__)(OBJGPU *, struct Intr * /*this*/);  // virtual override (engstate) base (engstate)
-    NV_STATUS (*__intrStateLoad__)(OBJGPU *, struct Intr * /*this*/, NvU32);  // virtual halified (singleton optimized) override (engstate) base (engstate) body
-    NV_STATUS (*__intrStateUnload__)(OBJGPU *, struct Intr * /*this*/, NvU32);  // virtual halified (singleton optimized) override (engstate) base (engstate) body
-    void (*__intrInitMissing__)(struct OBJGPU *, struct Intr * /*this*/);  // virtual inherited (engstate) base (engstate)
-    NV_STATUS (*__intrStatePreInitUnlocked__)(struct OBJGPU *, struct Intr * /*this*/);  // virtual inherited (engstate) base (engstate)
-    NV_STATUS (*__intrStatePreLoad__)(struct OBJGPU *, struct Intr * /*this*/, NvU32);  // virtual inherited (engstate) base (engstate)
-    NV_STATUS (*__intrStatePostLoad__)(struct OBJGPU *, struct Intr * /*this*/, NvU32);  // virtual inherited (engstate) base (engstate)
-    NV_STATUS (*__intrStatePreUnload__)(struct OBJGPU *, struct Intr * /*this*/, NvU32);  // virtual inherited (engstate) base (engstate)
-    NV_STATUS (*__intrStatePostUnload__)(struct OBJGPU *, struct Intr * /*this*/, NvU32);  // virtual inherited (engstate) base (engstate)
-    NvBool (*__intrIsPresent__)(struct OBJGPU *, struct Intr * /*this*/);  // virtual inherited (engstate) base (engstate)
-};
-
-// Metadata with per-class RTTI and vtable with ancestor(s)
+// Metadata with per-class RTTI with ancestor(s)
 struct NVOC_METADATA__Intr {
     const struct NVOC_RTTI rtti;
     const struct NVOC_METADATA__OBJENGSTATE metadata__OBJENGSTATE;
-    const struct NVOC_VTABLE__Intr vtable;
 };
 
-#ifndef __NVOC_CLASS_Intr_TYPEDEF__
-#define __NVOC_CLASS_Intr_TYPEDEF__
-typedef struct Intr Intr;
-#endif /* __NVOC_CLASS_Intr_TYPEDEF__ */
-
 #ifndef __nvoc_class_id_Intr
-#define __nvoc_class_id_Intr 0xc06e44
+#define __nvoc_class_id_Intr 0xc06e44u
+typedef struct Intr Intr;
 #endif /* __nvoc_class_id_Intr */
 
 // Casting support
@@ -420,52 +434,643 @@ extern const struct NVOC_CLASS_DEF __nvoc_class_def_Intr;
 #endif //__nvoc_intr_h_disabled
 
 // Property macros
+#define PDB_PROP_INTR_ENABLE_DETAILED_LOGS_BASE_CAST
+#define PDB_PROP_INTR_ENABLE_DETAILED_LOGS_BASE_NAME PDB_PROP_INTR_ENABLE_DETAILED_LOGS
 #define PDB_PROP_INTR_HOST_DRIVEN_ENGINES_REMOVED_FROM_PMC_BASE_CAST
 #define PDB_PROP_INTR_HOST_DRIVEN_ENGINES_REMOVED_FROM_PMC_BASE_NAME PDB_PROP_INTR_HOST_DRIVEN_ENGINES_REMOVED_FROM_PMC
+#define PDB_PROP_INTR_READ_ONLY_EVEN_NUMBERED_INTR_LEAF_REGS_BASE_CAST
+#define PDB_PROP_INTR_READ_ONLY_EVEN_NUMBERED_INTR_LEAF_REGS_BASE_NAME PDB_PROP_INTR_READ_ONLY_EVEN_NUMBERED_INTR_LEAF_REGS
+#define PDB_PROP_INTR_ENUMERATIONS_ON_ENGINE_RESET_BASE_CAST
+#define PDB_PROP_INTR_ENUMERATIONS_ON_ENGINE_RESET_BASE_NAME PDB_PROP_INTR_ENUMERATIONS_ON_ENGINE_RESET
+#define PDB_PROP_INTR_USE_TOP_EN_FOR_VBLANK_HANDLING_BASE_CAST
+#define PDB_PROP_INTR_USE_TOP_EN_FOR_VBLANK_HANDLING_BASE_NAME PDB_PROP_INTR_USE_TOP_EN_FOR_VBLANK_HANDLING
+#define PDB_PROP_INTR_DISABLE_PER_INTR_DPC_QUEUEING_BASE_CAST
+#define PDB_PROP_INTR_DISABLE_PER_INTR_DPC_QUEUEING_BASE_NAME PDB_PROP_INTR_DISABLE_PER_INTR_DPC_QUEUEING
 #define PDB_PROP_INTR_USE_INTR_MASK_FOR_LOCKING_BASE_CAST
 #define PDB_PROP_INTR_USE_INTR_MASK_FOR_LOCKING_BASE_NAME PDB_PROP_INTR_USE_INTR_MASK_FOR_LOCKING
 #define PDB_PROP_INTR_MASK_SUPPORTED_BASE_CAST
 #define PDB_PROP_INTR_MASK_SUPPORTED_BASE_NAME PDB_PROP_INTR_MASK_SUPPORTED
 #define PDB_PROP_INTR_IS_MISSING_BASE_CAST __nvoc_base_OBJENGSTATE.
 #define PDB_PROP_INTR_IS_MISSING_BASE_NAME PDB_PROP_ENGSTATE_IS_MISSING
-#define PDB_PROP_INTR_ENABLE_DETAILED_LOGS_BASE_CAST
-#define PDB_PROP_INTR_ENABLE_DETAILED_LOGS_BASE_NAME PDB_PROP_INTR_ENABLE_DETAILED_LOGS
-#define PDB_PROP_INTR_USE_TOP_EN_FOR_VBLANK_HANDLING_BASE_CAST
-#define PDB_PROP_INTR_USE_TOP_EN_FOR_VBLANK_HANDLING_BASE_NAME PDB_PROP_INTR_USE_TOP_EN_FOR_VBLANK_HANDLING
-#define PDB_PROP_INTR_ENUMERATIONS_ON_ENGINE_RESET_BASE_CAST
-#define PDB_PROP_INTR_ENUMERATIONS_ON_ENGINE_RESET_BASE_NAME PDB_PROP_INTR_ENUMERATIONS_ON_ENGINE_RESET
-#define PDB_PROP_INTR_READ_ONLY_EVEN_NUMBERED_INTR_LEAF_REGS_BASE_CAST
-#define PDB_PROP_INTR_READ_ONLY_EVEN_NUMBERED_INTR_LEAF_REGS_BASE_NAME PDB_PROP_INTR_READ_ONLY_EVEN_NUMBERED_INTR_LEAF_REGS
-#define PDB_PROP_INTR_DISABLE_PER_INTR_DPC_QUEUEING_BASE_CAST
-#define PDB_PROP_INTR_DISABLE_PER_INTR_DPC_QUEUEING_BASE_NAME PDB_PROP_INTR_DISABLE_PER_INTR_DPC_QUEUEING
 
-NV_STATUS __nvoc_objCreateDynamic_Intr(Intr**, Dynamic*, NvU32, va_list);
+
+NV_STATUS __nvoc_objCreateDynamic_Intr(Dynamic**, Dynamic*, NvU32, va_list);
 
 NV_STATUS __nvoc_objCreate_Intr(Intr**, Dynamic*, NvU32);
-#define __objCreate_Intr(ppNewObj, pParent, createFlags) \
-    __nvoc_objCreate_Intr((ppNewObj), staticCast((pParent), Dynamic), (createFlags))
+#define __objCreate_Intr(__nvoc_ppNewObj, __nvoc_pParent, __nvoc_createFlags) \
+    __nvoc_objCreate_Intr((__nvoc_ppNewObj), staticCast((__nvoc_pParent), Dynamic), (__nvoc_createFlags))
 
 
-// Wrapper macros
-#define intrConstructEngine_FNPTR(pIntr) pIntr->__nvoc_metadata_ptr->vtable.__intrConstructEngine__
+// Wrapper macros for implementation functions
+void intrDestruct_IMPL(struct Intr *pIntr);
+#define __nvoc_intrDestruct(pIntr) intrDestruct_IMPL(pIntr)
+
+NV_STATUS intrServiceNonStallBottomHalf_IMPL(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4);
+#ifdef __nvoc_intr_h_disabled
+static inline NV_STATUS intrServiceNonStallBottomHalf(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_intr_h_disabled
+#define intrServiceNonStallBottomHalf(pGpu, pIntr, arg3, arg4) intrServiceNonStallBottomHalf_IMPL(pGpu, pIntr, arg3, arg4)
+#endif // __nvoc_intr_h_disabled
+
+#ifdef __nvoc_intr_h_disabled
+static inline NV_STATUS intrCheckFecsEventbufferPending(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg3, NvBool *arg4) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_intr_h_disabled
+#define intrCheckFecsEventbufferPending(pGpu, pIntr, arg3, arg4) intrCheckFecsEventbufferPending_IMPL(pGpu, pIntr, arg3, arg4)
+#endif // __nvoc_intr_h_disabled
+
+#ifdef __nvoc_intr_h_disabled
+static inline NV_STATUS intrCheckAndServiceFecsEventbuffer(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_intr_h_disabled
+#define intrCheckAndServiceFecsEventbuffer(pGpu, pIntr, arg3, arg4) intrCheckAndServiceFecsEventbuffer_IMPL(pGpu, pIntr, arg3, arg4)
+#endif // __nvoc_intr_h_disabled
+
+#ifdef __nvoc_intr_h_disabled
+static inline NV_STATUS intrStateDestroyPhysical(OBJGPU *pGpu, struct Intr *pIntr) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_intr_h_disabled
+#define intrStateDestroyPhysical(pGpu, pIntr) intrStateDestroyPhysical_ac1694(pGpu, pIntr)
+#endif // __nvoc_intr_h_disabled
+
+#ifdef __nvoc_intr_h_disabled
+static inline NV_STATUS intrGetPendingNonStall(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_intr_h_disabled
+#define intrGetPendingNonStall(pGpu, pIntr, arg3, arg4) intrGetPendingNonStall_TU102(pGpu, pIntr, arg3, arg4)
+#endif // __nvoc_intr_h_disabled
+
+NV_STATUS intrServiceNotificationRecords_IMPL(OBJGPU *pGpu, struct Intr *pIntr, NvU16 mcEngineIdx, struct THREAD_STATE_NODE *arg4);
+#ifdef __nvoc_intr_h_disabled
+static inline NV_STATUS intrServiceNotificationRecords(OBJGPU *pGpu, struct Intr *pIntr, NvU16 mcEngineIdx, struct THREAD_STATE_NODE *arg4) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_intr_h_disabled
+#define intrServiceNotificationRecords(pGpu, pIntr, mcEngineIdx, arg4) intrServiceNotificationRecords_IMPL(pGpu, pIntr, mcEngineIdx, arg4)
+#endif // __nvoc_intr_h_disabled
+
+#ifdef __nvoc_intr_h_disabled
+static inline NvU32 intrGetStallBaseVector(OBJGPU *pGpu, struct Intr *pIntr) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return 0;
+}
+#else // __nvoc_intr_h_disabled
+#define intrGetStallBaseVector(pGpu, pIntr) intrGetStallBaseVector_b2b553(pGpu, pIntr)
+#endif // __nvoc_intr_h_disabled
+
+#ifdef __nvoc_intr_h_disabled
+static inline void intrDisableVirtualIntrLeaf(OBJGPU *pGpu, struct Intr *pIntr, NvU32 gfid) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+}
+#else // __nvoc_intr_h_disabled
+#define intrDisableVirtualIntrLeaf(pGpu, pIntr, gfid) intrDisableVirtualIntrLeaf_f2d351(pGpu, pIntr, gfid)
+#endif // __nvoc_intr_h_disabled
+
+#ifdef __nvoc_intr_h_disabled
+static inline void intrResetIntrRegistersForVF(OBJGPU *pGpu, struct Intr *pIntr, NvU32 gfid) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+}
+#else // __nvoc_intr_h_disabled
+#define intrResetIntrRegistersForVF(pGpu, pIntr, gfid) intrResetIntrRegistersForVF_d44104(pGpu, pIntr, gfid)
+#endif // __nvoc_intr_h_disabled
+
+#ifdef __nvoc_intr_h_disabled
+static inline NV_STATUS intrSaveIntrRegValue(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 *arg4, NvU32 *arg5) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_intr_h_disabled
+#define intrSaveIntrRegValue(pGpu, pIntr, arg3, arg4, arg5) intrSaveIntrRegValue_395e98(pGpu, pIntr, arg3, arg4, arg5)
+#endif // __nvoc_intr_h_disabled
+
+#ifdef __nvoc_intr_h_disabled
+static inline NV_STATUS intrRestoreIntrRegValue(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, NvU32 *arg5) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_intr_h_disabled
+#define intrRestoreIntrRegValue(pGpu, pIntr, arg3, arg4, arg5) intrRestoreIntrRegValue_395e98(pGpu, pIntr, arg3, arg4, arg5)
+#endif // __nvoc_intr_h_disabled
+
+#ifdef __nvoc_intr_h_disabled
+static inline NV_STATUS intrTriggerCpuDoorbellForVF(OBJGPU *pGpu, struct Intr *pIntr, NvU32 gfid, NvBool bRearmIntr) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_intr_h_disabled
+#define intrTriggerCpuDoorbellForVF(pGpu, pIntr, gfid, bRearmIntr) intrTriggerCpuDoorbellForVF_395e98(pGpu, pIntr, gfid, bRearmIntr)
+#endif // __nvoc_intr_h_disabled
+
+NvU64 intrGetUvmSharedLeafEnDisableMask_IMPL(OBJGPU *pGpu, struct Intr *pIntr);
+#ifdef __nvoc_intr_h_disabled
+static inline NvU64 intrGetUvmSharedLeafEnDisableMask(OBJGPU *pGpu, struct Intr *pIntr) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return 0;
+}
+#else // __nvoc_intr_h_disabled
+#define intrGetUvmSharedLeafEnDisableMask(pGpu, pIntr) intrGetUvmSharedLeafEnDisableMask_IMPL(pGpu, pIntr)
+#endif // __nvoc_intr_h_disabled
+
+#ifdef __nvoc_intr_h_disabled
+static inline void intrCachePreemptIntrVectors(OBJGPU *pGpu, struct Intr *pIntr) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+}
+#else // __nvoc_intr_h_disabled
+#define intrCachePreemptIntrVectors(pGpu, pIntr) intrCachePreemptIntrVectors_d44104(pGpu, pIntr)
+#endif // __nvoc_intr_h_disabled
+
+NV_STATUS intrGetSubtreeRange_IMPL(struct Intr *pIntr, NV2080_INTR_CATEGORY category, NV2080_INTR_CATEGORY_SUBTREE_MAP *pRange);
+#ifdef __nvoc_intr_h_disabled
+static inline NV_STATUS intrGetSubtreeRange(struct Intr *pIntr, NV2080_INTR_CATEGORY category, NV2080_INTR_CATEGORY_SUBTREE_MAP *pRange) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_intr_h_disabled
+#define intrGetSubtreeRange(pIntr, category, pRange) intrGetSubtreeRange_IMPL(pIntr, category, pRange)
+#endif // __nvoc_intr_h_disabled
+
+NvU64 intrGetIntrTopCategoryMask_IMPL(struct Intr *pIntr, NV2080_INTR_CATEGORY category);
+#ifdef __nvoc_intr_h_disabled
+static inline NvU64 intrGetIntrTopCategoryMask(struct Intr *pIntr, NV2080_INTR_CATEGORY category) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return 0;
+}
+#else // __nvoc_intr_h_disabled
+#define intrGetIntrTopCategoryMask(pIntr, category) intrGetIntrTopCategoryMask_IMPL(pIntr, category)
+#endif // __nvoc_intr_h_disabled
+
+#ifdef __nvoc_intr_h_disabled
+static inline NV_STATUS intrRouteInterruptsToSystemFirmware(OBJGPU *pGpu, struct Intr *pIntr, NvBool bEnable) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_intr_h_disabled
+#define intrRouteInterruptsToSystemFirmware(pGpu, pIntr, bEnable) intrRouteInterruptsToSystemFirmware_ac1694(pGpu, pIntr, bEnable)
+#endif // __nvoc_intr_h_disabled
+
+#ifdef __nvoc_intr_h_disabled
+static inline NV_STATUS intrInitDynamicInterruptTable(OBJGPU *pGpu, struct Intr *pIntr, struct OBJFIFO *arg3, InterruptTable *arg4) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_intr_h_disabled
+#define intrInitDynamicInterruptTable(pGpu, pIntr, arg3, arg4) intrInitDynamicInterruptTable_f4f420(pGpu, pIntr, arg3, arg4)
+#endif // __nvoc_intr_h_disabled
+
+#ifdef __nvoc_intr_h_disabled
+static inline NV_STATUS intrInitAnyInterruptTable(OBJGPU *pGpu, struct Intr *pIntr, InterruptTable *pIntrTable) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_intr_h_disabled
+#define intrInitAnyInterruptTable(pGpu, pIntr, pIntrTable) intrInitAnyInterruptTable_f4f420(pGpu, pIntr, pIntrTable)
+#endif // __nvoc_intr_h_disabled
+
+#ifdef __nvoc_intr_h_disabled
+static inline NV_STATUS intrInitSubtreeMap(OBJGPU *pGpu, struct Intr *pIntr) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_intr_h_disabled
+#define intrInitSubtreeMap(pGpu, pIntr) intrInitSubtreeMap_395e98(pGpu, pIntr)
+#endif // __nvoc_intr_h_disabled
+
+#ifdef __nvoc_intr_h_disabled
+static inline NV_STATUS intrGetStaticVFmcEngines(OBJGPU *pGpu, struct Intr *pIntr, NvU16 **ppMcEngines, NvU32 *pCount) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_intr_h_disabled
+#define intrGetStaticVFmcEngines(pGpu, pIntr, ppMcEngines, pCount) intrGetStaticVFmcEngines_f4f420(pGpu, pIntr, ppMcEngines, pCount)
+#endif // __nvoc_intr_h_disabled
+
+#ifdef __nvoc_intr_h_disabled
+static inline NV_STATUS intrGetStaticInterruptTable(OBJGPU *pGpu, struct Intr *pIntr, InterruptTable *pTable) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_intr_h_disabled
+#define intrGetStaticInterruptTable(pGpu, pIntr, pTable) intrGetStaticInterruptTable_f4f420(pGpu, pIntr, pTable)
+#endif // __nvoc_intr_h_disabled
+
+NV_STATUS intrSetInterruptEntry_IMPL(struct Intr *pIntr, INTR_TREE tree, NvU32 vector, const InterruptEntry *pEntry);
+#ifdef __nvoc_intr_h_disabled
+static inline NV_STATUS intrSetInterruptEntry(struct Intr *pIntr, INTR_TREE tree, NvU32 vector, const InterruptEntry *pEntry) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_intr_h_disabled
+#define intrSetInterruptEntry(pIntr, tree, vector, pEntry) intrSetInterruptEntry_IMPL(pIntr, tree, vector, pEntry)
+#endif // __nvoc_intr_h_disabled
+
+#ifdef __nvoc_intr_h_disabled
+static inline NV_STATUS intrInitGPUHostInterruptTable(OBJGPU *pGpu, struct Intr *pIntr, InterruptTable *pIntrTable) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_intr_h_disabled
+#define intrInitGPUHostInterruptTable(pGpu, pIntr, pIntrTable) intrInitGPUHostInterruptTable_f4f420(pGpu, pIntr, pIntrTable)
+#endif // __nvoc_intr_h_disabled
+
+#ifdef __nvoc_intr_h_disabled
+static inline NV_STATUS intrInitEngineSchedInterruptTable(OBJGPU *pGpu, struct Intr *pIntr, InterruptTable *pIntrTable) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_intr_h_disabled
+#define intrInitEngineSchedInterruptTable(pGpu, pIntr, pIntrTable) intrInitEngineSchedInterruptTable_f4f420(pGpu, pIntr, pIntrTable)
+#endif // __nvoc_intr_h_disabled
+
+#ifdef __nvoc_intr_h_disabled
+static inline void intrInitPbdmaNotifyCtrlRouting(OBJGPU *pGpu, struct Intr *pIntr) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+}
+#else // __nvoc_intr_h_disabled
+#define intrInitPbdmaNotifyCtrlRouting(pGpu, pIntr) intrInitPbdmaNotifyCtrlRouting_d44104(pGpu, pIntr)
+#endif // __nvoc_intr_h_disabled
+
+void intrServiceStallListAllGpusCond_IMPL(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg3, NvBool arg4);
+#ifdef __nvoc_intr_h_disabled
+static inline void intrServiceStallListAllGpusCond(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg3, NvBool arg4) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+}
+#else // __nvoc_intr_h_disabled
+#define intrServiceStallListAllGpusCond(pGpu, pIntr, arg3, arg4) intrServiceStallListAllGpusCond_IMPL(pGpu, pIntr, arg3, arg4)
+#endif // __nvoc_intr_h_disabled
+
+void intrServiceStallListDevice_IMPL(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg3, NvBool arg4);
+#ifdef __nvoc_intr_h_disabled
+static inline void intrServiceStallListDevice(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg3, NvBool arg4) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+}
+#else // __nvoc_intr_h_disabled
+#define intrServiceStallListDevice(pGpu, pIntr, arg3, arg4) intrServiceStallListDevice_IMPL(pGpu, pIntr, arg3, arg4)
+#endif // __nvoc_intr_h_disabled
+
+NvU32 intrServiceInterruptRecords_IMPL(OBJGPU *pGpu, struct Intr *pIntr, NvU16 arg3, NvBool *arg4);
+#ifdef __nvoc_intr_h_disabled
+static inline NvU32 intrServiceInterruptRecords(OBJGPU *pGpu, struct Intr *pIntr, NvU16 arg3, NvBool *arg4) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return 0;
+}
+#else // __nvoc_intr_h_disabled
+#define intrServiceInterruptRecords(pGpu, pIntr, arg3, arg4) intrServiceInterruptRecords_IMPL(pGpu, pIntr, arg3, arg4)
+#endif // __nvoc_intr_h_disabled
+
+void intrQueueDpc_IMPL(OBJGPU *pGpu, struct Intr *pIntr, DPCQUEUE *arg3, DPCNODE *arg4);
+#ifdef __nvoc_intr_h_disabled
+static inline void intrQueueDpc(OBJGPU *pGpu, struct Intr *pIntr, DPCQUEUE *arg3, DPCNODE *arg4) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+}
+#else // __nvoc_intr_h_disabled
+#define intrQueueDpc(pGpu, pIntr, arg3, arg4) intrQueueDpc_IMPL(pGpu, pIntr, arg3, arg4)
+#endif // __nvoc_intr_h_disabled
+
+DPCNODE * intrDequeueDpc_IMPL(OBJGPU *pGpu, struct Intr *pIntr, DPCQUEUE *arg3);
+#ifdef __nvoc_intr_h_disabled
+static inline DPCNODE * intrDequeueDpc(OBJGPU *pGpu, struct Intr *pIntr, DPCQUEUE *arg3) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return NULL;
+}
+#else // __nvoc_intr_h_disabled
+#define intrDequeueDpc(pGpu, pIntr, arg3) intrDequeueDpc_IMPL(pGpu, pIntr, arg3)
+#endif // __nvoc_intr_h_disabled
+
+NvBool intrIsDpcQueueEmpty_IMPL(OBJGPU *pGpu, struct Intr *pIntr, DPCQUEUE *arg3);
+#ifdef __nvoc_intr_h_disabled
+static inline NvBool intrIsDpcQueueEmpty(OBJGPU *pGpu, struct Intr *pIntr, DPCQUEUE *arg3) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return NV_FALSE;
+}
+#else // __nvoc_intr_h_disabled
+#define intrIsDpcQueueEmpty(pGpu, pIntr, arg3) intrIsDpcQueueEmpty_IMPL(pGpu, pIntr, arg3)
+#endif // __nvoc_intr_h_disabled
+
+DPCQUEUE * intrGetDpcQueue_IMPL(OBJGPU *pGpu, struct Intr *pIntr);
+#ifdef __nvoc_intr_h_disabled
+static inline DPCQUEUE * intrGetDpcQueue(OBJGPU *pGpu, struct Intr *pIntr) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return NULL;
+}
+#else // __nvoc_intr_h_disabled
+#define intrGetDpcQueue(pGpu, pIntr) intrGetDpcQueue_IMPL(pGpu, pIntr)
+#endif // __nvoc_intr_h_disabled
+
+NvU64 intrGetLastDpcExecutionTime_IMPL(OBJGPU *pGpu, struct Intr *pIntr);
+#ifdef __nvoc_intr_h_disabled
+static inline NvU64 intrGetLastDpcExecutionTime(OBJGPU *pGpu, struct Intr *pIntr) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return 0;
+}
+#else // __nvoc_intr_h_disabled
+#define intrGetLastDpcExecutionTime(pGpu, pIntr) intrGetLastDpcExecutionTime_IMPL(pGpu, pIntr)
+#endif // __nvoc_intr_h_disabled
+
+NvU64 intrGetTotalDpcExecutionTime_IMPL(OBJGPU *pGpu, struct Intr *pIntr);
+#ifdef __nvoc_intr_h_disabled
+static inline NvU64 intrGetTotalDpcExecutionTime(OBJGPU *pGpu, struct Intr *pIntr) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return 0;
+}
+#else // __nvoc_intr_h_disabled
+#define intrGetTotalDpcExecutionTime(pGpu, pIntr) intrGetTotalDpcExecutionTime_IMPL(pGpu, pIntr)
+#endif // __nvoc_intr_h_disabled
+
+void intrQueueInterruptBasedDpc_IMPL(OBJGPU *pGpu, struct Intr *pIntr, NvU16 arg3);
+#ifdef __nvoc_intr_h_disabled
+static inline void intrQueueInterruptBasedDpc(OBJGPU *pGpu, struct Intr *pIntr, NvU16 arg3) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+}
+#else // __nvoc_intr_h_disabled
+#define intrQueueInterruptBasedDpc(pGpu, pIntr, arg3) intrQueueInterruptBasedDpc_IMPL(pGpu, pIntr, arg3)
+#endif // __nvoc_intr_h_disabled
+
+void intrReenableIntrMask_IMPL(OBJGPU *pGpu, struct Intr *pIntr);
+#ifdef __nvoc_intr_h_disabled
+static inline void intrReenableIntrMask(OBJGPU *pGpu, struct Intr *pIntr) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+}
+#else // __nvoc_intr_h_disabled
+#define intrReenableIntrMask(pGpu, pIntr) intrReenableIntrMask_IMPL(pGpu, pIntr)
+#endif // __nvoc_intr_h_disabled
+
+NvU32 intrConvertEngineMaskToPmcIntrMask_IMPL(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg3);
+#ifdef __nvoc_intr_h_disabled
+static inline NvU32 intrConvertEngineMaskToPmcIntrMask(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg3) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return 0;
+}
+#else // __nvoc_intr_h_disabled
+#define intrConvertEngineMaskToPmcIntrMask(pGpu, pIntr, arg3) intrConvertEngineMaskToPmcIntrMask_IMPL(pGpu, pIntr, arg3)
+#endif // __nvoc_intr_h_disabled
+
+void intrConvertPmcIntrMaskToEngineMask_IMPL(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, MC_ENGINE_BITVECTOR *arg4);
+#ifdef __nvoc_intr_h_disabled
+static inline void intrConvertPmcIntrMaskToEngineMask(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, MC_ENGINE_BITVECTOR *arg4) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+}
+#else // __nvoc_intr_h_disabled
+#define intrConvertPmcIntrMaskToEngineMask(pGpu, pIntr, arg3, arg4) intrConvertPmcIntrMaskToEngineMask_IMPL(pGpu, pIntr, arg3, arg4)
+#endif // __nvoc_intr_h_disabled
+
+INTR_TABLE_ENTRY * intrGetInterruptTableEntryFromEngineId_IMPL(OBJGPU *pGpu, struct Intr *pIntr, NvU16 mcEngineId, NvBool bNonStall);
+#ifdef __nvoc_intr_h_disabled
+static inline INTR_TABLE_ENTRY * intrGetInterruptTableEntryFromEngineId(OBJGPU *pGpu, struct Intr *pIntr, NvU16 mcEngineId, NvBool bNonStall) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return NULL;
+}
+#else // __nvoc_intr_h_disabled
+#define intrGetInterruptTableEntryFromEngineId(pGpu, pIntr, mcEngineId, bNonStall) intrGetInterruptTableEntryFromEngineId_IMPL(pGpu, pIntr, mcEngineId, bNonStall)
+#endif // __nvoc_intr_h_disabled
+
+NvU32 intrGetVectorFromEngineId_IMPL(OBJGPU *pGpu, struct Intr *pIntr, NvU16 mcEngineId, NvBool bNonStall);
+#ifdef __nvoc_intr_h_disabled
+static inline NvU32 intrGetVectorFromEngineId(OBJGPU *pGpu, struct Intr *pIntr, NvU16 mcEngineId, NvBool bNonStall) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return 0;
+}
+#else // __nvoc_intr_h_disabled
+#define intrGetVectorFromEngineId(pGpu, pIntr, mcEngineId, bNonStall) intrGetVectorFromEngineId_IMPL(pGpu, pIntr, mcEngineId, bNonStall)
+#endif // __nvoc_intr_h_disabled
+
+NV_STATUS intrGetSmallestNotificationVector_IMPL(OBJGPU *pGpu, struct Intr *pIntr, NvU32 *arg3);
+#ifdef __nvoc_intr_h_disabled
+static inline NV_STATUS intrGetSmallestNotificationVector(OBJGPU *pGpu, struct Intr *pIntr, NvU32 *arg3) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_intr_h_disabled
+#define intrGetSmallestNotificationVector(pGpu, pIntr, arg3) intrGetSmallestNotificationVector_IMPL(pGpu, pIntr, arg3)
+#endif // __nvoc_intr_h_disabled
+
+void intrSetIntrMaskUnblocked_IMPL(struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg2);
+#ifdef __nvoc_intr_h_disabled
+static inline void intrSetIntrMaskUnblocked(struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg2) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+}
+#else // __nvoc_intr_h_disabled
+#define intrSetIntrMaskUnblocked(pIntr, arg2) intrSetIntrMaskUnblocked_IMPL(pIntr, arg2)
+#endif // __nvoc_intr_h_disabled
+
+void intrGetIntrMaskUnblocked_IMPL(struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg2);
+#ifdef __nvoc_intr_h_disabled
+static inline void intrGetIntrMaskUnblocked(struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg2) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+}
+#else // __nvoc_intr_h_disabled
+#define intrGetIntrMaskUnblocked(pIntr, arg2) intrGetIntrMaskUnblocked_IMPL(pIntr, arg2)
+#endif // __nvoc_intr_h_disabled
+
+void intrSetIntrMaskFlags_IMPL(struct Intr *pIntr, NvU32 arg2);
+#ifdef __nvoc_intr_h_disabled
+static inline void intrSetIntrMaskFlags(struct Intr *pIntr, NvU32 arg2) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+}
+#else // __nvoc_intr_h_disabled
+#define intrSetIntrMaskFlags(pIntr, arg2) intrSetIntrMaskFlags_IMPL(pIntr, arg2)
+#endif // __nvoc_intr_h_disabled
+
+NvU32 intrGetIntrMaskFlags_IMPL(struct Intr *pIntr);
+#ifdef __nvoc_intr_h_disabled
+static inline NvU32 intrGetIntrMaskFlags(struct Intr *pIntr) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return 0;
+}
+#else // __nvoc_intr_h_disabled
+#define intrGetIntrMaskFlags(pIntr) intrGetIntrMaskFlags_IMPL(pIntr)
+#endif // __nvoc_intr_h_disabled
+
+#ifdef __nvoc_intr_h_disabled
+static inline NV_STATUS intrGetIntrMask(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_intr_h_disabled
+#define intrGetIntrMask(pGpu, pIntr, arg3, arg4) intrGetIntrMask_GP100(pGpu, pIntr, arg3, arg4)
+#endif // __nvoc_intr_h_disabled
+
+#ifdef __nvoc_intr_h_disabled
+static inline NV_STATUS intrGetEccIntrMaskOffset(OBJGPU *pGpu, struct Intr *pIntr, NvU32 *arg3, NvU32 *arg4) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_intr_h_disabled
+#define intrGetEccIntrMaskOffset(pGpu, pIntr, arg3, arg4) intrGetEccIntrMaskOffset_f4f420(pGpu, pIntr, arg3, arg4)
+#endif // __nvoc_intr_h_disabled
+
+#ifdef __nvoc_intr_h_disabled
+static inline NV_STATUS intrGetNvlinkIntrMaskOffset(OBJGPU *pGpu, struct Intr *pIntr, NvU32 *arg3, NvU32 *arg4) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_intr_h_disabled
+#define intrGetNvlinkIntrMaskOffset(pGpu, pIntr, arg3, arg4) intrGetNvlinkIntrMaskOffset_f4f420(pGpu, pIntr, arg3, arg4)
+#endif // __nvoc_intr_h_disabled
+
+#ifdef __nvoc_intr_h_disabled
+static inline NvBool intrRequiresPossibleErrorNotifier(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *pEngines) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return NV_FALSE;
+}
+#else // __nvoc_intr_h_disabled
+#define intrRequiresPossibleErrorNotifier(pGpu, pIntr, pEngines) intrRequiresPossibleErrorNotifier_d69453(pGpu, pIntr, pEngines)
+#endif // __nvoc_intr_h_disabled
+
+#ifdef __nvoc_intr_h_disabled
+static inline NvU32 intrReadErrCont(OBJGPU *pGpu, struct Intr *pIntr) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return 0;
+}
+#else // __nvoc_intr_h_disabled
+#define intrReadErrCont(pGpu, pIntr) intrReadErrCont_b2b553(pGpu, pIntr)
+#endif // __nvoc_intr_h_disabled
+
+void intrSetIntrEn_IMPL(struct Intr *pIntr, NvU32 arg2);
+#ifdef __nvoc_intr_h_disabled
+static inline void intrSetIntrEn(struct Intr *pIntr, NvU32 arg2) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+}
+#else // __nvoc_intr_h_disabled
+#define intrSetIntrEn(pIntr, arg2) intrSetIntrEn_IMPL(pIntr, arg2)
+#endif // __nvoc_intr_h_disabled
+
+NvU32 intrGetIntrEn_IMPL(struct Intr *pIntr);
+#ifdef __nvoc_intr_h_disabled
+static inline NvU32 intrGetIntrEn(struct Intr *pIntr) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return 0;
+}
+#else // __nvoc_intr_h_disabled
+#define intrGetIntrEn(pIntr) intrGetIntrEn_IMPL(pIntr)
+#endif // __nvoc_intr_h_disabled
+
+void intrSaveIntrEn0FromHw_IMPL(OBJGPU *pGpu, struct Intr *pIntr);
+#ifdef __nvoc_intr_h_disabled
+static inline void intrSaveIntrEn0FromHw(OBJGPU *pGpu, struct Intr *pIntr) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+}
+#else // __nvoc_intr_h_disabled
+#define intrSaveIntrEn0FromHw(pGpu, pIntr) intrSaveIntrEn0FromHw_IMPL(pGpu, pIntr)
+#endif // __nvoc_intr_h_disabled
+
+void intrGetGmmuInterrupts_IMPL(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4);
+#ifdef __nvoc_intr_h_disabled
+static inline void intrGetGmmuInterrupts(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+}
+#else // __nvoc_intr_h_disabled
+#define intrGetGmmuInterrupts(pGpu, pIntr, arg3, arg4) intrGetGmmuInterrupts_IMPL(pGpu, pIntr, arg3, arg4)
+#endif // __nvoc_intr_h_disabled
+
+#ifdef __nvoc_intr_h_disabled
+static inline NV_STATUS intrRefetchInterruptTable(OBJGPU *pGpu, struct Intr *pIntr) {
+    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_intr_h_disabled
+#define intrRefetchInterruptTable(pGpu, pIntr) intrRefetchInterruptTable_IMPL(pGpu, pIntr)
+#endif // __nvoc_intr_h_disabled
+
+
+// Wrapper macros for halified functions
+#define intrConstructEngine_FNPTR(pIntr) pIntr->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateConstructEngine__
 #define intrConstructEngine(pGpu, pIntr, arg3) intrConstructEngine_DISPATCH(pGpu, pIntr, arg3)
-#define intrStatePreInitLocked_FNPTR(pIntr) pIntr->__nvoc_metadata_ptr->vtable.__intrStatePreInitLocked__
+#define intrCheckFecsEventbufferPending_HAL(pGpu, pIntr, arg3, arg4) intrCheckFecsEventbufferPending(pGpu, pIntr, arg3, arg4)
+#define intrCheckAndServiceFecsEventbuffer_HAL(pGpu, pIntr, arg3, arg4) intrCheckAndServiceFecsEventbuffer(pGpu, pIntr, arg3, arg4)
+#define intrStatePreInitLocked_FNPTR(pIntr) pIntr->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateStatePreInitLocked__
 #define intrStatePreInitLocked(pGpu, pIntr) intrStatePreInitLocked_DISPATCH(pGpu, pIntr)
-#define intrStateInitUnlocked_FNPTR(pIntr) pIntr->__nvoc_metadata_ptr->vtable.__intrStateInitUnlocked__
+#define intrStateInitUnlocked_FNPTR(pIntr) pIntr->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateStateInitUnlocked__
 #define intrStateInitUnlocked(pGpu, pIntr) intrStateInitUnlocked_DISPATCH(pGpu, pIntr)
-#define intrStateInitLocked_FNPTR(pIntr) pIntr->__nvoc_metadata_ptr->vtable.__intrStateInitLocked__
+#define intrStateInitLocked_FNPTR(pIntr) pIntr->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateStateInitLocked__
 #define intrStateInitLocked(pGpu, pIntr) intrStateInitLocked_DISPATCH(pGpu, pIntr)
-#define intrStateDestroy_FNPTR(pIntr) pIntr->__nvoc_metadata_ptr->vtable.__intrStateDestroy__
+#define intrStateDestroy_FNPTR(pIntr) pIntr->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateStateDestroy__
 #define intrStateDestroy(pGpu, pIntr) intrStateDestroy_DISPATCH(pGpu, pIntr)
+#define intrStateDestroyPhysical_HAL(pGpu, pIntr) intrStateDestroyPhysical(pGpu, pIntr)
+#define intrGetPendingNonStall_HAL(pGpu, pIntr, arg3, arg4) intrGetPendingNonStall(pGpu, pIntr, arg3, arg4)
+#define intrServiceNonStall_FNPTR(pIntr) pIntr->__intrServiceNonStall__
+#define intrServiceNonStall(pGpu, pIntr, arg3, arg4) intrServiceNonStall_DISPATCH(pGpu, pIntr, arg3, arg4)
+#define intrServiceNonStall_HAL(pGpu, pIntr, arg3, arg4) intrServiceNonStall_DISPATCH(pGpu, pIntr, arg3, arg4)
+#define intrGetNonStallEnable_FNPTR(pIntr) pIntr->__intrGetNonStallEnable__
+#define intrGetNonStallEnable(pGpu, pIntr, arg3) intrGetNonStallEnable_DISPATCH(pGpu, pIntr, arg3)
+#define intrGetNonStallEnable_HAL(pGpu, pIntr, arg3) intrGetNonStallEnable_DISPATCH(pGpu, pIntr, arg3)
+#define intrDisableNonStall_FNPTR(pIntr) pIntr->__intrDisableNonStall__
+#define intrDisableNonStall(pGpu, pIntr, arg3) intrDisableNonStall_DISPATCH(pGpu, pIntr, arg3)
+#define intrDisableNonStall_HAL(pGpu, pIntr, arg3) intrDisableNonStall_DISPATCH(pGpu, pIntr, arg3)
+#define intrRestoreNonStall_FNPTR(pIntr) pIntr->__intrRestoreNonStall__
+#define intrRestoreNonStall(pGpu, pIntr, arg3, arg4) intrRestoreNonStall_DISPATCH(pGpu, pIntr, arg3, arg4)
+#define intrRestoreNonStall_HAL(pGpu, pIntr, arg3, arg4) intrRestoreNonStall_DISPATCH(pGpu, pIntr, arg3, arg4)
+#define intrGetStallInterruptMode_FNPTR(pIntr) pIntr->__intrGetStallInterruptMode__
+#define intrGetStallInterruptMode(pGpu, pIntr, pIntrmode, pPending) intrGetStallInterruptMode_DISPATCH(pGpu, pIntr, pIntrmode, pPending)
+#define intrGetStallInterruptMode_HAL(pGpu, pIntr, pIntrmode, pPending) intrGetStallInterruptMode_DISPATCH(pGpu, pIntr, pIntrmode, pPending)
+#define intrEncodeStallIntrEn_FNPTR(pIntr) pIntr->__intrEncodeStallIntrEn__
+#define intrEncodeStallIntrEn(pGpu, pIntr, intrEn, pIntrEnSet, pIntrEnClear) intrEncodeStallIntrEn_DISPATCH(pGpu, pIntr, intrEn, pIntrEnSet, pIntrEnClear)
+#define intrEncodeStallIntrEn_HAL(pGpu, pIntr, intrEn, pIntrEnSet, pIntrEnClear) intrEncodeStallIntrEn_DISPATCH(pGpu, pIntr, intrEn, pIntrEnSet, pIntrEnClear)
 #define intrDecodeStallIntrEn_FNPTR(pIntr) pIntr->__intrDecodeStallIntrEn__
 #define intrDecodeStallIntrEn(pGpu, pIntr, arg3) intrDecodeStallIntrEn_DISPATCH(pGpu, pIntr, arg3)
 #define intrDecodeStallIntrEn_HAL(pGpu, pIntr, arg3) intrDecodeStallIntrEn_DISPATCH(pGpu, pIntr, arg3)
-#define intrServiceVirtual_FNPTR(pIntr) pIntr->__intrServiceVirtual__
-#define intrServiceVirtual(pGpu, pIntr) intrServiceVirtual_DISPATCH(pGpu, pIntr)
-#define intrServiceVirtual_HAL(pGpu, pIntr) intrServiceVirtual_DISPATCH(pGpu, pIntr)
+#define intrCheckAndServiceNonReplayableFault_FNPTR(pIntr) pIntr->__intrCheckAndServiceNonReplayableFault__
+#define intrCheckAndServiceNonReplayableFault(pGpu, pIntr, arg3) intrCheckAndServiceNonReplayableFault_DISPATCH(pGpu, pIntr, arg3)
+#define intrCheckAndServiceNonReplayableFault_HAL(pGpu, pIntr, arg3) intrCheckAndServiceNonReplayableFault_DISPATCH(pGpu, pIntr, arg3)
+#define intrGetStallBaseVector_HAL(pGpu, pIntr) intrGetStallBaseVector(pGpu, pIntr)
+#define intrEnableLeaf_FNPTR(pIntr) pIntr->__intrEnableLeaf__
+#define intrEnableLeaf(pGpu, pIntr, intrVector) intrEnableLeaf_DISPATCH(pGpu, pIntr, intrVector)
+#define intrEnableLeaf_HAL(pGpu, pIntr, intrVector) intrEnableLeaf_DISPATCH(pGpu, pIntr, intrVector)
+#define intrDisableLeaf_FNPTR(pIntr) pIntr->__intrDisableLeaf__
+#define intrDisableLeaf(pGpu, pIntr, intrVector) intrDisableLeaf_DISPATCH(pGpu, pIntr, intrVector)
+#define intrDisableLeaf_HAL(pGpu, pIntr, intrVector) intrDisableLeaf_DISPATCH(pGpu, pIntr, intrVector)
+#define intrEnableTopNonstall_FNPTR(pIntr) pIntr->__intrEnableTopNonstall__
+#define intrEnableTopNonstall(pGpu, pIntr, pThreadState) intrEnableTopNonstall_DISPATCH(pGpu, pIntr, pThreadState)
+#define intrEnableTopNonstall_HAL(pGpu, pIntr, pThreadState) intrEnableTopNonstall_DISPATCH(pGpu, pIntr, pThreadState)
+#define intrDisableTopNonstall_FNPTR(pIntr) pIntr->__intrDisableTopNonstall__
+#define intrDisableTopNonstall(pGpu, pIntr, pThreadState) intrDisableTopNonstall_DISPATCH(pGpu, pIntr, pThreadState)
+#define intrDisableTopNonstall_HAL(pGpu, pIntr, pThreadState) intrDisableTopNonstall_DISPATCH(pGpu, pIntr, pThreadState)
+#define intrSetStall_FNPTR(pIntr) pIntr->__intrSetStall__
+#define intrSetStall(pGpu, pIntr, intrType, pThreadState) intrSetStall_DISPATCH(pGpu, pIntr, intrType, pThreadState)
+#define intrSetStall_HAL(pGpu, pIntr, intrType, pThreadState) intrSetStall_DISPATCH(pGpu, pIntr, intrType, pThreadState)
+#define intrClearLeafVector_FNPTR(pIntr) pIntr->__intrClearLeafVector__
+#define intrClearLeafVector(pGpu, pIntr, vector, pThreadState) intrClearLeafVector_DISPATCH(pGpu, pIntr, vector, pThreadState)
+#define intrClearLeafVector_HAL(pGpu, pIntr, vector, pThreadState) intrClearLeafVector_DISPATCH(pGpu, pIntr, vector, pThreadState)
+#define intrIsPending_FNPTR(pIntr) pIntr->__intrIsPending__
+#define intrIsPending(pGpu, pIntr, engIdx, vector, pThreadState) intrIsPending_DISPATCH(pGpu, pIntr, engIdx, vector, pThreadState)
+#define intrIsPending_HAL(pGpu, pIntr, engIdx, vector, pThreadState) intrIsPending_DISPATCH(pGpu, pIntr, engIdx, vector, pThreadState)
+#define intrIsVectorPending_FNPTR(pIntr) pIntr->__intrIsVectorPending__
+#define intrIsVectorPending(pGpu, pIntr, vector, pThreadState) intrIsVectorPending_DISPATCH(pGpu, pIntr, vector, pThreadState)
+#define intrIsVectorPending_HAL(pGpu, pIntr, vector, pThreadState) intrIsVectorPending_DISPATCH(pGpu, pIntr, vector, pThreadState)
+#define intrSetStallSWIntr_FNPTR(pIntr) pIntr->__intrSetStallSWIntr__
+#define intrSetStallSWIntr(pGpu, pIntr) intrSetStallSWIntr_DISPATCH(pGpu, pIntr)
+#define intrSetStallSWIntr_HAL(pGpu, pIntr) intrSetStallSWIntr_DISPATCH(pGpu, pIntr)
+#define intrClearStallSWIntr_FNPTR(pIntr) pIntr->__intrClearStallSWIntr__
+#define intrClearStallSWIntr(pGpu, pIntr) intrClearStallSWIntr_DISPATCH(pGpu, pIntr)
+#define intrClearStallSWIntr_HAL(pGpu, pIntr) intrClearStallSWIntr_DISPATCH(pGpu, pIntr)
+#define intrEnableStallSWIntr_FNPTR(pIntr) pIntr->__intrEnableStallSWIntr__
+#define intrEnableStallSWIntr(pGpu, pIntr) intrEnableStallSWIntr_DISPATCH(pGpu, pIntr)
+#define intrEnableStallSWIntr_HAL(pGpu, pIntr) intrEnableStallSWIntr_DISPATCH(pGpu, pIntr)
+#define intrDisableStallSWIntr_FNPTR(pIntr) pIntr->__intrDisableStallSWIntr__
+#define intrDisableStallSWIntr(pGpu, pIntr) intrDisableStallSWIntr_DISPATCH(pGpu, pIntr)
+#define intrDisableStallSWIntr_HAL(pGpu, pIntr) intrDisableStallSWIntr_DISPATCH(pGpu, pIntr)
+#define intrDisableVirtualIntrLeaf_HAL(pGpu, pIntr, gfid) intrDisableVirtualIntrLeaf(pGpu, pIntr, gfid)
+#define intrResetIntrRegistersForVF_HAL(pGpu, pIntr, gfid) intrResetIntrRegistersForVF(pGpu, pIntr, gfid)
+#define intrSaveIntrRegValue_HAL(pGpu, pIntr, arg3, arg4, arg5) intrSaveIntrRegValue(pGpu, pIntr, arg3, arg4, arg5)
+#define intrRestoreIntrRegValue_HAL(pGpu, pIntr, arg3, arg4, arg5) intrRestoreIntrRegValue(pGpu, pIntr, arg3, arg4, arg5)
+#define intrTriggerCpuDoorbellForVF_HAL(pGpu, pIntr, gfid, bRearmIntr) intrTriggerCpuDoorbellForVF(pGpu, pIntr, gfid, bRearmIntr)
 #define intrTriggerPrivDoorbell_FNPTR(pIntr) pIntr->__intrTriggerPrivDoorbell__
 #define intrTriggerPrivDoorbell(pGpu, pIntr, gfid) intrTriggerPrivDoorbell_DISPATCH(pGpu, pIntr, gfid)
 #define intrTriggerPrivDoorbell_HAL(pGpu, pIntr, gfid) intrTriggerPrivDoorbell_DISPATCH(pGpu, pIntr, gfid)
+#define intrRetriggerTopLevel_FNPTR(pIntr) pIntr->__intrRetriggerTopLevel__
+#define intrRetriggerTopLevel(pGpu, pIntr) intrRetriggerTopLevel_DISPATCH(pGpu, pIntr)
+#define intrRetriggerTopLevel_HAL(pGpu, pIntr) intrRetriggerTopLevel_DISPATCH(pGpu, pIntr)
 #define intrGetLocklessVectorsInRmSubtree_FNPTR(pIntr) pIntr->__intrGetLocklessVectorsInRmSubtree__
 #define intrGetLocklessVectorsInRmSubtree(pGpu, pIntr, pInterruptVectors) intrGetLocklessVectorsInRmSubtree_DISPATCH(pGpu, pIntr, pInterruptVectors)
 #define intrGetLocklessVectorsInRmSubtree_HAL(pGpu, pIntr, pInterruptVectors) intrGetLocklessVectorsInRmSubtree_DISPATCH(pGpu, pIntr, pInterruptVectors)
@@ -478,9 +1083,34 @@ NV_STATUS __nvoc_objCreate_Intr(Intr**, Dynamic*, NvU32);
 #define intrCacheDispIntrVectors_FNPTR(pIntr) pIntr->__intrCacheDispIntrVectors__
 #define intrCacheDispIntrVectors(pGpu, pIntr) intrCacheDispIntrVectors_DISPATCH(pGpu, pIntr)
 #define intrCacheDispIntrVectors_HAL(pGpu, pIntr) intrCacheDispIntrVectors_DISPATCH(pGpu, pIntr)
+#define intrCachePreemptIntrVectors_HAL(pGpu, pIntr) intrCachePreemptIntrVectors(pGpu, pIntr)
+#define intrDumpState_FNPTR(pIntr) pIntr->__intrDumpState__
+#define intrDumpState(pGpu, pIntr) intrDumpState_DISPATCH(pGpu, pIntr)
+#define intrDumpState_HAL(pGpu, pIntr) intrDumpState_DISPATCH(pGpu, pIntr)
+#define intrCacheIntrFields_FNPTR(pIntr) pIntr->__intrCacheIntrFields__
+#define intrCacheIntrFields(pGpu, pIntr) intrCacheIntrFields_DISPATCH(pGpu, pIntr)
+#define intrCacheIntrFields_HAL(pGpu, pIntr) intrCacheIntrFields_DISPATCH(pGpu, pIntr)
+#define intrReadRegLeafEnSet_FNPTR(pIntr) pIntr->__intrReadRegLeafEnSet__
+#define intrReadRegLeafEnSet(pGpu, pIntr, arg3, arg4) intrReadRegLeafEnSet_DISPATCH(pGpu, pIntr, arg3, arg4)
+#define intrReadRegLeafEnSet_HAL(pGpu, pIntr, arg3, arg4) intrReadRegLeafEnSet_DISPATCH(pGpu, pIntr, arg3, arg4)
+#define intrReadRegLeaf_FNPTR(pIntr) pIntr->__intrReadRegLeaf__
+#define intrReadRegLeaf(pGpu, pIntr, arg3, arg4) intrReadRegLeaf_DISPATCH(pGpu, pIntr, arg3, arg4)
+#define intrReadRegLeaf_HAL(pGpu, pIntr, arg3, arg4) intrReadRegLeaf_DISPATCH(pGpu, pIntr, arg3, arg4)
 #define intrReadRegTopEnSet_FNPTR(pIntr) pIntr->__intrReadRegTopEnSet__
 #define intrReadRegTopEnSet(pGpu, pIntr, arg3, arg4) intrReadRegTopEnSet_DISPATCH(pGpu, pIntr, arg3, arg4)
 #define intrReadRegTopEnSet_HAL(pGpu, pIntr, arg3, arg4) intrReadRegTopEnSet_DISPATCH(pGpu, pIntr, arg3, arg4)
+#define intrReadRegTop_FNPTR(pIntr) pIntr->__intrReadRegTop__
+#define intrReadRegTop(pGpu, pIntr, arg3, arg4) intrReadRegTop_DISPATCH(pGpu, pIntr, arg3, arg4)
+#define intrReadRegTop_HAL(pGpu, pIntr, arg3, arg4) intrReadRegTop_DISPATCH(pGpu, pIntr, arg3, arg4)
+#define intrWriteRegLeafEnSet_FNPTR(pIntr) pIntr->__intrWriteRegLeafEnSet__
+#define intrWriteRegLeafEnSet(pGpu, pIntr, arg3, arg4, arg5) intrWriteRegLeafEnSet_DISPATCH(pGpu, pIntr, arg3, arg4, arg5)
+#define intrWriteRegLeafEnSet_HAL(pGpu, pIntr, arg3, arg4, arg5) intrWriteRegLeafEnSet_DISPATCH(pGpu, pIntr, arg3, arg4, arg5)
+#define intrWriteRegLeafEnClear_FNPTR(pIntr) pIntr->__intrWriteRegLeafEnClear__
+#define intrWriteRegLeafEnClear(pGpu, pIntr, arg3, arg4, arg5) intrWriteRegLeafEnClear_DISPATCH(pGpu, pIntr, arg3, arg4, arg5)
+#define intrWriteRegLeafEnClear_HAL(pGpu, pIntr, arg3, arg4, arg5) intrWriteRegLeafEnClear_DISPATCH(pGpu, pIntr, arg3, arg4, arg5)
+#define intrWriteRegLeaf_FNPTR(pIntr) pIntr->__intrWriteRegLeaf__
+#define intrWriteRegLeaf(pGpu, pIntr, arg3, arg4, arg5) intrWriteRegLeaf_DISPATCH(pGpu, pIntr, arg3, arg4, arg5)
+#define intrWriteRegLeaf_HAL(pGpu, pIntr, arg3, arg4, arg5) intrWriteRegLeaf_DISPATCH(pGpu, pIntr, arg3, arg4, arg5)
 #define intrWriteRegTopEnSet_FNPTR(pIntr) pIntr->__intrWriteRegTopEnSet__
 #define intrWriteRegTopEnSet(pGpu, pIntr, arg3, arg4, arg5) intrWriteRegTopEnSet_DISPATCH(pGpu, pIntr, arg3, arg4, arg5)
 #define intrWriteRegTopEnSet_HAL(pGpu, pIntr, arg3, arg4, arg5) intrWriteRegTopEnSet_DISPATCH(pGpu, pIntr, arg3, arg4, arg5)
@@ -496,33 +1126,88 @@ NV_STATUS __nvoc_objCreate_Intr(Intr**, Dynamic*, NvU32);
 #define intrGetIntrTopNonStallMask_FNPTR(pIntr) pIntr->__intrGetIntrTopNonStallMask__
 #define intrGetIntrTopNonStallMask(pGpu, pIntr) intrGetIntrTopNonStallMask_DISPATCH(pGpu, pIntr)
 #define intrGetIntrTopNonStallMask_HAL(pGpu, pIntr) intrGetIntrTopNonStallMask_DISPATCH(pGpu, pIntr)
+#define intrGetIntrTopLegacyStallMask_FNPTR(pIntr) pIntr->__intrGetIntrTopLegacyStallMask__
+#define intrGetIntrTopLegacyStallMask(pIntr) intrGetIntrTopLegacyStallMask_DISPATCH(pIntr)
+#define intrGetIntrTopLegacyStallMask_HAL(pIntr) intrGetIntrTopLegacyStallMask_DISPATCH(pIntr)
+#define intrGetIntrTopLockedMask_FNPTR(pIntr) pIntr->__intrGetIntrTopLockedMask__
+#define intrGetIntrTopLockedMask(pIntr) intrGetIntrTopLockedMask_DISPATCH(pIntr)
+#define intrGetIntrTopLockedMask_HAL(pIntr) intrGetIntrTopLockedMask_DISPATCH(pIntr)
 #define intrSanityCheckEngineIntrStallVector_FNPTR(pIntr) pIntr->__intrSanityCheckEngineIntrStallVector__
 #define intrSanityCheckEngineIntrStallVector(pGpu, pIntr, vector, mcEngine) intrSanityCheckEngineIntrStallVector_DISPATCH(pGpu, pIntr, vector, mcEngine)
 #define intrSanityCheckEngineIntrStallVector_HAL(pGpu, pIntr, vector, mcEngine) intrSanityCheckEngineIntrStallVector_DISPATCH(pGpu, pIntr, vector, mcEngine)
 #define intrSanityCheckEngineIntrNotificationVector_FNPTR(pIntr) pIntr->__intrSanityCheckEngineIntrNotificationVector__
 #define intrSanityCheckEngineIntrNotificationVector(pGpu, pIntr, vector, mcEngine) intrSanityCheckEngineIntrNotificationVector_DISPATCH(pGpu, pIntr, vector, mcEngine)
 #define intrSanityCheckEngineIntrNotificationVector_HAL(pGpu, pIntr, vector, mcEngine) intrSanityCheckEngineIntrNotificationVector_DISPATCH(pGpu, pIntr, vector, mcEngine)
-#define intrStateLoad_FNPTR(pIntr) pIntr->__nvoc_metadata_ptr->vtable.__intrStateLoad__
+#define intrRouteInterruptsToSystemFirmware_HAL(pGpu, pIntr, bEnable) intrRouteInterruptsToSystemFirmware(pGpu, pIntr, bEnable)
+#define intrStateLoad_FNPTR(pIntr) pIntr->__intrStateLoad__
 #define intrStateLoad(pGpu, pIntr, arg3) intrStateLoad_DISPATCH(pGpu, pIntr, arg3)
 #define intrStateLoad_HAL(pGpu, pIntr, arg3) intrStateLoad_DISPATCH(pGpu, pIntr, arg3)
-#define intrStateUnload_FNPTR(pIntr) pIntr->__nvoc_metadata_ptr->vtable.__intrStateUnload__
+#define intrStateUnload_FNPTR(pIntr) pIntr->__intrStateUnload__
 #define intrStateUnload(pGpu, pIntr, arg3) intrStateUnload_DISPATCH(pGpu, pIntr, arg3)
 #define intrStateUnload_HAL(pGpu, pIntr, arg3) intrStateUnload_DISPATCH(pGpu, pIntr, arg3)
-#define intrInitSubtreeMap_FNPTR(pIntr) pIntr->__intrInitSubtreeMap__
-#define intrInitSubtreeMap(pGpu, pIntr) intrInitSubtreeMap_DISPATCH(pGpu, pIntr)
-#define intrInitSubtreeMap_HAL(pGpu, pIntr) intrInitSubtreeMap_DISPATCH(pGpu, pIntr)
+#define intrInitDynamicInterruptTable_HAL(pGpu, pIntr, arg3, arg4) intrInitDynamicInterruptTable(pGpu, pIntr, arg3, arg4)
+#define intrInitAnyInterruptTable_HAL(pGpu, pIntr, pIntrTable) intrInitAnyInterruptTable(pGpu, pIntr, pIntrTable)
+#define intrInitSubtreeMap_HAL(pGpu, pIntr) intrInitSubtreeMap(pGpu, pIntr)
 #define intrInitInterruptTable_FNPTR(pIntr) pIntr->__intrInitInterruptTable__
 #define intrInitInterruptTable(pGpu, pIntr) intrInitInterruptTable_DISPATCH(pGpu, pIntr)
 #define intrInitInterruptTable_HAL(pGpu, pIntr) intrInitInterruptTable_DISPATCH(pGpu, pIntr)
+#define intrGetInterruptTable_FNPTR(pIntr) pIntr->__intrGetInterruptTable__
+#define intrGetInterruptTable(pGpu, pIntr, ppIntrTable) intrGetInterruptTable_DISPATCH(pGpu, pIntr, ppIntrTable)
+#define intrGetInterruptTable_HAL(pGpu, pIntr, ppIntrTable) intrGetInterruptTable_DISPATCH(pGpu, pIntr, ppIntrTable)
+#define intrDestroyInterruptTable_FNPTR(pIntr) pIntr->__intrDestroyInterruptTable__
+#define intrDestroyInterruptTable(pGpu, pIntr) intrDestroyInterruptTable_DISPATCH(pGpu, pIntr)
+#define intrDestroyInterruptTable_HAL(pGpu, pIntr) intrDestroyInterruptTable_DISPATCH(pGpu, pIntr)
+#define intrGetStaticVFmcEngines_HAL(pGpu, pIntr, ppMcEngines, pCount) intrGetStaticVFmcEngines(pGpu, pIntr, ppMcEngines, pCount)
+#define intrGetStaticInterruptTable_HAL(pGpu, pIntr, pTable) intrGetStaticInterruptTable(pGpu, pIntr, pTable)
+#define intrInitGPUHostInterruptTable_HAL(pGpu, pIntr, pIntrTable) intrInitGPUHostInterruptTable(pGpu, pIntr, pIntrTable)
+#define intrInitEngineSchedInterruptTable_HAL(pGpu, pIntr, pIntrTable) intrInitEngineSchedInterruptTable(pGpu, pIntr, pIntrTable)
+#define intrInitPbdmaNotifyCtrlRouting_HAL(pGpu, pIntr) intrInitPbdmaNotifyCtrlRouting(pGpu, pIntr)
+#define intrServiceStall_FNPTR(pIntr) pIntr->__intrServiceStall__
+#define intrServiceStall(pGpu, pIntr) intrServiceStall_DISPATCH(pGpu, pIntr)
+#define intrServiceStall_HAL(pGpu, pIntr) intrServiceStall_DISPATCH(pGpu, pIntr)
+#define intrServiceStallList_FNPTR(pIntr) pIntr->__intrServiceStallList__
+#define intrServiceStallList(pGpu, pIntr, arg3, arg4) intrServiceStallList_DISPATCH(pGpu, pIntr, arg3, arg4)
+#define intrServiceStallList_HAL(pGpu, pIntr, arg3, arg4) intrServiceStallList_DISPATCH(pGpu, pIntr, arg3, arg4)
+#define intrServiceStallSingle_FNPTR(pIntr) pIntr->__intrServiceStallSingle__
+#define intrServiceStallSingle(pGpu, pIntr, arg3, arg4) intrServiceStallSingle_DISPATCH(pGpu, pIntr, arg3, arg4)
+#define intrServiceStallSingle_HAL(pGpu, pIntr, arg3, arg4) intrServiceStallSingle_DISPATCH(pGpu, pIntr, arg3, arg4)
+#define intrProcessDPCQueue_FNPTR(pIntr) pIntr->__intrProcessDPCQueue__
+#define intrProcessDPCQueue(pGpu, pIntr) intrProcessDPCQueue_DISPATCH(pGpu, pIntr)
+#define intrProcessDPCQueue_HAL(pGpu, pIntr) intrProcessDPCQueue_DISPATCH(pGpu, pIntr)
 #define intrSetIntrMask_FNPTR(pIntr) pIntr->__intrSetIntrMask__
 #define intrSetIntrMask(pGpu, pIntr, arg3, arg4) intrSetIntrMask_DISPATCH(pGpu, pIntr, arg3, arg4)
 #define intrSetIntrMask_HAL(pGpu, pIntr, arg3, arg4) intrSetIntrMask_DISPATCH(pGpu, pIntr, arg3, arg4)
+#define intrGetIntrMask_HAL(pGpu, pIntr, arg3, arg4) intrGetIntrMask(pGpu, pIntr, arg3, arg4)
+#define intrGetEccIntrMaskOffset_HAL(pGpu, pIntr, arg3, arg4) intrGetEccIntrMaskOffset(pGpu, pIntr, arg3, arg4)
+#define intrGetNvlinkIntrMaskOffset_HAL(pGpu, pIntr, arg3, arg4) intrGetNvlinkIntrMaskOffset(pGpu, pIntr, arg3, arg4)
+#define intrRequiresPossibleErrorNotifier_HAL(pGpu, pIntr, pEngines) intrRequiresPossibleErrorNotifier(pGpu, pIntr, pEngines)
+#define intrReadErrCont_HAL(pGpu, pIntr) intrReadErrCont(pGpu, pIntr)
 #define intrSetIntrEnInHw_FNPTR(pIntr) pIntr->__intrSetIntrEnInHw__
 #define intrSetIntrEnInHw(pGpu, pIntr, arg3, arg4) intrSetIntrEnInHw_DISPATCH(pGpu, pIntr, arg3, arg4)
 #define intrSetIntrEnInHw_HAL(pGpu, pIntr, arg3, arg4) intrSetIntrEnInHw_DISPATCH(pGpu, pIntr, arg3, arg4)
 #define intrGetIntrEnFromHw_FNPTR(pIntr) pIntr->__intrGetIntrEnFromHw__
 #define intrGetIntrEnFromHw(pGpu, pIntr, arg3) intrGetIntrEnFromHw_DISPATCH(pGpu, pIntr, arg3)
 #define intrGetIntrEnFromHw_HAL(pGpu, pIntr, arg3) intrGetIntrEnFromHw_DISPATCH(pGpu, pIntr, arg3)
+#define intrGetPendingStall_FNPTR(pIntr) pIntr->__intrGetPendingStall__
+#define intrGetPendingStall(pGpu, pIntr, arg3, arg4) intrGetPendingStall_DISPATCH(pGpu, pIntr, arg3, arg4)
+#define intrGetPendingStall_HAL(pGpu, pIntr, arg3, arg4) intrGetPendingStall_DISPATCH(pGpu, pIntr, arg3, arg4)
+#define intrGetAuxiliaryPendingStall_FNPTR(pIntr) pIntr->__intrGetAuxiliaryPendingStall__
+#define intrGetAuxiliaryPendingStall(pGpu, pIntr, arg3, bGetAll, engIdx, pThreadState) intrGetAuxiliaryPendingStall_DISPATCH(pGpu, pIntr, arg3, bGetAll, engIdx, pThreadState)
+#define intrGetAuxiliaryPendingStall_HAL(pGpu, pIntr, arg3, bGetAll, engIdx, pThreadState) intrGetAuxiliaryPendingStall_DISPATCH(pGpu, pIntr, arg3, bGetAll, engIdx, pThreadState)
+#define intrGetPendingStallEngines_FNPTR(pIntr) pIntr->__intrGetPendingStallEngines__
+#define intrGetPendingStallEngines(pGpu, pIntr, bUseCachedRegVal, cachedStaticRegVal, arg5, arg6) intrGetPendingStallEngines_DISPATCH(pGpu, pIntr, bUseCachedRegVal, cachedStaticRegVal, arg5, arg6)
+#define intrGetPendingStallEngines_HAL(pGpu, pIntr, bUseCachedRegVal, cachedStaticRegVal, arg5, arg6) intrGetPendingStallEngines_DISPATCH(pGpu, pIntr, bUseCachedRegVal, cachedStaticRegVal, arg5, arg6)
+#define intrGetPendingDispLowLatencyAndStaticReg_FNPTR(pIntr) pIntr->__intrGetPendingDispLowLatencyAndStaticReg__
+#define intrGetPendingDispLowLatencyAndStaticReg(pGpu, pIntr, pStaticRegVal, arg4, arg5) intrGetPendingDispLowLatencyAndStaticReg_DISPATCH(pGpu, pIntr, pStaticRegVal, arg4, arg5)
+#define intrGetPendingDispLowLatencyAndStaticReg_HAL(pGpu, pIntr, pStaticRegVal, arg4, arg5) intrGetPendingDispLowLatencyAndStaticReg_DISPATCH(pGpu, pIntr, pStaticRegVal, arg4, arg5)
+#define intrGetRemainingPendingStall_FNPTR(pIntr) pIntr->__intrGetRemainingPendingStall__
+#define intrGetRemainingPendingStall(pGpu, pIntr, staticRegVal, arg4, arg5) intrGetRemainingPendingStall_DISPATCH(pGpu, pIntr, staticRegVal, arg4, arg5)
+#define intrGetRemainingPendingStall_HAL(pGpu, pIntr, staticRegVal, arg4, arg5) intrGetRemainingPendingStall_DISPATCH(pGpu, pIntr, staticRegVal, arg4, arg5)
+#define intrRefetchInterruptTable_HAL(pGpu, pIntr) intrRefetchInterruptTable(pGpu, pIntr)
+#define intrConstructApertures_FNPTR(pEngstate) pEngstate->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateConstructApertures__
+#define intrConstructApertures(pGpu, pEngstate) intrConstructApertures_DISPATCH(pGpu, pEngstate)
+#define intrDestructApertures_FNPTR(pEngstate) pEngstate->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateDestructApertures__
+#define intrDestructApertures(pGpu, pEngstate) intrDestructApertures_DISPATCH(pGpu, pEngstate)
 #define intrInitMissing_FNPTR(pEngstate) pEngstate->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateInitMissing__
 #define intrInitMissing(pGpu, pEngstate) intrInitMissing_DISPATCH(pGpu, pEngstate)
 #define intrStatePreInitUnlocked_FNPTR(pEngstate) pEngstate->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateStatePreInitUnlocked__
@@ -540,42 +1225,118 @@ NV_STATUS __nvoc_objCreate_Intr(Intr**, Dynamic*, NvU32);
 
 // Dispatch functions
 static inline NV_STATUS intrConstructEngine_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, ENGDESCRIPTOR arg3) {
-    return pIntr->__nvoc_metadata_ptr->vtable.__intrConstructEngine__(pGpu, pIntr, arg3);
+    return pIntr->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateConstructEngine__(pGpu, staticCast(pIntr, OBJENGSTATE), arg3);
 }
 
 static inline NV_STATUS intrStatePreInitLocked_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr) {
-    return pIntr->__nvoc_metadata_ptr->vtable.__intrStatePreInitLocked__(pGpu, pIntr);
+    return pIntr->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateStatePreInitLocked__(pGpu, staticCast(pIntr, OBJENGSTATE));
 }
 
 static inline NV_STATUS intrStateInitUnlocked_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr) {
-    return pIntr->__nvoc_metadata_ptr->vtable.__intrStateInitUnlocked__(pGpu, pIntr);
+    return pIntr->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateStateInitUnlocked__(pGpu, staticCast(pIntr, OBJENGSTATE));
 }
 
 static inline NV_STATUS intrStateInitLocked_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr) {
-    return pIntr->__nvoc_metadata_ptr->vtable.__intrStateInitLocked__(pGpu, pIntr);
+    return pIntr->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateStateInitLocked__(pGpu, staticCast(pIntr, OBJENGSTATE));
 }
 
 static inline void intrStateDestroy_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr) {
-    pIntr->__nvoc_metadata_ptr->vtable.__intrStateDestroy__(pGpu, pIntr);
+    pIntr->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateStateDestroy__(pGpu, staticCast(pIntr, OBJENGSTATE));
+}
+
+static inline NV_STATUS intrServiceNonStall_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4) {
+    return pIntr->__intrServiceNonStall__(pGpu, pIntr, arg3, arg4);
+}
+
+static inline NvU32 intrGetNonStallEnable_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, struct THREAD_STATE_NODE *arg3) {
+    return pIntr->__intrGetNonStallEnable__(pGpu, pIntr, arg3);
+}
+
+static inline void intrDisableNonStall_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, struct THREAD_STATE_NODE *arg3) {
+    pIntr->__intrDisableNonStall__(pGpu, pIntr, arg3);
+}
+
+static inline void intrRestoreNonStall_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4) {
+    pIntr->__intrRestoreNonStall__(pGpu, pIntr, arg3, arg4);
+}
+
+static inline void intrGetStallInterruptMode_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, NvU32 *pIntrmode, NvBool *pPending) {
+    pIntr->__intrGetStallInterruptMode__(pGpu, pIntr, pIntrmode, pPending);
+}
+
+static inline void intrEncodeStallIntrEn_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, NvU32 intrEn, NvU32 *pIntrEnSet, NvU32 *pIntrEnClear) {
+    pIntr->__intrEncodeStallIntrEn__(pGpu, pIntr, intrEn, pIntrEnSet, pIntrEnClear);
 }
 
 static inline NvU32 intrDecodeStallIntrEn_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3) {
     return pIntr->__intrDecodeStallIntrEn__(pGpu, pIntr, arg3);
 }
 
-static inline void intrServiceVirtual_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr) {
-    pIntr->__intrServiceVirtual__(pGpu, pIntr);
+static inline NV_STATUS intrCheckAndServiceNonReplayableFault_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, struct THREAD_STATE_NODE *arg3) {
+    return pIntr->__intrCheckAndServiceNonReplayableFault__(pGpu, pIntr, arg3);
+}
+
+static inline void intrEnableLeaf_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, NvU32 intrVector) {
+    pIntr->__intrEnableLeaf__(pGpu, pIntr, intrVector);
+}
+
+static inline void intrDisableLeaf_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, NvU32 intrVector) {
+    pIntr->__intrDisableLeaf__(pGpu, pIntr, intrVector);
+}
+
+static inline void intrEnableTopNonstall_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, struct THREAD_STATE_NODE *pThreadState) {
+    pIntr->__intrEnableTopNonstall__(pGpu, pIntr, pThreadState);
+}
+
+static inline void intrDisableTopNonstall_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, struct THREAD_STATE_NODE *pThreadState) {
+    pIntr->__intrDisableTopNonstall__(pGpu, pIntr, pThreadState);
+}
+
+static inline void intrSetStall_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, NvU32 intrType, struct THREAD_STATE_NODE *pThreadState) {
+    pIntr->__intrSetStall__(pGpu, pIntr, intrType, pThreadState);
+}
+
+static inline void intrClearLeafVector_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, NvU32 vector, struct THREAD_STATE_NODE *pThreadState) {
+    pIntr->__intrClearLeafVector__(pGpu, pIntr, vector, pThreadState);
+}
+
+static inline NvBool intrIsPending_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, NvU16 engIdx, NvU32 vector, struct THREAD_STATE_NODE *pThreadState) {
+    return pIntr->__intrIsPending__(pGpu, pIntr, engIdx, vector, pThreadState);
+}
+
+static inline NvBool intrIsVectorPending_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, NvU32 vector, struct THREAD_STATE_NODE *pThreadState) {
+    return pIntr->__intrIsVectorPending__(pGpu, pIntr, vector, pThreadState);
+}
+
+static inline NV_STATUS intrSetStallSWIntr_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr) {
+    return pIntr->__intrSetStallSWIntr__(pGpu, pIntr);
+}
+
+static inline NV_STATUS intrClearStallSWIntr_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr) {
+    return pIntr->__intrClearStallSWIntr__(pGpu, pIntr);
+}
+
+static inline void intrEnableStallSWIntr_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr) {
+    pIntr->__intrEnableStallSWIntr__(pGpu, pIntr);
+}
+
+static inline void intrDisableStallSWIntr_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr) {
+    pIntr->__intrDisableStallSWIntr__(pGpu, pIntr);
 }
 
 static inline NV_STATUS intrTriggerPrivDoorbell_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, NvU32 gfid) {
     return pIntr->__intrTriggerPrivDoorbell__(pGpu, pIntr, gfid);
 }
 
+static inline void intrRetriggerTopLevel_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr) {
+    pIntr->__intrRetriggerTopLevel__(pGpu, pIntr);
+}
+
 static inline void intrGetLocklessVectorsInRmSubtree_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, NvU32 (*pInterruptVectors)[2]) {
     pIntr->__intrGetLocklessVectorsInRmSubtree__(pGpu, pIntr, pInterruptVectors);
 }
 
-static inline NV_STATUS intrGetPendingLowLatencyHwDisplayIntr_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *pEngines, struct THREAD_STATE_NODE *pThreadState) {
+static inline NV_STATUS intrGetPendingLowLatencyHwDisplayIntr_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *pEngines, struct THREAD_STATE_NODE *pThreadState) {
     return pIntr->__intrGetPendingLowLatencyHwDisplayIntr__(pGpu, pIntr, pEngines, pThreadState);
 }
 
@@ -587,8 +1348,40 @@ static inline void intrCacheDispIntrVectors_DISPATCH(OBJGPU *pGpu, struct Intr *
     pIntr->__intrCacheDispIntrVectors__(pGpu, pIntr);
 }
 
+static inline void intrDumpState_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr) {
+    pIntr->__intrDumpState__(pGpu, pIntr);
+}
+
+static inline NV_STATUS intrCacheIntrFields_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr) {
+    return pIntr->__intrCacheIntrFields__(pGpu, pIntr);
+}
+
+static inline NvU32 intrReadRegLeafEnSet_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4) {
+    return pIntr->__intrReadRegLeafEnSet__(pGpu, pIntr, arg3, arg4);
+}
+
+static inline NvU32 intrReadRegLeaf_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4) {
+    return pIntr->__intrReadRegLeaf__(pGpu, pIntr, arg3, arg4);
+}
+
 static inline NvU32 intrReadRegTopEnSet_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4) {
     return pIntr->__intrReadRegTopEnSet__(pGpu, pIntr, arg3, arg4);
+}
+
+static inline NvU32 intrReadRegTop_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4) {
+    return pIntr->__intrReadRegTop__(pGpu, pIntr, arg3, arg4);
+}
+
+static inline void intrWriteRegLeafEnSet_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5) {
+    pIntr->__intrWriteRegLeafEnSet__(pGpu, pIntr, arg3, arg4, arg5);
+}
+
+static inline void intrWriteRegLeafEnClear_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5) {
+    pIntr->__intrWriteRegLeafEnClear__(pGpu, pIntr, arg3, arg4, arg5);
+}
+
+static inline void intrWriteRegLeaf_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5) {
+    pIntr->__intrWriteRegLeaf__(pGpu, pIntr, arg3, arg4, arg5);
 }
 
 static inline void intrWriteRegTopEnSet_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5) {
@@ -611,6 +1404,14 @@ static inline NvU64 intrGetIntrTopNonStallMask_DISPATCH(OBJGPU *pGpu, struct Int
     return pIntr->__intrGetIntrTopNonStallMask__(pGpu, pIntr);
 }
 
+static inline NvU64 intrGetIntrTopLegacyStallMask_DISPATCH(struct Intr *pIntr) {
+    return pIntr->__intrGetIntrTopLegacyStallMask__(pIntr);
+}
+
+static inline NvU64 intrGetIntrTopLockedMask_DISPATCH(struct Intr *pIntr) {
+    return pIntr->__intrGetIntrTopLockedMask__(pIntr);
+}
+
 static inline void intrSanityCheckEngineIntrStallVector_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, NvU32 vector, NvU16 mcEngine) {
     pIntr->__intrSanityCheckEngineIntrStallVector__(pGpu, pIntr, vector, mcEngine);
 }
@@ -620,22 +1421,42 @@ static inline void intrSanityCheckEngineIntrNotificationVector_DISPATCH(OBJGPU *
 }
 
 static inline NV_STATUS intrStateLoad_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3) {
-    return pIntr->__nvoc_metadata_ptr->vtable.__intrStateLoad__(pGpu, pIntr, arg3);
+    return pIntr->__intrStateLoad__(pGpu, pIntr, arg3);
 }
 
 static inline NV_STATUS intrStateUnload_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3) {
-    return pIntr->__nvoc_metadata_ptr->vtable.__intrStateUnload__(pGpu, pIntr, arg3);
-}
-
-static inline NV_STATUS intrInitSubtreeMap_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr) {
-    return pIntr->__intrInitSubtreeMap__(pGpu, pIntr);
+    return pIntr->__intrStateUnload__(pGpu, pIntr, arg3);
 }
 
 static inline NV_STATUS intrInitInterruptTable_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr) {
     return pIntr->__intrInitInterruptTable__(pGpu, pIntr);
 }
 
-static inline NV_STATUS intrSetIntrMask_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4) {
+static inline NV_STATUS intrGetInterruptTable_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, InterruptTable **ppIntrTable) {
+    return pIntr->__intrGetInterruptTable__(pGpu, pIntr, ppIntrTable);
+}
+
+static inline NV_STATUS intrDestroyInterruptTable_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr) {
+    return pIntr->__intrDestroyInterruptTable__(pGpu, pIntr);
+}
+
+static inline void intrServiceStall_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr) {
+    pIntr->__intrServiceStall__(pGpu, pIntr);
+}
+
+static inline void intrServiceStallList_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg3, NvBool arg4) {
+    pIntr->__intrServiceStallList__(pGpu, pIntr, arg3, arg4);
+}
+
+static inline void intrServiceStallSingle_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, NvU16 arg3, NvBool arg4) {
+    pIntr->__intrServiceStallSingle__(pGpu, pIntr, arg3, arg4);
+}
+
+static inline void intrProcessDPCQueue_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr) {
+    pIntr->__intrProcessDPCQueue__(pGpu, pIntr);
+}
+
+static inline NV_STATUS intrSetIntrMask_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4) {
     return pIntr->__intrSetIntrMask__(pGpu, pIntr, arg3, arg4);
 }
 
@@ -647,983 +1468,63 @@ static inline NvU32 intrGetIntrEnFromHw_DISPATCH(OBJGPU *pGpu, struct Intr *pInt
     return pIntr->__intrGetIntrEnFromHw__(pGpu, pIntr, arg3);
 }
 
+static inline NV_STATUS intrGetPendingStall_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4) {
+    return pIntr->__intrGetPendingStall__(pGpu, pIntr, arg3, arg4);
+}
+
+static inline void intrGetAuxiliaryPendingStall_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg3, NvBool bGetAll, NvU16 engIdx, struct THREAD_STATE_NODE *pThreadState) {
+    pIntr->__intrGetAuxiliaryPendingStall__(pGpu, pIntr, arg3, bGetAll, engIdx, pThreadState);
+}
+
+static inline NV_STATUS intrGetPendingStallEngines_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, NvBool bUseCachedRegVal, NvU32 cachedStaticRegVal, MC_ENGINE_BITVECTOR *arg5, struct THREAD_STATE_NODE *arg6) {
+    return pIntr->__intrGetPendingStallEngines__(pGpu, pIntr, bUseCachedRegVal, cachedStaticRegVal, arg5, arg6);
+}
+
+static inline NV_STATUS intrGetPendingDispLowLatencyAndStaticReg_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, NvU32 *pStaticRegVal, MC_ENGINE_BITVECTOR *arg4, struct THREAD_STATE_NODE *arg5) {
+    return pIntr->__intrGetPendingDispLowLatencyAndStaticReg__(pGpu, pIntr, pStaticRegVal, arg4, arg5);
+}
+
+static inline NV_STATUS intrGetRemainingPendingStall_DISPATCH(OBJGPU *pGpu, struct Intr *pIntr, NvU32 staticRegVal, MC_ENGINE_BITVECTOR *arg4, struct THREAD_STATE_NODE *arg5) {
+    return pIntr->__intrGetRemainingPendingStall__(pGpu, pIntr, staticRegVal, arg4, arg5);
+}
+
+static inline NV_STATUS intrConstructApertures_DISPATCH(struct OBJGPU *pGpu, struct Intr *pEngstate) {
+    return pEngstate->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateConstructApertures__(pGpu, staticCast(pEngstate, OBJENGSTATE));
+}
+
+static inline void intrDestructApertures_DISPATCH(struct OBJGPU *pGpu, struct Intr *pEngstate) {
+    pEngstate->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateDestructApertures__(pGpu, staticCast(pEngstate, OBJENGSTATE));
+}
+
 static inline void intrInitMissing_DISPATCH(struct OBJGPU *pGpu, struct Intr *pEngstate) {
-    pEngstate->__nvoc_metadata_ptr->vtable.__intrInitMissing__(pGpu, pEngstate);
+    pEngstate->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateInitMissing__(pGpu, staticCast(pEngstate, OBJENGSTATE));
 }
 
 static inline NV_STATUS intrStatePreInitUnlocked_DISPATCH(struct OBJGPU *pGpu, struct Intr *pEngstate) {
-    return pEngstate->__nvoc_metadata_ptr->vtable.__intrStatePreInitUnlocked__(pGpu, pEngstate);
+    return pEngstate->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateStatePreInitUnlocked__(pGpu, staticCast(pEngstate, OBJENGSTATE));
 }
 
 static inline NV_STATUS intrStatePreLoad_DISPATCH(struct OBJGPU *pGpu, struct Intr *pEngstate, NvU32 arg3) {
-    return pEngstate->__nvoc_metadata_ptr->vtable.__intrStatePreLoad__(pGpu, pEngstate, arg3);
+    return pEngstate->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateStatePreLoad__(pGpu, staticCast(pEngstate, OBJENGSTATE), arg3);
 }
 
 static inline NV_STATUS intrStatePostLoad_DISPATCH(struct OBJGPU *pGpu, struct Intr *pEngstate, NvU32 arg3) {
-    return pEngstate->__nvoc_metadata_ptr->vtable.__intrStatePostLoad__(pGpu, pEngstate, arg3);
+    return pEngstate->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateStatePostLoad__(pGpu, staticCast(pEngstate, OBJENGSTATE), arg3);
 }
 
 static inline NV_STATUS intrStatePreUnload_DISPATCH(struct OBJGPU *pGpu, struct Intr *pEngstate, NvU32 arg3) {
-    return pEngstate->__nvoc_metadata_ptr->vtable.__intrStatePreUnload__(pGpu, pEngstate, arg3);
+    return pEngstate->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateStatePreUnload__(pGpu, staticCast(pEngstate, OBJENGSTATE), arg3);
 }
 
 static inline NV_STATUS intrStatePostUnload_DISPATCH(struct OBJGPU *pGpu, struct Intr *pEngstate, NvU32 arg3) {
-    return pEngstate->__nvoc_metadata_ptr->vtable.__intrStatePostUnload__(pGpu, pEngstate, arg3);
+    return pEngstate->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateStatePostUnload__(pGpu, staticCast(pEngstate, OBJENGSTATE), arg3);
 }
 
 static inline NvBool intrIsPresent_DISPATCH(struct OBJGPU *pGpu, struct Intr *pEngstate) {
-    return pEngstate->__nvoc_metadata_ptr->vtable.__intrIsPresent__(pGpu, pEngstate);
+    return pEngstate->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateIsPresent__(pGpu, staticCast(pEngstate, OBJENGSTATE));
 }
 
-NV_STATUS intrCheckFecsEventbufferPending_IMPL(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg3, NvBool *arg4);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NV_STATUS intrCheckFecsEventbufferPending(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg3, NvBool *arg4) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_intr_h_disabled
-#define intrCheckFecsEventbufferPending(pGpu, pIntr, arg3, arg4) intrCheckFecsEventbufferPending_IMPL(pGpu, pIntr, arg3, arg4)
-#endif //__nvoc_intr_h_disabled
-
-#define intrCheckFecsEventbufferPending_HAL(pGpu, pIntr, arg3, arg4) intrCheckFecsEventbufferPending(pGpu, pIntr, arg3, arg4)
-
-NV_STATUS intrCheckAndServiceFecsEventbuffer_IMPL(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NV_STATUS intrCheckAndServiceFecsEventbuffer(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_intr_h_disabled
-#define intrCheckAndServiceFecsEventbuffer(pGpu, pIntr, arg3, arg4) intrCheckAndServiceFecsEventbuffer_IMPL(pGpu, pIntr, arg3, arg4)
-#endif //__nvoc_intr_h_disabled
-
-#define intrCheckAndServiceFecsEventbuffer_HAL(pGpu, pIntr, arg3, arg4) intrCheckAndServiceFecsEventbuffer(pGpu, pIntr, arg3, arg4)
-
-static inline NV_STATUS intrStateDestroyPhysical_56cd7a(OBJGPU *pGpu, struct Intr *pIntr) {
-    return NV_OK;
-}
-
-NV_STATUS intrStateDestroyPhysical_IMPL(OBJGPU *pGpu, struct Intr *pIntr);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NV_STATUS intrStateDestroyPhysical(OBJGPU *pGpu, struct Intr *pIntr) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_intr_h_disabled
-#define intrStateDestroyPhysical(pGpu, pIntr) intrStateDestroyPhysical_56cd7a(pGpu, pIntr)
-#endif //__nvoc_intr_h_disabled
-
-#define intrStateDestroyPhysical_HAL(pGpu, pIntr) intrStateDestroyPhysical(pGpu, pIntr)
-
-static inline void intrSetInterruptMaskBug1470153War_b3696a(OBJGPU *pGpu, struct Intr *pIntr) {
-    return;
-}
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrSetInterruptMaskBug1470153War(OBJGPU *pGpu, struct Intr *pIntr) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-}
-#else //__nvoc_intr_h_disabled
-#define intrSetInterruptMaskBug1470153War(pGpu, pIntr) intrSetInterruptMaskBug1470153War_b3696a(pGpu, pIntr)
-#endif //__nvoc_intr_h_disabled
-
-#define intrSetInterruptMaskBug1470153War_HAL(pGpu, pIntr) intrSetInterruptMaskBug1470153War(pGpu, pIntr)
-
-NV_STATUS intrGetPendingNonStall_TU102(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NV_STATUS intrGetPendingNonStall(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_intr_h_disabled
-#define intrGetPendingNonStall(pGpu, pIntr, arg3, arg4) intrGetPendingNonStall_TU102(pGpu, pIntr, arg3, arg4)
-#endif //__nvoc_intr_h_disabled
-
-#define intrGetPendingNonStall_HAL(pGpu, pIntr, arg3, arg4) intrGetPendingNonStall(pGpu, pIntr, arg3, arg4)
-
-NV_STATUS intrServiceNonStall_TU102(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NV_STATUS intrServiceNonStall(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_intr_h_disabled
-#define intrServiceNonStall(pGpu, pIntr, arg3, arg4) intrServiceNonStall_TU102(pGpu, pIntr, arg3, arg4)
-#endif //__nvoc_intr_h_disabled
-
-#define intrServiceNonStall_HAL(pGpu, pIntr, arg3, arg4) intrServiceNonStall(pGpu, pIntr, arg3, arg4)
-
-NvU32 intrGetNonStallEnable_TU102(OBJGPU *pGpu, struct Intr *pIntr, struct THREAD_STATE_NODE *arg3);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NvU32 intrGetNonStallEnable(OBJGPU *pGpu, struct Intr *pIntr, struct THREAD_STATE_NODE *arg3) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return 0;
-}
-#else //__nvoc_intr_h_disabled
-#define intrGetNonStallEnable(pGpu, pIntr, arg3) intrGetNonStallEnable_TU102(pGpu, pIntr, arg3)
-#endif //__nvoc_intr_h_disabled
-
-#define intrGetNonStallEnable_HAL(pGpu, pIntr, arg3) intrGetNonStallEnable(pGpu, pIntr, arg3)
-
-void intrDisableNonStall_TU102(OBJGPU *pGpu, struct Intr *pIntr, struct THREAD_STATE_NODE *arg3);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrDisableNonStall(OBJGPU *pGpu, struct Intr *pIntr, struct THREAD_STATE_NODE *arg3) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-}
-#else //__nvoc_intr_h_disabled
-#define intrDisableNonStall(pGpu, pIntr, arg3) intrDisableNonStall_TU102(pGpu, pIntr, arg3)
-#endif //__nvoc_intr_h_disabled
-
-#define intrDisableNonStall_HAL(pGpu, pIntr, arg3) intrDisableNonStall(pGpu, pIntr, arg3)
-
-void intrRestoreNonStall_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrRestoreNonStall(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-}
-#else //__nvoc_intr_h_disabled
-#define intrRestoreNonStall(pGpu, pIntr, arg3, arg4) intrRestoreNonStall_TU102(pGpu, pIntr, arg3, arg4)
-#endif //__nvoc_intr_h_disabled
-
-#define intrRestoreNonStall_HAL(pGpu, pIntr, arg3, arg4) intrRestoreNonStall(pGpu, pIntr, arg3, arg4)
-
-void intrGetStallInterruptMode_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 *pIntrmode, NvBool *pPending);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrGetStallInterruptMode(OBJGPU *pGpu, struct Intr *pIntr, NvU32 *pIntrmode, NvBool *pPending) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-}
-#else //__nvoc_intr_h_disabled
-#define intrGetStallInterruptMode(pGpu, pIntr, pIntrmode, pPending) intrGetStallInterruptMode_TU102(pGpu, pIntr, pIntrmode, pPending)
-#endif //__nvoc_intr_h_disabled
-
-#define intrGetStallInterruptMode_HAL(pGpu, pIntr, pIntrmode, pPending) intrGetStallInterruptMode(pGpu, pIntr, pIntrmode, pPending)
-
-void intrEncodeStallIntrEn_GP100(OBJGPU *pGpu, struct Intr *pIntr, NvU32 intrEn, NvU32 *pIntrEnSet, NvU32 *pIntrEnClear);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrEncodeStallIntrEn(OBJGPU *pGpu, struct Intr *pIntr, NvU32 intrEn, NvU32 *pIntrEnSet, NvU32 *pIntrEnClear) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-}
-#else //__nvoc_intr_h_disabled
-#define intrEncodeStallIntrEn(pGpu, pIntr, intrEn, pIntrEnSet, pIntrEnClear) intrEncodeStallIntrEn_GP100(pGpu, pIntr, intrEn, pIntrEnSet, pIntrEnClear)
-#endif //__nvoc_intr_h_disabled
-
-#define intrEncodeStallIntrEn_HAL(pGpu, pIntr, intrEn, pIntrEnSet, pIntrEnClear) intrEncodeStallIntrEn(pGpu, pIntr, intrEn, pIntrEnSet, pIntrEnClear)
-
-NV_STATUS intrCheckAndServiceNonReplayableFault_TU102(OBJGPU *pGpu, struct Intr *pIntr, struct THREAD_STATE_NODE *arg3);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NV_STATUS intrCheckAndServiceNonReplayableFault(OBJGPU *pGpu, struct Intr *pIntr, struct THREAD_STATE_NODE *arg3) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_intr_h_disabled
-#define intrCheckAndServiceNonReplayableFault(pGpu, pIntr, arg3) intrCheckAndServiceNonReplayableFault_TU102(pGpu, pIntr, arg3)
-#endif //__nvoc_intr_h_disabled
-
-#define intrCheckAndServiceNonReplayableFault_HAL(pGpu, pIntr, arg3) intrCheckAndServiceNonReplayableFault(pGpu, pIntr, arg3)
-
-static inline NvU32 intrGetStallBaseVector_4a4dee(OBJGPU *pGpu, struct Intr *pIntr) {
-    return 0;
-}
-
-NvU32 intrGetStallBaseVector_TU102(OBJGPU *pGpu, struct Intr *pIntr);
-
-static inline NvU32 intrGetStallBaseVector_c067f9(OBJGPU *pGpu, struct Intr *pIntr) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, 0);
-}
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NvU32 intrGetStallBaseVector(OBJGPU *pGpu, struct Intr *pIntr) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return 0;
-}
-#else //__nvoc_intr_h_disabled
-#define intrGetStallBaseVector(pGpu, pIntr) intrGetStallBaseVector_4a4dee(pGpu, pIntr)
-#endif //__nvoc_intr_h_disabled
-
-#define intrGetStallBaseVector_HAL(pGpu, pIntr) intrGetStallBaseVector(pGpu, pIntr)
-
-void intrEnableLeaf_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 intrVector);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrEnableLeaf(OBJGPU *pGpu, struct Intr *pIntr, NvU32 intrVector) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-}
-#else //__nvoc_intr_h_disabled
-#define intrEnableLeaf(pGpu, pIntr, intrVector) intrEnableLeaf_TU102(pGpu, pIntr, intrVector)
-#endif //__nvoc_intr_h_disabled
-
-#define intrEnableLeaf_HAL(pGpu, pIntr, intrVector) intrEnableLeaf(pGpu, pIntr, intrVector)
-
-void intrDisableLeaf_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 intrVector);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrDisableLeaf(OBJGPU *pGpu, struct Intr *pIntr, NvU32 intrVector) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-}
-#else //__nvoc_intr_h_disabled
-#define intrDisableLeaf(pGpu, pIntr, intrVector) intrDisableLeaf_TU102(pGpu, pIntr, intrVector)
-#endif //__nvoc_intr_h_disabled
-
-#define intrDisableLeaf_HAL(pGpu, pIntr, intrVector) intrDisableLeaf(pGpu, pIntr, intrVector)
-
-void intrEnableTopNonstall_TU102(OBJGPU *pGpu, struct Intr *pIntr, struct THREAD_STATE_NODE *pThreadState);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrEnableTopNonstall(OBJGPU *pGpu, struct Intr *pIntr, struct THREAD_STATE_NODE *pThreadState) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-}
-#else //__nvoc_intr_h_disabled
-#define intrEnableTopNonstall(pGpu, pIntr, pThreadState) intrEnableTopNonstall_TU102(pGpu, pIntr, pThreadState)
-#endif //__nvoc_intr_h_disabled
-
-#define intrEnableTopNonstall_HAL(pGpu, pIntr, pThreadState) intrEnableTopNonstall(pGpu, pIntr, pThreadState)
-
-void intrDisableTopNonstall_TU102(OBJGPU *pGpu, struct Intr *pIntr, struct THREAD_STATE_NODE *pThreadState);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrDisableTopNonstall(OBJGPU *pGpu, struct Intr *pIntr, struct THREAD_STATE_NODE *pThreadState) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-}
-#else //__nvoc_intr_h_disabled
-#define intrDisableTopNonstall(pGpu, pIntr, pThreadState) intrDisableTopNonstall_TU102(pGpu, pIntr, pThreadState)
-#endif //__nvoc_intr_h_disabled
-
-#define intrDisableTopNonstall_HAL(pGpu, pIntr, pThreadState) intrDisableTopNonstall(pGpu, pIntr, pThreadState)
-
-void intrSetStall_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 intrType, struct THREAD_STATE_NODE *pThreadState);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrSetStall(OBJGPU *pGpu, struct Intr *pIntr, NvU32 intrType, struct THREAD_STATE_NODE *pThreadState) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-}
-#else //__nvoc_intr_h_disabled
-#define intrSetStall(pGpu, pIntr, intrType, pThreadState) intrSetStall_TU102(pGpu, pIntr, intrType, pThreadState)
-#endif //__nvoc_intr_h_disabled
-
-#define intrSetStall_HAL(pGpu, pIntr, intrType, pThreadState) intrSetStall(pGpu, pIntr, intrType, pThreadState)
-
-void intrClearLeafVector_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 vector, struct THREAD_STATE_NODE *pThreadState);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrClearLeafVector(OBJGPU *pGpu, struct Intr *pIntr, NvU32 vector, struct THREAD_STATE_NODE *pThreadState) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-}
-#else //__nvoc_intr_h_disabled
-#define intrClearLeafVector(pGpu, pIntr, vector, pThreadState) intrClearLeafVector_TU102(pGpu, pIntr, vector, pThreadState)
-#endif //__nvoc_intr_h_disabled
-
-#define intrClearLeafVector_HAL(pGpu, pIntr, vector, pThreadState) intrClearLeafVector(pGpu, pIntr, vector, pThreadState)
-
-NvBool intrIsVectorPending_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 vector, struct THREAD_STATE_NODE *pThreadState);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NvBool intrIsVectorPending(OBJGPU *pGpu, struct Intr *pIntr, NvU32 vector, struct THREAD_STATE_NODE *pThreadState) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NV_FALSE;
-}
-#else //__nvoc_intr_h_disabled
-#define intrIsVectorPending(pGpu, pIntr, vector, pThreadState) intrIsVectorPending_TU102(pGpu, pIntr, vector, pThreadState)
-#endif //__nvoc_intr_h_disabled
-
-#define intrIsVectorPending_HAL(pGpu, pIntr, vector, pThreadState) intrIsVectorPending(pGpu, pIntr, vector, pThreadState)
-
-NV_STATUS intrSetStallSWIntr_TU102(OBJGPU *pGpu, struct Intr *pIntr);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NV_STATUS intrSetStallSWIntr(OBJGPU *pGpu, struct Intr *pIntr) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_intr_h_disabled
-#define intrSetStallSWIntr(pGpu, pIntr) intrSetStallSWIntr_TU102(pGpu, pIntr)
-#endif //__nvoc_intr_h_disabled
-
-#define intrSetStallSWIntr_HAL(pGpu, pIntr) intrSetStallSWIntr(pGpu, pIntr)
-
-NV_STATUS intrClearStallSWIntr_TU102(OBJGPU *pGpu, struct Intr *pIntr);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NV_STATUS intrClearStallSWIntr(OBJGPU *pGpu, struct Intr *pIntr) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_intr_h_disabled
-#define intrClearStallSWIntr(pGpu, pIntr) intrClearStallSWIntr_TU102(pGpu, pIntr)
-#endif //__nvoc_intr_h_disabled
-
-#define intrClearStallSWIntr_HAL(pGpu, pIntr) intrClearStallSWIntr(pGpu, pIntr)
-
-void intrEnableStallSWIntr_TU102(OBJGPU *pGpu, struct Intr *pIntr);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrEnableStallSWIntr(OBJGPU *pGpu, struct Intr *pIntr) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-}
-#else //__nvoc_intr_h_disabled
-#define intrEnableStallSWIntr(pGpu, pIntr) intrEnableStallSWIntr_TU102(pGpu, pIntr)
-#endif //__nvoc_intr_h_disabled
-
-#define intrEnableStallSWIntr_HAL(pGpu, pIntr) intrEnableStallSWIntr(pGpu, pIntr)
-
-void intrDisableStallSWIntr_TU102(OBJGPU *pGpu, struct Intr *pIntr);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrDisableStallSWIntr(OBJGPU *pGpu, struct Intr *pIntr) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-}
-#else //__nvoc_intr_h_disabled
-#define intrDisableStallSWIntr(pGpu, pIntr) intrDisableStallSWIntr_TU102(pGpu, pIntr)
-#endif //__nvoc_intr_h_disabled
-
-#define intrDisableStallSWIntr_HAL(pGpu, pIntr) intrDisableStallSWIntr(pGpu, pIntr)
-
-static inline void intrResetIntrRegistersForVF_b3696a(OBJGPU *pGpu, struct Intr *pIntr, NvU32 gfid) {
-    return;
-}
-
-void intrResetIntrRegistersForVF_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 gfid);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrResetIntrRegistersForVF(OBJGPU *pGpu, struct Intr *pIntr, NvU32 gfid) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-}
-#else //__nvoc_intr_h_disabled
-#define intrResetIntrRegistersForVF(pGpu, pIntr, gfid) intrResetIntrRegistersForVF_b3696a(pGpu, pIntr, gfid)
-#endif //__nvoc_intr_h_disabled
-
-#define intrResetIntrRegistersForVF_HAL(pGpu, pIntr, gfid) intrResetIntrRegistersForVF(pGpu, pIntr, gfid)
-
-static inline NV_STATUS intrSaveIntrRegValue_46f6a7(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 *arg4, NvU32 *arg5) {
-    return NV_ERR_NOT_SUPPORTED;
-}
-
-NV_STATUS intrSaveIntrRegValue_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 *arg4, NvU32 *arg5);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NV_STATUS intrSaveIntrRegValue(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 *arg4, NvU32 *arg5) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_intr_h_disabled
-#define intrSaveIntrRegValue(pGpu, pIntr, arg3, arg4, arg5) intrSaveIntrRegValue_46f6a7(pGpu, pIntr, arg3, arg4, arg5)
-#endif //__nvoc_intr_h_disabled
-
-#define intrSaveIntrRegValue_HAL(pGpu, pIntr, arg3, arg4, arg5) intrSaveIntrRegValue(pGpu, pIntr, arg3, arg4, arg5)
-
-static inline NV_STATUS intrRestoreIntrRegValue_46f6a7(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, NvU32 *arg5) {
-    return NV_ERR_NOT_SUPPORTED;
-}
-
-NV_STATUS intrRestoreIntrRegValue_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, NvU32 *arg5);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NV_STATUS intrRestoreIntrRegValue(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, NvU32 *arg5) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_intr_h_disabled
-#define intrRestoreIntrRegValue(pGpu, pIntr, arg3, arg4, arg5) intrRestoreIntrRegValue_46f6a7(pGpu, pIntr, arg3, arg4, arg5)
-#endif //__nvoc_intr_h_disabled
-
-#define intrRestoreIntrRegValue_HAL(pGpu, pIntr, arg3, arg4, arg5) intrRestoreIntrRegValue(pGpu, pIntr, arg3, arg4, arg5)
-
-static inline NV_STATUS intrTriggerCpuDoorbellForVF_46f6a7(OBJGPU *pGpu, struct Intr *pIntr, NvU32 gfid) {
-    return NV_ERR_NOT_SUPPORTED;
-}
-
-NV_STATUS intrTriggerCpuDoorbellForVF_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 gfid);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NV_STATUS intrTriggerCpuDoorbellForVF(OBJGPU *pGpu, struct Intr *pIntr, NvU32 gfid) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_intr_h_disabled
-#define intrTriggerCpuDoorbellForVF(pGpu, pIntr, gfid) intrTriggerCpuDoorbellForVF_46f6a7(pGpu, pIntr, gfid)
-#endif //__nvoc_intr_h_disabled
-
-#define intrTriggerCpuDoorbellForVF_HAL(pGpu, pIntr, gfid) intrTriggerCpuDoorbellForVF(pGpu, pIntr, gfid)
-
-void intrRetriggerTopLevel_TU102(OBJGPU *pGpu, struct Intr *pIntr);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrRetriggerTopLevel(OBJGPU *pGpu, struct Intr *pIntr) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-}
-#else //__nvoc_intr_h_disabled
-#define intrRetriggerTopLevel(pGpu, pIntr) intrRetriggerTopLevel_TU102(pGpu, pIntr)
-#endif //__nvoc_intr_h_disabled
-
-#define intrRetriggerTopLevel_HAL(pGpu, pIntr) intrRetriggerTopLevel(pGpu, pIntr)
-
-NV_STATUS intrGetLeafStatus_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 *arg3, struct THREAD_STATE_NODE *arg4);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NV_STATUS intrGetLeafStatus(OBJGPU *pGpu, struct Intr *pIntr, NvU32 *arg3, struct THREAD_STATE_NODE *arg4) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_intr_h_disabled
-#define intrGetLeafStatus(pGpu, pIntr, arg3, arg4) intrGetLeafStatus_TU102(pGpu, pIntr, arg3, arg4)
-#endif //__nvoc_intr_h_disabled
-
-#define intrGetLeafStatus_HAL(pGpu, pIntr, arg3, arg4) intrGetLeafStatus(pGpu, pIntr, arg3, arg4)
-
-void intrDumpState_TU102(OBJGPU *pGpu, struct Intr *pIntr);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrDumpState(OBJGPU *pGpu, struct Intr *pIntr) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-}
-#else //__nvoc_intr_h_disabled
-#define intrDumpState(pGpu, pIntr) intrDumpState_TU102(pGpu, pIntr)
-#endif //__nvoc_intr_h_disabled
-
-#define intrDumpState_HAL(pGpu, pIntr) intrDumpState(pGpu, pIntr)
-
-NV_STATUS intrCacheIntrFields_TU102(OBJGPU *pGpu, struct Intr *pIntr);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NV_STATUS intrCacheIntrFields(OBJGPU *pGpu, struct Intr *pIntr) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_intr_h_disabled
-#define intrCacheIntrFields(pGpu, pIntr) intrCacheIntrFields_TU102(pGpu, pIntr)
-#endif //__nvoc_intr_h_disabled
-
-#define intrCacheIntrFields_HAL(pGpu, pIntr) intrCacheIntrFields(pGpu, pIntr)
-
-NvU32 intrReadRegLeafEnSet_CPU_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4);
-
-NvU32 intrReadRegLeafEnSet_GSP_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4);
-
-NvU32 intrReadRegLeafEnSet_GSP_GB202(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NvU32 intrReadRegLeafEnSet(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return 0;
-}
-#else //__nvoc_intr_h_disabled
-#define intrReadRegLeafEnSet(pGpu, pIntr, arg3, arg4) intrReadRegLeafEnSet_CPU_TU102(pGpu, pIntr, arg3, arg4)
-#endif //__nvoc_intr_h_disabled
-
-#define intrReadRegLeafEnSet_HAL(pGpu, pIntr, arg3, arg4) intrReadRegLeafEnSet(pGpu, pIntr, arg3, arg4)
-
-NvU32 intrReadRegLeaf_CPU_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4);
-
-NvU32 intrReadRegLeaf_GSP_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4);
-
-NvU32 intrReadRegLeaf_GSP_GB202(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NvU32 intrReadRegLeaf(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return 0;
-}
-#else //__nvoc_intr_h_disabled
-#define intrReadRegLeaf(pGpu, pIntr, arg3, arg4) intrReadRegLeaf_CPU_TU102(pGpu, pIntr, arg3, arg4)
-#endif //__nvoc_intr_h_disabled
-
-#define intrReadRegLeaf_HAL(pGpu, pIntr, arg3, arg4) intrReadRegLeaf(pGpu, pIntr, arg3, arg4)
-
-NvU32 intrReadRegTop_CPU_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4);
-
-NvU32 intrReadRegTop_GSP_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4);
-
-NvU32 intrReadRegTop_GSP_GB202(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NvU32 intrReadRegTop(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return 0;
-}
-#else //__nvoc_intr_h_disabled
-#define intrReadRegTop(pGpu, pIntr, arg3, arg4) intrReadRegTop_CPU_TU102(pGpu, pIntr, arg3, arg4)
-#endif //__nvoc_intr_h_disabled
-
-#define intrReadRegTop_HAL(pGpu, pIntr, arg3, arg4) intrReadRegTop(pGpu, pIntr, arg3, arg4)
-
-void intrWriteRegLeafEnSet_CPU_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
-
-void intrWriteRegLeafEnSet_GSP_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
-
-void intrWriteRegLeafEnSet_GSP_GB202(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrWriteRegLeafEnSet(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-}
-#else //__nvoc_intr_h_disabled
-#define intrWriteRegLeafEnSet(pGpu, pIntr, arg3, arg4, arg5) intrWriteRegLeafEnSet_CPU_TU102(pGpu, pIntr, arg3, arg4, arg5)
-#endif //__nvoc_intr_h_disabled
-
-#define intrWriteRegLeafEnSet_HAL(pGpu, pIntr, arg3, arg4, arg5) intrWriteRegLeafEnSet(pGpu, pIntr, arg3, arg4, arg5)
-
-void intrWriteRegLeafEnClear_CPU_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
-
-void intrWriteRegLeafEnClear_GSP_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
-
-void intrWriteRegLeafEnClear_GSP_GB202(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrWriteRegLeafEnClear(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-}
-#else //__nvoc_intr_h_disabled
-#define intrWriteRegLeafEnClear(pGpu, pIntr, arg3, arg4, arg5) intrWriteRegLeafEnClear_CPU_TU102(pGpu, pIntr, arg3, arg4, arg5)
-#endif //__nvoc_intr_h_disabled
-
-#define intrWriteRegLeafEnClear_HAL(pGpu, pIntr, arg3, arg4, arg5) intrWriteRegLeafEnClear(pGpu, pIntr, arg3, arg4, arg5)
-
-void intrWriteRegLeaf_CPU_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
-
-void intrWriteRegLeaf_GSP_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
-
-void intrWriteRegLeaf_GSP_GB202(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrWriteRegLeaf(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-}
-#else //__nvoc_intr_h_disabled
-#define intrWriteRegLeaf(pGpu, pIntr, arg3, arg4, arg5) intrWriteRegLeaf_CPU_TU102(pGpu, pIntr, arg3, arg4, arg5)
-#endif //__nvoc_intr_h_disabled
-
-#define intrWriteRegLeaf_HAL(pGpu, pIntr, arg3, arg4, arg5) intrWriteRegLeaf(pGpu, pIntr, arg3, arg4, arg5)
-
-static inline NV_STATUS intrRouteInterruptsToSystemFirmware_56cd7a(OBJGPU *pGpu, struct Intr *pIntr, NvBool bEnable) {
-    return NV_OK;
-}
-
-NV_STATUS intrRouteInterruptsToSystemFirmware_GH100(OBJGPU *pGpu, struct Intr *pIntr, NvBool bEnable);
-
-NV_STATUS intrRouteInterruptsToSystemFirmware_GB100(OBJGPU *pGpu, struct Intr *pIntr, NvBool bEnable);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NV_STATUS intrRouteInterruptsToSystemFirmware(OBJGPU *pGpu, struct Intr *pIntr, NvBool bEnable) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_intr_h_disabled
-#define intrRouteInterruptsToSystemFirmware(pGpu, pIntr, bEnable) intrRouteInterruptsToSystemFirmware_56cd7a(pGpu, pIntr, bEnable)
-#endif //__nvoc_intr_h_disabled
-
-#define intrRouteInterruptsToSystemFirmware_HAL(pGpu, pIntr, bEnable) intrRouteInterruptsToSystemFirmware(pGpu, pIntr, bEnable)
-
-static inline NV_STATUS intrInitDynamicInterruptTable_5baef9(OBJGPU *pGpu, struct Intr *pIntr, struct OBJFIFO *arg3, InterruptTable *arg4, NvU32 initFlags) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
-}
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NV_STATUS intrInitDynamicInterruptTable(OBJGPU *pGpu, struct Intr *pIntr, struct OBJFIFO *arg3, InterruptTable *arg4, NvU32 initFlags) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_intr_h_disabled
-#define intrInitDynamicInterruptTable(pGpu, pIntr, arg3, arg4, initFlags) intrInitDynamicInterruptTable_5baef9(pGpu, pIntr, arg3, arg4, initFlags)
-#endif //__nvoc_intr_h_disabled
-
-#define intrInitDynamicInterruptTable_HAL(pGpu, pIntr, arg3, arg4, initFlags) intrInitDynamicInterruptTable(pGpu, pIntr, arg3, arg4, initFlags)
-
-static inline NV_STATUS intrInitAnyInterruptTable_5baef9(OBJGPU *pGpu, struct Intr *pIntr, InterruptTable *pIntrTable, NvU32 initFlags) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
-}
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NV_STATUS intrInitAnyInterruptTable(OBJGPU *pGpu, struct Intr *pIntr, InterruptTable *pIntrTable, NvU32 initFlags) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_intr_h_disabled
-#define intrInitAnyInterruptTable(pGpu, pIntr, pIntrTable, initFlags) intrInitAnyInterruptTable_5baef9(pGpu, pIntr, pIntrTable, initFlags)
-#endif //__nvoc_intr_h_disabled
-
-#define intrInitAnyInterruptTable_HAL(pGpu, pIntr, pIntrTable, initFlags) intrInitAnyInterruptTable(pGpu, pIntr, pIntrTable, initFlags)
-
-NV_STATUS intrGetInterruptTable_IMPL(OBJGPU *pGpu, struct Intr *pIntr, InterruptTable **ppIntrTable);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NV_STATUS intrGetInterruptTable(OBJGPU *pGpu, struct Intr *pIntr, InterruptTable **ppIntrTable) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_intr_h_disabled
-#define intrGetInterruptTable(pGpu, pIntr, ppIntrTable) intrGetInterruptTable_IMPL(pGpu, pIntr, ppIntrTable)
-#endif //__nvoc_intr_h_disabled
-
-#define intrGetInterruptTable_HAL(pGpu, pIntr, ppIntrTable) intrGetInterruptTable(pGpu, pIntr, ppIntrTable)
-
-NV_STATUS intrDestroyInterruptTable_IMPL(OBJGPU *pGpu, struct Intr *pIntr);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NV_STATUS intrDestroyInterruptTable(OBJGPU *pGpu, struct Intr *pIntr) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_intr_h_disabled
-#define intrDestroyInterruptTable(pGpu, pIntr) intrDestroyInterruptTable_IMPL(pGpu, pIntr)
-#endif //__nvoc_intr_h_disabled
-
-#define intrDestroyInterruptTable_HAL(pGpu, pIntr) intrDestroyInterruptTable(pGpu, pIntr)
-
-static inline NV_STATUS intrGetStaticVFmcEngines_5baef9(OBJGPU *pGpu, struct Intr *pIntr, NvU16 **ppMcEngines, NvU32 *pCount) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
-}
-
-NV_STATUS intrGetStaticVFmcEngines_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU16 **ppMcEngines, NvU32 *pCount);
-
-NV_STATUS intrGetStaticVFmcEngines_GA100(OBJGPU *pGpu, struct Intr *pIntr, NvU16 **ppMcEngines, NvU32 *pCount);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NV_STATUS intrGetStaticVFmcEngines(OBJGPU *pGpu, struct Intr *pIntr, NvU16 **ppMcEngines, NvU32 *pCount) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_intr_h_disabled
-#define intrGetStaticVFmcEngines(pGpu, pIntr, ppMcEngines, pCount) intrGetStaticVFmcEngines_5baef9(pGpu, pIntr, ppMcEngines, pCount)
-#endif //__nvoc_intr_h_disabled
-
-#define intrGetStaticVFmcEngines_HAL(pGpu, pIntr, ppMcEngines, pCount) intrGetStaticVFmcEngines(pGpu, pIntr, ppMcEngines, pCount)
-
-static inline NV_STATUS intrGetStaticInterruptTable_5baef9(OBJGPU *pGpu, struct Intr *pIntr, InterruptTable *pTable, NvU32 initFlags) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
-}
-
-NV_STATUS intrGetStaticInterruptTable_TU102(OBJGPU *pGpu, struct Intr *pIntr, InterruptTable *pTable, NvU32 initFlags);
-
-NV_STATUS intrGetStaticInterruptTable_GA100(OBJGPU *pGpu, struct Intr *pIntr, InterruptTable *pTable, NvU32 initFlags);
-
-NV_STATUS intrGetStaticInterruptTable_GA102(OBJGPU *pGpu, struct Intr *pIntr, InterruptTable *pTable, NvU32 initFlags);
-
-NV_STATUS intrGetStaticInterruptTable_GH100(OBJGPU *pGpu, struct Intr *pIntr, InterruptTable *pTable, NvU32 initFlags);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NV_STATUS intrGetStaticInterruptTable(OBJGPU *pGpu, struct Intr *pIntr, InterruptTable *pTable, NvU32 initFlags) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_intr_h_disabled
-#define intrGetStaticInterruptTable(pGpu, pIntr, pTable, initFlags) intrGetStaticInterruptTable_5baef9(pGpu, pIntr, pTable, initFlags)
-#endif //__nvoc_intr_h_disabled
-
-#define intrGetStaticInterruptTable_HAL(pGpu, pIntr, pTable, initFlags) intrGetStaticInterruptTable(pGpu, pIntr, pTable, initFlags)
-
-static inline NV_STATUS intrInitGPUHostInterruptTable_5baef9(OBJGPU *pGpu, struct Intr *pIntr, InterruptTable *pIntrTable, NvU32 initFlags) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
-}
-
-NV_STATUS intrInitGPUHostInterruptTable_GM107(OBJGPU *pGpu, struct Intr *pIntr, InterruptTable *pIntrTable, NvU32 initFlags);
-
-NV_STATUS intrInitGPUHostInterruptTable_GA100(OBJGPU *pGpu, struct Intr *pIntr, InterruptTable *pIntrTable, NvU32 initFlags);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NV_STATUS intrInitGPUHostInterruptTable(OBJGPU *pGpu, struct Intr *pIntr, InterruptTable *pIntrTable, NvU32 initFlags) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_intr_h_disabled
-#define intrInitGPUHostInterruptTable(pGpu, pIntr, pIntrTable, initFlags) intrInitGPUHostInterruptTable_5baef9(pGpu, pIntr, pIntrTable, initFlags)
-#endif //__nvoc_intr_h_disabled
-
-#define intrInitGPUHostInterruptTable_HAL(pGpu, pIntr, pIntrTable, initFlags) intrInitGPUHostInterruptTable(pGpu, pIntr, pIntrTable, initFlags)
-
-static inline NV_STATUS intrInitEngineSchedInterruptTable_5baef9(OBJGPU *pGpu, struct Intr *pIntr, InterruptTable *pIntrTable) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
-}
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NV_STATUS intrInitEngineSchedInterruptTable(OBJGPU *pGpu, struct Intr *pIntr, InterruptTable *pIntrTable) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_intr_h_disabled
-#define intrInitEngineSchedInterruptTable(pGpu, pIntr, pIntrTable) intrInitEngineSchedInterruptTable_5baef9(pGpu, pIntr, pIntrTable)
-#endif //__nvoc_intr_h_disabled
-
-#define intrInitEngineSchedInterruptTable_HAL(pGpu, pIntr, pIntrTable) intrInitEngineSchedInterruptTable(pGpu, pIntr, pIntrTable)
-
-void intrServiceStall_IMPL(OBJGPU *pGpu, struct Intr *pIntr);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrServiceStall(OBJGPU *pGpu, struct Intr *pIntr) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-}
-#else //__nvoc_intr_h_disabled
-#define intrServiceStall(pGpu, pIntr) intrServiceStall_IMPL(pGpu, pIntr)
-#endif //__nvoc_intr_h_disabled
-
-#define intrServiceStall_HAL(pGpu, pIntr) intrServiceStall(pGpu, pIntr)
-
-void intrServiceStallList_IMPL(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg3, NvBool arg4);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrServiceStallList(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg3, NvBool arg4) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-}
-#else //__nvoc_intr_h_disabled
-#define intrServiceStallList(pGpu, pIntr, arg3, arg4) intrServiceStallList_IMPL(pGpu, pIntr, arg3, arg4)
-#endif //__nvoc_intr_h_disabled
-
-#define intrServiceStallList_HAL(pGpu, pIntr, arg3, arg4) intrServiceStallList(pGpu, pIntr, arg3, arg4)
-
-void intrServiceStallSingle_IMPL(OBJGPU *pGpu, struct Intr *pIntr, NvU16 arg3, NvBool arg4);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrServiceStallSingle(OBJGPU *pGpu, struct Intr *pIntr, NvU16 arg3, NvBool arg4) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-}
-#else //__nvoc_intr_h_disabled
-#define intrServiceStallSingle(pGpu, pIntr, arg3, arg4) intrServiceStallSingle_IMPL(pGpu, pIntr, arg3, arg4)
-#endif //__nvoc_intr_h_disabled
-
-#define intrServiceStallSingle_HAL(pGpu, pIntr, arg3, arg4) intrServiceStallSingle(pGpu, pIntr, arg3, arg4)
-
-void intrProcessDPCQueue_IMPL(OBJGPU *pGpu, struct Intr *pIntr);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrProcessDPCQueue(OBJGPU *pGpu, struct Intr *pIntr) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-}
-#else //__nvoc_intr_h_disabled
-#define intrProcessDPCQueue(pGpu, pIntr) intrProcessDPCQueue_IMPL(pGpu, pIntr)
-#endif //__nvoc_intr_h_disabled
-
-#define intrProcessDPCQueue_HAL(pGpu, pIntr) intrProcessDPCQueue(pGpu, pIntr)
-
-NV_STATUS intrGetIntrMask_GP100(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NV_STATUS intrGetIntrMask(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_intr_h_disabled
-#define intrGetIntrMask(pGpu, pIntr, arg3, arg4) intrGetIntrMask_GP100(pGpu, pIntr, arg3, arg4)
-#endif //__nvoc_intr_h_disabled
-
-#define intrGetIntrMask_HAL(pGpu, pIntr, arg3, arg4) intrGetIntrMask(pGpu, pIntr, arg3, arg4)
-
-static inline NV_STATUS intrGetEccIntrMaskOffset_5baef9(OBJGPU *pGpu, struct Intr *pIntr, NvU32 *arg3, NvU32 *arg4) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
-}
-
-NV_STATUS intrGetEccIntrMaskOffset_GP100(OBJGPU *pGpu, struct Intr *pIntr, NvU32 *arg3, NvU32 *arg4);
-
-static inline NV_STATUS intrGetEccIntrMaskOffset_46f6a7(OBJGPU *pGpu, struct Intr *pIntr, NvU32 *arg3, NvU32 *arg4) {
-    return NV_ERR_NOT_SUPPORTED;
-}
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NV_STATUS intrGetEccIntrMaskOffset(OBJGPU *pGpu, struct Intr *pIntr, NvU32 *arg3, NvU32 *arg4) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_intr_h_disabled
-#define intrGetEccIntrMaskOffset(pGpu, pIntr, arg3, arg4) intrGetEccIntrMaskOffset_5baef9(pGpu, pIntr, arg3, arg4)
-#endif //__nvoc_intr_h_disabled
-
-#define intrGetEccIntrMaskOffset_HAL(pGpu, pIntr, arg3, arg4) intrGetEccIntrMaskOffset(pGpu, pIntr, arg3, arg4)
-
-static inline NV_STATUS intrGetNvlinkIntrMaskOffset_5baef9(OBJGPU *pGpu, struct Intr *pIntr, NvU32 *arg3, NvU32 *arg4) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
-}
-
-NV_STATUS intrGetNvlinkIntrMaskOffset_GP100(OBJGPU *pGpu, struct Intr *pIntr, NvU32 *arg3, NvU32 *arg4);
-
-static inline NV_STATUS intrGetNvlinkIntrMaskOffset_46f6a7(OBJGPU *pGpu, struct Intr *pIntr, NvU32 *arg3, NvU32 *arg4) {
-    return NV_ERR_NOT_SUPPORTED;
-}
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NV_STATUS intrGetNvlinkIntrMaskOffset(OBJGPU *pGpu, struct Intr *pIntr, NvU32 *arg3, NvU32 *arg4) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_intr_h_disabled
-#define intrGetNvlinkIntrMaskOffset(pGpu, pIntr, arg3, arg4) intrGetNvlinkIntrMaskOffset_5baef9(pGpu, pIntr, arg3, arg4)
-#endif //__nvoc_intr_h_disabled
-
-#define intrGetNvlinkIntrMaskOffset_HAL(pGpu, pIntr, arg3, arg4) intrGetNvlinkIntrMaskOffset(pGpu, pIntr, arg3, arg4)
-
-static inline NvBool intrRequiresPossibleErrorNotifier_3dd2c9(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *pEngines) {
-    return NV_FALSE;
-}
-
-NvBool intrRequiresPossibleErrorNotifier_TU102(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *pEngines);
-
-NvBool intrRequiresPossibleErrorNotifier_GA100(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *pEngines);
-
-NvBool intrRequiresPossibleErrorNotifier_GH100(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *pEngines);
-
-NvBool intrRequiresPossibleErrorNotifier_GB100(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *pEngines);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NvBool intrRequiresPossibleErrorNotifier(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *pEngines) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NV_FALSE;
-}
-#else //__nvoc_intr_h_disabled
-#define intrRequiresPossibleErrorNotifier(pGpu, pIntr, pEngines) intrRequiresPossibleErrorNotifier_3dd2c9(pGpu, pIntr, pEngines)
-#endif //__nvoc_intr_h_disabled
-
-#define intrRequiresPossibleErrorNotifier_HAL(pGpu, pIntr, pEngines) intrRequiresPossibleErrorNotifier(pGpu, pIntr, pEngines)
-
-static inline NvU32 intrReadErrCont_4a4dee(OBJGPU *pGpu, struct Intr *pIntr) {
-    return 0;
-}
-
-NvU32 intrReadErrCont_TU102(OBJGPU *pGpu, struct Intr *pIntr);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NvU32 intrReadErrCont(OBJGPU *pGpu, struct Intr *pIntr) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return 0;
-}
-#else //__nvoc_intr_h_disabled
-#define intrReadErrCont(pGpu, pIntr) intrReadErrCont_4a4dee(pGpu, pIntr)
-#endif //__nvoc_intr_h_disabled
-
-#define intrReadErrCont_HAL(pGpu, pIntr) intrReadErrCont(pGpu, pIntr)
-
-NV_STATUS intrGetPendingStall_GP100(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NV_STATUS intrGetPendingStall(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_intr_h_disabled
-#define intrGetPendingStall(pGpu, pIntr, arg3, arg4) intrGetPendingStall_GP100(pGpu, pIntr, arg3, arg4)
-#endif //__nvoc_intr_h_disabled
-
-#define intrGetPendingStall_HAL(pGpu, pIntr, arg3, arg4) intrGetPendingStall(pGpu, pIntr, arg3, arg4)
-
-NV_STATUS intrGetPendingStallEngines_TU102(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NV_STATUS intrGetPendingStallEngines(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_intr_h_disabled
-#define intrGetPendingStallEngines(pGpu, pIntr, arg3, arg4) intrGetPendingStallEngines_TU102(pGpu, pIntr, arg3, arg4)
-#endif //__nvoc_intr_h_disabled
-
-#define intrGetPendingStallEngines_HAL(pGpu, pIntr, arg3, arg4) intrGetPendingStallEngines(pGpu, pIntr, arg3, arg4)
-
-static inline void intrSetHubLeafIntr_b3696a(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 *arg4, NvU32 *arg5, struct THREAD_STATE_NODE *arg6) {
-    return;
-}
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrSetHubLeafIntr(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 *arg4, NvU32 *arg5, struct THREAD_STATE_NODE *arg6) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-}
-#else //__nvoc_intr_h_disabled
-#define intrSetHubLeafIntr(pGpu, pIntr, arg3, arg4, arg5, arg6) intrSetHubLeafIntr_b3696a(pGpu, pIntr, arg3, arg4, arg5, arg6)
-#endif //__nvoc_intr_h_disabled
-
-#define intrSetHubLeafIntr_HAL(pGpu, pIntr, arg3, arg4, arg5, arg6) intrSetHubLeafIntr(pGpu, pIntr, arg3, arg4, arg5, arg6)
-
-void intrGetHubLeafIntrPending_STUB(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrGetHubLeafIntrPending(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-}
-#else //__nvoc_intr_h_disabled
-#define intrGetHubLeafIntrPending(pGpu, pIntr, arg3, arg4) intrGetHubLeafIntrPending_STUB(pGpu, pIntr, arg3, arg4)
-#endif //__nvoc_intr_h_disabled
-
-#define intrGetHubLeafIntrPending_HAL(pGpu, pIntr, arg3, arg4) intrGetHubLeafIntrPending(pGpu, pIntr, arg3, arg4)
-
-NV_STATUS intrRefetchInterruptTable_IMPL(OBJGPU *pGpu, struct Intr *pIntr);
-
-
-#ifdef __nvoc_intr_h_disabled
-static inline NV_STATUS intrRefetchInterruptTable(OBJGPU *pGpu, struct Intr *pIntr) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_intr_h_disabled
-#define intrRefetchInterruptTable(pGpu, pIntr) intrRefetchInterruptTable_IMPL(pGpu, pIntr)
-#endif //__nvoc_intr_h_disabled
-
-#define intrRefetchInterruptTable_HAL(pGpu, pIntr) intrRefetchInterruptTable(pGpu, pIntr)
-
+// Virtual method declarations and/or inline definitions
 NV_STATUS intrConstructEngine_IMPL(OBJGPU *pGpu, struct Intr *pIntr, ENGDESCRIPTOR arg3);
 
 NV_STATUS intrStatePreInitLocked_IMPL(OBJGPU *pGpu, struct Intr *pIntr);
@@ -1634,77 +1535,173 @@ NV_STATUS intrStateInitLocked_IMPL(OBJGPU *pGpu, struct Intr *pIntr);
 
 void intrStateDestroy_IMPL(OBJGPU *pGpu, struct Intr *pIntr);
 
+// Exported method declarations and/or inline definitions
+// HAL method declarations without bodies
+NV_STATUS intrCheckFecsEventbufferPending_IMPL(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg3, NvBool *arg4);
+
+NV_STATUS intrCheckAndServiceFecsEventbuffer_IMPL(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4);
+
+NV_STATUS intrStateDestroyPhysical_IMPL(OBJGPU *pGpu, struct Intr *pIntr);
+
+NV_STATUS intrGetPendingNonStall_TU102(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4);
+
+NV_STATUS intrServiceNonStall_TU102(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4);
+
+NvU32 intrGetNonStallEnable_TU102(OBJGPU *pGpu, struct Intr *pIntr, struct THREAD_STATE_NODE *arg3);
+
+void intrDisableNonStall_TU102(OBJGPU *pGpu, struct Intr *pIntr, struct THREAD_STATE_NODE *arg3);
+
+void intrRestoreNonStall_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4);
+
+void intrGetStallInterruptMode_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 *pIntrmode, NvBool *pPending);
+
+void intrEncodeStallIntrEn_GP100(OBJGPU *pGpu, struct Intr *pIntr, NvU32 intrEn, NvU32 *pIntrEnSet, NvU32 *pIntrEnClear);
+
 NvU32 intrDecodeStallIntrEn_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3);
 
-static inline NvU32 intrDecodeStallIntrEn_4a4dee(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3) {
-    return 0;
-}
+NV_STATUS intrCheckAndServiceNonReplayableFault_TU102(OBJGPU *pGpu, struct Intr *pIntr, struct THREAD_STATE_NODE *arg3);
 
-static inline void intrServiceVirtual_f2d351(OBJGPU *pGpu, struct Intr *pIntr) {
-    NV_ASSERT_PRECOMP(0);
-}
+NvU32 intrGetStallBaseVector_TU102(OBJGPU *pGpu, struct Intr *pIntr);
 
-void intrServiceVirtual_TU102(OBJGPU *pGpu, struct Intr *pIntr);
+void intrEnableLeaf_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 intrVector);
 
-static inline NV_STATUS intrTriggerPrivDoorbell_5baef9(OBJGPU *pGpu, struct Intr *pIntr, NvU32 gfid) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
-}
+void intrDisableLeaf_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 intrVector);
+
+void intrEnableTopNonstall_TU102(OBJGPU *pGpu, struct Intr *pIntr, struct THREAD_STATE_NODE *pThreadState);
+
+void intrDisableTopNonstall_TU102(OBJGPU *pGpu, struct Intr *pIntr, struct THREAD_STATE_NODE *pThreadState);
+
+void intrSetStall_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 intrType, struct THREAD_STATE_NODE *pThreadState);
+
+void intrClearLeafVector_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 vector, struct THREAD_STATE_NODE *pThreadState);
+
+NvBool intrIsPending_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU16 engIdx, NvU32 vector, struct THREAD_STATE_NODE *pThreadState);
+
+NvBool intrIsVectorPending_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 vector, struct THREAD_STATE_NODE *pThreadState);
+
+NV_STATUS intrSetStallSWIntr_TU102(OBJGPU *pGpu, struct Intr *pIntr);
+
+NV_STATUS intrClearStallSWIntr_TU102(OBJGPU *pGpu, struct Intr *pIntr);
+
+void intrEnableStallSWIntr_TU102(OBJGPU *pGpu, struct Intr *pIntr);
+
+void intrDisableStallSWIntr_TU102(OBJGPU *pGpu, struct Intr *pIntr);
+
+void intrDisableVirtualIntrLeaf_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 gfid);
+
+void intrDisableVirtualIntrLeaf_GH100(OBJGPU *pGpu, struct Intr *pIntr, NvU32 gfid);
+
+void intrResetIntrRegistersForVF_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 gfid);
+
+void intrResetIntrRegistersForVF_GH100(OBJGPU *pGpu, struct Intr *pIntr, NvU32 gfid);
+
+NV_STATUS intrSaveIntrRegValue_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 *arg4, NvU32 *arg5);
+
+NV_STATUS intrSaveIntrRegValue_GH100(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 *arg4, NvU32 *arg5);
+
+NV_STATUS intrRestoreIntrRegValue_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, NvU32 *arg5);
+
+NV_STATUS intrRestoreIntrRegValue_GH100(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, NvU32 *arg5);
+
+NV_STATUS intrTriggerCpuDoorbellForVF_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 gfid, NvBool bRearmIntr);
+
+NV_STATUS intrTriggerCpuDoorbellForVF_GH100(OBJGPU *pGpu, struct Intr *pIntr, NvU32 gfid, NvBool bRearmIntr);
 
 NV_STATUS intrTriggerPrivDoorbell_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 gfid);
+
+void intrRetriggerTopLevel_TU102(OBJGPU *pGpu, struct Intr *pIntr);
 
 void intrGetLocklessVectorsInRmSubtree_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 (*pInterruptVectors)[2]);
 
 void intrGetLocklessVectorsInRmSubtree_GA100(OBJGPU *pGpu, struct Intr *pIntr, NvU32 (*pInterruptVectors)[2]);
 
-NV_STATUS intrGetPendingLowLatencyHwDisplayIntr_TU102(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *pEngines, struct THREAD_STATE_NODE *pThreadState);
+NV_STATUS intrGetPendingLowLatencyHwDisplayIntr_GB202(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *pEngines, struct THREAD_STATE_NODE *pThreadState);
 
-NV_STATUS intrGetPendingLowLatencyHwDisplayIntr_GB202(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *pEngines, struct THREAD_STATE_NODE *pThreadState);
-
-void intrSetDisplayInterruptEnable_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvBool bEnable, struct THREAD_STATE_NODE *pThreadState);
+NV_STATUS intrGetPendingLowLatencyHwDisplayIntr_TU102(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *pEngines, struct THREAD_STATE_NODE *pThreadState);
 
 void intrSetDisplayInterruptEnable_GB202(OBJGPU *pGpu, struct Intr *pIntr, NvBool bEnable, struct THREAD_STATE_NODE *pThreadState);
 
-static inline void intrSetDisplayInterruptEnable_b3696a(OBJGPU *pGpu, struct Intr *pIntr, NvBool bEnable, struct THREAD_STATE_NODE *pThreadState) {
-    return;
-}
-
-void intrCacheDispIntrVectors_TU102(OBJGPU *pGpu, struct Intr *pIntr);
+void intrSetDisplayInterruptEnable_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvBool bEnable, struct THREAD_STATE_NODE *pThreadState);
 
 void intrCacheDispIntrVectors_GB202(OBJGPU *pGpu, struct Intr *pIntr);
 
-static inline void intrCacheDispIntrVectors_b3696a(OBJGPU *pGpu, struct Intr *pIntr) {
-    return;
-}
+void intrCacheDispIntrVectors_TU102(OBJGPU *pGpu, struct Intr *pIntr);
+
+void intrDumpState_TU102(OBJGPU *pGpu, struct Intr *pIntr);
+
+NV_STATUS intrCacheIntrFields_TU102(OBJGPU *pGpu, struct Intr *pIntr);
+
+NvU32 intrReadRegLeafEnSet_GSP_GB202(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4);
+
+NvU32 intrReadRegLeafEnSet_GSP_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4);
+
+NvU32 intrReadRegLeafEnSet_GSP_GH100(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4);
+
+NvU32 intrReadRegLeafEnSet_CPU_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4);
+
+NvU32 intrReadRegLeaf_GSP_GB202(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4);
+
+NvU32 intrReadRegLeaf_GSP_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4);
+
+NvU32 intrReadRegLeaf_GSP_GH100(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4);
+
+NvU32 intrReadRegLeaf_CPU_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4);
+
+NvU32 intrReadRegTopEnSet_GSP_GB202(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4);
+
+NvU32 intrReadRegTopEnSet_GSP_GA102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4);
 
 NvU32 intrReadRegTopEnSet_CPU_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4);
 
 NvU32 intrReadRegTopEnSet_CPU_GA102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4);
 
-NvU32 intrReadRegTopEnSet_GSP_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4);
+NvU32 intrReadRegTop_GSP_GB202(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4);
 
-NvU32 intrReadRegTopEnSet_GSP_GA102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4);
+NvU32 intrReadRegTop_GSP_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4);
 
-NvU32 intrReadRegTopEnSet_GSP_GB202(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4);
+NvU32 intrReadRegTop_GSP_GH100(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4);
+
+NvU32 intrReadRegTop_CPU_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4);
+
+void intrWriteRegLeafEnSet_GSP_GB202(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
+
+void intrWriteRegLeafEnSet_GSP_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
+
+void intrWriteRegLeafEnSet_GSP_GH100(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
+
+void intrWriteRegLeafEnSet_CPU_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
+
+void intrWriteRegLeafEnClear_GSP_GB202(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
+
+void intrWriteRegLeafEnClear_GSP_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
+
+void intrWriteRegLeafEnClear_GSP_GH100(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
+
+void intrWriteRegLeafEnClear_CPU_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
+
+void intrWriteRegLeaf_GSP_GB202(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
+
+void intrWriteRegLeaf_GSP_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
+
+void intrWriteRegLeaf_GSP_GH100(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
+
+void intrWriteRegLeaf_CPU_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
+
+void intrWriteRegTopEnSet_GSP_GB202(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
+
+void intrWriteRegTopEnSet_GSP_GA102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
 
 void intrWriteRegTopEnSet_CPU_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
 
 void intrWriteRegTopEnSet_CPU_GA102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
 
-void intrWriteRegTopEnSet_GSP_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
+void intrWriteRegTopEnClear_GSP_GB202(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
 
-void intrWriteRegTopEnSet_GSP_GA102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
-
-void intrWriteRegTopEnSet_GSP_GB202(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
+void intrWriteRegTopEnClear_GSP_GA102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
 
 void intrWriteRegTopEnClear_CPU_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
 
 void intrWriteRegTopEnClear_CPU_GA102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
-
-void intrWriteRegTopEnClear_GSP_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
-
-void intrWriteRegTopEnClear_GSP_GA102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
-
-void intrWriteRegTopEnClear_GSP_GB202(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5);
 
 NvU32 intrGetNumLeaves_TU102(OBJGPU *pGpu, struct Intr *pIntr);
 
@@ -1718,29 +1715,29 @@ NvU64 intrGetIntrTopNonStallMask_TU102(OBJGPU *pGpu, struct Intr *pIntr);
 
 NvU64 intrGetIntrTopNonStallMask_GH100(OBJGPU *pGpu, struct Intr *pIntr);
 
+NvU64 intrGetIntrTopLegacyStallMask_TU102(struct Intr *pIntr);
+
+NvU64 intrGetIntrTopLegacyStallMask_GH100(struct Intr *pIntr);
+
+NvU64 intrGetIntrTopLockedMask_TU102(struct Intr *pIntr);
+
+NvU64 intrGetIntrTopLockedMask_GH100(struct Intr *pIntr);
+
 void intrSanityCheckEngineIntrStallVector_GA100(OBJGPU *pGpu, struct Intr *pIntr, NvU32 vector, NvU16 mcEngine);
 
 void intrSanityCheckEngineIntrStallVector_GH100(OBJGPU *pGpu, struct Intr *pIntr, NvU32 vector, NvU16 mcEngine);
-
-static inline void intrSanityCheckEngineIntrStallVector_b3696a(OBJGPU *pGpu, struct Intr *pIntr, NvU32 vector, NvU16 mcEngine) {
-    return;
-}
 
 void intrSanityCheckEngineIntrNotificationVector_GA100(OBJGPU *pGpu, struct Intr *pIntr, NvU32 vector, NvU16 mcEngine);
 
 void intrSanityCheckEngineIntrNotificationVector_GH100(OBJGPU *pGpu, struct Intr *pIntr, NvU32 vector, NvU16 mcEngine);
 
-static inline void intrSanityCheckEngineIntrNotificationVector_b3696a(OBJGPU *pGpu, struct Intr *pIntr, NvU32 vector, NvU16 mcEngine) {
-    return;
-}
+NV_STATUS intrRouteInterruptsToSystemFirmware_GH100(OBJGPU *pGpu, struct Intr *pIntr, NvBool bEnable);
+
+NV_STATUS intrRouteInterruptsToSystemFirmware_GB100(OBJGPU *pGpu, struct Intr *pIntr, NvBool bEnable);
 
 NV_STATUS intrStateLoad_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3);
 
 NV_STATUS intrStateUnload_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3);
-
-static inline NV_STATUS intrInitSubtreeMap_395e98(OBJGPU *pGpu, struct Intr *pIntr) {
-    return NV_ERR_NOT_SUPPORTED;
-}
 
 NV_STATUS intrInitSubtreeMap_TU102(OBJGPU *pGpu, struct Intr *pIntr);
 
@@ -1750,345 +1747,371 @@ NV_STATUS intrInitInterruptTable_VF(OBJGPU *pGpu, struct Intr *pIntr);
 
 NV_STATUS intrInitInterruptTable_KERNEL(OBJGPU *pGpu, struct Intr *pIntr);
 
-NV_STATUS intrSetIntrMask_GP100(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4);
+NV_STATUS intrGetInterruptTable_IMPL(OBJGPU *pGpu, struct Intr *pIntr, InterruptTable **ppIntrTable);
 
-static inline NV_STATUS intrSetIntrMask_46f6a7(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4) {
-    return NV_ERR_NOT_SUPPORTED;
-}
+NV_STATUS intrDestroyInterruptTable_IMPL(OBJGPU *pGpu, struct Intr *pIntr);
+
+NV_STATUS intrGetStaticVFmcEngines_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU16 **ppMcEngines, NvU32 *pCount);
+
+NV_STATUS intrGetStaticVFmcEngines_GA100(OBJGPU *pGpu, struct Intr *pIntr, NvU16 **ppMcEngines, NvU32 *pCount);
+
+NV_STATUS intrGetStaticInterruptTable_GA100(OBJGPU *pGpu, struct Intr *pIntr, InterruptTable *pTable);
+
+NV_STATUS intrGetStaticInterruptTable_TU102(OBJGPU *pGpu, struct Intr *pIntr, InterruptTable *pTable);
+
+NV_STATUS intrGetStaticInterruptTable_GA102(OBJGPU *pGpu, struct Intr *pIntr, InterruptTable *pTable);
+
+NV_STATUS intrGetStaticInterruptTable_GH100(OBJGPU *pGpu, struct Intr *pIntr, InterruptTable *pTable);
+
+NV_STATUS intrInitGPUHostInterruptTable_TU102(OBJGPU *pGpu, struct Intr *pIntr, InterruptTable *pIntrTable);
+
+NV_STATUS intrInitGPUHostInterruptTable_GA100(OBJGPU *pGpu, struct Intr *pIntr, InterruptTable *pIntrTable);
+
+void intrServiceStall_IMPL(OBJGPU *pGpu, struct Intr *pIntr);
+
+void intrServiceStallList_IMPL(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg3, NvBool arg4);
+
+void intrServiceStallSingle_IMPL(OBJGPU *pGpu, struct Intr *pIntr, NvU16 arg3, NvBool arg4);
+
+void intrProcessDPCQueue_IMPL(OBJGPU *pGpu, struct Intr *pIntr);
+
+NV_STATUS intrSetIntrMask_GP100(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4);
+
+NV_STATUS intrGetIntrMask_GP100(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4);
+
+NV_STATUS intrGetEccIntrMaskOffset_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 *arg3, NvU32 *arg4);
+
+NV_STATUS intrGetNvlinkIntrMaskOffset_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 *arg3, NvU32 *arg4);
+
+NvBool intrRequiresPossibleErrorNotifier_TU102(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *pEngines);
+
+NvBool intrRequiresPossibleErrorNotifier_GA100(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *pEngines);
+
+NvBool intrRequiresPossibleErrorNotifier_GB100(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *pEngines);
+
+NvBool intrRequiresPossibleErrorNotifier_GH100(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *pEngines);
+
+NvU32 intrReadErrCont_TU102(OBJGPU *pGpu, struct Intr *pIntr);
+
+NvU32 intrReadErrCont_GH100(OBJGPU *pGpu, struct Intr *pIntr);
 
 void intrSetIntrEnInHw_GP100(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4);
 
-static inline void intrSetIntrEnInHw_d44104(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4) {
+NvU32 intrGetIntrEnFromHw_GP100(OBJGPU *pGpu, struct Intr *pIntr, struct THREAD_STATE_NODE *arg3);
+
+NV_STATUS intrGetPendingStall_GM107(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4);
+
+void intrGetAuxiliaryPendingStall_TU102(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg3, NvBool bGetAll, NvU16 engIdx, struct THREAD_STATE_NODE *pThreadState);
+
+NV_STATUS intrGetPendingStallEngines_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvBool bUseCachedRegVal, NvU32 cachedStaticRegVal, MC_ENGINE_BITVECTOR *arg5, struct THREAD_STATE_NODE *arg6);
+
+NV_STATUS intrGetPendingDispLowLatencyAndStaticReg_GB202(OBJGPU *pGpu, struct Intr *pIntr, NvU32 *pStaticRegVal, MC_ENGINE_BITVECTOR *arg4, struct THREAD_STATE_NODE *arg5);
+
+NV_STATUS intrGetPendingDispLowLatencyAndStaticReg_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 *pStaticRegVal, MC_ENGINE_BITVECTOR *arg4, struct THREAD_STATE_NODE *arg5);
+
+NV_STATUS intrGetRemainingPendingStall_TU102(OBJGPU *pGpu, struct Intr *pIntr, NvU32 staticRegVal, MC_ENGINE_BITVECTOR *arg4, struct THREAD_STATE_NODE *arg5);
+
+NV_STATUS intrRefetchInterruptTable_IMPL(OBJGPU *pGpu, struct Intr *pIntr);
+
+// Inline HAL method definitions
+static inline NV_STATUS intrStateDestroyPhysical_f4f420(OBJGPU *pGpu, struct Intr *pIntr){
+    __builtin_unreachable();
+}
+
+static inline NV_STATUS intrStateDestroyPhysical_ac1694(OBJGPU *pGpu, struct Intr *pIntr){
+    return NV_OK;
+}
+
+static inline NvU32 intrGetNonStallEnable_13cd8d(OBJGPU *pGpu, struct Intr *pIntr, struct THREAD_STATE_NODE *arg3){
+    NV_ASSERT_PRECOMP(0);
+    return 0;
+}
+
+static inline void intrDisableNonStall_f2d351(OBJGPU *pGpu, struct Intr *pIntr, struct THREAD_STATE_NODE *arg3){
+    NV_ASSERT_PRECOMP(0);
+}
+
+static inline void intrRestoreNonStall_f2d351(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4){
+    NV_ASSERT_PRECOMP(0);
+}
+
+static inline void intrGetStallInterruptMode_ba0331(OBJGPU *pGpu, struct Intr *pIntr, NvU32 *pIntrmode, NvBool *pPending){
+    *pIntrmode = 0;
+    *pPending = NV_FALSE;
+    NV_ASSERT_PRECOMP(0);
+}
+
+static inline void intrEncodeStallIntrEn_d44104(OBJGPU *pGpu, struct Intr *pIntr, NvU32 intrEn, NvU32 *pIntrEnSet, NvU32 *pIntrEnClear){
     return;
 }
 
-NvU32 intrGetIntrEnFromHw_GP100(OBJGPU *pGpu, struct Intr *pIntr, struct THREAD_STATE_NODE *arg3);
-
-static inline NvU32 intrGetIntrEnFromHw_b2b553(OBJGPU *pGpu, struct Intr *pIntr, struct THREAD_STATE_NODE *arg3) {
+static inline NvU32 intrDecodeStallIntrEn_b2b553(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3){
     return 0;
 }
 
-void intrDestruct_IMPL(struct Intr *pIntr);
-
-#define __nvoc_intrDestruct(pIntr) intrDestruct_IMPL(pIntr)
-NV_STATUS intrServiceNonStallBottomHalf_IMPL(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4);
-
-#ifdef __nvoc_intr_h_disabled
-static inline NV_STATUS intrServiceNonStallBottomHalf(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+static inline NV_STATUS intrCheckAndServiceNonReplayableFault_395e98(OBJGPU *pGpu, struct Intr *pIntr, struct THREAD_STATE_NODE *arg3){
     return NV_ERR_NOT_SUPPORTED;
 }
-#else //__nvoc_intr_h_disabled
-#define intrServiceNonStallBottomHalf(pGpu, pIntr, arg3, arg4) intrServiceNonStallBottomHalf_IMPL(pGpu, pIntr, arg3, arg4)
-#endif //__nvoc_intr_h_disabled
 
-NV_STATUS intrServiceNotificationRecords_IMPL(OBJGPU *pGpu, struct Intr *pIntr, NvU16 mcEngineIdx, struct THREAD_STATE_NODE *arg4);
-
-#ifdef __nvoc_intr_h_disabled
-static inline NV_STATUS intrServiceNotificationRecords(OBJGPU *pGpu, struct Intr *pIntr, NvU16 mcEngineIdx, struct THREAD_STATE_NODE *arg4) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_intr_h_disabled
-#define intrServiceNotificationRecords(pGpu, pIntr, mcEngineIdx, arg4) intrServiceNotificationRecords_IMPL(pGpu, pIntr, mcEngineIdx, arg4)
-#endif //__nvoc_intr_h_disabled
-
-NvU64 intrGetUvmSharedLeafEnDisableMask_IMPL(OBJGPU *pGpu, struct Intr *pIntr);
-
-#ifdef __nvoc_intr_h_disabled
-static inline NvU64 intrGetUvmSharedLeafEnDisableMask(OBJGPU *pGpu, struct Intr *pIntr) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+static inline NvU32 intrGetStallBaseVector_b2b553(OBJGPU *pGpu, struct Intr *pIntr){
     return 0;
 }
-#else //__nvoc_intr_h_disabled
-#define intrGetUvmSharedLeafEnDisableMask(pGpu, pIntr) intrGetUvmSharedLeafEnDisableMask_IMPL(pGpu, pIntr)
-#endif //__nvoc_intr_h_disabled
 
-NvU64 intrGetIntrTopLegacyStallMask_IMPL(struct Intr *pIntr);
-
-#ifdef __nvoc_intr_h_disabled
-static inline NvU64 intrGetIntrTopLegacyStallMask(struct Intr *pIntr) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return 0;
+static inline NvU32 intrGetStallBaseVector_474d46(OBJGPU *pGpu, struct Intr *pIntr){
+    NV_ASSERT_OR_RETURN_PRECOMP(0, 0);
 }
-#else //__nvoc_intr_h_disabled
-#define intrGetIntrTopLegacyStallMask(pIntr) intrGetIntrTopLegacyStallMask_IMPL(pIntr)
-#endif //__nvoc_intr_h_disabled
 
-NvU64 intrGetIntrTopLockedMask_IMPL(OBJGPU *pGpu, struct Intr *pIntr);
-
-#ifdef __nvoc_intr_h_disabled
-static inline NvU64 intrGetIntrTopLockedMask(OBJGPU *pGpu, struct Intr *pIntr) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return 0;
+static inline void intrEnableLeaf_d44104(OBJGPU *pGpu, struct Intr *pIntr, NvU32 intrVector){
+    return;
 }
-#else //__nvoc_intr_h_disabled
-#define intrGetIntrTopLockedMask(pGpu, pIntr) intrGetIntrTopLockedMask_IMPL(pGpu, pIntr)
-#endif //__nvoc_intr_h_disabled
 
-NV_STATUS intrGetSubtreeRange_IMPL(struct Intr *pIntr, NV2080_INTR_CATEGORY category, NV2080_INTR_CATEGORY_SUBTREE_MAP *pRange);
-
-#ifdef __nvoc_intr_h_disabled
-static inline NV_STATUS intrGetSubtreeRange(struct Intr *pIntr, NV2080_INTR_CATEGORY category, NV2080_INTR_CATEGORY_SUBTREE_MAP *pRange) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
+static inline void intrDisableLeaf_d44104(OBJGPU *pGpu, struct Intr *pIntr, NvU32 intrVector){
+    return;
 }
-#else //__nvoc_intr_h_disabled
-#define intrGetSubtreeRange(pIntr, category, pRange) intrGetSubtreeRange_IMPL(pIntr, category, pRange)
-#endif //__nvoc_intr_h_disabled
 
-NvU64 intrGetIntrTopCategoryMask_IMPL(struct Intr *pIntr, NV2080_INTR_CATEGORY category);
-
-#ifdef __nvoc_intr_h_disabled
-static inline NvU64 intrGetIntrTopCategoryMask(struct Intr *pIntr, NV2080_INTR_CATEGORY category) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return 0;
+static inline void intrEnableTopNonstall_f2d351(OBJGPU *pGpu, struct Intr *pIntr, struct THREAD_STATE_NODE *pThreadState){
+    NV_ASSERT_PRECOMP(0);
 }
-#else //__nvoc_intr_h_disabled
-#define intrGetIntrTopCategoryMask(pIntr, category) intrGetIntrTopCategoryMask_IMPL(pIntr, category)
-#endif //__nvoc_intr_h_disabled
 
-NV_STATUS intrSetInterruptEntry_IMPL(struct Intr *pIntr, INTR_TREE tree, NvU32 vector, const InterruptEntry *pEntry);
-
-#ifdef __nvoc_intr_h_disabled
-static inline NV_STATUS intrSetInterruptEntry(struct Intr *pIntr, INTR_TREE tree, NvU32 vector, const InterruptEntry *pEntry) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
+static inline void intrDisableTopNonstall_f2d351(OBJGPU *pGpu, struct Intr *pIntr, struct THREAD_STATE_NODE *pThreadState){
+    NV_ASSERT_PRECOMP(0);
 }
-#else //__nvoc_intr_h_disabled
-#define intrSetInterruptEntry(pIntr, tree, vector, pEntry) intrSetInterruptEntry_IMPL(pIntr, tree, vector, pEntry)
-#endif //__nvoc_intr_h_disabled
 
-void intrServiceStallListAllGpusCond_IMPL(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg3, NvBool arg4);
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrServiceStallListAllGpusCond(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg3, NvBool arg4) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+static inline void intrSetStall_d44104(OBJGPU *pGpu, struct Intr *pIntr, NvU32 intrType, struct THREAD_STATE_NODE *pThreadState){
+    return;
 }
-#else //__nvoc_intr_h_disabled
-#define intrServiceStallListAllGpusCond(pGpu, pIntr, arg3, arg4) intrServiceStallListAllGpusCond_IMPL(pGpu, pIntr, arg3, arg4)
-#endif //__nvoc_intr_h_disabled
 
-void intrServiceStallListDevice_IMPL(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg3, NvBool arg4);
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrServiceStallListDevice(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg3, NvBool arg4) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+static inline void intrClearLeafVector_d44104(OBJGPU *pGpu, struct Intr *pIntr, NvU32 vector, struct THREAD_STATE_NODE *pThreadState){
+    return;
 }
-#else //__nvoc_intr_h_disabled
-#define intrServiceStallListDevice(pGpu, pIntr, arg3, arg4) intrServiceStallListDevice_IMPL(pGpu, pIntr, arg3, arg4)
-#endif //__nvoc_intr_h_disabled
 
-NvU32 intrServiceInterruptRecords_IMPL(OBJGPU *pGpu, struct Intr *pIntr, NvU16 arg3, NvBool *arg4);
-
-#ifdef __nvoc_intr_h_disabled
-static inline NvU32 intrServiceInterruptRecords(OBJGPU *pGpu, struct Intr *pIntr, NvU16 arg3, NvBool *arg4) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return 0;
-}
-#else //__nvoc_intr_h_disabled
-#define intrServiceInterruptRecords(pGpu, pIntr, arg3, arg4) intrServiceInterruptRecords_IMPL(pGpu, pIntr, arg3, arg4)
-#endif //__nvoc_intr_h_disabled
-
-void intrQueueDpc_IMPL(OBJGPU *pGpu, struct Intr *pIntr, DPCQUEUE *arg3, DPCNODE *arg4);
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrQueueDpc(OBJGPU *pGpu, struct Intr *pIntr, DPCQUEUE *arg3, DPCNODE *arg4) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-}
-#else //__nvoc_intr_h_disabled
-#define intrQueueDpc(pGpu, pIntr, arg3, arg4) intrQueueDpc_IMPL(pGpu, pIntr, arg3, arg4)
-#endif //__nvoc_intr_h_disabled
-
-DPCNODE *intrDequeueDpc_IMPL(OBJGPU *pGpu, struct Intr *pIntr, DPCQUEUE *arg3);
-
-#ifdef __nvoc_intr_h_disabled
-static inline DPCNODE *intrDequeueDpc(OBJGPU *pGpu, struct Intr *pIntr, DPCQUEUE *arg3) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NULL;
-}
-#else //__nvoc_intr_h_disabled
-#define intrDequeueDpc(pGpu, pIntr, arg3) intrDequeueDpc_IMPL(pGpu, pIntr, arg3)
-#endif //__nvoc_intr_h_disabled
-
-NvBool intrIsDpcQueueEmpty_IMPL(OBJGPU *pGpu, struct Intr *pIntr, DPCQUEUE *arg3);
-
-#ifdef __nvoc_intr_h_disabled
-static inline NvBool intrIsDpcQueueEmpty(OBJGPU *pGpu, struct Intr *pIntr, DPCQUEUE *arg3) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+static inline NvBool intrIsPending_d69453(OBJGPU *pGpu, struct Intr *pIntr, NvU16 engIdx, NvU32 vector, struct THREAD_STATE_NODE *pThreadState){
     return NV_FALSE;
 }
-#else //__nvoc_intr_h_disabled
-#define intrIsDpcQueueEmpty(pGpu, pIntr, arg3) intrIsDpcQueueEmpty_IMPL(pGpu, pIntr, arg3)
-#endif //__nvoc_intr_h_disabled
 
-void intrQueueInterruptBasedDpc_IMPL(OBJGPU *pGpu, struct Intr *pIntr, NvU16 arg3);
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrQueueInterruptBasedDpc(OBJGPU *pGpu, struct Intr *pIntr, NvU16 arg3) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+static inline NvBool intrIsVectorPending_72a2e1(OBJGPU *pGpu, struct Intr *pIntr, NvU32 vector, struct THREAD_STATE_NODE *pThreadState){
+    NV_ASSERT_PRECOMP(0);
+    return NV_FALSE;
 }
-#else //__nvoc_intr_h_disabled
-#define intrQueueInterruptBasedDpc(pGpu, pIntr, arg3) intrQueueInterruptBasedDpc_IMPL(pGpu, pIntr, arg3)
-#endif //__nvoc_intr_h_disabled
 
-NvU32 intrConvertEngineMaskToPmcIntrMask_IMPL(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg3);
-
-#ifdef __nvoc_intr_h_disabled
-static inline NvU32 intrConvertEngineMaskToPmcIntrMask(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg3) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return 0;
-}
-#else //__nvoc_intr_h_disabled
-#define intrConvertEngineMaskToPmcIntrMask(pGpu, pIntr, arg3) intrConvertEngineMaskToPmcIntrMask_IMPL(pGpu, pIntr, arg3)
-#endif //__nvoc_intr_h_disabled
-
-void intrConvertPmcIntrMaskToEngineMask_IMPL(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, union MC_ENGINE_BITVECTOR *arg4);
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrConvertPmcIntrMaskToEngineMask(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, union MC_ENGINE_BITVECTOR *arg4) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-}
-#else //__nvoc_intr_h_disabled
-#define intrConvertPmcIntrMaskToEngineMask(pGpu, pIntr, arg3, arg4) intrConvertPmcIntrMaskToEngineMask_IMPL(pGpu, pIntr, arg3, arg4)
-#endif //__nvoc_intr_h_disabled
-
-INTR_TABLE_ENTRY *intrGetInterruptTableEntryFromEngineId_IMPL(OBJGPU *pGpu, struct Intr *pIntr, NvU16 mcEngineId, NvBool bNonStall);
-
-#ifdef __nvoc_intr_h_disabled
-static inline INTR_TABLE_ENTRY *intrGetInterruptTableEntryFromEngineId(OBJGPU *pGpu, struct Intr *pIntr, NvU16 mcEngineId, NvBool bNonStall) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return NULL;
-}
-#else //__nvoc_intr_h_disabled
-#define intrGetInterruptTableEntryFromEngineId(pGpu, pIntr, mcEngineId, bNonStall) intrGetInterruptTableEntryFromEngineId_IMPL(pGpu, pIntr, mcEngineId, bNonStall)
-#endif //__nvoc_intr_h_disabled
-
-NvU32 intrGetVectorFromEngineId_IMPL(OBJGPU *pGpu, struct Intr *pIntr, NvU16 mcEngineId, NvBool bNonStall);
-
-#ifdef __nvoc_intr_h_disabled
-static inline NvU32 intrGetVectorFromEngineId(OBJGPU *pGpu, struct Intr *pIntr, NvU16 mcEngineId, NvBool bNonStall) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-    return 0;
-}
-#else //__nvoc_intr_h_disabled
-#define intrGetVectorFromEngineId(pGpu, pIntr, mcEngineId, bNonStall) intrGetVectorFromEngineId_IMPL(pGpu, pIntr, mcEngineId, bNonStall)
-#endif //__nvoc_intr_h_disabled
-
-NV_STATUS intrGetSmallestNotificationVector_IMPL(OBJGPU *pGpu, struct Intr *pIntr, NvU32 *arg3);
-
-#ifdef __nvoc_intr_h_disabled
-static inline NV_STATUS intrGetSmallestNotificationVector(OBJGPU *pGpu, struct Intr *pIntr, NvU32 *arg3) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+static inline NV_STATUS intrSetStallSWIntr_92bfc3(OBJGPU *pGpu, struct Intr *pIntr){
+    NV_ASSERT_PRECOMP(0);
     return NV_ERR_NOT_SUPPORTED;
 }
-#else //__nvoc_intr_h_disabled
-#define intrGetSmallestNotificationVector(pGpu, pIntr, arg3) intrGetSmallestNotificationVector_IMPL(pGpu, pIntr, arg3)
-#endif //__nvoc_intr_h_disabled
 
-void intrSetIntrMaskUnblocked_IMPL(struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg2);
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrSetIntrMaskUnblocked(struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg2) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+static inline NV_STATUS intrClearStallSWIntr_92bfc3(OBJGPU *pGpu, struct Intr *pIntr){
+    NV_ASSERT_PRECOMP(0);
+    return NV_ERR_NOT_SUPPORTED;
 }
-#else //__nvoc_intr_h_disabled
-#define intrSetIntrMaskUnblocked(pIntr, arg2) intrSetIntrMaskUnblocked_IMPL(pIntr, arg2)
-#endif //__nvoc_intr_h_disabled
 
-void intrGetIntrMaskUnblocked_IMPL(struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg2);
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrGetIntrMaskUnblocked(struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg2) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+static inline void intrEnableStallSWIntr_d44104(OBJGPU *pGpu, struct Intr *pIntr){
+    return;
 }
-#else //__nvoc_intr_h_disabled
-#define intrGetIntrMaskUnblocked(pIntr, arg2) intrGetIntrMaskUnblocked_IMPL(pIntr, arg2)
-#endif //__nvoc_intr_h_disabled
 
-void intrSetIntrMaskFlags_IMPL(struct Intr *pIntr, NvU32 arg2);
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrSetIntrMaskFlags(struct Intr *pIntr, NvU32 arg2) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+static inline void intrDisableStallSWIntr_d44104(OBJGPU *pGpu, struct Intr *pIntr){
+    return;
 }
-#else //__nvoc_intr_h_disabled
-#define intrSetIntrMaskFlags(pIntr, arg2) intrSetIntrMaskFlags_IMPL(pIntr, arg2)
-#endif //__nvoc_intr_h_disabled
 
-NvU32 intrGetIntrMaskFlags_IMPL(struct Intr *pIntr);
+static inline void intrDisableVirtualIntrLeaf_f2d351(OBJGPU *pGpu, struct Intr *pIntr, NvU32 gfid){
+    NV_ASSERT_PRECOMP(0);
+}
 
-#ifdef __nvoc_intr_h_disabled
-static inline NvU32 intrGetIntrMaskFlags(struct Intr *pIntr) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+static inline void intrResetIntrRegistersForVF_f2d351(OBJGPU *pGpu, struct Intr *pIntr, NvU32 gfid){
+    NV_ASSERT_PRECOMP(0);
+}
+
+static inline void intrResetIntrRegistersForVF_d44104(OBJGPU *pGpu, struct Intr *pIntr, NvU32 gfid){
+    return;
+}
+
+static inline NV_STATUS intrSaveIntrRegValue_dffb6f(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 *arg4, NvU32 *arg5){
+    NV_ASSERT_PRECOMP(0);
+    return NV_OK;
+}
+
+static inline NV_STATUS intrSaveIntrRegValue_395e98(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 *arg4, NvU32 *arg5){
+    return NV_ERR_NOT_SUPPORTED;
+}
+
+static inline NV_STATUS intrRestoreIntrRegValue_dffb6f(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, NvU32 *arg5){
+    NV_ASSERT_PRECOMP(0);
+    return NV_OK;
+}
+
+static inline NV_STATUS intrRestoreIntrRegValue_395e98(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, NvU32 *arg5){
+    return NV_ERR_NOT_SUPPORTED;
+}
+
+static inline NV_STATUS intrTriggerCpuDoorbellForVF_92bfc3(OBJGPU *pGpu, struct Intr *pIntr, NvU32 gfid, NvBool bRearmIntr){
+    NV_ASSERT_PRECOMP(0);
+    return NV_ERR_NOT_SUPPORTED;
+}
+
+static inline NV_STATUS intrTriggerCpuDoorbellForVF_395e98(OBJGPU *pGpu, struct Intr *pIntr, NvU32 gfid, NvBool bRearmIntr){
+    return NV_ERR_NOT_SUPPORTED;
+}
+
+static inline void intrSetDisplayInterruptEnable_d44104(OBJGPU *pGpu, struct Intr *pIntr, NvBool bEnable, struct THREAD_STATE_NODE *pThreadState){
+    return;
+}
+
+static inline void intrCacheDispIntrVectors_d44104(OBJGPU *pGpu, struct Intr *pIntr){
+    return;
+}
+
+static inline void intrCachePreemptIntrVectors_d44104(OBJGPU *pGpu, struct Intr *pIntr){
+    return;
+}
+
+static inline void intrDumpState_d44104(OBJGPU *pGpu, struct Intr *pIntr){
+    return;
+}
+
+static inline NV_STATUS intrCacheIntrFields_ac1694(OBJGPU *pGpu, struct Intr *pIntr){
+    return NV_OK;
+}
+
+static inline NvU32 intrReadRegLeafEnSet_13cd8d(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4){
+    NV_ASSERT_PRECOMP(0);
     return 0;
 }
-#else //__nvoc_intr_h_disabled
-#define intrGetIntrMaskFlags(pIntr) intrGetIntrMaskFlags_IMPL(pIntr)
-#endif //__nvoc_intr_h_disabled
 
-void intrSetDefaultIntrEn_IMPL(struct Intr *pIntr, NvU32 arg2);
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrSetDefaultIntrEn(struct Intr *pIntr, NvU32 arg2) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-}
-#else //__nvoc_intr_h_disabled
-#define intrSetDefaultIntrEn(pIntr, arg2) intrSetDefaultIntrEn_IMPL(pIntr, arg2)
-#endif //__nvoc_intr_h_disabled
-
-NvU32 intrGetDefaultIntrEn_IMPL(struct Intr *pIntr);
-
-#ifdef __nvoc_intr_h_disabled
-static inline NvU32 intrGetDefaultIntrEn(struct Intr *pIntr) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+static inline NvU32 intrReadRegLeaf_13cd8d(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4){
+    NV_ASSERT_PRECOMP(0);
     return 0;
 }
-#else //__nvoc_intr_h_disabled
-#define intrGetDefaultIntrEn(pIntr) intrGetDefaultIntrEn_IMPL(pIntr)
-#endif //__nvoc_intr_h_disabled
 
-void intrSetIntrEn_IMPL(struct Intr *pIntr, NvU32 arg2);
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrSetIntrEn(struct Intr *pIntr, NvU32 arg2) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
-}
-#else //__nvoc_intr_h_disabled
-#define intrSetIntrEn(pIntr, arg2) intrSetIntrEn_IMPL(pIntr, arg2)
-#endif //__nvoc_intr_h_disabled
-
-NvU32 intrGetIntrEn_IMPL(struct Intr *pIntr);
-
-#ifdef __nvoc_intr_h_disabled
-static inline NvU32 intrGetIntrEn(struct Intr *pIntr) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+static inline NvU32 intrReadRegTopEnSet_b2b553(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4){
     return 0;
 }
-#else //__nvoc_intr_h_disabled
-#define intrGetIntrEn(pIntr) intrGetIntrEn_IMPL(pIntr)
-#endif //__nvoc_intr_h_disabled
 
-void intrSaveIntrEn0FromHw_IMPL(OBJGPU *pGpu, struct Intr *pIntr);
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrSaveIntrEn0FromHw(OBJGPU *pGpu, struct Intr *pIntr) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+static inline NvU32 intrReadRegTop_13cd8d(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4){
+    NV_ASSERT_PRECOMP(0);
+    return 0;
 }
-#else //__nvoc_intr_h_disabled
-#define intrSaveIntrEn0FromHw(pGpu, pIntr) intrSaveIntrEn0FromHw_IMPL(pGpu, pIntr)
-#endif //__nvoc_intr_h_disabled
 
-void intrGetGmmuInterrupts_IMPL(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4);
-
-#ifdef __nvoc_intr_h_disabled
-static inline void intrGetGmmuInterrupts(OBJGPU *pGpu, struct Intr *pIntr, union MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4) {
-    NV_ASSERT_FAILED_PRECOMP("Intr was disabled!");
+static inline void intrWriteRegLeafEnSet_f2d351(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5){
+    NV_ASSERT_PRECOMP(0);
 }
-#else //__nvoc_intr_h_disabled
-#define intrGetGmmuInterrupts(pGpu, pIntr, arg3, arg4) intrGetGmmuInterrupts_IMPL(pGpu, pIntr, arg3, arg4)
-#endif //__nvoc_intr_h_disabled
 
+static inline void intrWriteRegLeafEnClear_f2d351(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5){
+    NV_ASSERT_PRECOMP(0);
+}
+
+static inline void intrWriteRegLeaf_f2d351(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5){
+    NV_ASSERT_PRECOMP(0);
+}
+
+static inline void intrWriteRegTopEnSet_d44104(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5){
+    return;
+}
+
+static inline void intrWriteRegTopEnClear_d44104(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, NvU32 arg4, struct THREAD_STATE_NODE *arg5){
+    return;
+}
+
+static inline void intrSanityCheckEngineIntrStallVector_d44104(OBJGPU *pGpu, struct Intr *pIntr, NvU32 vector, NvU16 mcEngine){
+    return;
+}
+
+static inline void intrSanityCheckEngineIntrNotificationVector_d44104(OBJGPU *pGpu, struct Intr *pIntr, NvU32 vector, NvU16 mcEngine){
+    return;
+}
+
+static inline NV_STATUS intrRouteInterruptsToSystemFirmware_ac1694(OBJGPU *pGpu, struct Intr *pIntr, NvBool bEnable){
+    return NV_OK;
+}
+
+static inline NV_STATUS intrStateLoad_ac1694(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3){
+    return NV_OK;
+}
+
+static inline NV_STATUS intrStateUnload_ac1694(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3){
+    return NV_OK;
+}
+
+static inline NV_STATUS intrInitDynamicInterruptTable_f4f420(OBJGPU *pGpu, struct Intr *pIntr, struct OBJFIFO *arg3, InterruptTable *arg4){
+    __builtin_unreachable();
+}
+
+static inline NV_STATUS intrInitAnyInterruptTable_f4f420(OBJGPU *pGpu, struct Intr *pIntr, InterruptTable *pIntrTable){
+    __builtin_unreachable();
+}
+
+static inline NV_STATUS intrInitSubtreeMap_395e98(OBJGPU *pGpu, struct Intr *pIntr){
+    return NV_ERR_NOT_SUPPORTED;
+}
+
+static inline NV_STATUS intrGetInterruptTable_395e98(OBJGPU *pGpu, struct Intr *pIntr, InterruptTable **ppIntrTable){
+    return NV_ERR_NOT_SUPPORTED;
+}
+
+static inline NV_STATUS intrDestroyInterruptTable_ac1694(OBJGPU *pGpu, struct Intr *pIntr){
+    return NV_OK;
+}
+
+static inline NV_STATUS intrGetStaticVFmcEngines_f4f420(OBJGPU *pGpu, struct Intr *pIntr, NvU16 **ppMcEngines, NvU32 *pCount){
+    __builtin_unreachable();
+}
+
+static inline NV_STATUS intrGetStaticInterruptTable_f4f420(OBJGPU *pGpu, struct Intr *pIntr, InterruptTable *pTable){
+    __builtin_unreachable();
+}
+
+static inline NV_STATUS intrInitGPUHostInterruptTable_f4f420(OBJGPU *pGpu, struct Intr *pIntr, InterruptTable *pIntrTable){
+    __builtin_unreachable();
+}
+
+static inline NV_STATUS intrInitEngineSchedInterruptTable_f4f420(OBJGPU *pGpu, struct Intr *pIntr, InterruptTable *pIntrTable){
+    __builtin_unreachable();
+}
+
+static inline void intrInitPbdmaNotifyCtrlRouting_d44104(OBJGPU *pGpu, struct Intr *pIntr){
+    return;
+}
+
+static inline NV_STATUS intrSetIntrMask_395e98(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg3, struct THREAD_STATE_NODE *arg4){
+    return NV_ERR_NOT_SUPPORTED;
+}
+
+static inline NV_STATUS intrGetEccIntrMaskOffset_395e98(OBJGPU *pGpu, struct Intr *pIntr, NvU32 *arg3, NvU32 *arg4){
+    return NV_ERR_NOT_SUPPORTED;
+}
+
+static inline NV_STATUS intrGetEccIntrMaskOffset_f4f420(OBJGPU *pGpu, struct Intr *pIntr, NvU32 *arg3, NvU32 *arg4){
+    __builtin_unreachable();
+}
+
+static inline NV_STATUS intrGetNvlinkIntrMaskOffset_395e98(OBJGPU *pGpu, struct Intr *pIntr, NvU32 *arg3, NvU32 *arg4){
+    return NV_ERR_NOT_SUPPORTED;
+}
+
+static inline NV_STATUS intrGetNvlinkIntrMaskOffset_f4f420(OBJGPU *pGpu, struct Intr *pIntr, NvU32 *arg3, NvU32 *arg4){
+    __builtin_unreachable();
+}
+
+static inline NvBool intrRequiresPossibleErrorNotifier_d69453(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *pEngines){
+    return NV_FALSE;
+}
+
+static inline NvU32 intrReadErrCont_b2b553(OBJGPU *pGpu, struct Intr *pIntr){
+    return 0;
+}
+
+static inline void intrSetIntrEnInHw_d44104(OBJGPU *pGpu, struct Intr *pIntr, NvU32 arg3, struct THREAD_STATE_NODE *arg4){
+    return;
+}
+
+static inline NvU32 intrGetIntrEnFromHw_b2b553(OBJGPU *pGpu, struct Intr *pIntr, struct THREAD_STATE_NODE *arg3){
+    return 0;
+}
+
+static inline void intrGetAuxiliaryPendingStall_d44104(OBJGPU *pGpu, struct Intr *pIntr, MC_ENGINE_BITVECTOR *arg3, NvBool bGetAll, NvU16 engIdx, struct THREAD_STATE_NODE *pThreadState){
+    return;
+}
+
+// Static dispatch method declarations
+// Static inline method definitions
 #undef PRIVATE_FIELD
 
 

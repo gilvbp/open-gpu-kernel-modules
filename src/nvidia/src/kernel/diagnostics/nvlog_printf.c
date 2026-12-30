@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2002-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2002-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -29,8 +29,9 @@
 
 #include "core/core.h"
 #include "core/system.h"
-#include "os/os.h" // to pick up declarations for osDelay() and osDelayUs()
+#include "gpu_mgr/gpu_mgr.h"
 #include "nvrm_registry.h"
+#include "os/os.h" // to pick up declarations for osDelay() and osDelayUs()
 
 #include <ctrl/ctrl0000/ctrl0000system.h> // NV0000_CTRL_SYSTEM_DEBUG_RMMSG_SIZE
 
@@ -72,7 +73,22 @@ NvBool nvDbgBreakpointEnabled(void)
 
 #if NV_PRINTF_STRINGS_ALLOWED
 static PORT_SPINLOCK *_nv_dbg_lock = NULL;
-static char   _nv_dbg_string[MAX_ERROR_STRING];
+static char   _nv_dbg_string1[MAX_ERROR_STRING];
+static char   _nv_dbg_string2[MAX_ERROR_STRING];
+static char  *_nv_dbg_string = &_nv_dbg_string1[0];
+
+// May only be called if _nv_dbg_lock is held.
+static inline void _nv_dbg_string_swap(void)
+{
+    if (_nv_dbg_string == &_nv_dbg_string1[0])
+        _nv_dbg_string = &_nv_dbg_string2[0];
+    else
+        _nv_dbg_string = &_nv_dbg_string1[0];
+}
+
+static NvU64 last_print_time;
+static NvU32 last_print_repeats;
+static NvU32 last_print_level;
 
 //
 // nvDbgInit - Allocate the printf spinlock
@@ -249,14 +265,54 @@ void nvDbg_vPrintf
 
     if (nvDbg_PrintMsg(filename, linenumber, function, debuglevel, printf_format, &force, &prefix))
     {
+        const NvU64 now = portTimeGetMilliseconds();
+        const NvU32 level = _nvDbgForceLevel(force, debuglevel);
+
         portSyncSpinlockAcquire(_nv_dbg_lock);
         _nvDbgPrepareString(filename, linenumber, function, printf_format, prefix, arglist);
-#if PORT_IS_FUNC_SUPPORTED(portDbgExPrintfLevel)
-        portDbgExPrintfLevel(_nvDbgForceLevel(force, debuglevel),
-                             "%.*s", MAX_ERROR_STRING, _nv_dbg_string);
-#else
-        portDbgPrintString(_nv_dbg_string, MAX_ERROR_STRING);
-#endif
+
+        //
+        // Basic repeat print coalescing
+        //
+        // If the message to be printed is *exactly* the same, and it comes in
+        // more often than once per second, don't print it and instead just
+        // increment a counter. We print the number of coalesced messages when
+        // either a different message comes in, or more than 1 second has passed
+        const NvU64 maxTimeForCoalescing = 1000; // milliseconds
+        //
+        // This has an edge case where a print comes in a couple of times in
+        // rapid succession, and then no prints happen for a long time. In this
+        // case only the first print would show up immediately, and the note
+        // about additional prints would come at some point in the future.
+        // To make this a bit less of an issue, we avoid coalescing the first
+        // couple of prints. This is only meant for *really* spammy prints.
+        const NvU32 coalesceThreshold = 2;
+        //
+        const NvLength len = portStringLength(_nv_dbg_string);
+        const NvBool bEndsWithNewline = (len > 0) && (_nv_dbg_string[len - 1] == '\n');
+        const NvBool bSame = bEndsWithNewline && (portStringCompare(_nv_dbg_string1, _nv_dbg_string2, MAX_ERROR_STRING) == 0);
+        const NvBool bWithinWindow = (now - last_print_time) < maxTimeForCoalescing;
+
+        if (!bSame || !bWithinWindow)
+        {
+            if (last_print_repeats > coalesceThreshold)
+            {
+                portDbgExPrintfLevel(last_print_level, NV_PRINTF_PREFIX NV_PRINTF_PREFIX_SEPARATOR
+                    "--- last print repeated %u times ---\n", last_print_repeats - coalesceThreshold);
+            }
+            last_print_repeats = 0;
+        }
+
+        last_print_repeats++;
+
+        if (!bSame || !bWithinWindow || (last_print_repeats <= coalesceThreshold))
+        {
+            portDbgExPrintfLevel(level, "%.*s", MAX_ERROR_STRING, _nv_dbg_string);
+            last_print_level = level;
+            last_print_time = now;
+        }
+
+        _nv_dbg_string_swap();
         portSyncSpinlockRelease(_nv_dbg_lock);
     }
 }
@@ -935,7 +991,7 @@ nvDbgRmMsgCheck
     NvU32 startline;
     NvU32 endline;
     NvU32 level;
-    NvU32 prefix = NVRM_MSG_PREFIX_NVRM | NVRM_MSG_PREFIX_FUNCTION;
+    NvU32 prefix = NVRM_MSG_PREFIX_NVRM | NVRM_MSG_PREFIX_FUNCTION | NVRM_MSG_PREFIX_GPU_INSTANCE;
     NvU32 tempPrefix;
     char *p;
 
@@ -955,7 +1011,7 @@ nvDbgRmMsgCheck
         nounlen = 0;
         startline = 0;
         endline = 0x7fffffff;
-        tempPrefix = NVRM_MSG_PREFIX_NVRM | NVRM_MSG_PREFIX_FUNCTION;
+        tempPrefix = NVRM_MSG_PREFIX_NVRM | NVRM_MSG_PREFIX_FUNCTION | NVRM_MSG_PREFIX_GPU_INSTANCE;
         level = LEVEL_INFO;         // default to everything
         state = NOUN;
 
@@ -1027,7 +1083,7 @@ nvDbgRmMsgCheck
                         case '*':
                             tempPrefix = NVRM_MSG_PREFIX_NVRM | NVRM_MSG_PREFIX_FILE |
                                          NVRM_MSG_PREFIX_LINE | NVRM_MSG_PREFIX_FUNCTION |
-                                         NVRM_MSG_PREFIX_OSTIMESTAMP;
+                                         NVRM_MSG_PREFIX_OSTIMESTAMP | NVRM_MSG_PREFIX_GPU_INSTANCE;
                             break;
                         case 'n':
                             tempPrefix |= NVRM_MSG_PREFIX_NVRM;
@@ -1058,6 +1114,12 @@ nvDbgRmMsgCheck
                             break;
                         case 'T':
                             tempPrefix &= ~NVRM_MSG_PREFIX_OSTIMESTAMP;
+                            break;
+                        case 'g':
+                            tempPrefix |= NVRM_MSG_PREFIX_GPU_INSTANCE;
+                            break;
+                        case 'G':
+                            tempPrefix &= ~NVRM_MSG_PREFIX_GPU_INSTANCE;
                             break;
                     }
                     break;
@@ -1101,7 +1163,7 @@ done:
 // RmMsgPrefix - Add the RmMsg prefix to the passed in string, returning
 // the length of the formatted string.
 //
-// Format: "NVRM: file linenum function timestamp: "
+// Format: "NVRM: gpu file linenum function timestamp: "
 //
 NvU32
 RmMsgPrefix
@@ -1128,6 +1190,17 @@ RmMsgPrefix
         len += sizeof(NV_PRINTF_PREFIX_SEPARATOR) - 1;
     }
 
+    if (prefix & NVRM_MSG_PREFIX_GPU_INSTANCE)
+    {
+        NvU32 gpuInst = gpumgrGetCurrentGpuInstance();
+
+        if (gpuInst != NV_U32_MAX)
+        {
+            len += nvDbgSnprintf(str + len, totalLen - len, "%sGPU%u", space, gpuInst);
+            space = " ";
+        }
+    }
+
     if (prefix & NVRM_MSG_PREFIX_FILE)
     {
         len += nvDbgSnprintf(str + len, totalLen - len, "%s%s", space, filename);
@@ -1148,7 +1221,7 @@ RmMsgPrefix
 
     if (prefix & NVRM_MSG_PREFIX_OSTIMESTAMP)
     {
-        osGetCurrentTime(&sec, &usec);
+        osGetSystemTime(&sec, &usec);
 
         len += nvDbgSnprintf(str + len, totalLen - len, "%s%d.%06d", space, sec, usec);
     }

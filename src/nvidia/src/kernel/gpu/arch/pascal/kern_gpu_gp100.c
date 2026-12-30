@@ -53,6 +53,7 @@ static const GPUCHILDPRESENT gpuChildrenPresent_GP100[] =
     GPU_CHILD_PRESENT(OBJTMR, 1),
     GPU_CHILD_PRESENT(KernelMIGManager, 1),
     GPU_CHILD_PRESENT(KernelGraphicsManager, 1),
+    GPU_CHILD_PRESENT(KernelVbios, 1),
     GPU_CHILD_PRESENT(KernelRc, 1),
     GPU_CHILD_PRESENT(Intr, 1),
     GPU_CHILD_PRESENT(NvDebugDump, 1),
@@ -74,6 +75,7 @@ static const GPUCHILDPRESENT gpuChildrenPresent_GP100[] =
     GPU_CHILD_PRESENT(KernelNvlink, 1),
     GPU_CHILD_PRESENT(KernelPerf, 1),
     GPU_CHILD_PRESENT(KernelPmu, 1),
+    GPU_CHILD_PRESENT(OBJGRIDDISPLAYLESS, 1),
 };
 
 const GPUCHILDPRESENT *
@@ -89,6 +91,7 @@ static const GPUCHILDPRESENT gpuChildrenPresent_GP102[] =
     GPU_CHILD_PRESENT(OBJTMR, 1),
     GPU_CHILD_PRESENT(KernelMIGManager, 1),
     GPU_CHILD_PRESENT(KernelGraphicsManager, 1),
+    GPU_CHILD_PRESENT(KernelVbios, 1),
     GPU_CHILD_PRESENT(KernelRc, 1),
     GPU_CHILD_PRESENT(Intr, 1),
     GPU_CHILD_PRESENT(NvDebugDump, 1),
@@ -109,6 +112,7 @@ static const GPUCHILDPRESENT gpuChildrenPresent_GP102[] =
     GPU_CHILD_PRESENT(SwIntr, 1),
     GPU_CHILD_PRESENT(KernelPerf, 1),
     GPU_CHILD_PRESENT(KernelPmu, 1),
+    GPU_CHILD_PRESENT(OBJGRIDDISPLAYLESS, 1),
 };
 
 const GPUCHILDPRESENT *
@@ -124,6 +128,7 @@ static const GPUCHILDPRESENT gpuChildrenPresent_GP106[] =
     GPU_CHILD_PRESENT(OBJTMR, 1),
     GPU_CHILD_PRESENT(KernelMIGManager, 1),
     GPU_CHILD_PRESENT(KernelGraphicsManager, 1),
+    GPU_CHILD_PRESENT(KernelVbios, 1),
     GPU_CHILD_PRESENT(KernelRc, 1),
     GPU_CHILD_PRESENT(Intr, 1),
     GPU_CHILD_PRESENT(NvDebugDump, 1),
@@ -144,6 +149,7 @@ static const GPUCHILDPRESENT gpuChildrenPresent_GP106[] =
     GPU_CHILD_PRESENT(SwIntr, 1),
     GPU_CHILD_PRESENT(KernelPerf, 1),
     GPU_CHILD_PRESENT(KernelPmu, 1),
+    GPU_CHILD_PRESENT(OBJGRIDDISPLAYLESS, 1),
 };
 
 const GPUCHILDPRESENT *
@@ -159,6 +165,7 @@ static const GPUCHILDPRESENT gpuChildrenPresent_GP108[] =
     GPU_CHILD_PRESENT(OBJTMR, 1),
     GPU_CHILD_PRESENT(KernelMIGManager, 1),
     GPU_CHILD_PRESENT(KernelGraphicsManager, 1),
+    GPU_CHILD_PRESENT(KernelVbios, 1),
     GPU_CHILD_PRESENT(KernelRc, 1),
     GPU_CHILD_PRESENT(Intr, 1),
     GPU_CHILD_PRESENT(NvDebugDump, 1),
@@ -179,6 +186,7 @@ static const GPUCHILDPRESENT gpuChildrenPresent_GP108[] =
     GPU_CHILD_PRESENT(SwIntr, 1),
     GPU_CHILD_PRESENT(KernelPerf, 1),
     GPU_CHILD_PRESENT(KernelPmu, 1),
+    GPU_CHILD_PRESENT(OBJGRIDDISPLAYLESS, 1),
 };
 
 const GPUCHILDPRESENT *
@@ -260,7 +268,9 @@ gpuDetectNvlinkLinkFromGpus_GP100
                     pGpuChild = gpumgrGetNextGpu(gpuMask, &gpuIndexChild);
                     continue;
                 }
-                if (0 == knvlinkGetConnectedLinksMask_HAL(pGpuChild, pKernelNvlinkChild))
+
+                NVLINK_BIT_VECTOR *pBitVector = knvlinkGetConnectedLinksMask_HAL(pGpuChild, pKernelNvlinkChild);
+                if ((pBitVector == NULL) || bitVectorTestAllCleared(pBitVector))
                 {
                     pGpuChild = gpumgrGetNextGpu(gpuMask, &gpuIndexChild);
                     continue;

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2008-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2008-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -48,14 +48,6 @@ typedef struct rpc_set_guest_system_info_v03_00
 
 typedef rpc_set_guest_system_info_v03_00 rpc_set_guest_system_info_v;
 
-typedef struct rpc_set_guest_system_info_ext_v15_02
-{
-    char       guestDriverBranch[0x100];
-    NvU32      domain;
-    NvU16      bus;
-    NvU16      device;
-} rpc_set_guest_system_info_ext_v15_02;
-
 typedef struct rpc_set_guest_system_info_ext_v25_1B
 {
     char       guestDriverBranch[0x100];
@@ -65,7 +57,17 @@ typedef struct rpc_set_guest_system_info_ext_v25_1B
     NvU32      gridBuildCsp;
 } rpc_set_guest_system_info_ext_v25_1B;
 
-typedef rpc_set_guest_system_info_ext_v25_1B rpc_set_guest_system_info_ext_v;
+typedef struct rpc_set_guest_system_info_ext_v30_06
+{
+    char       guestDriverBranch[0x100];
+    NvU32      domain;
+    NvU16      bus;
+    NvU16      device;
+    NvU32      gridBuildCsp;
+    NvU32      bGuestClkDomainEnumStyleEnabled;
+} rpc_set_guest_system_info_ext_v30_06;
+
+typedef rpc_set_guest_system_info_ext_v30_06 rpc_set_guest_system_info_ext_v;
 
 typedef struct rpc_alloc_root_v07_00
 {
@@ -90,7 +92,38 @@ typedef struct rpc_alloc_memory_v13_01
     struct pte_desc pteDesc;
 } rpc_alloc_memory_v13_01;
 
-typedef rpc_alloc_memory_v13_01 rpc_alloc_memory_v;
+typedef struct rpc_alloc_memory_v30_02
+{
+    NvHandle   hClient;
+    NvHandle   hDevice;
+    NvHandle   hMemory;
+    NvU32      hClass;
+    NvU32      flags;
+    NvU32      pteAdjust;
+    NvU32      format;
+    NvU64      length NV_ALIGN_BYTES(8);
+    NvU32      pageCount;
+    NvU32      pageArrayGranularity;
+    struct pte_desc pteDesc;
+} rpc_alloc_memory_v30_02;
+
+typedef struct rpc_alloc_memory_v30_0A
+{
+    NvHandle   hClient;
+    NvHandle   hDevice;
+    NvHandle   hMemory;
+    NvU32      hClass;
+    NvU32      flags;
+    NvU32      pteAdjust;
+    NvU32      format;
+    NvU64      length NV_ALIGN_BYTES(8);
+    NvU32      pageCount;
+    NvU32      pageArrayGranularity;
+    NvS32      numaNode;
+    struct pte_desc pteDesc;
+} rpc_alloc_memory_v30_0A;
+
+typedef rpc_alloc_memory_v30_0A rpc_alloc_memory_v;
 
 typedef struct rpc_alloc_channel_dma_v1F_04
 {
@@ -145,7 +178,27 @@ typedef struct rpc_alloc_object_v29_06
     alloc_object_params_v29_06 params;
 } rpc_alloc_object_v29_06;
 
-typedef rpc_alloc_object_v29_06 rpc_alloc_object_v;
+typedef struct rpc_alloc_object_v2B_04
+{
+    NvHandle   hClient;
+    NvHandle   hParent;
+    NvHandle   hObject;
+    NvU32      hClass;
+    NvU32      param_len;
+    alloc_object_params_v2B_04 params;
+} rpc_alloc_object_v2B_04;
+
+typedef struct rpc_alloc_object_v2C_01
+{
+    NvHandle   hClient;
+    NvHandle   hParent;
+    NvHandle   hObject;
+    NvU32      hClass;
+    NvU32      param_len;
+    alloc_object_params_v2B_04 params;
+} rpc_alloc_object_v2C_01;
+
+typedef rpc_alloc_object_v2C_01 rpc_alloc_object_v;
 
 typedef struct rpc_free_v03_00
 {
@@ -168,14 +221,24 @@ typedef struct rpc_map_memory_dma_v03_00
     NVOS46_PARAMETERS_v03_00 params;
 } rpc_map_memory_dma_v03_00;
 
-typedef rpc_map_memory_dma_v03_00 rpc_map_memory_dma_v;
+typedef struct rpc_map_memory_dma_v2C_05
+{
+    NVOS46_PARAMETERS_v2C_05 params;
+} rpc_map_memory_dma_v2C_05;
+
+typedef rpc_map_memory_dma_v2C_05 rpc_map_memory_dma_v;
 
 typedef struct rpc_unmap_memory_dma_v03_00
 {
     NVOS47_PARAMETERS_v03_00 params;
 } rpc_unmap_memory_dma_v03_00;
 
-typedef rpc_unmap_memory_dma_v03_00 rpc_unmap_memory_dma_v;
+typedef struct rpc_unmap_memory_dma_v2C_05
+{
+    NVOS47_PARAMETERS_v2C_05 params;
+} rpc_unmap_memory_dma_v2C_05;
+
+typedef rpc_unmap_memory_dma_v2C_05 rpc_unmap_memory_dma_v;
 
 typedef struct rpc_alloc_subdevice_v08_01
 {
@@ -215,78 +278,6 @@ typedef struct rpc_alloc_event_v03_00
 
 typedef rpc_alloc_event_v03_00 rpc_alloc_event_v;
 
-typedef struct rpc_rm_api_control_v25_0D
-{
-    NVOS54_PARAMETERS_v03_00 params;
-    NvP64      rm_api_params NV_ALIGN_BYTES(8);
-} rpc_rm_api_control_v25_0D;
-
-typedef struct rpc_rm_api_control_v25_0F
-{
-    NVOS54_PARAMETERS_v03_00 params;
-    NvP64      rm_api_params NV_ALIGN_BYTES(8);
-} rpc_rm_api_control_v25_0F;
-
-typedef struct rpc_rm_api_control_v25_10
-{
-    NVOS54_PARAMETERS_v03_00 params;
-    NvP64      rm_api_params NV_ALIGN_BYTES(8);
-} rpc_rm_api_control_v25_10;
-
-typedef struct rpc_rm_api_control_v25_14
-{
-    NVOS54_PARAMETERS_v03_00 params;
-    NvP64      rm_api_params NV_ALIGN_BYTES(8);
-} rpc_rm_api_control_v25_14;
-
-typedef struct rpc_rm_api_control_v25_15
-{
-    NVOS54_PARAMETERS_v03_00 params;
-    NvP64      rm_api_params NV_ALIGN_BYTES(8);
-} rpc_rm_api_control_v25_15;
-
-typedef struct rpc_rm_api_control_v25_16
-{
-    NVOS54_PARAMETERS_v03_00 params;
-    NvP64      rm_api_params NV_ALIGN_BYTES(8);
-} rpc_rm_api_control_v25_16;
-
-typedef struct rpc_rm_api_control_v25_17
-{
-    NVOS54_PARAMETERS_v03_00 params;
-    NvP64      rm_api_params NV_ALIGN_BYTES(8);
-} rpc_rm_api_control_v25_17;
-
-typedef struct rpc_rm_api_control_v25_18
-{
-    NVOS54_PARAMETERS_v03_00 params;
-    NvP64      rm_api_params NV_ALIGN_BYTES(8);
-} rpc_rm_api_control_v25_18;
-
-typedef struct rpc_rm_api_control_v25_19
-{
-    NVOS54_PARAMETERS_v03_00 params;
-    NvP64      rm_api_params NV_ALIGN_BYTES(8);
-} rpc_rm_api_control_v25_19;
-
-typedef struct rpc_rm_api_control_v25_1A
-{
-    NVOS54_PARAMETERS_v03_00 params;
-    NvP64      rm_api_params NV_ALIGN_BYTES(8);
-} rpc_rm_api_control_v25_1A;
-
-typedef struct rpc_rm_api_control_v27_03
-{
-    NVOS54_PARAMETERS_v03_00 params;
-    NvP64      rm_api_params NV_ALIGN_BYTES(8);
-} rpc_rm_api_control_v27_03;
-
-typedef struct rpc_rm_api_control_v29_04
-{
-    NVOS54_PARAMETERS_v03_00 params;
-    NvP64      rm_api_params NV_ALIGN_BYTES(8);
-} rpc_rm_api_control_v29_04;
-
 typedef struct rpc_rm_api_control_v29_09
 {
     NVOS54_PARAMETERS_v03_00 params;
@@ -299,7 +290,67 @@ typedef struct rpc_rm_api_control_v2A_08
     NvP64      rm_api_params NV_ALIGN_BYTES(8);
 } rpc_rm_api_control_v2A_08;
 
-typedef rpc_rm_api_control_v2A_08 rpc_rm_api_control_v;
+typedef struct rpc_rm_api_control_v2C_04
+{
+    NVOS54_PARAMETERS_v03_00 params;
+    NvP64      rm_api_params NV_ALIGN_BYTES(8);
+} rpc_rm_api_control_v2C_04;
+
+typedef struct rpc_rm_api_control_v2C_06
+{
+    NVOS54_PARAMETERS_v03_00 params;
+    NvP64      rm_api_params NV_ALIGN_BYTES(8);
+} rpc_rm_api_control_v2C_06;
+
+typedef struct rpc_rm_api_control_v2E_05
+{
+    NVOS54_PARAMETERS_v03_00 params;
+    NvP64      rm_api_params NV_ALIGN_BYTES(8);
+} rpc_rm_api_control_v2E_05;
+
+typedef struct rpc_rm_api_control_v2F_01
+{
+    NVOS54_PARAMETERS_v03_00 params;
+    NvP64      rm_api_params NV_ALIGN_BYTES(8);
+} rpc_rm_api_control_v2F_01;
+
+typedef struct rpc_rm_api_control_v2F_03
+{
+    NVOS54_PARAMETERS_v03_00 params;
+    NvP64      rm_api_params NV_ALIGN_BYTES(8);
+} rpc_rm_api_control_v2F_03;
+
+typedef struct rpc_rm_api_control_v2F_05
+{
+    NVOS54_PARAMETERS_v03_00 params;
+    NvP64      rm_api_params NV_ALIGN_BYTES(8);
+} rpc_rm_api_control_v2F_05;
+
+typedef struct rpc_rm_api_control_v30_04
+{
+    NVOS54_PARAMETERS_v03_00 params;
+    NvP64      rm_api_params NV_ALIGN_BYTES(8);
+} rpc_rm_api_control_v30_04;
+
+typedef struct rpc_rm_api_control_v30_06
+{
+    NVOS54_PARAMETERS_v03_00 params;
+    NvP64      rm_api_params NV_ALIGN_BYTES(8);
+} rpc_rm_api_control_v30_06;
+
+typedef struct rpc_rm_api_control_v30_08
+{
+    NVOS54_PARAMETERS_v03_00 params;
+    NvP64      rm_api_params NV_ALIGN_BYTES(8);
+} rpc_rm_api_control_v30_08;
+
+typedef struct rpc_rm_api_control_v30_0B
+{
+    NVOS54_PARAMETERS_v03_00 params;
+    NvP64      rm_api_params NV_ALIGN_BYTES(8);
+} rpc_rm_api_control_v30_0B;
+
+typedef rpc_rm_api_control_v30_0B rpc_rm_api_control_v;
 
 typedef struct rpc_alloc_share_device_v03_00
 {
@@ -321,18 +372,30 @@ typedef struct rpc_get_engine_utilization_v1F_0E
 
 typedef rpc_get_engine_utilization_v1F_0E rpc_get_engine_utilization_v;
 
-typedef struct rpc_perf_get_level_info_v03_00
+typedef struct rpc_perf_get_clk_info_v2B_0D
 {
     NvHandle   hClient;
     NvHandle   hObject;
-    NvU32      level;
-    NvU32      flags;
-    NvU32      perfGetClkInfoListSize;
-    NvU32      param_size;
-    NvU32      params[];
-} rpc_perf_get_level_info_v03_00;
+    NV2080_CTRL_PERF_GET_CLK_INFO_PARAMS_v2B_0D params;
+} rpc_perf_get_clk_info_v2B_0D;
 
-typedef rpc_perf_get_level_info_v03_00 rpc_perf_get_level_info_v;
+typedef rpc_perf_get_clk_info_v2B_0D rpc_perf_get_clk_info_v;
+
+typedef struct rpc_perf_get_level_info_v2B_0D
+{
+    NvHandle   hClient;
+    NvHandle   hObject;
+    NV2080_CTRL_PERF_GET_LEVEL_INFO_V2_PARAMS_v2B_0D params;
+} rpc_perf_get_level_info_v2B_0D;
+
+typedef struct rpc_perf_get_level_info_v30_06
+{
+    NvHandle   hClient;
+    NvHandle   hObject;
+    NV2080_CTRL_PERF_GET_LEVEL_INFO_V2_PARAMS_v30_06 params;
+} rpc_perf_get_level_info_v30_06;
+
+typedef rpc_perf_get_level_info_v30_06 rpc_perf_get_level_info_v;
 
 typedef struct rpc_set_surface_properties_v07_07
 {
@@ -367,13 +430,6 @@ typedef struct rpc_gpu_exec_reg_ops_v12_01
 
 typedef rpc_gpu_exec_reg_ops_v12_01 rpc_gpu_exec_reg_ops_v;
 
-typedef struct rpc_get_static_data_v25_0E
-{
-    NvU32      offset;
-    NvU32      size;
-    NvU8       payload[];
-} rpc_get_static_data_v25_0E;
-
 typedef struct rpc_get_static_data_v27_01
 {
     NvU32      offset;
@@ -381,7 +437,14 @@ typedef struct rpc_get_static_data_v27_01
     NvU8       payload[];
 } rpc_get_static_data_v27_01;
 
-typedef rpc_get_static_data_v27_01 rpc_get_static_data_v;
+typedef struct rpc_get_static_data_v2D_00
+{
+    NvU32      offset;
+    NvU32      size;
+    NvU8       payload[];
+} rpc_get_static_data_v2D_00;
+
+typedef rpc_get_static_data_v2D_00 rpc_get_static_data_v;
 
 typedef struct rpc_get_consolidated_gr_static_info_v1B_04
 {
@@ -550,6 +613,24 @@ typedef struct rpc_ctrl_set_timeslice_v1A_0A
 
 typedef rpc_ctrl_set_timeslice_v1A_0A rpc_ctrl_set_timeslice_v;
 
+typedef struct rpc_ctrl_fifo_vgpu_swrunlist_submit_v2F_02
+{
+    NvHandle   hClient;
+    NvHandle   hObject;
+    NV2080_CTRL_FIFO_VGPU_SWRUNLIST_SUBMIT_PARAMS_v2F_02 vgpuSwrunlistSubmit;
+} rpc_ctrl_fifo_vgpu_swrunlist_submit_v2F_02;
+
+typedef rpc_ctrl_fifo_vgpu_swrunlist_submit_v2F_02 rpc_ctrl_fifo_vgpu_swrunlist_submit_v;
+
+typedef struct rpc_ctrl_fifo_vgpu_swrunlist_channel_update_v2F_02
+{
+    NvHandle   hClient;
+    NvHandle   hObject;
+    NV2080_CTRL_FIFO_VGPU_SWRUNLIST_CHANNEL_UPDATE_PARAMS_v2F_02 vgpuSwrunlistChannelUpdate;
+} rpc_ctrl_fifo_vgpu_swrunlist_channel_update_v2F_02;
+
+typedef rpc_ctrl_fifo_vgpu_swrunlist_channel_update_v2F_02 rpc_ctrl_fifo_vgpu_swrunlist_channel_update_v;
+
 typedef struct rpc_ctrl_fifo_disable_channels_v1A_0A
 {
     NvHandle   hClient;
@@ -585,13 +666,6 @@ typedef struct rpc_ctrl_set_channel_interleave_level_v1A_0A
 } rpc_ctrl_set_channel_interleave_level_v1A_0A;
 
 typedef rpc_ctrl_set_channel_interleave_level_v1A_0A rpc_ctrl_set_channel_interleave_level_v;
-
-typedef struct rpc_ctrl_gr_ctxsw_preemption_bind_v1A_0E
-{
-    NvHandle   hClient;
-    NvHandle   hObject;
-    NV2080_CTRL_GR_CTXSW_PREEMPTION_BIND_PARAMS_v12_01 ctrlParams;
-} rpc_ctrl_gr_ctxsw_preemption_bind_v1A_0E;
 
 typedef struct rpc_ctrl_gr_ctxsw_preemption_bind_v28_07
 {
@@ -667,13 +741,6 @@ typedef struct rpc_ctrl_subdevice_get_p2p_caps_v21_02
 } rpc_ctrl_subdevice_get_p2p_caps_v21_02;
 
 typedef rpc_ctrl_subdevice_get_p2p_caps_v21_02 rpc_ctrl_subdevice_get_p2p_caps_v;
-
-typedef struct rpc_ctrl_subdevice_get_vgpu_heap_stats_v28_03
-{
-    NvHandle   hClient;
-    NvHandle   hObject;
-    NV2080_CTRL_CMD_GSP_GET_VGPU_HEAP_STATS_PARAMS_v28_03 ctrlParams;
-} rpc_ctrl_subdevice_get_vgpu_heap_stats_v28_03;
 
 typedef struct rpc_ctrl_subdevice_get_vgpu_heap_stats_v28_06
 {
@@ -827,13 +894,6 @@ typedef struct rpc_ctrl_get_zbc_clear_table_entry_v1A_0E
 
 typedef rpc_ctrl_get_zbc_clear_table_entry_v1A_0E rpc_ctrl_get_zbc_clear_table_entry_v;
 
-typedef struct rpc_ctrl_get_nvlink_status_v23_04
-{
-    NvHandle   hClient;
-    NvHandle   hObject;
-    NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS_v23_04 ctrlParams;
-} rpc_ctrl_get_nvlink_status_v23_04;
-
 typedef struct rpc_ctrl_get_nvlink_status_v28_09
 {
     NvHandle   hClient;
@@ -841,7 +901,21 @@ typedef struct rpc_ctrl_get_nvlink_status_v28_09
     NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS_v28_09 ctrlParams;
 } rpc_ctrl_get_nvlink_status_v28_09;
 
-typedef rpc_ctrl_get_nvlink_status_v28_09 rpc_ctrl_get_nvlink_status_v;
+typedef struct rpc_ctrl_get_nvlink_status_v2B_11
+{
+    NvHandle   hClient;
+    NvHandle   hObject;
+    NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS_v2B_11 ctrlParams;
+} rpc_ctrl_get_nvlink_status_v2B_11;
+
+typedef struct rpc_ctrl_get_nvlink_status_v2D_01
+{
+    NvHandle   hClient;
+    NvHandle   hObject;
+    NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS_v2D_01 ctrlParams;
+} rpc_ctrl_get_nvlink_status_v2D_01;
+
+typedef rpc_ctrl_get_nvlink_status_v2D_01 rpc_ctrl_get_nvlink_status_v;
 
 typedef struct rpc_ctrl_get_p2p_caps_v1F_0D
 {
@@ -905,13 +979,6 @@ typedef struct rpc_ctrl_alloc_pma_stream_v1A_14
 
 typedef rpc_ctrl_alloc_pma_stream_v1A_14 rpc_ctrl_alloc_pma_stream_v;
 
-typedef struct rpc_ctrl_pma_stream_update_get_put_v1A_14
-{
-    NvHandle   hClient;
-    NvHandle   hObject;
-    NVB0CC_CTRL_PMA_STREAM_UPDATE_GET_PUT_PARAMS_v1A_14 params;
-} rpc_ctrl_pma_stream_update_get_put_v1A_14;
-
 typedef struct rpc_ctrl_pma_stream_update_get_put_v29_0B
 {
     NvHandle   hClient;
@@ -921,13 +988,6 @@ typedef struct rpc_ctrl_pma_stream_update_get_put_v29_0B
 
 typedef rpc_ctrl_pma_stream_update_get_put_v29_0B rpc_ctrl_pma_stream_update_get_put_v;
 
-typedef struct rpc_ctrl_fb_get_info_v2_v25_0A
-{
-    NvHandle   hClient;
-    NvHandle   hObject;
-    NV2080_CTRL_FB_GET_INFO_V2_PARAMS_v25_0A ctrlParams;
-} rpc_ctrl_fb_get_info_v2_v25_0A;
-
 typedef struct rpc_ctrl_fb_get_info_v2_v27_00
 {
     NvHandle   hClient;
@@ -935,7 +995,14 @@ typedef struct rpc_ctrl_fb_get_info_v2_v27_00
     NV2080_CTRL_FB_GET_INFO_V2_PARAMS_v27_00 ctrlParams;
 } rpc_ctrl_fb_get_info_v2_v27_00;
 
-typedef rpc_ctrl_fb_get_info_v2_v27_00 rpc_ctrl_fb_get_info_v2_v;
+typedef struct rpc_ctrl_fb_get_info_v2_v2B_00
+{
+    NvHandle   hClient;
+    NvHandle   hObject;
+    NV2080_CTRL_FB_GET_INFO_V2_PARAMS_v2B_00 ctrlParams;
+} rpc_ctrl_fb_get_info_v2_v2B_00;
+
+typedef rpc_ctrl_fb_get_info_v2_v2B_00 rpc_ctrl_fb_get_info_v2_v;
 
 typedef struct rpc_ctrl_fifo_set_channel_properties_v1A_16
 {
@@ -955,13 +1022,6 @@ typedef struct rpc_ctrl_gpu_evict_ctx_v1A_1C
 
 typedef rpc_ctrl_gpu_evict_ctx_v1A_1C rpc_ctrl_gpu_evict_ctx_v;
 
-typedef struct rpc_ctrl_fb_get_fs_info_v24_00
-{
-    NvHandle   hClient;
-    NvHandle   hObject;
-    NV2080_CTRL_FB_GET_FS_INFO_PARAMS_v24_00 params;
-} rpc_ctrl_fb_get_fs_info_v24_00;
-
 typedef struct rpc_ctrl_fb_get_fs_info_v26_04
 {
     NvHandle   hClient;
@@ -969,7 +1029,14 @@ typedef struct rpc_ctrl_fb_get_fs_info_v26_04
     NV2080_CTRL_FB_GET_FS_INFO_PARAMS_v26_04 params;
 } rpc_ctrl_fb_get_fs_info_v26_04;
 
-typedef rpc_ctrl_fb_get_fs_info_v26_04 rpc_ctrl_fb_get_fs_info_v;
+typedef struct rpc_ctrl_fb_get_fs_info_v2B_07
+{
+    NvHandle   hClient;
+    NvHandle   hObject;
+    NV2080_CTRL_FB_GET_FS_INFO_PARAMS_v2B_07 params;
+} rpc_ctrl_fb_get_fs_info_v2B_07;
+
+typedef rpc_ctrl_fb_get_fs_info_v2B_07 rpc_ctrl_fb_get_fs_info_v;
 
 typedef struct rpc_ctrl_grmgr_get_gr_fs_info_v1A_1D
 {
@@ -978,7 +1045,14 @@ typedef struct rpc_ctrl_grmgr_get_gr_fs_info_v1A_1D
     NV2080_CTRL_GRMGR_GET_GR_FS_INFO_PARAMS_v1A_1D params;
 } rpc_ctrl_grmgr_get_gr_fs_info_v1A_1D;
 
-typedef rpc_ctrl_grmgr_get_gr_fs_info_v1A_1D rpc_ctrl_grmgr_get_gr_fs_info_v;
+typedef struct rpc_ctrl_grmgr_get_gr_fs_info_v2B_09
+{
+    NvHandle   hClient;
+    NvHandle   hObject;
+    NV2080_CTRL_GRMGR_GET_GR_FS_INFO_PARAMS_v2B_09 params;
+} rpc_ctrl_grmgr_get_gr_fs_info_v2B_09;
+
+typedef rpc_ctrl_grmgr_get_gr_fs_info_v2B_09 rpc_ctrl_grmgr_get_gr_fs_info_v;
 
 typedef struct rpc_ctrl_stop_channel_v1A_1E
 {
@@ -1093,7 +1167,21 @@ typedef struct rpc_ctrl_internal_memsys_set_zbc_referenced_v2A_00
     NV0080_CTRL_CMD_INTERNAL_MEMSYS_SET_ZBC_REFERENCED_v2A_00 params;
 } rpc_ctrl_internal_memsys_set_zbc_referenced_v2A_00;
 
-typedef rpc_ctrl_internal_memsys_set_zbc_referenced_v2A_00 rpc_ctrl_internal_memsys_set_zbc_referenced_v;
+typedef struct rpc_ctrl_internal_memsys_set_zbc_referenced_v2B_0E
+{
+    NvHandle   hClient;
+    NvHandle   hObject;
+    NV0080_CTRL_CMD_INTERNAL_MEMSYS_SET_ZBC_REFERENCED_v2B_0E params;
+} rpc_ctrl_internal_memsys_set_zbc_referenced_v2B_0E;
+
+typedef struct rpc_ctrl_internal_memsys_set_zbc_referenced_v2E_08
+{
+    NvHandle   hClient;
+    NvHandle   hObject;
+    NV0080_CTRL_CMD_INTERNAL_MEMSYS_SET_ZBC_REFERENCED_v2E_08 params;
+} rpc_ctrl_internal_memsys_set_zbc_referenced_v2E_08;
+
+typedef rpc_ctrl_internal_memsys_set_zbc_referenced_v2E_08 rpc_ctrl_internal_memsys_set_zbc_referenced_v;
 
 typedef struct rpc_ctrl_fabric_memory_describe_v1E_0C
 {
@@ -1112,13 +1200,6 @@ typedef struct rpc_ctrl_fabric_mem_stats_v1E_0C
 } rpc_ctrl_fabric_mem_stats_v1E_0C;
 
 typedef rpc_ctrl_fabric_mem_stats_v1E_0C rpc_ctrl_fabric_mem_stats_v;
-
-typedef struct rpc_ctrl_bus_set_p2p_mapping_v21_03
-{
-    NvHandle   hClient;
-    NvHandle   hObject;
-    NV2080_CTRL_BUS_SET_P2P_MAPPING_PARAMS_v21_03 params;
-} rpc_ctrl_bus_set_p2p_mapping_v21_03;
 
 typedef struct rpc_ctrl_bus_set_p2p_mapping_v29_08
 {
@@ -1152,7 +1233,49 @@ typedef struct rpc_ctrl_gpu_get_info_v2_v2A_04
     NV2080_CTRL_GPU_GET_INFO_V2_PARAMS_v2A_04 params;
 } rpc_ctrl_gpu_get_info_v2_v2A_04;
 
-typedef rpc_ctrl_gpu_get_info_v2_v2A_04 rpc_ctrl_gpu_get_info_v2_v;
+typedef struct rpc_ctrl_gpu_get_info_v2_v2B_03
+{
+    NvHandle   hClient;
+    NvHandle   hObject;
+    NV2080_CTRL_GPU_GET_INFO_V2_PARAMS_v2B_03 params;
+} rpc_ctrl_gpu_get_info_v2_v2B_03;
+
+typedef struct rpc_ctrl_gpu_get_info_v2_v2B_05
+{
+    NvHandle   hClient;
+    NvHandle   hObject;
+    NV2080_CTRL_GPU_GET_INFO_V2_PARAMS_v2B_05 params;
+} rpc_ctrl_gpu_get_info_v2_v2B_05;
+
+typedef struct rpc_ctrl_gpu_get_info_v2_v2B_0C
+{
+    NvHandle   hClient;
+    NvHandle   hObject;
+    NV2080_CTRL_GPU_GET_INFO_V2_PARAMS_v2B_0C params;
+} rpc_ctrl_gpu_get_info_v2_v2B_0C;
+
+typedef struct rpc_ctrl_gpu_get_info_v2_v2B_13
+{
+    NvHandle   hClient;
+    NvHandle   hObject;
+    NV2080_CTRL_GPU_GET_INFO_V2_PARAMS_v2B_13 params;
+} rpc_ctrl_gpu_get_info_v2_v2B_13;
+
+typedef struct rpc_ctrl_gpu_get_info_v2_v2E_0C
+{
+    NvHandle   hClient;
+    NvHandle   hObject;
+    NV2080_CTRL_GPU_GET_INFO_V2_PARAMS_v2E_0C params;
+} rpc_ctrl_gpu_get_info_v2_v2E_0C;
+
+typedef struct rpc_ctrl_gpu_get_info_v2_v30_0C
+{
+    NvHandle   hClient;
+    NvHandle   hObject;
+    NV2080_CTRL_GPU_GET_INFO_V2_PARAMS_v30_0C params;
+} rpc_ctrl_gpu_get_info_v2_v30_0C;
+
+typedef rpc_ctrl_gpu_get_info_v2_v30_0C rpc_ctrl_gpu_get_info_v2_v;
 
 typedef struct rpc_update_gpm_guest_buffer_info_v27_01
 {
@@ -1163,7 +1286,16 @@ typedef struct rpc_update_gpm_guest_buffer_info_v27_01
     NvBool     bMap;
 } rpc_update_gpm_guest_buffer_info_v27_01;
 
-typedef rpc_update_gpm_guest_buffer_info_v27_01 rpc_update_gpm_guest_buffer_info_v;
+typedef struct rpc_update_gpm_guest_buffer_info_v2B_07
+{
+    NvU64      gpfn NV_ALIGN_BYTES(8);
+    NvU32      swizzId;
+    NvU32      computeId;
+    NvU32      bufSize;
+    NvBool     bMap;
+} rpc_update_gpm_guest_buffer_info_v2B_07;
+
+typedef rpc_update_gpm_guest_buffer_info_v2B_07 rpc_update_gpm_guest_buffer_info_v;
 
 typedef struct rpc_ctrl_internal_quiesce_pma_channel_v1C_08
 {
@@ -1191,7 +1323,15 @@ typedef struct rpc_ctrl_exec_partitions_create_v24_05
     NVC637_CTRL_EXEC_PARTITIONS_CREATE_PARAMS_v24_05 execPartitionsCreate;
 } rpc_ctrl_exec_partitions_create_v24_05;
 
-typedef rpc_ctrl_exec_partitions_create_v24_05 rpc_ctrl_exec_partitions_create_v;
+typedef struct rpc_ctrl_exec_partitions_create_v2E_01
+{
+    NvHandle   hClient;
+    NvHandle   hObject;
+    NvU32      status;
+    NVC637_CTRL_EXEC_PARTITIONS_CREATE_PARAMS_v2E_01 execPartitionsCreate;
+} rpc_ctrl_exec_partitions_create_v2E_01;
+
+typedef rpc_ctrl_exec_partitions_create_v2E_01 rpc_ctrl_exec_partitions_create_v;
 
 typedef struct rpc_ctrl_fla_setup_instance_mem_block_v21_05
 {
@@ -1383,13 +1523,6 @@ typedef struct rpc_get_brand_caps_v25_12
 
 typedef rpc_get_brand_caps_v25_12 rpc_get_brand_caps_v;
 
-typedef struct rpc_gsp_set_system_info_v17_00
-{
-    NvU32      data;
-} rpc_gsp_set_system_info_v17_00;
-
-typedef rpc_gsp_set_system_info_v17_00 rpc_gsp_set_system_info_v;
-
 typedef struct rpc_gsp_rm_alloc_v03_00
 {
     NvHandle   hClient;
@@ -1434,15 +1567,19 @@ typedef struct rpc_dump_protobuf_component_v18_12
 
 typedef rpc_dump_protobuf_component_v18_12 rpc_dump_protobuf_component_v;
 
-typedef struct rpc_run_cpu_sequencer_v17_00
+typedef struct rpc_load_exec_generic_bootloader_v1_00
 {
-    NvU32      bufferSizeDWord;
-    NvU32      cmdIndex;
-    NvU32      regSaveArea[8];
-    NvU32      commandBuffer[];
-} rpc_run_cpu_sequencer_v17_00;
+    NvU32      data;
+} rpc_load_exec_generic_bootloader_v1_00;
 
-typedef rpc_run_cpu_sequencer_v17_00 rpc_run_cpu_sequencer_v;
+typedef rpc_load_exec_generic_bootloader_v1_00 rpc_load_exec_generic_bootloader_v;
+
+typedef struct rpc_load_exec_hs_binary_v1_00
+{
+    NvU32      data;
+} rpc_load_exec_hs_binary_v1_00;
+
+typedef rpc_load_exec_hs_binary_v1_00 rpc_load_exec_hs_binary_v;
 
 typedef struct rpc_post_event_v17_00
 {
@@ -1472,6 +1609,11 @@ typedef struct rpc_rc_triggered_v17_02
     NvU32      mmuFaultAddrHi;
     NvU32      mmuFaultType;
     NvBool     bCallbackNeeded;
+    NvU32      rcChannelInfoType;
+    NvU32      instblkAddrLo;
+    NvU32      instblkAddrHi;
+    NvU32      instblkAperture;
+    NvBool     bHangDebugDumpStaged;
     NvU32      rcJournalBufferSize;
     NvU8       rcJournalBuffer[];
 } rpc_rc_triggered_v17_02;
@@ -1532,6 +1674,10 @@ typedef struct rpc_dce_rm_init_v01_00
 {
     NvBool     bInit;
     NvU32      hInternalClient;
+    NvU32      maxDispClkRateDisppll;
+    NvU32      maxDispClkRateSppllClkouta;
+    NvU32      maxHubClkRateSppllClkoutb;
+    NvBool     bFromResume;
 } rpc_dce_rm_init_v01_00;
 
 typedef rpc_dce_rm_init_v01_00 rpc_dce_rm_init_v;
@@ -1566,7 +1712,7 @@ typedef rpc_ucode_libos_print_v1E_08 rpc_ucode_libos_print_v;
 
 typedef struct rpc_init_done_v17_00
 {
-    NvU32      not_used;
+    NvBool     bIsD3Hot;
 } rpc_init_done_v17_00;
 
 typedef rpc_init_done_v17_00 rpc_init_done_v;
@@ -1660,12 +1806,33 @@ typedef struct rpc_nvlink_is_gpu_degraded_v17_00
 
 typedef rpc_nvlink_is_gpu_degraded_v17_00 rpc_nvlink_is_gpu_degraded_v;
 
+typedef struct rpc_gpu_gfm_state_change_v17_00
+{
+    NV2080_CTRL_GPU_GFM_STATE_CHANGE_PARAMS_v17_00 params;
+} rpc_gpu_gfm_state_change_v17_00;
+
+typedef rpc_gpu_gfm_state_change_v17_00 rpc_gpu_gfm_state_change_v;
+
 typedef struct rpc_nvlink_fatal_error_recovery_v17_00
 {
     NV2080_CTRL_NVLINK_FATAL_ERROR_RECOVERY_PARAMS_v17_00 params;
 } rpc_nvlink_fatal_error_recovery_v17_00;
 
 typedef rpc_nvlink_fatal_error_recovery_v17_00 rpc_nvlink_fatal_error_recovery_v;
+
+typedef struct rpc_nvlink_traffic_quiesce_notify_v17_00
+{
+    NV2080_CTRL_NVLINK_TRAFFIC_QUIESCE_NOTIFY_PARAMS_v17_00 params;
+} rpc_nvlink_traffic_quiesce_notify_v17_00;
+
+typedef rpc_nvlink_traffic_quiesce_notify_v17_00 rpc_nvlink_traffic_quiesce_notify_v;
+
+typedef struct rpc_nvlink_abm_fabric_health_mask_update_v01_00
+{
+    NvU32      data;
+} rpc_nvlink_abm_fabric_health_mask_update_v01_00;
+
+typedef rpc_nvlink_abm_fabric_health_mask_update_v01_00 rpc_nvlink_abm_fabric_health_mask_update_v;
 
 typedef struct rpc_update_gsp_trace_v01_00
 {
@@ -1818,7 +1985,15 @@ typedef struct rpc_ctrl_exec_partitions_export_v29_0C
     NVC637_CTRL_EXEC_PARTITIONS_IMPORT_EXPORT_PARAMS_v29_0C execPartitionsExport;
 } rpc_ctrl_exec_partitions_export_v29_0C;
 
-typedef rpc_ctrl_exec_partitions_export_v29_0C rpc_ctrl_exec_partitions_export_v;
+typedef struct rpc_ctrl_exec_partitions_export_v2E_01
+{
+    NvHandle   hClient;
+    NvHandle   hObject;
+    NvU32      status;
+    NVC637_CTRL_EXEC_PARTITIONS_IMPORT_EXPORT_PARAMS_v2E_01 execPartitionsExport;
+} rpc_ctrl_exec_partitions_export_v2E_01;
+
+typedef rpc_ctrl_exec_partitions_export_v2E_01 rpc_ctrl_exec_partitions_export_v;
 
 typedef struct rpc_setup_hibernation_buffer_v2A_06
 {
@@ -1826,6 +2001,67 @@ typedef struct rpc_setup_hibernation_buffer_v2A_06
 } rpc_setup_hibernation_buffer_v2A_06;
 
 typedef rpc_setup_hibernation_buffer_v2A_06 rpc_setup_hibernation_buffer_v;
+
+typedef struct rpc_ctrl_cmd_internal_gpu_check_cts_id_valid_v2B_12
+{
+    NvHandle   hClient;
+    NvHandle   hObject;
+    NvU32      status;
+    NV2080_CTRL_INTERNAL_GPU_CHECK_CTS_ID_VALID_PARAMS_v2B_12 ctrlParams;
+} rpc_ctrl_cmd_internal_gpu_check_cts_id_valid_v2B_12;
+
+typedef rpc_ctrl_cmd_internal_gpu_check_cts_id_valid_v2B_12 rpc_ctrl_cmd_internal_gpu_check_cts_id_valid_v;
+
+typedef struct rpc_trigger_bugcheck_v01_00
+{
+    NvU32      bugCode;
+} rpc_trigger_bugcheck_v01_00;
+
+typedef rpc_trigger_bugcheck_v01_00 rpc_trigger_bugcheck_v;
+
+typedef struct rpc_update_grid_displayless_params_v01_00
+{
+    NvU32      numHeads;
+    NvU32      maxHResolution;
+    NvU32      maxVResolution;
+    NvU64      maxPixels NV_ALIGN_BYTES(8);
+} rpc_update_grid_displayless_params_v01_00;
+
+typedef rpc_update_grid_displayless_params_v01_00 rpc_update_grid_displayless_params_v;
+
+typedef struct rpc_bind_bar2_v01_00
+{
+    NvU64      bindAddress NV_ALIGN_BYTES(8);
+} rpc_bind_bar2_v01_00;
+
+typedef rpc_bind_bar2_v01_00 rpc_bind_bar2_v;
+
+typedef struct rpc_init_gsp_trace_crash_buffer_v03_00
+{
+    NvU64      pa NV_ALIGN_BYTES(8);
+    NvU32      size;
+    NvU64      libosPa NV_ALIGN_BYTES(8);
+    NvU32      libosSize;
+} rpc_init_gsp_trace_crash_buffer_v03_00;
+
+typedef rpc_init_gsp_trace_crash_buffer_v03_00 rpc_init_gsp_trace_crash_buffer_v;
+
+typedef struct rpc_ctrl_gpu_set_migration_block_v2E_0B
+{
+    NvHandle   hClient;
+    NvHandle   hObject;
+    NV2080_CTRL_GPU_SET_MIGRATION_BLOCK_PARAMS_v2E_0B ctrlParams;
+} rpc_ctrl_gpu_set_migration_block_v2E_0B;
+
+typedef rpc_ctrl_gpu_set_migration_block_v2E_0B rpc_ctrl_gpu_set_migration_block_v;
+
+typedef struct rpc_send_guest_stun_completion_v30_07
+{
+    NvU32      stunEventType;
+    NvU32      stunEventStatus;
+} rpc_send_guest_stun_completion_v30_07;
+
+typedef rpc_send_guest_stun_completion_v30_07 rpc_send_guest_stun_completion_v;
 
 
 #endif
@@ -1985,11 +2221,11 @@ static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_set_guest_system_info_ext_v25_1B = {
 };
 #endif
 
-#ifndef SKIP_PRINT_rpc_set_guest_system_info_ext_v15_02
-static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_set_guest_system_info_ext_v15_02[] = {
+#ifndef SKIP_PRINT_rpc_set_guest_system_info_ext_v30_06
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_set_guest_system_info_ext_v30_06[] = {
     {
         .vtype                = vtype_char_array,
-        .offset               = NV_OFFSETOF(rpc_set_guest_system_info_ext_v15_02, guestDriverBranch),
+        .offset               = NV_OFFSETOF(rpc_set_guest_system_info_ext_v30_06, guestDriverBranch),
         .array_length         = 0x100,
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "guestDriverBranch"
@@ -1997,23 +2233,37 @@ static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_set_guest_system_info_ext_v15_02[] = {
     },
     {
         .vtype                = vtype_NvU32,
-        .offset               = NV_OFFSETOF(rpc_set_guest_system_info_ext_v15_02, domain),
+        .offset               = NV_OFFSETOF(rpc_set_guest_system_info_ext_v30_06, domain),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "domain"
         #endif
     },
     {
         .vtype                = vtype_NvU16,
-        .offset               = NV_OFFSETOF(rpc_set_guest_system_info_ext_v15_02, bus),
+        .offset               = NV_OFFSETOF(rpc_set_guest_system_info_ext_v30_06, bus),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "bus"
         #endif
     },
     {
         .vtype                = vtype_NvU16,
-        .offset               = NV_OFFSETOF(rpc_set_guest_system_info_ext_v15_02, device),
+        .offset               = NV_OFFSETOF(rpc_set_guest_system_info_ext_v30_06, device),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "device"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_set_guest_system_info_ext_v30_06, gridBuildCsp),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "gridBuildCsp"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_set_guest_system_info_ext_v30_06, bGuestClkDomainEnumStyleEnabled),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "bGuestClkDomainEnumStyleEnabled"
         #endif
     },
     {
@@ -2021,12 +2271,12 @@ static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_set_guest_system_info_ext_v15_02[] = {
     }
 };
 
-static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_set_guest_system_info_ext_v15_02 = {
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_set_guest_system_info_ext_v30_06 = {
     #if (defined(DEBUG) || defined(DEVELOP))
     .name = "rpc_set_guest_system_info_ext",
     #endif
-    .header_length = sizeof(rpc_set_guest_system_info_ext_v15_02),
-    .fdesc = vmiopd_fdesc_t_rpc_set_guest_system_info_ext_v15_02
+    .header_length = sizeof(rpc_set_guest_system_info_ext_v30_06),
+    .fdesc = vmiopd_fdesc_t_rpc_set_guest_system_info_ext_v30_06
 };
 #endif
 
@@ -2151,6 +2401,199 @@ static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_alloc_memory_v13_01 = {
     #endif
     .header_length = sizeof(rpc_alloc_memory_v13_01),
     .fdesc = vmiopd_fdesc_t_rpc_alloc_memory_v13_01
+};
+#endif
+
+#ifndef SKIP_PRINT_rpc_alloc_memory_v30_02
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_alloc_memory_v30_02[] = {
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_alloc_memory_v30_02, hClient),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hClient"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_alloc_memory_v30_02, hDevice),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hDevice"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_alloc_memory_v30_02, hMemory),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hMemory"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_alloc_memory_v30_02, hClass),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hClass"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_alloc_memory_v30_02, flags),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "flags"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_alloc_memory_v30_02, pteAdjust),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "pteAdjust"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_alloc_memory_v30_02, format),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "format"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU64,
+        .offset               = NV_OFFSETOF(rpc_alloc_memory_v30_02, length),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "length"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_alloc_memory_v30_02, pageCount),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "pageCount"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_alloc_memory_v30_02, pageArrayGranularity),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "pageArrayGranularity"
+        #endif
+    },
+    {
+        .vtype                = vtype_struct_pte_desc,
+        .offset               = NV_OFFSETOF(rpc_alloc_memory_v30_02, pteDesc),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "pteDesc"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_alloc_memory_v30_02 = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_alloc_memory",
+    #endif
+    .header_length = sizeof(rpc_alloc_memory_v30_02),
+    .fdesc = vmiopd_fdesc_t_rpc_alloc_memory_v30_02
+};
+#endif
+
+#ifndef SKIP_PRINT_rpc_alloc_memory_v30_0A
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_alloc_memory_v30_0A[] = {
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_alloc_memory_v30_0A, hClient),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hClient"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_alloc_memory_v30_0A, hDevice),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hDevice"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_alloc_memory_v30_0A, hMemory),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hMemory"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_alloc_memory_v30_0A, hClass),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hClass"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_alloc_memory_v30_0A, flags),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "flags"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_alloc_memory_v30_0A, pteAdjust),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "pteAdjust"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_alloc_memory_v30_0A, format),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "format"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU64,
+        .offset               = NV_OFFSETOF(rpc_alloc_memory_v30_0A, length),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "length"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_alloc_memory_v30_0A, pageCount),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "pageCount"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_alloc_memory_v30_0A, pageArrayGranularity),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "pageArrayGranularity"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvS32,
+        .offset               = NV_OFFSETOF(rpc_alloc_memory_v30_0A, numaNode),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "numaNode"
+        #endif
+    },
+    {
+        .vtype                = vtype_struct_pte_desc,
+        .offset               = NV_OFFSETOF(rpc_alloc_memory_v30_0A, pteDesc),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "pteDesc"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_alloc_memory_v30_0A = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_alloc_memory",
+    #endif
+    .header_length = sizeof(rpc_alloc_memory_v30_0A),
+    .fdesc = vmiopd_fdesc_t_rpc_alloc_memory_v30_0A
 };
 #endif
 
@@ -2455,6 +2898,124 @@ static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_alloc_object_v29_06 = {
 };
 #endif
 
+#ifndef SKIP_PRINT_rpc_alloc_object_v2B_04
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_alloc_object_v2B_04[] = {
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_alloc_object_v2B_04, hClient),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hClient"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_alloc_object_v2B_04, hParent),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hParent"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_alloc_object_v2B_04, hObject),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hObject"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_alloc_object_v2B_04, hClass),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hClass"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_alloc_object_v2B_04, param_len),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "param_len"
+        #endif
+    },
+    {
+        .vtype                = vtype_alloc_object_params_v2B_04,
+        .offset               = NV_OFFSETOF(rpc_alloc_object_v2B_04, params),
+        .union_member_index_fn = get_union_member_index_rpc_alloc_object_v2B_04_params,
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "params"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_alloc_object_v2B_04 = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_alloc_object",
+    #endif
+    .header_length = sizeof(rpc_alloc_object_v2B_04),
+    .fdesc = vmiopd_fdesc_t_rpc_alloc_object_v2B_04
+};
+#endif
+
+#ifndef SKIP_PRINT_rpc_alloc_object_v2C_01
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_alloc_object_v2C_01[] = {
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_alloc_object_v2C_01, hClient),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hClient"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_alloc_object_v2C_01, hParent),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hParent"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_alloc_object_v2C_01, hObject),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hObject"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_alloc_object_v2C_01, hClass),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hClass"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_alloc_object_v2C_01, param_len),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "param_len"
+        #endif
+    },
+    {
+        .vtype                = vtype_alloc_object_params_v2B_04,
+        .offset               = NV_OFFSETOF(rpc_alloc_object_v2C_01, params),
+        .union_member_index_fn = get_union_member_index_rpc_alloc_object_v2C_01_params,
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "params"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_alloc_object_v2C_01 = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_alloc_object",
+    #endif
+    .header_length = sizeof(rpc_alloc_object_v2C_01),
+    .fdesc = vmiopd_fdesc_t_rpc_alloc_object_v2C_01
+};
+#endif
+
 #ifndef SKIP_PRINT_rpc_free_v03_00
 static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_free_v03_00[] = {
     {
@@ -2516,6 +3077,29 @@ static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_log_v03_00 = {
 };
 #endif
 
+#ifndef SKIP_PRINT_rpc_map_memory_dma_v2C_05
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_map_memory_dma_v2C_05[] = {
+    {
+        .vtype                = vtype_NVOS46_PARAMETERS_v2C_05,
+        .offset               = NV_OFFSETOF(rpc_map_memory_dma_v2C_05, params),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "params"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_map_memory_dma_v2C_05 = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_map_memory_dma",
+    #endif
+    .header_length = sizeof(rpc_map_memory_dma_v2C_05),
+    .fdesc = vmiopd_fdesc_t_rpc_map_memory_dma_v2C_05
+};
+#endif
+
 #ifndef SKIP_PRINT_rpc_map_memory_dma_v03_00
 static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_map_memory_dma_v03_00[] = {
     {
@@ -2536,6 +3120,29 @@ static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_map_memory_dma_v03_00 = {
     #endif
     .header_length = sizeof(rpc_map_memory_dma_v03_00),
     .fdesc = vmiopd_fdesc_t_rpc_map_memory_dma_v03_00
+};
+#endif
+
+#ifndef SKIP_PRINT_rpc_unmap_memory_dma_v2C_05
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_unmap_memory_dma_v2C_05[] = {
+    {
+        .vtype                = vtype_NVOS47_PARAMETERS_v2C_05,
+        .offset               = NV_OFFSETOF(rpc_unmap_memory_dma_v2C_05, params),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "params"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_unmap_memory_dma_v2C_05 = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_unmap_memory_dma",
+    #endif
+    .header_length = sizeof(rpc_unmap_memory_dma_v2C_05),
+    .fdesc = vmiopd_fdesc_t_rpc_unmap_memory_dma_v2C_05
 };
 #endif
 
@@ -2726,18 +3333,18 @@ static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_alloc_event_v03_00 = {
 };
 #endif
 
-#ifndef SKIP_PRINT_rpc_rm_api_control_v25_0F
-static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v25_0F[] = {
+#ifndef SKIP_PRINT_rpc_rm_api_control_v2C_04
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v2C_04[] = {
     {
         .vtype                = vtype_NVOS54_PARAMETERS_v03_00,
-        .offset               = NV_OFFSETOF(rpc_rm_api_control_v25_0F, params),
+        .offset               = NV_OFFSETOF(rpc_rm_api_control_v2C_04, params),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "params"
         #endif
     },
     {
         .vtype                = vtype_NvP64,
-        .offset               = NV_OFFSETOF(rpc_rm_api_control_v25_0F, rm_api_params),
+        .offset               = NV_OFFSETOF(rpc_rm_api_control_v2C_04, rm_api_params),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "rm_api_params"
         #endif
@@ -2747,27 +3354,27 @@ static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v25_0F[] = {
     }
 };
 
-static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_rm_api_control_v25_0F = {
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_rm_api_control_v2C_04 = {
     #if (defined(DEBUG) || defined(DEVELOP))
     .name = "rpc_rm_api_control",
     #endif
-    .header_length = sizeof(rpc_rm_api_control_v25_0F),
-    .fdesc = vmiopd_fdesc_t_rpc_rm_api_control_v25_0F
+    .header_length = sizeof(rpc_rm_api_control_v2C_04),
+    .fdesc = vmiopd_fdesc_t_rpc_rm_api_control_v2C_04
 };
 #endif
 
-#ifndef SKIP_PRINT_rpc_rm_api_control_v25_10
-static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v25_10[] = {
+#ifndef SKIP_PRINT_rpc_rm_api_control_v30_0B
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v30_0B[] = {
     {
         .vtype                = vtype_NVOS54_PARAMETERS_v03_00,
-        .offset               = NV_OFFSETOF(rpc_rm_api_control_v25_10, params),
+        .offset               = NV_OFFSETOF(rpc_rm_api_control_v30_0B, params),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "params"
         #endif
     },
     {
         .vtype                = vtype_NvP64,
-        .offset               = NV_OFFSETOF(rpc_rm_api_control_v25_10, rm_api_params),
+        .offset               = NV_OFFSETOF(rpc_rm_api_control_v30_0B, rm_api_params),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "rm_api_params"
         #endif
@@ -2777,27 +3384,27 @@ static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v25_10[] = {
     }
 };
 
-static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_rm_api_control_v25_10 = {
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_rm_api_control_v30_0B = {
     #if (defined(DEBUG) || defined(DEVELOP))
     .name = "rpc_rm_api_control",
     #endif
-    .header_length = sizeof(rpc_rm_api_control_v25_10),
-    .fdesc = vmiopd_fdesc_t_rpc_rm_api_control_v25_10
+    .header_length = sizeof(rpc_rm_api_control_v30_0B),
+    .fdesc = vmiopd_fdesc_t_rpc_rm_api_control_v30_0B
 };
 #endif
 
-#ifndef SKIP_PRINT_rpc_rm_api_control_v27_03
-static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v27_03[] = {
+#ifndef SKIP_PRINT_rpc_rm_api_control_v30_04
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v30_04[] = {
     {
         .vtype                = vtype_NVOS54_PARAMETERS_v03_00,
-        .offset               = NV_OFFSETOF(rpc_rm_api_control_v27_03, params),
+        .offset               = NV_OFFSETOF(rpc_rm_api_control_v30_04, params),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "params"
         #endif
     },
     {
         .vtype                = vtype_NvP64,
-        .offset               = NV_OFFSETOF(rpc_rm_api_control_v27_03, rm_api_params),
+        .offset               = NV_OFFSETOF(rpc_rm_api_control_v30_04, rm_api_params),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "rm_api_params"
         #endif
@@ -2807,27 +3414,27 @@ static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v27_03[] = {
     }
 };
 
-static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_rm_api_control_v27_03 = {
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_rm_api_control_v30_04 = {
     #if (defined(DEBUG) || defined(DEVELOP))
     .name = "rpc_rm_api_control",
     #endif
-    .header_length = sizeof(rpc_rm_api_control_v27_03),
-    .fdesc = vmiopd_fdesc_t_rpc_rm_api_control_v27_03
+    .header_length = sizeof(rpc_rm_api_control_v30_04),
+    .fdesc = vmiopd_fdesc_t_rpc_rm_api_control_v30_04
 };
 #endif
 
-#ifndef SKIP_PRINT_rpc_rm_api_control_v25_17
-static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v25_17[] = {
+#ifndef SKIP_PRINT_rpc_rm_api_control_v30_06
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v30_06[] = {
     {
         .vtype                = vtype_NVOS54_PARAMETERS_v03_00,
-        .offset               = NV_OFFSETOF(rpc_rm_api_control_v25_17, params),
+        .offset               = NV_OFFSETOF(rpc_rm_api_control_v30_06, params),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "params"
         #endif
     },
     {
         .vtype                = vtype_NvP64,
-        .offset               = NV_OFFSETOF(rpc_rm_api_control_v25_17, rm_api_params),
+        .offset               = NV_OFFSETOF(rpc_rm_api_control_v30_06, rm_api_params),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "rm_api_params"
         #endif
@@ -2837,27 +3444,27 @@ static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v25_17[] = {
     }
 };
 
-static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_rm_api_control_v25_17 = {
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_rm_api_control_v30_06 = {
     #if (defined(DEBUG) || defined(DEVELOP))
     .name = "rpc_rm_api_control",
     #endif
-    .header_length = sizeof(rpc_rm_api_control_v25_17),
-    .fdesc = vmiopd_fdesc_t_rpc_rm_api_control_v25_17
+    .header_length = sizeof(rpc_rm_api_control_v30_06),
+    .fdesc = vmiopd_fdesc_t_rpc_rm_api_control_v30_06
 };
 #endif
 
-#ifndef SKIP_PRINT_rpc_rm_api_control_v25_18
-static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v25_18[] = {
+#ifndef SKIP_PRINT_rpc_rm_api_control_v30_08
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v30_08[] = {
     {
         .vtype                = vtype_NVOS54_PARAMETERS_v03_00,
-        .offset               = NV_OFFSETOF(rpc_rm_api_control_v25_18, params),
+        .offset               = NV_OFFSETOF(rpc_rm_api_control_v30_08, params),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "params"
         #endif
     },
     {
         .vtype                = vtype_NvP64,
-        .offset               = NV_OFFSETOF(rpc_rm_api_control_v25_18, rm_api_params),
+        .offset               = NV_OFFSETOF(rpc_rm_api_control_v30_08, rm_api_params),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "rm_api_params"
         #endif
@@ -2867,27 +3474,27 @@ static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v25_18[] = {
     }
 };
 
-static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_rm_api_control_v25_18 = {
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_rm_api_control_v30_08 = {
     #if (defined(DEBUG) || defined(DEVELOP))
     .name = "rpc_rm_api_control",
     #endif
-    .header_length = sizeof(rpc_rm_api_control_v25_18),
-    .fdesc = vmiopd_fdesc_t_rpc_rm_api_control_v25_18
+    .header_length = sizeof(rpc_rm_api_control_v30_08),
+    .fdesc = vmiopd_fdesc_t_rpc_rm_api_control_v30_08
 };
 #endif
 
-#ifndef SKIP_PRINT_rpc_rm_api_control_v25_1A
-static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v25_1A[] = {
+#ifndef SKIP_PRINT_rpc_rm_api_control_v2C_06
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v2C_06[] = {
     {
         .vtype                = vtype_NVOS54_PARAMETERS_v03_00,
-        .offset               = NV_OFFSETOF(rpc_rm_api_control_v25_1A, params),
+        .offset               = NV_OFFSETOF(rpc_rm_api_control_v2C_06, params),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "params"
         #endif
     },
     {
         .vtype                = vtype_NvP64,
-        .offset               = NV_OFFSETOF(rpc_rm_api_control_v25_1A, rm_api_params),
+        .offset               = NV_OFFSETOF(rpc_rm_api_control_v2C_06, rm_api_params),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "rm_api_params"
         #endif
@@ -2897,27 +3504,27 @@ static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v25_1A[] = {
     }
 };
 
-static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_rm_api_control_v25_1A = {
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_rm_api_control_v2C_06 = {
     #if (defined(DEBUG) || defined(DEVELOP))
     .name = "rpc_rm_api_control",
     #endif
-    .header_length = sizeof(rpc_rm_api_control_v25_1A),
-    .fdesc = vmiopd_fdesc_t_rpc_rm_api_control_v25_1A
+    .header_length = sizeof(rpc_rm_api_control_v2C_06),
+    .fdesc = vmiopd_fdesc_t_rpc_rm_api_control_v2C_06
 };
 #endif
 
-#ifndef SKIP_PRINT_rpc_rm_api_control_v29_04
-static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v29_04[] = {
+#ifndef SKIP_PRINT_rpc_rm_api_control_v2F_03
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v2F_03[] = {
     {
         .vtype                = vtype_NVOS54_PARAMETERS_v03_00,
-        .offset               = NV_OFFSETOF(rpc_rm_api_control_v29_04, params),
+        .offset               = NV_OFFSETOF(rpc_rm_api_control_v2F_03, params),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "params"
         #endif
     },
     {
         .vtype                = vtype_NvP64,
-        .offset               = NV_OFFSETOF(rpc_rm_api_control_v29_04, rm_api_params),
+        .offset               = NV_OFFSETOF(rpc_rm_api_control_v2F_03, rm_api_params),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "rm_api_params"
         #endif
@@ -2927,27 +3534,27 @@ static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v29_04[] = {
     }
 };
 
-static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_rm_api_control_v29_04 = {
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_rm_api_control_v2F_03 = {
     #if (defined(DEBUG) || defined(DEVELOP))
     .name = "rpc_rm_api_control",
     #endif
-    .header_length = sizeof(rpc_rm_api_control_v29_04),
-    .fdesc = vmiopd_fdesc_t_rpc_rm_api_control_v29_04
+    .header_length = sizeof(rpc_rm_api_control_v2F_03),
+    .fdesc = vmiopd_fdesc_t_rpc_rm_api_control_v2F_03
 };
 #endif
 
-#ifndef SKIP_PRINT_rpc_rm_api_control_v25_19
-static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v25_19[] = {
+#ifndef SKIP_PRINT_rpc_rm_api_control_v2F_05
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v2F_05[] = {
     {
         .vtype                = vtype_NVOS54_PARAMETERS_v03_00,
-        .offset               = NV_OFFSETOF(rpc_rm_api_control_v25_19, params),
+        .offset               = NV_OFFSETOF(rpc_rm_api_control_v2F_05, params),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "params"
         #endif
     },
     {
         .vtype                = vtype_NvP64,
-        .offset               = NV_OFFSETOF(rpc_rm_api_control_v25_19, rm_api_params),
+        .offset               = NV_OFFSETOF(rpc_rm_api_control_v2F_05, rm_api_params),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "rm_api_params"
         #endif
@@ -2957,27 +3564,27 @@ static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v25_19[] = {
     }
 };
 
-static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_rm_api_control_v25_19 = {
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_rm_api_control_v2F_05 = {
     #if (defined(DEBUG) || defined(DEVELOP))
     .name = "rpc_rm_api_control",
     #endif
-    .header_length = sizeof(rpc_rm_api_control_v25_19),
-    .fdesc = vmiopd_fdesc_t_rpc_rm_api_control_v25_19
+    .header_length = sizeof(rpc_rm_api_control_v2F_05),
+    .fdesc = vmiopd_fdesc_t_rpc_rm_api_control_v2F_05
 };
 #endif
 
-#ifndef SKIP_PRINT_rpc_rm_api_control_v25_16
-static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v25_16[] = {
+#ifndef SKIP_PRINT_rpc_rm_api_control_v2E_05
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v2E_05[] = {
     {
         .vtype                = vtype_NVOS54_PARAMETERS_v03_00,
-        .offset               = NV_OFFSETOF(rpc_rm_api_control_v25_16, params),
+        .offset               = NV_OFFSETOF(rpc_rm_api_control_v2E_05, params),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "params"
         #endif
     },
     {
         .vtype                = vtype_NvP64,
-        .offset               = NV_OFFSETOF(rpc_rm_api_control_v25_16, rm_api_params),
+        .offset               = NV_OFFSETOF(rpc_rm_api_control_v2E_05, rm_api_params),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "rm_api_params"
         #endif
@@ -2987,27 +3594,27 @@ static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v25_16[] = {
     }
 };
 
-static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_rm_api_control_v25_16 = {
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_rm_api_control_v2E_05 = {
     #if (defined(DEBUG) || defined(DEVELOP))
     .name = "rpc_rm_api_control",
     #endif
-    .header_length = sizeof(rpc_rm_api_control_v25_16),
-    .fdesc = vmiopd_fdesc_t_rpc_rm_api_control_v25_16
+    .header_length = sizeof(rpc_rm_api_control_v2E_05),
+    .fdesc = vmiopd_fdesc_t_rpc_rm_api_control_v2E_05
 };
 #endif
 
-#ifndef SKIP_PRINT_rpc_rm_api_control_v25_15
-static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v25_15[] = {
+#ifndef SKIP_PRINT_rpc_rm_api_control_v2F_01
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v2F_01[] = {
     {
         .vtype                = vtype_NVOS54_PARAMETERS_v03_00,
-        .offset               = NV_OFFSETOF(rpc_rm_api_control_v25_15, params),
+        .offset               = NV_OFFSETOF(rpc_rm_api_control_v2F_01, params),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "params"
         #endif
     },
     {
         .vtype                = vtype_NvP64,
-        .offset               = NV_OFFSETOF(rpc_rm_api_control_v25_15, rm_api_params),
+        .offset               = NV_OFFSETOF(rpc_rm_api_control_v2F_01, rm_api_params),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "rm_api_params"
         #endif
@@ -3017,102 +3624,12 @@ static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v25_15[] = {
     }
 };
 
-static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_rm_api_control_v25_15 = {
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_rm_api_control_v2F_01 = {
     #if (defined(DEBUG) || defined(DEVELOP))
     .name = "rpc_rm_api_control",
     #endif
-    .header_length = sizeof(rpc_rm_api_control_v25_15),
-    .fdesc = vmiopd_fdesc_t_rpc_rm_api_control_v25_15
-};
-#endif
-
-#ifndef SKIP_PRINT_rpc_rm_api_control_v25_0D
-static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v25_0D[] = {
-    {
-        .vtype                = vtype_NVOS54_PARAMETERS_v03_00,
-        .offset               = NV_OFFSETOF(rpc_rm_api_control_v25_0D, params),
-        #if (defined(DEBUG) || defined(DEVELOP))
-        .name                 = "params"
-        #endif
-    },
-    {
-        .vtype                = vtype_NvP64,
-        .offset               = NV_OFFSETOF(rpc_rm_api_control_v25_0D, rm_api_params),
-        #if (defined(DEBUG) || defined(DEVELOP))
-        .name                 = "rm_api_params"
-        #endif
-    },
-    {
-        .vtype        = vt_end
-    }
-};
-
-static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_rm_api_control_v25_0D = {
-    #if (defined(DEBUG) || defined(DEVELOP))
-    .name = "rpc_rm_api_control",
-    #endif
-    .header_length = sizeof(rpc_rm_api_control_v25_0D),
-    .fdesc = vmiopd_fdesc_t_rpc_rm_api_control_v25_0D
-};
-#endif
-
-#ifndef SKIP_PRINT_rpc_rm_api_control_v25_14
-static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v25_14[] = {
-    {
-        .vtype                = vtype_NVOS54_PARAMETERS_v03_00,
-        .offset               = NV_OFFSETOF(rpc_rm_api_control_v25_14, params),
-        #if (defined(DEBUG) || defined(DEVELOP))
-        .name                 = "params"
-        #endif
-    },
-    {
-        .vtype                = vtype_NvP64,
-        .offset               = NV_OFFSETOF(rpc_rm_api_control_v25_14, rm_api_params),
-        #if (defined(DEBUG) || defined(DEVELOP))
-        .name                 = "rm_api_params"
-        #endif
-    },
-    {
-        .vtype        = vt_end
-    }
-};
-
-static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_rm_api_control_v25_14 = {
-    #if (defined(DEBUG) || defined(DEVELOP))
-    .name = "rpc_rm_api_control",
-    #endif
-    .header_length = sizeof(rpc_rm_api_control_v25_14),
-    .fdesc = vmiopd_fdesc_t_rpc_rm_api_control_v25_14
-};
-#endif
-
-#ifndef SKIP_PRINT_rpc_rm_api_control_v29_09
-static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v29_09[] = {
-    {
-        .vtype                = vtype_NVOS54_PARAMETERS_v03_00,
-        .offset               = NV_OFFSETOF(rpc_rm_api_control_v29_09, params),
-        #if (defined(DEBUG) || defined(DEVELOP))
-        .name                 = "params"
-        #endif
-    },
-    {
-        .vtype                = vtype_NvP64,
-        .offset               = NV_OFFSETOF(rpc_rm_api_control_v29_09, rm_api_params),
-        #if (defined(DEBUG) || defined(DEVELOP))
-        .name                 = "rm_api_params"
-        #endif
-    },
-    {
-        .vtype        = vt_end
-    }
-};
-
-static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_rm_api_control_v29_09 = {
-    #if (defined(DEBUG) || defined(DEVELOP))
-    .name = "rpc_rm_api_control",
-    #endif
-    .header_length = sizeof(rpc_rm_api_control_v29_09),
-    .fdesc = vmiopd_fdesc_t_rpc_rm_api_control_v29_09
+    .header_length = sizeof(rpc_rm_api_control_v2F_01),
+    .fdesc = vmiopd_fdesc_t_rpc_rm_api_control_v2F_01
 };
 #endif
 
@@ -3143,6 +3660,36 @@ static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_rm_api_control_v2A_08 = {
     #endif
     .header_length = sizeof(rpc_rm_api_control_v2A_08),
     .fdesc = vmiopd_fdesc_t_rpc_rm_api_control_v2A_08
+};
+#endif
+
+#ifndef SKIP_PRINT_rpc_rm_api_control_v29_09
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rm_api_control_v29_09[] = {
+    {
+        .vtype                = vtype_NVOS54_PARAMETERS_v03_00,
+        .offset               = NV_OFFSETOF(rpc_rm_api_control_v29_09, params),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "params"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvP64,
+        .offset               = NV_OFFSETOF(rpc_rm_api_control_v29_09, rm_api_params),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "rm_api_params"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_rm_api_control_v29_09 = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_rm_api_control",
+    #endif
+    .header_length = sizeof(rpc_rm_api_control_v29_09),
+    .fdesc = vmiopd_fdesc_t_rpc_rm_api_control_v29_09
 };
 #endif
 
@@ -3235,54 +3782,25 @@ static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_get_engine_utilization_v1F_0E = {
 };
 #endif
 
-#ifndef SKIP_PRINT_rpc_perf_get_level_info_v03_00
-static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_perf_get_level_info_v03_00[] = {
+#ifndef SKIP_PRINT_rpc_perf_get_clk_info_v2B_0D
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_perf_get_clk_info_v2B_0D[] = {
     {
         .vtype                = vtype_NvHandle,
-        .offset               = NV_OFFSETOF(rpc_perf_get_level_info_v03_00, hClient),
+        .offset               = NV_OFFSETOF(rpc_perf_get_clk_info_v2B_0D, hClient),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "hClient"
         #endif
     },
     {
         .vtype                = vtype_NvHandle,
-        .offset               = NV_OFFSETOF(rpc_perf_get_level_info_v03_00, hObject),
+        .offset               = NV_OFFSETOF(rpc_perf_get_clk_info_v2B_0D, hObject),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "hObject"
         #endif
     },
     {
-        .vtype                = vtype_NvU32,
-        .offset               = NV_OFFSETOF(rpc_perf_get_level_info_v03_00, level),
-        #if (defined(DEBUG) || defined(DEVELOP))
-        .name                 = "level"
-        #endif
-    },
-    {
-        .vtype                = vtype_NvU32,
-        .offset               = NV_OFFSETOF(rpc_perf_get_level_info_v03_00, flags),
-        #if (defined(DEBUG) || defined(DEVELOP))
-        .name                 = "flags"
-        #endif
-    },
-    {
-        .vtype                = vtype_NvU32,
-        .offset               = NV_OFFSETOF(rpc_perf_get_level_info_v03_00, perfGetClkInfoListSize),
-        #if (defined(DEBUG) || defined(DEVELOP))
-        .name                 = "perfGetClkInfoListSize"
-        #endif
-    },
-    {
-        .vtype                = vtype_NvU32,
-        .offset               = NV_OFFSETOF(rpc_perf_get_level_info_v03_00, param_size),
-        #if (defined(DEBUG) || defined(DEVELOP))
-        .name                 = "param_size"
-        #endif
-    },
-    {
-        .vtype                = vtype_NvU32_array,
-        .offset               = NV_OFFSETOF(rpc_perf_get_level_info_v03_00, params),
-        .array_length         = 0,
+        .vtype                = vtype_NV2080_CTRL_PERF_GET_CLK_INFO_PARAMS_v2B_0D,
+        .offset               = NV_OFFSETOF(rpc_perf_get_clk_info_v2B_0D, params),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "params"
         #endif
@@ -3292,12 +3810,86 @@ static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_perf_get_level_info_v03_00[] = {
     }
 };
 
-static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_perf_get_level_info_v03_00 = {
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_perf_get_clk_info_v2B_0D = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_perf_get_clk_info",
+    #endif
+    .header_length = sizeof(rpc_perf_get_clk_info_v2B_0D),
+    .fdesc = vmiopd_fdesc_t_rpc_perf_get_clk_info_v2B_0D
+};
+#endif
+
+#ifndef SKIP_PRINT_rpc_perf_get_level_info_v2B_0D
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_perf_get_level_info_v2B_0D[] = {
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_perf_get_level_info_v2B_0D, hClient),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hClient"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_perf_get_level_info_v2B_0D, hObject),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hObject"
+        #endif
+    },
+    {
+        .vtype                = vtype_NV2080_CTRL_PERF_GET_LEVEL_INFO_V2_PARAMS_v2B_0D,
+        .offset               = NV_OFFSETOF(rpc_perf_get_level_info_v2B_0D, params),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "params"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_perf_get_level_info_v2B_0D = {
     #if (defined(DEBUG) || defined(DEVELOP))
     .name = "rpc_perf_get_level_info",
     #endif
-    .header_length = sizeof(rpc_perf_get_level_info_v03_00),
-    .fdesc = vmiopd_fdesc_t_rpc_perf_get_level_info_v03_00
+    .header_length = sizeof(rpc_perf_get_level_info_v2B_0D),
+    .fdesc = vmiopd_fdesc_t_rpc_perf_get_level_info_v2B_0D
+};
+#endif
+
+#ifndef SKIP_PRINT_rpc_perf_get_level_info_v30_06
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_perf_get_level_info_v30_06[] = {
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_perf_get_level_info_v30_06, hClient),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hClient"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_perf_get_level_info_v30_06, hObject),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hObject"
+        #endif
+    },
+    {
+        .vtype                = vtype_NV2080_CTRL_PERF_GET_LEVEL_INFO_V2_PARAMS_v30_06,
+        .offset               = NV_OFFSETOF(rpc_perf_get_level_info_v30_06, params),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "params"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_perf_get_level_info_v30_06 = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_perf_get_level_info",
+    #endif
+    .header_length = sizeof(rpc_perf_get_level_info_v30_06),
+    .fdesc = vmiopd_fdesc_t_rpc_perf_get_level_info_v30_06
 };
 #endif
 
@@ -3443,6 +4035,44 @@ static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_gpu_exec_reg_ops_v12_01 = {
 };
 #endif
 
+#ifndef SKIP_PRINT_rpc_get_static_data_v2D_00
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_get_static_data_v2D_00[] = {
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_get_static_data_v2D_00, offset),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "offset"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_get_static_data_v2D_00, size),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "size"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU8_array,
+        .offset               = NV_OFFSETOF(rpc_get_static_data_v2D_00, payload),
+        .array_length         = 0,
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "payload"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_get_static_data_v2D_00 = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_get_static_data",
+    #endif
+    .header_length = sizeof(rpc_get_static_data_v2D_00),
+    .fdesc = vmiopd_fdesc_t_rpc_get_static_data_v2D_00
+};
+#endif
+
 #ifndef SKIP_PRINT_rpc_get_static_data_v27_01
 static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_get_static_data_v27_01[] = {
     {
@@ -3478,44 +4108,6 @@ static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_get_static_data_v27_01 = {
     #endif
     .header_length = sizeof(rpc_get_static_data_v27_01),
     .fdesc = vmiopd_fdesc_t_rpc_get_static_data_v27_01
-};
-#endif
-
-#ifndef SKIP_PRINT_rpc_get_static_data_v25_0E
-static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_get_static_data_v25_0E[] = {
-    {
-        .vtype                = vtype_NvU32,
-        .offset               = NV_OFFSETOF(rpc_get_static_data_v25_0E, offset),
-        #if (defined(DEBUG) || defined(DEVELOP))
-        .name                 = "offset"
-        #endif
-    },
-    {
-        .vtype                = vtype_NvU32,
-        .offset               = NV_OFFSETOF(rpc_get_static_data_v25_0E, size),
-        #if (defined(DEBUG) || defined(DEVELOP))
-        .name                 = "size"
-        #endif
-    },
-    {
-        .vtype                = vtype_NvU8_array,
-        .offset               = NV_OFFSETOF(rpc_get_static_data_v25_0E, payload),
-        .array_length         = 0,
-        #if (defined(DEBUG) || defined(DEVELOP))
-        .name                 = "payload"
-        #endif
-    },
-    {
-        .vtype        = vt_end
-    }
-};
-
-static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_get_static_data_v25_0E = {
-    #if (defined(DEBUG) || defined(DEVELOP))
-    .name = "rpc_get_static_data",
-    #endif
-    .header_length = sizeof(rpc_get_static_data_v25_0E),
-    .fdesc = vmiopd_fdesc_t_rpc_get_static_data_v25_0E
 };
 #endif
 
@@ -4195,6 +4787,80 @@ static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_set_timeslice_v1A_0A = {
 };
 #endif
 
+#ifndef SKIP_PRINT_rpc_ctrl_fifo_vgpu_swrunlist_submit_v2F_02
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_fifo_vgpu_swrunlist_submit_v2F_02[] = {
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_ctrl_fifo_vgpu_swrunlist_submit_v2F_02, hClient),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hClient"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_ctrl_fifo_vgpu_swrunlist_submit_v2F_02, hObject),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hObject"
+        #endif
+    },
+    {
+        .vtype                = vtype_NV2080_CTRL_FIFO_VGPU_SWRUNLIST_SUBMIT_PARAMS_v2F_02,
+        .offset               = NV_OFFSETOF(rpc_ctrl_fifo_vgpu_swrunlist_submit_v2F_02, vgpuSwrunlistSubmit),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "vgpuSwrunlistSubmit"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_fifo_vgpu_swrunlist_submit_v2F_02 = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_ctrl_fifo_vgpu_swrunlist_submit",
+    #endif
+    .header_length = sizeof(rpc_ctrl_fifo_vgpu_swrunlist_submit_v2F_02),
+    .fdesc = vmiopd_fdesc_t_rpc_ctrl_fifo_vgpu_swrunlist_submit_v2F_02
+};
+#endif
+
+#ifndef SKIP_PRINT_rpc_ctrl_fifo_vgpu_swrunlist_channel_update_v2F_02
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_fifo_vgpu_swrunlist_channel_update_v2F_02[] = {
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_ctrl_fifo_vgpu_swrunlist_channel_update_v2F_02, hClient),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hClient"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_ctrl_fifo_vgpu_swrunlist_channel_update_v2F_02, hObject),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hObject"
+        #endif
+    },
+    {
+        .vtype                = vtype_NV2080_CTRL_FIFO_VGPU_SWRUNLIST_CHANNEL_UPDATE_PARAMS_v2F_02,
+        .offset               = NV_OFFSETOF(rpc_ctrl_fifo_vgpu_swrunlist_channel_update_v2F_02, vgpuSwrunlistChannelUpdate),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "vgpuSwrunlistChannelUpdate"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_fifo_vgpu_swrunlist_channel_update_v2F_02 = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_ctrl_fifo_vgpu_swrunlist_channel_update",
+    #endif
+    .header_length = sizeof(rpc_ctrl_fifo_vgpu_swrunlist_channel_update_v2F_02),
+    .fdesc = vmiopd_fdesc_t_rpc_ctrl_fifo_vgpu_swrunlist_channel_update_v2F_02
+};
+#endif
+
 #ifndef SKIP_PRINT_rpc_ctrl_fifo_disable_channels_v1A_0A
 static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_fifo_disable_channels_v1A_0A[] = {
     {
@@ -4377,43 +5043,6 @@ static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_gr_ctxsw_preemption_bind_v28_07 = 
     #endif
     .header_length = sizeof(rpc_ctrl_gr_ctxsw_preemption_bind_v28_07),
     .fdesc = vmiopd_fdesc_t_rpc_ctrl_gr_ctxsw_preemption_bind_v28_07
-};
-#endif
-
-#ifndef SKIP_PRINT_rpc_ctrl_gr_ctxsw_preemption_bind_v1A_0E
-static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_gr_ctxsw_preemption_bind_v1A_0E[] = {
-    {
-        .vtype                = vtype_NvHandle,
-        .offset               = NV_OFFSETOF(rpc_ctrl_gr_ctxsw_preemption_bind_v1A_0E, hClient),
-        #if (defined(DEBUG) || defined(DEVELOP))
-        .name                 = "hClient"
-        #endif
-    },
-    {
-        .vtype                = vtype_NvHandle,
-        .offset               = NV_OFFSETOF(rpc_ctrl_gr_ctxsw_preemption_bind_v1A_0E, hObject),
-        #if (defined(DEBUG) || defined(DEVELOP))
-        .name                 = "hObject"
-        #endif
-    },
-    {
-        .vtype                = vtype_NV2080_CTRL_GR_CTXSW_PREEMPTION_BIND_PARAMS_v12_01,
-        .offset               = NV_OFFSETOF(rpc_ctrl_gr_ctxsw_preemption_bind_v1A_0E, ctrlParams),
-        #if (defined(DEBUG) || defined(DEVELOP))
-        .name                 = "ctrlParams"
-        #endif
-    },
-    {
-        .vtype        = vt_end
-    }
-};
-
-static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_gr_ctxsw_preemption_bind_v1A_0E = {
-    #if (defined(DEBUG) || defined(DEVELOP))
-    .name = "rpc_ctrl_gr_ctxsw_preemption_bind",
-    #endif
-    .header_length = sizeof(rpc_ctrl_gr_ctxsw_preemption_bind_v1A_0E),
-    .fdesc = vmiopd_fdesc_t_rpc_ctrl_gr_ctxsw_preemption_bind_v1A_0E
 };
 #endif
 
@@ -4697,43 +5326,6 @@ static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_subdevice_get_p2p_caps_v21_02 = {
     #endif
     .header_length = sizeof(rpc_ctrl_subdevice_get_p2p_caps_v21_02),
     .fdesc = vmiopd_fdesc_t_rpc_ctrl_subdevice_get_p2p_caps_v21_02
-};
-#endif
-
-#ifndef SKIP_PRINT_rpc_ctrl_subdevice_get_vgpu_heap_stats_v28_03
-static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_subdevice_get_vgpu_heap_stats_v28_03[] = {
-    {
-        .vtype                = vtype_NvHandle,
-        .offset               = NV_OFFSETOF(rpc_ctrl_subdevice_get_vgpu_heap_stats_v28_03, hClient),
-        #if (defined(DEBUG) || defined(DEVELOP))
-        .name                 = "hClient"
-        #endif
-    },
-    {
-        .vtype                = vtype_NvHandle,
-        .offset               = NV_OFFSETOF(rpc_ctrl_subdevice_get_vgpu_heap_stats_v28_03, hObject),
-        #if (defined(DEBUG) || defined(DEVELOP))
-        .name                 = "hObject"
-        #endif
-    },
-    {
-        .vtype                = vtype_NV2080_CTRL_CMD_GSP_GET_VGPU_HEAP_STATS_PARAMS_v28_03,
-        .offset               = NV_OFFSETOF(rpc_ctrl_subdevice_get_vgpu_heap_stats_v28_03, ctrlParams),
-        #if (defined(DEBUG) || defined(DEVELOP))
-        .name                 = "ctrlParams"
-        #endif
-    },
-    {
-        .vtype        = vt_end
-    }
-};
-
-static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_subdevice_get_vgpu_heap_stats_v28_03 = {
-    #if (defined(DEBUG) || defined(DEVELOP))
-    .name = "rpc_ctrl_subdevice_get_vgpu_heap_stats",
-    #endif
-    .header_length = sizeof(rpc_ctrl_subdevice_get_vgpu_heap_stats_v28_03),
-    .fdesc = vmiopd_fdesc_t_rpc_ctrl_subdevice_get_vgpu_heap_stats_v28_03
 };
 #endif
 
@@ -5359,25 +5951,25 @@ static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_get_zbc_clear_table_entry_v1A_0E =
 };
 #endif
 
-#ifndef SKIP_PRINT_rpc_ctrl_get_nvlink_status_v23_04
-static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_get_nvlink_status_v23_04[] = {
+#ifndef SKIP_PRINT_rpc_ctrl_get_nvlink_status_v2B_11
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_get_nvlink_status_v2B_11[] = {
     {
         .vtype                = vtype_NvHandle,
-        .offset               = NV_OFFSETOF(rpc_ctrl_get_nvlink_status_v23_04, hClient),
+        .offset               = NV_OFFSETOF(rpc_ctrl_get_nvlink_status_v2B_11, hClient),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "hClient"
         #endif
     },
     {
         .vtype                = vtype_NvHandle,
-        .offset               = NV_OFFSETOF(rpc_ctrl_get_nvlink_status_v23_04, hObject),
+        .offset               = NV_OFFSETOF(rpc_ctrl_get_nvlink_status_v2B_11, hObject),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "hObject"
         #endif
     },
     {
-        .vtype                = vtype_NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS_v23_04,
-        .offset               = NV_OFFSETOF(rpc_ctrl_get_nvlink_status_v23_04, ctrlParams),
+        .vtype                = vtype_NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS_v2B_11,
+        .offset               = NV_OFFSETOF(rpc_ctrl_get_nvlink_status_v2B_11, ctrlParams),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "ctrlParams"
         #endif
@@ -5387,12 +5979,12 @@ static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_get_nvlink_status_v23_04[] = {
     }
 };
 
-static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_get_nvlink_status_v23_04 = {
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_get_nvlink_status_v2B_11 = {
     #if (defined(DEBUG) || defined(DEVELOP))
     .name = "rpc_ctrl_get_nvlink_status",
     #endif
-    .header_length = sizeof(rpc_ctrl_get_nvlink_status_v23_04),
-    .fdesc = vmiopd_fdesc_t_rpc_ctrl_get_nvlink_status_v23_04
+    .header_length = sizeof(rpc_ctrl_get_nvlink_status_v2B_11),
+    .fdesc = vmiopd_fdesc_t_rpc_ctrl_get_nvlink_status_v2B_11
 };
 #endif
 
@@ -5430,6 +6022,43 @@ static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_get_nvlink_status_v28_09 = {
     #endif
     .header_length = sizeof(rpc_ctrl_get_nvlink_status_v28_09),
     .fdesc = vmiopd_fdesc_t_rpc_ctrl_get_nvlink_status_v28_09
+};
+#endif
+
+#ifndef SKIP_PRINT_rpc_ctrl_get_nvlink_status_v2D_01
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_get_nvlink_status_v2D_01[] = {
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_ctrl_get_nvlink_status_v2D_01, hClient),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hClient"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_ctrl_get_nvlink_status_v2D_01, hObject),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hObject"
+        #endif
+    },
+    {
+        .vtype                = vtype_NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS_v2D_01,
+        .offset               = NV_OFFSETOF(rpc_ctrl_get_nvlink_status_v2D_01, ctrlParams),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "ctrlParams"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_get_nvlink_status_v2D_01 = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_ctrl_get_nvlink_status",
+    #endif
+    .header_length = sizeof(rpc_ctrl_get_nvlink_status_v2D_01),
+    .fdesc = vmiopd_fdesc_t_rpc_ctrl_get_nvlink_status_v2D_01
 };
 #endif
 
@@ -5685,43 +6314,6 @@ static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_alloc_pma_stream_v1A_14 = {
 };
 #endif
 
-#ifndef SKIP_PRINT_rpc_ctrl_pma_stream_update_get_put_v1A_14
-static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_pma_stream_update_get_put_v1A_14[] = {
-    {
-        .vtype                = vtype_NvHandle,
-        .offset               = NV_OFFSETOF(rpc_ctrl_pma_stream_update_get_put_v1A_14, hClient),
-        #if (defined(DEBUG) || defined(DEVELOP))
-        .name                 = "hClient"
-        #endif
-    },
-    {
-        .vtype                = vtype_NvHandle,
-        .offset               = NV_OFFSETOF(rpc_ctrl_pma_stream_update_get_put_v1A_14, hObject),
-        #if (defined(DEBUG) || defined(DEVELOP))
-        .name                 = "hObject"
-        #endif
-    },
-    {
-        .vtype                = vtype_NVB0CC_CTRL_PMA_STREAM_UPDATE_GET_PUT_PARAMS_v1A_14,
-        .offset               = NV_OFFSETOF(rpc_ctrl_pma_stream_update_get_put_v1A_14, params),
-        #if (defined(DEBUG) || defined(DEVELOP))
-        .name                 = "params"
-        #endif
-    },
-    {
-        .vtype        = vt_end
-    }
-};
-
-static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_pma_stream_update_get_put_v1A_14 = {
-    #if (defined(DEBUG) || defined(DEVELOP))
-    .name = "rpc_ctrl_pma_stream_update_get_put",
-    #endif
-    .header_length = sizeof(rpc_ctrl_pma_stream_update_get_put_v1A_14),
-    .fdesc = vmiopd_fdesc_t_rpc_ctrl_pma_stream_update_get_put_v1A_14
-};
-#endif
-
 #ifndef SKIP_PRINT_rpc_ctrl_pma_stream_update_get_put_v29_0B
 static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_pma_stream_update_get_put_v29_0B[] = {
     {
@@ -5796,25 +6388,25 @@ static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_fb_get_info_v2_v27_00 = {
 };
 #endif
 
-#ifndef SKIP_PRINT_rpc_ctrl_fb_get_info_v2_v25_0A
-static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_fb_get_info_v2_v25_0A[] = {
+#ifndef SKIP_PRINT_rpc_ctrl_fb_get_info_v2_v2B_00
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_fb_get_info_v2_v2B_00[] = {
     {
         .vtype                = vtype_NvHandle,
-        .offset               = NV_OFFSETOF(rpc_ctrl_fb_get_info_v2_v25_0A, hClient),
+        .offset               = NV_OFFSETOF(rpc_ctrl_fb_get_info_v2_v2B_00, hClient),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "hClient"
         #endif
     },
     {
         .vtype                = vtype_NvHandle,
-        .offset               = NV_OFFSETOF(rpc_ctrl_fb_get_info_v2_v25_0A, hObject),
+        .offset               = NV_OFFSETOF(rpc_ctrl_fb_get_info_v2_v2B_00, hObject),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "hObject"
         #endif
     },
     {
-        .vtype                = vtype_NV2080_CTRL_FB_GET_INFO_V2_PARAMS_v25_0A,
-        .offset               = NV_OFFSETOF(rpc_ctrl_fb_get_info_v2_v25_0A, ctrlParams),
+        .vtype                = vtype_NV2080_CTRL_FB_GET_INFO_V2_PARAMS_v2B_00,
+        .offset               = NV_OFFSETOF(rpc_ctrl_fb_get_info_v2_v2B_00, ctrlParams),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "ctrlParams"
         #endif
@@ -5824,12 +6416,12 @@ static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_fb_get_info_v2_v25_0A[] = {
     }
 };
 
-static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_fb_get_info_v2_v25_0A = {
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_fb_get_info_v2_v2B_00 = {
     #if (defined(DEBUG) || defined(DEVELOP))
     .name = "rpc_ctrl_fb_get_info_v2",
     #endif
-    .header_length = sizeof(rpc_ctrl_fb_get_info_v2_v25_0A),
-    .fdesc = vmiopd_fdesc_t_rpc_ctrl_fb_get_info_v2_v25_0A
+    .header_length = sizeof(rpc_ctrl_fb_get_info_v2_v2B_00),
+    .fdesc = vmiopd_fdesc_t_rpc_ctrl_fb_get_info_v2_v2B_00
 };
 #endif
 
@@ -5907,6 +6499,43 @@ static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_gpu_evict_ctx_v1A_1C = {
 };
 #endif
 
+#ifndef SKIP_PRINT_rpc_ctrl_fb_get_fs_info_v2B_07
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_fb_get_fs_info_v2B_07[] = {
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_ctrl_fb_get_fs_info_v2B_07, hClient),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hClient"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_ctrl_fb_get_fs_info_v2B_07, hObject),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hObject"
+        #endif
+    },
+    {
+        .vtype                = vtype_NV2080_CTRL_FB_GET_FS_INFO_PARAMS_v2B_07,
+        .offset               = NV_OFFSETOF(rpc_ctrl_fb_get_fs_info_v2B_07, params),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "params"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_fb_get_fs_info_v2B_07 = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_ctrl_fb_get_fs_info",
+    #endif
+    .header_length = sizeof(rpc_ctrl_fb_get_fs_info_v2B_07),
+    .fdesc = vmiopd_fdesc_t_rpc_ctrl_fb_get_fs_info_v2B_07
+};
+#endif
+
 #ifndef SKIP_PRINT_rpc_ctrl_fb_get_fs_info_v26_04
 static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_fb_get_fs_info_v26_04[] = {
     {
@@ -5944,25 +6573,25 @@ static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_fb_get_fs_info_v26_04 = {
 };
 #endif
 
-#ifndef SKIP_PRINT_rpc_ctrl_fb_get_fs_info_v24_00
-static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_fb_get_fs_info_v24_00[] = {
+#ifndef SKIP_PRINT_rpc_ctrl_grmgr_get_gr_fs_info_v2B_09
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_grmgr_get_gr_fs_info_v2B_09[] = {
     {
         .vtype                = vtype_NvHandle,
-        .offset               = NV_OFFSETOF(rpc_ctrl_fb_get_fs_info_v24_00, hClient),
+        .offset               = NV_OFFSETOF(rpc_ctrl_grmgr_get_gr_fs_info_v2B_09, hClient),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "hClient"
         #endif
     },
     {
         .vtype                = vtype_NvHandle,
-        .offset               = NV_OFFSETOF(rpc_ctrl_fb_get_fs_info_v24_00, hObject),
+        .offset               = NV_OFFSETOF(rpc_ctrl_grmgr_get_gr_fs_info_v2B_09, hObject),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "hObject"
         #endif
     },
     {
-        .vtype                = vtype_NV2080_CTRL_FB_GET_FS_INFO_PARAMS_v24_00,
-        .offset               = NV_OFFSETOF(rpc_ctrl_fb_get_fs_info_v24_00, params),
+        .vtype                = vtype_NV2080_CTRL_GRMGR_GET_GR_FS_INFO_PARAMS_v2B_09,
+        .offset               = NV_OFFSETOF(rpc_ctrl_grmgr_get_gr_fs_info_v2B_09, params),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "params"
         #endif
@@ -5972,12 +6601,12 @@ static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_fb_get_fs_info_v24_00[] = {
     }
 };
 
-static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_fb_get_fs_info_v24_00 = {
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_grmgr_get_gr_fs_info_v2B_09 = {
     #if (defined(DEBUG) || defined(DEVELOP))
-    .name = "rpc_ctrl_fb_get_fs_info",
+    .name = "rpc_ctrl_grmgr_get_gr_fs_info",
     #endif
-    .header_length = sizeof(rpc_ctrl_fb_get_fs_info_v24_00),
-    .fdesc = vmiopd_fdesc_t_rpc_ctrl_fb_get_fs_info_v24_00
+    .header_length = sizeof(rpc_ctrl_grmgr_get_gr_fs_info_v2B_09),
+    .fdesc = vmiopd_fdesc_t_rpc_ctrl_grmgr_get_gr_fs_info_v2B_09
 };
 #endif
 
@@ -6462,6 +7091,80 @@ static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_internal_memsys_set_zbc_referenced
 };
 #endif
 
+#ifndef SKIP_PRINT_rpc_ctrl_internal_memsys_set_zbc_referenced_v2B_0E
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_internal_memsys_set_zbc_referenced_v2B_0E[] = {
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_ctrl_internal_memsys_set_zbc_referenced_v2B_0E, hClient),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hClient"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_ctrl_internal_memsys_set_zbc_referenced_v2B_0E, hObject),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hObject"
+        #endif
+    },
+    {
+        .vtype                = vtype_NV0080_CTRL_CMD_INTERNAL_MEMSYS_SET_ZBC_REFERENCED_v2B_0E,
+        .offset               = NV_OFFSETOF(rpc_ctrl_internal_memsys_set_zbc_referenced_v2B_0E, params),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "params"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_internal_memsys_set_zbc_referenced_v2B_0E = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_ctrl_internal_memsys_set_zbc_referenced",
+    #endif
+    .header_length = sizeof(rpc_ctrl_internal_memsys_set_zbc_referenced_v2B_0E),
+    .fdesc = vmiopd_fdesc_t_rpc_ctrl_internal_memsys_set_zbc_referenced_v2B_0E
+};
+#endif
+
+#ifndef SKIP_PRINT_rpc_ctrl_internal_memsys_set_zbc_referenced_v2E_08
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_internal_memsys_set_zbc_referenced_v2E_08[] = {
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_ctrl_internal_memsys_set_zbc_referenced_v2E_08, hClient),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hClient"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_ctrl_internal_memsys_set_zbc_referenced_v2E_08, hObject),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hObject"
+        #endif
+    },
+    {
+        .vtype                = vtype_NV0080_CTRL_CMD_INTERNAL_MEMSYS_SET_ZBC_REFERENCED_v2E_08,
+        .offset               = NV_OFFSETOF(rpc_ctrl_internal_memsys_set_zbc_referenced_v2E_08, params),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "params"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_internal_memsys_set_zbc_referenced_v2E_08 = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_ctrl_internal_memsys_set_zbc_referenced",
+    #endif
+    .header_length = sizeof(rpc_ctrl_internal_memsys_set_zbc_referenced_v2E_08),
+    .fdesc = vmiopd_fdesc_t_rpc_ctrl_internal_memsys_set_zbc_referenced_v2E_08
+};
+#endif
+
 #ifndef SKIP_PRINT_rpc_ctrl_internal_memsys_set_zbc_referenced_v2A_00
 static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_internal_memsys_set_zbc_referenced_v2A_00[] = {
     {
@@ -6610,43 +7313,6 @@ static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_bus_set_p2p_mapping_v29_08 = {
 };
 #endif
 
-#ifndef SKIP_PRINT_rpc_ctrl_bus_set_p2p_mapping_v21_03
-static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_bus_set_p2p_mapping_v21_03[] = {
-    {
-        .vtype                = vtype_NvHandle,
-        .offset               = NV_OFFSETOF(rpc_ctrl_bus_set_p2p_mapping_v21_03, hClient),
-        #if (defined(DEBUG) || defined(DEVELOP))
-        .name                 = "hClient"
-        #endif
-    },
-    {
-        .vtype                = vtype_NvHandle,
-        .offset               = NV_OFFSETOF(rpc_ctrl_bus_set_p2p_mapping_v21_03, hObject),
-        #if (defined(DEBUG) || defined(DEVELOP))
-        .name                 = "hObject"
-        #endif
-    },
-    {
-        .vtype                = vtype_NV2080_CTRL_BUS_SET_P2P_MAPPING_PARAMS_v21_03,
-        .offset               = NV_OFFSETOF(rpc_ctrl_bus_set_p2p_mapping_v21_03, params),
-        #if (defined(DEBUG) || defined(DEVELOP))
-        .name                 = "params"
-        #endif
-    },
-    {
-        .vtype        = vt_end
-    }
-};
-
-static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_bus_set_p2p_mapping_v21_03 = {
-    #if (defined(DEBUG) || defined(DEVELOP))
-    .name = "rpc_ctrl_bus_set_p2p_mapping",
-    #endif
-    .header_length = sizeof(rpc_ctrl_bus_set_p2p_mapping_v21_03),
-    .fdesc = vmiopd_fdesc_t_rpc_ctrl_bus_set_p2p_mapping_v21_03
-};
-#endif
-
 #ifndef SKIP_PRINT_rpc_ctrl_bus_unset_p2p_mapping_v21_03
 static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_bus_unset_p2p_mapping_v21_03[] = {
     {
@@ -6721,6 +7387,191 @@ static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_gpu_get_info_v2_v25_11 = {
 };
 #endif
 
+#ifndef SKIP_PRINT_rpc_ctrl_gpu_get_info_v2_v2B_03
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_gpu_get_info_v2_v2B_03[] = {
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_ctrl_gpu_get_info_v2_v2B_03, hClient),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hClient"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_ctrl_gpu_get_info_v2_v2B_03, hObject),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hObject"
+        #endif
+    },
+    {
+        .vtype                = vtype_NV2080_CTRL_GPU_GET_INFO_V2_PARAMS_v2B_03,
+        .offset               = NV_OFFSETOF(rpc_ctrl_gpu_get_info_v2_v2B_03, params),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "params"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_gpu_get_info_v2_v2B_03 = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_ctrl_gpu_get_info_v2",
+    #endif
+    .header_length = sizeof(rpc_ctrl_gpu_get_info_v2_v2B_03),
+    .fdesc = vmiopd_fdesc_t_rpc_ctrl_gpu_get_info_v2_v2B_03
+};
+#endif
+
+#ifndef SKIP_PRINT_rpc_ctrl_gpu_get_info_v2_v2B_0C
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_gpu_get_info_v2_v2B_0C[] = {
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_ctrl_gpu_get_info_v2_v2B_0C, hClient),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hClient"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_ctrl_gpu_get_info_v2_v2B_0C, hObject),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hObject"
+        #endif
+    },
+    {
+        .vtype                = vtype_NV2080_CTRL_GPU_GET_INFO_V2_PARAMS_v2B_0C,
+        .offset               = NV_OFFSETOF(rpc_ctrl_gpu_get_info_v2_v2B_0C, params),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "params"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_gpu_get_info_v2_v2B_0C = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_ctrl_gpu_get_info_v2",
+    #endif
+    .header_length = sizeof(rpc_ctrl_gpu_get_info_v2_v2B_0C),
+    .fdesc = vmiopd_fdesc_t_rpc_ctrl_gpu_get_info_v2_v2B_0C
+};
+#endif
+
+#ifndef SKIP_PRINT_rpc_ctrl_gpu_get_info_v2_v30_0C
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_gpu_get_info_v2_v30_0C[] = {
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_ctrl_gpu_get_info_v2_v30_0C, hClient),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hClient"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_ctrl_gpu_get_info_v2_v30_0C, hObject),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hObject"
+        #endif
+    },
+    {
+        .vtype                = vtype_NV2080_CTRL_GPU_GET_INFO_V2_PARAMS_v30_0C,
+        .offset               = NV_OFFSETOF(rpc_ctrl_gpu_get_info_v2_v30_0C, params),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "params"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_gpu_get_info_v2_v30_0C = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_ctrl_gpu_get_info_v2",
+    #endif
+    .header_length = sizeof(rpc_ctrl_gpu_get_info_v2_v30_0C),
+    .fdesc = vmiopd_fdesc_t_rpc_ctrl_gpu_get_info_v2_v30_0C
+};
+#endif
+
+#ifndef SKIP_PRINT_rpc_ctrl_gpu_get_info_v2_v2B_13
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_gpu_get_info_v2_v2B_13[] = {
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_ctrl_gpu_get_info_v2_v2B_13, hClient),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hClient"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_ctrl_gpu_get_info_v2_v2B_13, hObject),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hObject"
+        #endif
+    },
+    {
+        .vtype                = vtype_NV2080_CTRL_GPU_GET_INFO_V2_PARAMS_v2B_13,
+        .offset               = NV_OFFSETOF(rpc_ctrl_gpu_get_info_v2_v2B_13, params),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "params"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_gpu_get_info_v2_v2B_13 = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_ctrl_gpu_get_info_v2",
+    #endif
+    .header_length = sizeof(rpc_ctrl_gpu_get_info_v2_v2B_13),
+    .fdesc = vmiopd_fdesc_t_rpc_ctrl_gpu_get_info_v2_v2B_13
+};
+#endif
+
+#ifndef SKIP_PRINT_rpc_ctrl_gpu_get_info_v2_v2B_05
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_gpu_get_info_v2_v2B_05[] = {
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_ctrl_gpu_get_info_v2_v2B_05, hClient),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hClient"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_ctrl_gpu_get_info_v2_v2B_05, hObject),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hObject"
+        #endif
+    },
+    {
+        .vtype                = vtype_NV2080_CTRL_GPU_GET_INFO_V2_PARAMS_v2B_05,
+        .offset               = NV_OFFSETOF(rpc_ctrl_gpu_get_info_v2_v2B_05, params),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "params"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_gpu_get_info_v2_v2B_05 = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_ctrl_gpu_get_info_v2",
+    #endif
+    .header_length = sizeof(rpc_ctrl_gpu_get_info_v2_v2B_05),
+    .fdesc = vmiopd_fdesc_t_rpc_ctrl_gpu_get_info_v2_v2B_05
+};
+#endif
+
 #ifndef SKIP_PRINT_rpc_ctrl_gpu_get_info_v2_v2A_04
 static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_gpu_get_info_v2_v2A_04[] = {
     {
@@ -6755,6 +7606,94 @@ static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_gpu_get_info_v2_v2A_04 = {
     #endif
     .header_length = sizeof(rpc_ctrl_gpu_get_info_v2_v2A_04),
     .fdesc = vmiopd_fdesc_t_rpc_ctrl_gpu_get_info_v2_v2A_04
+};
+#endif
+
+#ifndef SKIP_PRINT_rpc_ctrl_gpu_get_info_v2_v2E_0C
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_gpu_get_info_v2_v2E_0C[] = {
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_ctrl_gpu_get_info_v2_v2E_0C, hClient),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hClient"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_ctrl_gpu_get_info_v2_v2E_0C, hObject),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hObject"
+        #endif
+    },
+    {
+        .vtype                = vtype_NV2080_CTRL_GPU_GET_INFO_V2_PARAMS_v2E_0C,
+        .offset               = NV_OFFSETOF(rpc_ctrl_gpu_get_info_v2_v2E_0C, params),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "params"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_gpu_get_info_v2_v2E_0C = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_ctrl_gpu_get_info_v2",
+    #endif
+    .header_length = sizeof(rpc_ctrl_gpu_get_info_v2_v2E_0C),
+    .fdesc = vmiopd_fdesc_t_rpc_ctrl_gpu_get_info_v2_v2E_0C
+};
+#endif
+
+#ifndef SKIP_PRINT_rpc_update_gpm_guest_buffer_info_v2B_07
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_update_gpm_guest_buffer_info_v2B_07[] = {
+    {
+        .vtype                = vtype_NvU64,
+        .offset               = NV_OFFSETOF(rpc_update_gpm_guest_buffer_info_v2B_07, gpfn),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "gpfn"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_update_gpm_guest_buffer_info_v2B_07, swizzId),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "swizzId"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_update_gpm_guest_buffer_info_v2B_07, computeId),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "computeId"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_update_gpm_guest_buffer_info_v2B_07, bufSize),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "bufSize"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvBool,
+        .offset               = NV_OFFSETOF(rpc_update_gpm_guest_buffer_info_v2B_07, bMap),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "bMap"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_update_gpm_guest_buffer_info_v2B_07 = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_update_gpm_guest_buffer_info",
+    #endif
+    .header_length = sizeof(rpc_update_gpm_guest_buffer_info_v2B_07),
+    .fdesc = vmiopd_fdesc_t_rpc_update_gpm_guest_buffer_info_v2B_07
 };
 #endif
 
@@ -6880,6 +7819,50 @@ static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_internal_sriov_promote_pma_stream_
     #endif
     .header_length = sizeof(rpc_ctrl_internal_sriov_promote_pma_stream_v1C_0C),
     .fdesc = vmiopd_fdesc_t_rpc_ctrl_internal_sriov_promote_pma_stream_v1C_0C
+};
+#endif
+
+#ifndef SKIP_PRINT_rpc_ctrl_exec_partitions_create_v2E_01
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_exec_partitions_create_v2E_01[] = {
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_ctrl_exec_partitions_create_v2E_01, hClient),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hClient"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_ctrl_exec_partitions_create_v2E_01, hObject),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hObject"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_ctrl_exec_partitions_create_v2E_01, status),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "status"
+        #endif
+    },
+    {
+        .vtype                = vtype_NVC637_CTRL_EXEC_PARTITIONS_CREATE_PARAMS_v2E_01,
+        .offset               = NV_OFFSETOF(rpc_ctrl_exec_partitions_create_v2E_01, execPartitionsCreate),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "execPartitionsCreate"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_exec_partitions_create_v2E_01 = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_ctrl_exec_partitions_create",
+    #endif
+    .header_length = sizeof(rpc_ctrl_exec_partitions_create_v2E_01),
+    .fdesc = vmiopd_fdesc_t_rpc_ctrl_exec_partitions_create_v2E_01
 };
 #endif
 
@@ -7702,44 +8685,6 @@ static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_get_brand_caps_v25_12 = {
 };
 #endif
 
-#ifndef SKIP_PRINT_rpc_gsp_set_system_info_v17_00
-static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_gsp_set_system_info_v17_00[] = {
-    {
-        .vtype                = vtype_NvU32,
-        .offset               = NV_OFFSETOF(rpc_gsp_set_system_info_v17_00, data),
-        #if (defined(DEBUG) || defined(DEVELOP))
-        .name                 = "data"
-        #endif
-    },
-    {
-        .vtype        = vt_end
-    }
-};
-
-static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_gsp_set_system_info_v17_00 = {
-    #if (defined(DEBUG) || defined(DEVELOP))
-    .name = "rpc_gsp_set_system_info",
-    #endif
-    .header_length = sizeof(rpc_gsp_set_system_info_v17_00),
-    .fdesc = vmiopd_fdesc_t_rpc_gsp_set_system_info_v17_00
-};
-#endif
-
-#ifndef SKIP_PRINT_rpc_set_registry_v17_00
-static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_set_registry_v17_00[] = {
-    {
-        .vtype        = vt_end
-    }
-};
-
-static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_set_registry_v17_00 = {
-    #if (defined(DEBUG) || defined(DEVELOP))
-    .name = "rpc_set_registry",
-    #endif
-    .fdesc = vmiopd_fdesc_t_rpc_set_registry_v17_00
-};
-#endif
-
 #ifndef SKIP_PRINT_rpc_gsp_rm_alloc_v03_00
 static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_gsp_rm_alloc_v03_00[] = {
     {
@@ -7974,36 +8919,13 @@ static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_dump_protobuf_component_v18_12 = {
 };
 #endif
 
-#ifndef SKIP_PRINT_rpc_run_cpu_sequencer_v17_00
-static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_run_cpu_sequencer_v17_00[] = {
+#ifndef SKIP_PRINT_rpc_load_exec_generic_bootloader_v1_00
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_load_exec_generic_bootloader_v1_00[] = {
     {
         .vtype                = vtype_NvU32,
-        .offset               = NV_OFFSETOF(rpc_run_cpu_sequencer_v17_00, bufferSizeDWord),
+        .offset               = NV_OFFSETOF(rpc_load_exec_generic_bootloader_v1_00, data),
         #if (defined(DEBUG) || defined(DEVELOP))
-        .name                 = "bufferSizeDWord"
-        #endif
-    },
-    {
-        .vtype                = vtype_NvU32,
-        .offset               = NV_OFFSETOF(rpc_run_cpu_sequencer_v17_00, cmdIndex),
-        #if (defined(DEBUG) || defined(DEVELOP))
-        .name                 = "cmdIndex"
-        #endif
-    },
-    {
-        .vtype                = vtype_NvU32_array,
-        .offset               = NV_OFFSETOF(rpc_run_cpu_sequencer_v17_00, regSaveArea),
-        .array_length         = 8,
-        #if (defined(DEBUG) || defined(DEVELOP))
-        .name                 = "regSaveArea"
-        #endif
-    },
-    {
-        .vtype                = vtype_NvU32_array,
-        .offset               = NV_OFFSETOF(rpc_run_cpu_sequencer_v17_00, commandBuffer),
-        .array_length         = 0,
-        #if (defined(DEBUG) || defined(DEVELOP))
-        .name                 = "commandBuffer"
+        .name                 = "data"
         #endif
     },
     {
@@ -8011,12 +8933,35 @@ static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_run_cpu_sequencer_v17_00[] = {
     }
 };
 
-static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_run_cpu_sequencer_v17_00 = {
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_load_exec_generic_bootloader_v1_00 = {
     #if (defined(DEBUG) || defined(DEVELOP))
-    .name = "rpc_run_cpu_sequencer",
+    .name = "rpc_load_exec_generic_bootloader",
     #endif
-    .header_length = sizeof(rpc_run_cpu_sequencer_v17_00),
-    .fdesc = vmiopd_fdesc_t_rpc_run_cpu_sequencer_v17_00
+    .header_length = sizeof(rpc_load_exec_generic_bootloader_v1_00),
+    .fdesc = vmiopd_fdesc_t_rpc_load_exec_generic_bootloader_v1_00
+};
+#endif
+
+#ifndef SKIP_PRINT_rpc_load_exec_hs_binary_v1_00
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_load_exec_hs_binary_v1_00[] = {
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_load_exec_hs_binary_v1_00, data),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "data"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_load_exec_hs_binary_v1_00 = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_load_exec_hs_binary",
+    #endif
+    .header_length = sizeof(rpc_load_exec_hs_binary_v1_00),
+    .fdesc = vmiopd_fdesc_t_rpc_load_exec_hs_binary_v1_00
 };
 #endif
 
@@ -8177,6 +9122,41 @@ static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_rc_triggered_v17_02[] = {
         .offset               = NV_OFFSETOF(rpc_rc_triggered_v17_02, bCallbackNeeded),
         #if (defined(DEBUG) || defined(DEVELOP))
         .name                 = "bCallbackNeeded"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_rc_triggered_v17_02, rcChannelInfoType),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "rcChannelInfoType"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_rc_triggered_v17_02, instblkAddrLo),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "instblkAddrLo"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_rc_triggered_v17_02, instblkAddrHi),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "instblkAddrHi"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_rc_triggered_v17_02, instblkAperture),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "instblkAperture"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvBool,
+        .offset               = NV_OFFSETOF(rpc_rc_triggered_v17_02, bHangDebugDumpStaged),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "bHangDebugDumpStaged"
         #endif
     },
     {
@@ -8420,6 +9400,34 @@ static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_dce_rm_init_v01_00[] = {
         #endif
     },
     {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_dce_rm_init_v01_00, maxDispClkRateDisppll),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "maxDispClkRateDisppll"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_dce_rm_init_v01_00, maxDispClkRateSppllClkouta),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "maxDispClkRateSppllClkouta"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_dce_rm_init_v01_00, maxHubClkRateSppllClkoutb),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "maxHubClkRateSppllClkoutb"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvBool,
+        .offset               = NV_OFFSETOF(rpc_dce_rm_init_v01_00, bFromResume),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "bFromResume"
+        #endif
+    },
+    {
         .vtype        = vt_end
     }
 };
@@ -8557,10 +9565,10 @@ static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ucode_libos_print_v1E_08 = {
 #ifndef SKIP_PRINT_rpc_init_done_v17_00
 static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_init_done_v17_00[] = {
     {
-        .vtype                = vtype_NvU32,
-        .offset               = NV_OFFSETOF(rpc_init_done_v17_00, not_used),
+        .vtype                = vtype_NvBool,
+        .offset               = NV_OFFSETOF(rpc_init_done_v17_00, bIsD3Hot),
         #if (defined(DEBUG) || defined(DEVELOP))
-        .name                 = "not_used"
+        .name                 = "bIsD3Hot"
         #endif
     },
     {
@@ -8914,6 +9922,29 @@ static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_nvlink_is_gpu_degraded_v17_00 = {
 };
 #endif
 
+#ifndef SKIP_PRINT_rpc_gpu_gfm_state_change_v17_00
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_gpu_gfm_state_change_v17_00[] = {
+    {
+        .vtype                = vtype_NV2080_CTRL_GPU_GFM_STATE_CHANGE_PARAMS_v17_00,
+        .offset               = NV_OFFSETOF(rpc_gpu_gfm_state_change_v17_00, params),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "params"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_gpu_gfm_state_change_v17_00 = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_gpu_gfm_state_change",
+    #endif
+    .header_length = sizeof(rpc_gpu_gfm_state_change_v17_00),
+    .fdesc = vmiopd_fdesc_t_rpc_gpu_gfm_state_change_v17_00
+};
+#endif
+
 #ifndef SKIP_PRINT_rpc_nvlink_fatal_error_recovery_v17_00
 static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_nvlink_fatal_error_recovery_v17_00[] = {
     {
@@ -8934,6 +9965,52 @@ static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_nvlink_fatal_error_recovery_v17_00 = {
     #endif
     .header_length = sizeof(rpc_nvlink_fatal_error_recovery_v17_00),
     .fdesc = vmiopd_fdesc_t_rpc_nvlink_fatal_error_recovery_v17_00
+};
+#endif
+
+#ifndef SKIP_PRINT_rpc_nvlink_traffic_quiesce_notify_v17_00
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_nvlink_traffic_quiesce_notify_v17_00[] = {
+    {
+        .vtype                = vtype_NV2080_CTRL_NVLINK_TRAFFIC_QUIESCE_NOTIFY_PARAMS_v17_00,
+        .offset               = NV_OFFSETOF(rpc_nvlink_traffic_quiesce_notify_v17_00, params),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "params"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_nvlink_traffic_quiesce_notify_v17_00 = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_nvlink_traffic_quiesce_notify",
+    #endif
+    .header_length = sizeof(rpc_nvlink_traffic_quiesce_notify_v17_00),
+    .fdesc = vmiopd_fdesc_t_rpc_nvlink_traffic_quiesce_notify_v17_00
+};
+#endif
+
+#ifndef SKIP_PRINT_rpc_nvlink_abm_fabric_health_mask_update_v01_00
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_nvlink_abm_fabric_health_mask_update_v01_00[] = {
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_nvlink_abm_fabric_health_mask_update_v01_00, data),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "data"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_nvlink_abm_fabric_health_mask_update_v01_00 = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_nvlink_abm_fabric_health_mask_update",
+    #endif
+    .header_length = sizeof(rpc_nvlink_abm_fabric_health_mask_update_v01_00),
+    .fdesc = vmiopd_fdesc_t_rpc_nvlink_abm_fabric_health_mask_update_v01_00
 };
 #endif
 
@@ -9512,6 +10589,50 @@ static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_subdevice_get_libos_heap_stats_v29
 };
 #endif
 
+#ifndef SKIP_PRINT_rpc_ctrl_exec_partitions_export_v2E_01
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_exec_partitions_export_v2E_01[] = {
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_ctrl_exec_partitions_export_v2E_01, hClient),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hClient"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_ctrl_exec_partitions_export_v2E_01, hObject),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hObject"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_ctrl_exec_partitions_export_v2E_01, status),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "status"
+        #endif
+    },
+    {
+        .vtype                = vtype_NVC637_CTRL_EXEC_PARTITIONS_IMPORT_EXPORT_PARAMS_v2E_01,
+        .offset               = NV_OFFSETOF(rpc_ctrl_exec_partitions_export_v2E_01, execPartitionsExport),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "execPartitionsExport"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_exec_partitions_export_v2E_01 = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_ctrl_exec_partitions_export",
+    #endif
+    .header_length = sizeof(rpc_ctrl_exec_partitions_export_v2E_01),
+    .fdesc = vmiopd_fdesc_t_rpc_ctrl_exec_partitions_export_v2E_01
+};
+#endif
+
 #ifndef SKIP_PRINT_rpc_ctrl_exec_partitions_export_v29_0C
 static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_exec_partitions_export_v29_0C[] = {
     {
@@ -9579,6 +10700,251 @@ static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_setup_hibernation_buffer_v2A_06 = {
 };
 #endif
 
+#ifndef SKIP_PRINT_rpc_ctrl_cmd_internal_gpu_check_cts_id_valid_v2B_12
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_cmd_internal_gpu_check_cts_id_valid_v2B_12[] = {
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_ctrl_cmd_internal_gpu_check_cts_id_valid_v2B_12, hClient),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hClient"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_ctrl_cmd_internal_gpu_check_cts_id_valid_v2B_12, hObject),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hObject"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_ctrl_cmd_internal_gpu_check_cts_id_valid_v2B_12, status),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "status"
+        #endif
+    },
+    {
+        .vtype                = vtype_NV2080_CTRL_INTERNAL_GPU_CHECK_CTS_ID_VALID_PARAMS_v2B_12,
+        .offset               = NV_OFFSETOF(rpc_ctrl_cmd_internal_gpu_check_cts_id_valid_v2B_12, ctrlParams),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "ctrlParams"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_cmd_internal_gpu_check_cts_id_valid_v2B_12 = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_ctrl_cmd_internal_gpu_check_cts_id_valid",
+    #endif
+    .header_length = sizeof(rpc_ctrl_cmd_internal_gpu_check_cts_id_valid_v2B_12),
+    .fdesc = vmiopd_fdesc_t_rpc_ctrl_cmd_internal_gpu_check_cts_id_valid_v2B_12
+};
+#endif
+
+#ifndef SKIP_PRINT_rpc_trigger_bugcheck_v01_00
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_trigger_bugcheck_v01_00[] = {
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_trigger_bugcheck_v01_00, bugCode),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "bugCode"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_trigger_bugcheck_v01_00 = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_trigger_bugcheck",
+    #endif
+    .header_length = sizeof(rpc_trigger_bugcheck_v01_00),
+    .fdesc = vmiopd_fdesc_t_rpc_trigger_bugcheck_v01_00
+};
+#endif
+
+#ifndef SKIP_PRINT_rpc_update_grid_displayless_params_v01_00
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_update_grid_displayless_params_v01_00[] = {
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_update_grid_displayless_params_v01_00, numHeads),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "numHeads"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_update_grid_displayless_params_v01_00, maxHResolution),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "maxHResolution"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_update_grid_displayless_params_v01_00, maxVResolution),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "maxVResolution"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU64,
+        .offset               = NV_OFFSETOF(rpc_update_grid_displayless_params_v01_00, maxPixels),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "maxPixels"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_update_grid_displayless_params_v01_00 = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_update_grid_displayless_params",
+    #endif
+    .header_length = sizeof(rpc_update_grid_displayless_params_v01_00),
+    .fdesc = vmiopd_fdesc_t_rpc_update_grid_displayless_params_v01_00
+};
+#endif
+
+#ifndef SKIP_PRINT_rpc_bind_bar2_v01_00
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_bind_bar2_v01_00[] = {
+    {
+        .vtype                = vtype_NvU64,
+        .offset               = NV_OFFSETOF(rpc_bind_bar2_v01_00, bindAddress),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "bindAddress"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_bind_bar2_v01_00 = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_bind_bar2",
+    #endif
+    .header_length = sizeof(rpc_bind_bar2_v01_00),
+    .fdesc = vmiopd_fdesc_t_rpc_bind_bar2_v01_00
+};
+#endif
+
+#ifndef SKIP_PRINT_rpc_init_gsp_trace_crash_buffer_v03_00
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_init_gsp_trace_crash_buffer_v03_00[] = {
+    {
+        .vtype                = vtype_NvU64,
+        .offset               = NV_OFFSETOF(rpc_init_gsp_trace_crash_buffer_v03_00, pa),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "pa"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_init_gsp_trace_crash_buffer_v03_00, size),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "size"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU64,
+        .offset               = NV_OFFSETOF(rpc_init_gsp_trace_crash_buffer_v03_00, libosPa),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "libosPa"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_init_gsp_trace_crash_buffer_v03_00, libosSize),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "libosSize"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_init_gsp_trace_crash_buffer_v03_00 = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_init_gsp_trace_crash_buffer",
+    #endif
+    .header_length = sizeof(rpc_init_gsp_trace_crash_buffer_v03_00),
+    .fdesc = vmiopd_fdesc_t_rpc_init_gsp_trace_crash_buffer_v03_00
+};
+#endif
+
+#ifndef SKIP_PRINT_rpc_ctrl_gpu_set_migration_block_v2E_0B
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_ctrl_gpu_set_migration_block_v2E_0B[] = {
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_ctrl_gpu_set_migration_block_v2E_0B, hClient),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hClient"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvHandle,
+        .offset               = NV_OFFSETOF(rpc_ctrl_gpu_set_migration_block_v2E_0B, hObject),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "hObject"
+        #endif
+    },
+    {
+        .vtype                = vtype_NV2080_CTRL_GPU_SET_MIGRATION_BLOCK_PARAMS_v2E_0B,
+        .offset               = NV_OFFSETOF(rpc_ctrl_gpu_set_migration_block_v2E_0B, ctrlParams),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "ctrlParams"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_ctrl_gpu_set_migration_block_v2E_0B = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_ctrl_gpu_set_migration_block",
+    #endif
+    .header_length = sizeof(rpc_ctrl_gpu_set_migration_block_v2E_0B),
+    .fdesc = vmiopd_fdesc_t_rpc_ctrl_gpu_set_migration_block_v2E_0B
+};
+#endif
+
+#ifndef SKIP_PRINT_rpc_send_guest_stun_completion_v30_07
+static vmiopd_fdesc_t vmiopd_fdesc_t_rpc_send_guest_stun_completion_v30_07[] = {
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_send_guest_stun_completion_v30_07, stunEventType),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "stunEventType"
+        #endif
+    },
+    {
+        .vtype                = vtype_NvU32,
+        .offset               = NV_OFFSETOF(rpc_send_guest_stun_completion_v30_07, stunEventStatus),
+        #if (defined(DEBUG) || defined(DEVELOP))
+        .name                 = "stunEventStatus"
+        #endif
+    },
+    {
+        .vtype        = vt_end
+    }
+};
+
+static vmiopd_mdesc_t vmiopd_mdesc_t_rpc_send_guest_stun_completion_v30_07 = {
+    #if (defined(DEBUG) || defined(DEVELOP))
+    .name = "rpc_send_guest_stun_completion",
+    #endif
+    .header_length = sizeof(rpc_send_guest_stun_completion_v30_07),
+    .fdesc = vmiopd_fdesc_t_rpc_send_guest_stun_completion_v30_07
+};
+#endif
+
 #endif
 
 #ifdef RPC_DEBUG_PRINT_FUNCTIONS
@@ -9607,10 +10973,10 @@ vmiopd_mdesc_t *rpcdebugSetGuestSystemInfoExt_v25_1B(void)
 }
 #endif
 
-#ifndef SKIP_PRINT_rpc_set_guest_system_info_ext_v15_02
-vmiopd_mdesc_t *rpcdebugSetGuestSystemInfoExt_v15_02(void)
+#ifndef SKIP_PRINT_rpc_set_guest_system_info_ext_v30_06
+vmiopd_mdesc_t *rpcdebugSetGuestSystemInfoExt_v30_06(void)
 {
-    return &vmiopd_mdesc_t_rpc_set_guest_system_info_ext_v15_02;
+    return &vmiopd_mdesc_t_rpc_set_guest_system_info_ext_v30_06;
 }
 #endif
 
@@ -9625,6 +10991,20 @@ vmiopd_mdesc_t *rpcdebugAllocRoot_v07_00(void)
 vmiopd_mdesc_t *rpcdebugAllocMemory_v13_01(void)
 {
     return &vmiopd_mdesc_t_rpc_alloc_memory_v13_01;
+}
+#endif
+
+#ifndef SKIP_PRINT_rpc_alloc_memory_v30_02
+vmiopd_mdesc_t *rpcdebugAllocMemory_v30_02(void)
+{
+    return &vmiopd_mdesc_t_rpc_alloc_memory_v30_02;
+}
+#endif
+
+#ifndef SKIP_PRINT_rpc_alloc_memory_v30_0A
+vmiopd_mdesc_t *rpcdebugAllocMemory_v30_0A(void)
+{
+    return &vmiopd_mdesc_t_rpc_alloc_memory_v30_0A;
 }
 #endif
 
@@ -9663,6 +11043,20 @@ vmiopd_mdesc_t *rpcdebugAllocObject_v29_06(void)
 }
 #endif
 
+#ifndef SKIP_PRINT_rpc_alloc_object_v2B_04
+vmiopd_mdesc_t *rpcdebugAllocObject_v2B_04(void)
+{
+    return &vmiopd_mdesc_t_rpc_alloc_object_v2B_04;
+}
+#endif
+
+#ifndef SKIP_PRINT_rpc_alloc_object_v2C_01
+vmiopd_mdesc_t *rpcdebugAllocObject_v2C_01(void)
+{
+    return &vmiopd_mdesc_t_rpc_alloc_object_v2C_01;
+}
+#endif
+
 #ifndef SKIP_PRINT_rpc_free_v03_00
 vmiopd_mdesc_t *rpcdebugFree_v03_00(void)
 {
@@ -9677,10 +11071,24 @@ vmiopd_mdesc_t *rpcdebugLog_v03_00(void)
 }
 #endif
 
+#ifndef SKIP_PRINT_rpc_map_memory_dma_v2C_05
+vmiopd_mdesc_t *rpcdebugMapMemoryDma_v2C_05(void)
+{
+    return &vmiopd_mdesc_t_rpc_map_memory_dma_v2C_05;
+}
+#endif
+
 #ifndef SKIP_PRINT_rpc_map_memory_dma_v03_00
 vmiopd_mdesc_t *rpcdebugMapMemoryDma_v03_00(void)
 {
     return &vmiopd_mdesc_t_rpc_map_memory_dma_v03_00;
+}
+#endif
+
+#ifndef SKIP_PRINT_rpc_unmap_memory_dma_v2C_05
+vmiopd_mdesc_t *rpcdebugUnmapMemoryDma_v2C_05(void)
+{
+    return &vmiopd_mdesc_t_rpc_unmap_memory_dma_v2C_05;
 }
 #endif
 
@@ -9719,94 +11127,73 @@ vmiopd_mdesc_t *rpcdebugAllocEvent_v03_00(void)
 }
 #endif
 
-#ifndef SKIP_PRINT_rpc_rm_api_control_v25_0F
-vmiopd_mdesc_t *rpcdebugRmApiControl_v25_0F(void)
+#ifndef SKIP_PRINT_rpc_rm_api_control_v2C_04
+vmiopd_mdesc_t *rpcdebugRmApiControl_v2C_04(void)
 {
-    return &vmiopd_mdesc_t_rpc_rm_api_control_v25_0F;
+    return &vmiopd_mdesc_t_rpc_rm_api_control_v2C_04;
 }
 #endif
 
-#ifndef SKIP_PRINT_rpc_rm_api_control_v25_10
-vmiopd_mdesc_t *rpcdebugRmApiControl_v25_10(void)
+#ifndef SKIP_PRINT_rpc_rm_api_control_v30_0B
+vmiopd_mdesc_t *rpcdebugRmApiControl_v30_0B(void)
 {
-    return &vmiopd_mdesc_t_rpc_rm_api_control_v25_10;
+    return &vmiopd_mdesc_t_rpc_rm_api_control_v30_0B;
 }
 #endif
 
-#ifndef SKIP_PRINT_rpc_rm_api_control_v27_03
-vmiopd_mdesc_t *rpcdebugRmApiControl_v27_03(void)
+#ifndef SKIP_PRINT_rpc_rm_api_control_v30_04
+vmiopd_mdesc_t *rpcdebugRmApiControl_v30_04(void)
 {
-    return &vmiopd_mdesc_t_rpc_rm_api_control_v27_03;
+    return &vmiopd_mdesc_t_rpc_rm_api_control_v30_04;
 }
 #endif
 
-#ifndef SKIP_PRINT_rpc_rm_api_control_v25_17
-vmiopd_mdesc_t *rpcdebugRmApiControl_v25_17(void)
+#ifndef SKIP_PRINT_rpc_rm_api_control_v30_06
+vmiopd_mdesc_t *rpcdebugRmApiControl_v30_06(void)
 {
-    return &vmiopd_mdesc_t_rpc_rm_api_control_v25_17;
+    return &vmiopd_mdesc_t_rpc_rm_api_control_v30_06;
 }
 #endif
 
-#ifndef SKIP_PRINT_rpc_rm_api_control_v25_18
-vmiopd_mdesc_t *rpcdebugRmApiControl_v25_18(void)
+#ifndef SKIP_PRINT_rpc_rm_api_control_v30_08
+vmiopd_mdesc_t *rpcdebugRmApiControl_v30_08(void)
 {
-    return &vmiopd_mdesc_t_rpc_rm_api_control_v25_18;
+    return &vmiopd_mdesc_t_rpc_rm_api_control_v30_08;
 }
 #endif
 
-#ifndef SKIP_PRINT_rpc_rm_api_control_v25_1A
-vmiopd_mdesc_t *rpcdebugRmApiControl_v25_1A(void)
+#ifndef SKIP_PRINT_rpc_rm_api_control_v2C_06
+vmiopd_mdesc_t *rpcdebugRmApiControl_v2C_06(void)
 {
-    return &vmiopd_mdesc_t_rpc_rm_api_control_v25_1A;
+    return &vmiopd_mdesc_t_rpc_rm_api_control_v2C_06;
 }
 #endif
 
-#ifndef SKIP_PRINT_rpc_rm_api_control_v29_04
-vmiopd_mdesc_t *rpcdebugRmApiControl_v29_04(void)
+#ifndef SKIP_PRINT_rpc_rm_api_control_v2F_03
+vmiopd_mdesc_t *rpcdebugRmApiControl_v2F_03(void)
 {
-    return &vmiopd_mdesc_t_rpc_rm_api_control_v29_04;
+    return &vmiopd_mdesc_t_rpc_rm_api_control_v2F_03;
 }
 #endif
 
-#ifndef SKIP_PRINT_rpc_rm_api_control_v25_19
-vmiopd_mdesc_t *rpcdebugRmApiControl_v25_19(void)
+#ifndef SKIP_PRINT_rpc_rm_api_control_v2F_05
+vmiopd_mdesc_t *rpcdebugRmApiControl_v2F_05(void)
 {
-    return &vmiopd_mdesc_t_rpc_rm_api_control_v25_19;
+    return &vmiopd_mdesc_t_rpc_rm_api_control_v2F_05;
 }
 #endif
 
-#ifndef SKIP_PRINT_rpc_rm_api_control_v25_16
-vmiopd_mdesc_t *rpcdebugRmApiControl_v25_16(void)
+#ifndef SKIP_PRINT_rpc_rm_api_control_v2E_05
+vmiopd_mdesc_t *rpcdebugRmApiControl_v2E_05(void)
 {
-    return &vmiopd_mdesc_t_rpc_rm_api_control_v25_16;
+    return &vmiopd_mdesc_t_rpc_rm_api_control_v2E_05;
 }
 #endif
 
-#ifndef SKIP_PRINT_rpc_rm_api_control_v25_15
-vmiopd_mdesc_t *rpcdebugRmApiControl_v25_15(void)
+#ifndef SKIP_PRINT_rpc_rm_api_control_v2F_01
+vmiopd_mdesc_t *rpcdebugRmApiControl_v2F_01(void)
 {
-    return &vmiopd_mdesc_t_rpc_rm_api_control_v25_15;
-}
-#endif
-
-#ifndef SKIP_PRINT_rpc_rm_api_control_v25_0D
-vmiopd_mdesc_t *rpcdebugRmApiControl_v25_0D(void)
-{
-    return &vmiopd_mdesc_t_rpc_rm_api_control_v25_0D;
-}
-#endif
-
-#ifndef SKIP_PRINT_rpc_rm_api_control_v25_14
-vmiopd_mdesc_t *rpcdebugRmApiControl_v25_14(void)
-{
-    return &vmiopd_mdesc_t_rpc_rm_api_control_v25_14;
-}
-#endif
-
-#ifndef SKIP_PRINT_rpc_rm_api_control_v29_09
-vmiopd_mdesc_t *rpcdebugRmApiControl_v29_09(void)
-{
-    return &vmiopd_mdesc_t_rpc_rm_api_control_v29_09;
+    return &vmiopd_mdesc_t_rpc_rm_api_control_v2F_01;
 }
 #endif
 
@@ -9814,6 +11201,13 @@ vmiopd_mdesc_t *rpcdebugRmApiControl_v29_09(void)
 vmiopd_mdesc_t *rpcdebugRmApiControl_v2A_08(void)
 {
     return &vmiopd_mdesc_t_rpc_rm_api_control_v2A_08;
+}
+#endif
+
+#ifndef SKIP_PRINT_rpc_rm_api_control_v29_09
+vmiopd_mdesc_t *rpcdebugRmApiControl_v29_09(void)
+{
+    return &vmiopd_mdesc_t_rpc_rm_api_control_v29_09;
 }
 #endif
 
@@ -9831,10 +11225,24 @@ vmiopd_mdesc_t *rpcdebugGetEngineUtilization_v1F_0E(void)
 }
 #endif
 
-#ifndef SKIP_PRINT_rpc_perf_get_level_info_v03_00
-vmiopd_mdesc_t *rpcdebugPerfGetLevelInfo_v03_00(void)
+#ifndef SKIP_PRINT_rpc_perf_get_clk_info_v2B_0D
+vmiopd_mdesc_t *rpcdebugPerfGetClkInfo_v2B_0D(void)
 {
-    return &vmiopd_mdesc_t_rpc_perf_get_level_info_v03_00;
+    return &vmiopd_mdesc_t_rpc_perf_get_clk_info_v2B_0D;
+}
+#endif
+
+#ifndef SKIP_PRINT_rpc_perf_get_level_info_v2B_0D
+vmiopd_mdesc_t *rpcdebugPerfGetLevelInfo_v2B_0D(void)
+{
+    return &vmiopd_mdesc_t_rpc_perf_get_level_info_v2B_0D;
+}
+#endif
+
+#ifndef SKIP_PRINT_rpc_perf_get_level_info_v30_06
+vmiopd_mdesc_t *rpcdebugPerfGetLevelInfo_v30_06(void)
+{
+    return &vmiopd_mdesc_t_rpc_perf_get_level_info_v30_06;
 }
 #endif
 
@@ -9873,17 +11281,17 @@ vmiopd_mdesc_t *rpcdebugGpuExecRegOps_v12_01(void)
 }
 #endif
 
+#ifndef SKIP_PRINT_rpc_get_static_data_v2D_00
+vmiopd_mdesc_t *rpcdebugGetStaticData_v2D_00(void)
+{
+    return &vmiopd_mdesc_t_rpc_get_static_data_v2D_00;
+}
+#endif
+
 #ifndef SKIP_PRINT_rpc_get_static_data_v27_01
 vmiopd_mdesc_t *rpcdebugGetStaticData_v27_01(void)
 {
     return &vmiopd_mdesc_t_rpc_get_static_data_v27_01;
-}
-#endif
-
-#ifndef SKIP_PRINT_rpc_get_static_data_v25_0E
-vmiopd_mdesc_t *rpcdebugGetStaticData_v25_0E(void)
-{
-    return &vmiopd_mdesc_t_rpc_get_static_data_v25_0E;
 }
 #endif
 
@@ -10020,6 +11428,20 @@ vmiopd_mdesc_t *rpcdebugCtrlSetTimeslice_v1A_0A(void)
 }
 #endif
 
+#ifndef SKIP_PRINT_rpc_ctrl_fifo_vgpu_swrunlist_submit_v2F_02
+vmiopd_mdesc_t *rpcdebugCtrlFifoVgpuSwrunlistSubmit_v2F_02(void)
+{
+    return &vmiopd_mdesc_t_rpc_ctrl_fifo_vgpu_swrunlist_submit_v2F_02;
+}
+#endif
+
+#ifndef SKIP_PRINT_rpc_ctrl_fifo_vgpu_swrunlist_channel_update_v2F_02
+vmiopd_mdesc_t *rpcdebugCtrlFifoVgpuSwrunlistChannelUpdate_v2F_02(void)
+{
+    return &vmiopd_mdesc_t_rpc_ctrl_fifo_vgpu_swrunlist_channel_update_v2F_02;
+}
+#endif
+
 #ifndef SKIP_PRINT_rpc_ctrl_fifo_disable_channels_v1A_0A
 vmiopd_mdesc_t *rpcdebugCtrlFifoDisableChannels_v1A_0A(void)
 {
@@ -10052,13 +11474,6 @@ vmiopd_mdesc_t *rpcdebugCtrlSetChannelInterleaveLevel_v1A_0A(void)
 vmiopd_mdesc_t *rpcdebugCtrlGrCtxswPreemptionBind_v28_07(void)
 {
     return &vmiopd_mdesc_t_rpc_ctrl_gr_ctxsw_preemption_bind_v28_07;
-}
-#endif
-
-#ifndef SKIP_PRINT_rpc_ctrl_gr_ctxsw_preemption_bind_v1A_0E
-vmiopd_mdesc_t *rpcdebugCtrlGrCtxswPreemptionBind_v1A_0E(void)
-{
-    return &vmiopd_mdesc_t_rpc_ctrl_gr_ctxsw_preemption_bind_v1A_0E;
 }
 #endif
 
@@ -10108,13 +11523,6 @@ vmiopd_mdesc_t *rpcdebugCtrlGetP2pCapsV2_v1F_0D(void)
 vmiopd_mdesc_t *rpcdebugCtrlSubdeviceGetP2pCaps_v21_02(void)
 {
     return &vmiopd_mdesc_t_rpc_ctrl_subdevice_get_p2p_caps_v21_02;
-}
-#endif
-
-#ifndef SKIP_PRINT_rpc_ctrl_subdevice_get_vgpu_heap_stats_v28_03
-vmiopd_mdesc_t *rpcdebugCtrlSubdeviceGetVgpuHeapStats_v28_03(void)
-{
-    return &vmiopd_mdesc_t_rpc_ctrl_subdevice_get_vgpu_heap_stats_v28_03;
 }
 #endif
 
@@ -10237,10 +11645,10 @@ vmiopd_mdesc_t *rpcdebugCtrlGetZbcClearTableEntry_v1A_0E(void)
 }
 #endif
 
-#ifndef SKIP_PRINT_rpc_ctrl_get_nvlink_status_v23_04
-vmiopd_mdesc_t *rpcdebugCtrlGetNvlinkStatus_v23_04(void)
+#ifndef SKIP_PRINT_rpc_ctrl_get_nvlink_status_v2B_11
+vmiopd_mdesc_t *rpcdebugCtrlGetNvlinkStatus_v2B_11(void)
 {
-    return &vmiopd_mdesc_t_rpc_ctrl_get_nvlink_status_v23_04;
+    return &vmiopd_mdesc_t_rpc_ctrl_get_nvlink_status_v2B_11;
 }
 #endif
 
@@ -10248,6 +11656,13 @@ vmiopd_mdesc_t *rpcdebugCtrlGetNvlinkStatus_v23_04(void)
 vmiopd_mdesc_t *rpcdebugCtrlGetNvlinkStatus_v28_09(void)
 {
     return &vmiopd_mdesc_t_rpc_ctrl_get_nvlink_status_v28_09;
+}
+#endif
+
+#ifndef SKIP_PRINT_rpc_ctrl_get_nvlink_status_v2D_01
+vmiopd_mdesc_t *rpcdebugCtrlGetNvlinkStatus_v2D_01(void)
+{
+    return &vmiopd_mdesc_t_rpc_ctrl_get_nvlink_status_v2D_01;
 }
 #endif
 
@@ -10300,13 +11715,6 @@ vmiopd_mdesc_t *rpcdebugCtrlAllocPmaStream_v1A_14(void)
 }
 #endif
 
-#ifndef SKIP_PRINT_rpc_ctrl_pma_stream_update_get_put_v1A_14
-vmiopd_mdesc_t *rpcdebugCtrlPmaStreamUpdateGetPut_v1A_14(void)
-{
-    return &vmiopd_mdesc_t_rpc_ctrl_pma_stream_update_get_put_v1A_14;
-}
-#endif
-
 #ifndef SKIP_PRINT_rpc_ctrl_pma_stream_update_get_put_v29_0B
 vmiopd_mdesc_t *rpcdebugCtrlPmaStreamUpdateGetPut_v29_0B(void)
 {
@@ -10321,10 +11729,10 @@ vmiopd_mdesc_t *rpcdebugCtrlFbGetInfoV2_v27_00(void)
 }
 #endif
 
-#ifndef SKIP_PRINT_rpc_ctrl_fb_get_info_v2_v25_0A
-vmiopd_mdesc_t *rpcdebugCtrlFbGetInfoV2_v25_0A(void)
+#ifndef SKIP_PRINT_rpc_ctrl_fb_get_info_v2_v2B_00
+vmiopd_mdesc_t *rpcdebugCtrlFbGetInfoV2_v2B_00(void)
 {
-    return &vmiopd_mdesc_t_rpc_ctrl_fb_get_info_v2_v25_0A;
+    return &vmiopd_mdesc_t_rpc_ctrl_fb_get_info_v2_v2B_00;
 }
 #endif
 
@@ -10342,6 +11750,13 @@ vmiopd_mdesc_t *rpcdebugCtrlGpuEvictCtx_v1A_1C(void)
 }
 #endif
 
+#ifndef SKIP_PRINT_rpc_ctrl_fb_get_fs_info_v2B_07
+vmiopd_mdesc_t *rpcdebugCtrlFbGetFsInfo_v2B_07(void)
+{
+    return &vmiopd_mdesc_t_rpc_ctrl_fb_get_fs_info_v2B_07;
+}
+#endif
+
 #ifndef SKIP_PRINT_rpc_ctrl_fb_get_fs_info_v26_04
 vmiopd_mdesc_t *rpcdebugCtrlFbGetFsInfo_v26_04(void)
 {
@@ -10349,10 +11764,10 @@ vmiopd_mdesc_t *rpcdebugCtrlFbGetFsInfo_v26_04(void)
 }
 #endif
 
-#ifndef SKIP_PRINT_rpc_ctrl_fb_get_fs_info_v24_00
-vmiopd_mdesc_t *rpcdebugCtrlFbGetFsInfo_v24_00(void)
+#ifndef SKIP_PRINT_rpc_ctrl_grmgr_get_gr_fs_info_v2B_09
+vmiopd_mdesc_t *rpcdebugCtrlGrmgrGetGrFsInfo_v2B_09(void)
 {
-    return &vmiopd_mdesc_t_rpc_ctrl_fb_get_fs_info_v24_00;
+    return &vmiopd_mdesc_t_rpc_ctrl_grmgr_get_gr_fs_info_v2B_09;
 }
 #endif
 
@@ -10447,6 +11862,20 @@ vmiopd_mdesc_t *rpcdebugCtrlInternalMemsysSetZbcReferenced_v1F_05(void)
 }
 #endif
 
+#ifndef SKIP_PRINT_rpc_ctrl_internal_memsys_set_zbc_referenced_v2B_0E
+vmiopd_mdesc_t *rpcdebugCtrlInternalMemsysSetZbcReferenced_v2B_0E(void)
+{
+    return &vmiopd_mdesc_t_rpc_ctrl_internal_memsys_set_zbc_referenced_v2B_0E;
+}
+#endif
+
+#ifndef SKIP_PRINT_rpc_ctrl_internal_memsys_set_zbc_referenced_v2E_08
+vmiopd_mdesc_t *rpcdebugCtrlInternalMemsysSetZbcReferenced_v2E_08(void)
+{
+    return &vmiopd_mdesc_t_rpc_ctrl_internal_memsys_set_zbc_referenced_v2E_08;
+}
+#endif
+
 #ifndef SKIP_PRINT_rpc_ctrl_internal_memsys_set_zbc_referenced_v2A_00
 vmiopd_mdesc_t *rpcdebugCtrlInternalMemsysSetZbcReferenced_v2A_00(void)
 {
@@ -10475,13 +11904,6 @@ vmiopd_mdesc_t *rpcdebugCtrlBusSetP2pMapping_v29_08(void)
 }
 #endif
 
-#ifndef SKIP_PRINT_rpc_ctrl_bus_set_p2p_mapping_v21_03
-vmiopd_mdesc_t *rpcdebugCtrlBusSetP2pMapping_v21_03(void)
-{
-    return &vmiopd_mdesc_t_rpc_ctrl_bus_set_p2p_mapping_v21_03;
-}
-#endif
-
 #ifndef SKIP_PRINT_rpc_ctrl_bus_unset_p2p_mapping_v21_03
 vmiopd_mdesc_t *rpcdebugCtrlBusUnsetP2pMapping_v21_03(void)
 {
@@ -10496,10 +11918,59 @@ vmiopd_mdesc_t *rpcdebugCtrlGpuGetInfoV2_v25_11(void)
 }
 #endif
 
+#ifndef SKIP_PRINT_rpc_ctrl_gpu_get_info_v2_v2B_03
+vmiopd_mdesc_t *rpcdebugCtrlGpuGetInfoV2_v2B_03(void)
+{
+    return &vmiopd_mdesc_t_rpc_ctrl_gpu_get_info_v2_v2B_03;
+}
+#endif
+
+#ifndef SKIP_PRINT_rpc_ctrl_gpu_get_info_v2_v2B_0C
+vmiopd_mdesc_t *rpcdebugCtrlGpuGetInfoV2_v2B_0C(void)
+{
+    return &vmiopd_mdesc_t_rpc_ctrl_gpu_get_info_v2_v2B_0C;
+}
+#endif
+
+#ifndef SKIP_PRINT_rpc_ctrl_gpu_get_info_v2_v30_0C
+vmiopd_mdesc_t *rpcdebugCtrlGpuGetInfoV2_v30_0C(void)
+{
+    return &vmiopd_mdesc_t_rpc_ctrl_gpu_get_info_v2_v30_0C;
+}
+#endif
+
+#ifndef SKIP_PRINT_rpc_ctrl_gpu_get_info_v2_v2B_13
+vmiopd_mdesc_t *rpcdebugCtrlGpuGetInfoV2_v2B_13(void)
+{
+    return &vmiopd_mdesc_t_rpc_ctrl_gpu_get_info_v2_v2B_13;
+}
+#endif
+
+#ifndef SKIP_PRINT_rpc_ctrl_gpu_get_info_v2_v2B_05
+vmiopd_mdesc_t *rpcdebugCtrlGpuGetInfoV2_v2B_05(void)
+{
+    return &vmiopd_mdesc_t_rpc_ctrl_gpu_get_info_v2_v2B_05;
+}
+#endif
+
 #ifndef SKIP_PRINT_rpc_ctrl_gpu_get_info_v2_v2A_04
 vmiopd_mdesc_t *rpcdebugCtrlGpuGetInfoV2_v2A_04(void)
 {
     return &vmiopd_mdesc_t_rpc_ctrl_gpu_get_info_v2_v2A_04;
+}
+#endif
+
+#ifndef SKIP_PRINT_rpc_ctrl_gpu_get_info_v2_v2E_0C
+vmiopd_mdesc_t *rpcdebugCtrlGpuGetInfoV2_v2E_0C(void)
+{
+    return &vmiopd_mdesc_t_rpc_ctrl_gpu_get_info_v2_v2E_0C;
+}
+#endif
+
+#ifndef SKIP_PRINT_rpc_update_gpm_guest_buffer_info_v2B_07
+vmiopd_mdesc_t *rpcdebugUpdateGpmGuestBufferInfo_v2B_07(void)
+{
+    return &vmiopd_mdesc_t_rpc_update_gpm_guest_buffer_info_v2B_07;
 }
 #endif
 
@@ -10521,6 +11992,13 @@ vmiopd_mdesc_t *rpcdebugCtrlInternalQuiescePmaChannel_v1C_08(void)
 vmiopd_mdesc_t *rpcdebugCtrlInternalSriovPromotePmaStream_v1C_0C(void)
 {
     return &vmiopd_mdesc_t_rpc_ctrl_internal_sriov_promote_pma_stream_v1C_0C;
+}
+#endif
+
+#ifndef SKIP_PRINT_rpc_ctrl_exec_partitions_create_v2E_01
+vmiopd_mdesc_t *rpcdebugCtrlExecPartitionsCreate_v2E_01(void)
+{
+    return &vmiopd_mdesc_t_rpc_ctrl_exec_partitions_create_v2E_01;
 }
 #endif
 
@@ -10692,20 +12170,6 @@ vmiopd_mdesc_t *rpcdebugGetBrandCaps_v25_12(void)
 }
 #endif
 
-#ifndef SKIP_PRINT_rpc_gsp_set_system_info_v17_00
-vmiopd_mdesc_t *rpcdebugGspSetSystemInfo_v17_00(void)
-{
-    return &vmiopd_mdesc_t_rpc_gsp_set_system_info_v17_00;
-}
-#endif
-
-#ifndef SKIP_PRINT_rpc_set_registry_v17_00
-vmiopd_mdesc_t *rpcdebugSetRegistry_v17_00(void)
-{
-    return &vmiopd_mdesc_t_rpc_set_registry_v17_00;
-}
-#endif
-
 #ifndef SKIP_PRINT_rpc_gsp_rm_alloc_v03_00
 vmiopd_mdesc_t *rpcdebugGspRmAlloc_v03_00(void)
 {
@@ -10727,10 +12191,17 @@ vmiopd_mdesc_t *rpcdebugDumpProtobufComponent_v18_12(void)
 }
 #endif
 
-#ifndef SKIP_PRINT_rpc_run_cpu_sequencer_v17_00
-vmiopd_mdesc_t *rpcdebugRunCpuSequencer_v17_00(void)
+#ifndef SKIP_PRINT_rpc_load_exec_generic_bootloader_v1_00
+vmiopd_mdesc_t *rpcdebugLoadExecGenericBootloader_v1_00(void)
 {
-    return &vmiopd_mdesc_t_rpc_run_cpu_sequencer_v17_00;
+    return &vmiopd_mdesc_t_rpc_load_exec_generic_bootloader_v1_00;
+}
+#endif
+
+#ifndef SKIP_PRINT_rpc_load_exec_hs_binary_v1_00
+vmiopd_mdesc_t *rpcdebugLoadExecHsBinary_v1_00(void)
+{
+    return &vmiopd_mdesc_t_rpc_load_exec_hs_binary_v1_00;
 }
 #endif
 
@@ -10902,10 +12373,31 @@ vmiopd_mdesc_t *rpcdebugNvlinkIsGpuDegraded_v17_00(void)
 }
 #endif
 
+#ifndef SKIP_PRINT_rpc_gpu_gfm_state_change_v17_00
+vmiopd_mdesc_t *rpcdebugGpuGfmStateChange_v17_00(void)
+{
+    return &vmiopd_mdesc_t_rpc_gpu_gfm_state_change_v17_00;
+}
+#endif
+
 #ifndef SKIP_PRINT_rpc_nvlink_fatal_error_recovery_v17_00
 vmiopd_mdesc_t *rpcdebugNvlinkFatalErrorRecovery_v17_00(void)
 {
     return &vmiopd_mdesc_t_rpc_nvlink_fatal_error_recovery_v17_00;
+}
+#endif
+
+#ifndef SKIP_PRINT_rpc_nvlink_traffic_quiesce_notify_v17_00
+vmiopd_mdesc_t *rpcdebugNvlinkTrafficQuiesceNotify_v17_00(void)
+{
+    return &vmiopd_mdesc_t_rpc_nvlink_traffic_quiesce_notify_v17_00;
+}
+#endif
+
+#ifndef SKIP_PRINT_rpc_nvlink_abm_fabric_health_mask_update_v01_00
+vmiopd_mdesc_t *rpcdebugNvlinkAbmFabricHealthMaskUpdate_v01_00(void)
+{
+    return &vmiopd_mdesc_t_rpc_nvlink_abm_fabric_health_mask_update_v01_00;
 }
 #endif
 
@@ -11028,6 +12520,13 @@ vmiopd_mdesc_t *rpcdebugCtrlSubdeviceGetLibosHeapStats_v29_02(void)
 }
 #endif
 
+#ifndef SKIP_PRINT_rpc_ctrl_exec_partitions_export_v2E_01
+vmiopd_mdesc_t *rpcdebugCtrlExecPartitionsExport_v2E_01(void)
+{
+    return &vmiopd_mdesc_t_rpc_ctrl_exec_partitions_export_v2E_01;
+}
+#endif
+
 #ifndef SKIP_PRINT_rpc_ctrl_exec_partitions_export_v29_0C
 vmiopd_mdesc_t *rpcdebugCtrlExecPartitionsExport_v29_0C(void)
 {
@@ -11042,6 +12541,55 @@ vmiopd_mdesc_t *rpcdebugSetupHibernationBuffer_v2A_06(void)
 }
 #endif
 
+#ifndef SKIP_PRINT_rpc_ctrl_cmd_internal_gpu_check_cts_id_valid_v2B_12
+vmiopd_mdesc_t *rpcdebugCtrlCmdInternalGpuCheckCtsIdValid_v2B_12(void)
+{
+    return &vmiopd_mdesc_t_rpc_ctrl_cmd_internal_gpu_check_cts_id_valid_v2B_12;
+}
+#endif
+
+#ifndef SKIP_PRINT_rpc_trigger_bugcheck_v01_00
+vmiopd_mdesc_t *rpcdebugTriggerBugcheck_v01_00(void)
+{
+    return &vmiopd_mdesc_t_rpc_trigger_bugcheck_v01_00;
+}
+#endif
+
+#ifndef SKIP_PRINT_rpc_update_grid_displayless_params_v01_00
+vmiopd_mdesc_t *rpcdebugUpdateGridDisplaylessParams_v01_00(void)
+{
+    return &vmiopd_mdesc_t_rpc_update_grid_displayless_params_v01_00;
+}
+#endif
+
+#ifndef SKIP_PRINT_rpc_bind_bar2_v01_00
+vmiopd_mdesc_t *rpcdebugBindBar2_v01_00(void)
+{
+    return &vmiopd_mdesc_t_rpc_bind_bar2_v01_00;
+}
+#endif
+
+#ifndef SKIP_PRINT_rpc_init_gsp_trace_crash_buffer_v03_00
+vmiopd_mdesc_t *rpcdebugInitGspTraceCrashBuffer_v03_00(void)
+{
+    return &vmiopd_mdesc_t_rpc_init_gsp_trace_crash_buffer_v03_00;
+}
+#endif
+
+#ifndef SKIP_PRINT_rpc_ctrl_gpu_set_migration_block_v2E_0B
+vmiopd_mdesc_t *rpcdebugCtrlGpuSetMigrationBlock_v2E_0B(void)
+{
+    return &vmiopd_mdesc_t_rpc_ctrl_gpu_set_migration_block_v2E_0B;
+}
+#endif
+
+#ifndef SKIP_PRINT_rpc_send_guest_stun_completion_v30_07
+vmiopd_mdesc_t *rpcdebugSendGuestStunCompletion_v30_07(void)
+{
+    return &vmiopd_mdesc_t_rpc_send_guest_stun_completion_v30_07;
+}
+#endif
+
 
 #endif
 
@@ -11051,11 +12599,13 @@ typedef union rpc_generic_union {
     rpc_set_guest_system_info_v03_00 set_guest_system_info_v03_00;
     rpc_set_guest_system_info_v set_guest_system_info_v;
     rpc_set_guest_system_info_ext_v25_1B set_guest_system_info_ext_v25_1B;
-    rpc_set_guest_system_info_ext_v15_02 set_guest_system_info_ext_v15_02;
+    rpc_set_guest_system_info_ext_v30_06 set_guest_system_info_ext_v30_06;
     rpc_set_guest_system_info_ext_v set_guest_system_info_ext_v;
     rpc_alloc_root_v07_00 alloc_root_v07_00;
     rpc_alloc_root_v alloc_root_v;
     rpc_alloc_memory_v13_01 alloc_memory_v13_01;
+    rpc_alloc_memory_v30_02 alloc_memory_v30_02;
+    rpc_alloc_memory_v30_0A alloc_memory_v30_0A;
     rpc_alloc_memory_v alloc_memory_v;
     rpc_alloc_channel_dma_v1F_04 alloc_channel_dma_v1F_04;
     rpc_alloc_channel_dma_v alloc_channel_dma_v;
@@ -11063,13 +12613,17 @@ typedef union rpc_generic_union {
     rpc_alloc_object_v25_08 alloc_object_v25_08;
     rpc_alloc_object_v27_00 alloc_object_v27_00;
     rpc_alloc_object_v29_06 alloc_object_v29_06;
+    rpc_alloc_object_v2B_04 alloc_object_v2B_04;
+    rpc_alloc_object_v2C_01 alloc_object_v2C_01;
     rpc_alloc_object_v alloc_object_v;
     rpc_free_v03_00 free_v03_00;
     rpc_free_v free_v;
     rpc_log_v03_00 log_v03_00;
     rpc_log_v log_v;
+    rpc_map_memory_dma_v2C_05 map_memory_dma_v2C_05;
     rpc_map_memory_dma_v03_00 map_memory_dma_v03_00;
     rpc_map_memory_dma_v map_memory_dma_v;
+    rpc_unmap_memory_dma_v2C_05 unmap_memory_dma_v2C_05;
     rpc_unmap_memory_dma_v03_00 unmap_memory_dma_v03_00;
     rpc_unmap_memory_dma_v unmap_memory_dma_v;
     rpc_alloc_subdevice_v08_01 alloc_subdevice_v08_01;
@@ -11080,26 +12634,27 @@ typedef union rpc_generic_union {
     rpc_idle_channels_v idle_channels_v;
     rpc_alloc_event_v03_00 alloc_event_v03_00;
     rpc_alloc_event_v alloc_event_v;
-    rpc_rm_api_control_v25_0F rm_api_control_v25_0F;
-    rpc_rm_api_control_v25_10 rm_api_control_v25_10;
-    rpc_rm_api_control_v27_03 rm_api_control_v27_03;
-    rpc_rm_api_control_v25_17 rm_api_control_v25_17;
-    rpc_rm_api_control_v25_18 rm_api_control_v25_18;
-    rpc_rm_api_control_v25_1A rm_api_control_v25_1A;
-    rpc_rm_api_control_v29_04 rm_api_control_v29_04;
-    rpc_rm_api_control_v25_19 rm_api_control_v25_19;
-    rpc_rm_api_control_v25_16 rm_api_control_v25_16;
-    rpc_rm_api_control_v25_15 rm_api_control_v25_15;
-    rpc_rm_api_control_v25_0D rm_api_control_v25_0D;
-    rpc_rm_api_control_v25_14 rm_api_control_v25_14;
-    rpc_rm_api_control_v29_09 rm_api_control_v29_09;
+    rpc_rm_api_control_v2C_04 rm_api_control_v2C_04;
+    rpc_rm_api_control_v30_0B rm_api_control_v30_0B;
+    rpc_rm_api_control_v30_04 rm_api_control_v30_04;
+    rpc_rm_api_control_v30_06 rm_api_control_v30_06;
+    rpc_rm_api_control_v30_08 rm_api_control_v30_08;
+    rpc_rm_api_control_v2C_06 rm_api_control_v2C_06;
+    rpc_rm_api_control_v2F_03 rm_api_control_v2F_03;
+    rpc_rm_api_control_v2F_05 rm_api_control_v2F_05;
+    rpc_rm_api_control_v2E_05 rm_api_control_v2E_05;
+    rpc_rm_api_control_v2F_01 rm_api_control_v2F_01;
     rpc_rm_api_control_v2A_08 rm_api_control_v2A_08;
+    rpc_rm_api_control_v29_09 rm_api_control_v29_09;
     rpc_rm_api_control_v rm_api_control_v;
     rpc_alloc_share_device_v03_00 alloc_share_device_v03_00;
     rpc_alloc_share_device_v alloc_share_device_v;
     rpc_get_engine_utilization_v1F_0E get_engine_utilization_v1F_0E;
     rpc_get_engine_utilization_v get_engine_utilization_v;
-    rpc_perf_get_level_info_v03_00 perf_get_level_info_v03_00;
+    rpc_perf_get_clk_info_v2B_0D perf_get_clk_info_v2B_0D;
+    rpc_perf_get_clk_info_v perf_get_clk_info_v;
+    rpc_perf_get_level_info_v2B_0D perf_get_level_info_v2B_0D;
+    rpc_perf_get_level_info_v30_06 perf_get_level_info_v30_06;
     rpc_perf_get_level_info_v perf_get_level_info_v;
     rpc_set_surface_properties_v07_07 set_surface_properties_v07_07;
     rpc_set_surface_properties_v set_surface_properties_v;
@@ -11109,8 +12664,8 @@ typedef union rpc_generic_union {
     rpc_unloading_guest_driver_v unloading_guest_driver_v;
     rpc_gpu_exec_reg_ops_v12_01 gpu_exec_reg_ops_v12_01;
     rpc_gpu_exec_reg_ops_v gpu_exec_reg_ops_v;
+    rpc_get_static_data_v2D_00 get_static_data_v2D_00;
     rpc_get_static_data_v27_01 get_static_data_v27_01;
-    rpc_get_static_data_v25_0E get_static_data_v25_0E;
     rpc_get_static_data_v get_static_data_v;
     rpc_get_consolidated_gr_static_info_v1B_04 get_consolidated_gr_static_info_v1B_04;
     rpc_get_consolidated_gr_static_info_v get_consolidated_gr_static_info_v;
@@ -11150,6 +12705,10 @@ typedef union rpc_generic_union {
     rpc_ctrl_gpfifo_schedule_v ctrl_gpfifo_schedule_v;
     rpc_ctrl_set_timeslice_v1A_0A ctrl_set_timeslice_v1A_0A;
     rpc_ctrl_set_timeslice_v ctrl_set_timeslice_v;
+    rpc_ctrl_fifo_vgpu_swrunlist_submit_v2F_02 ctrl_fifo_vgpu_swrunlist_submit_v2F_02;
+    rpc_ctrl_fifo_vgpu_swrunlist_submit_v ctrl_fifo_vgpu_swrunlist_submit_v;
+    rpc_ctrl_fifo_vgpu_swrunlist_channel_update_v2F_02 ctrl_fifo_vgpu_swrunlist_channel_update_v2F_02;
+    rpc_ctrl_fifo_vgpu_swrunlist_channel_update_v ctrl_fifo_vgpu_swrunlist_channel_update_v;
     rpc_ctrl_fifo_disable_channels_v1A_0A ctrl_fifo_disable_channels_v1A_0A;
     rpc_ctrl_fifo_disable_channels_v ctrl_fifo_disable_channels_v;
     rpc_ctrl_preempt_v1A_0A ctrl_preempt_v1A_0A;
@@ -11159,7 +12718,6 @@ typedef union rpc_generic_union {
     rpc_ctrl_set_channel_interleave_level_v1A_0A ctrl_set_channel_interleave_level_v1A_0A;
     rpc_ctrl_set_channel_interleave_level_v ctrl_set_channel_interleave_level_v;
     rpc_ctrl_gr_ctxsw_preemption_bind_v28_07 ctrl_gr_ctxsw_preemption_bind_v28_07;
-    rpc_ctrl_gr_ctxsw_preemption_bind_v1A_0E ctrl_gr_ctxsw_preemption_bind_v1A_0E;
     rpc_ctrl_gr_ctxsw_preemption_bind_v ctrl_gr_ctxsw_preemption_bind_v;
     rpc_ctrl_gr_set_ctxsw_preemption_mode_v1A_0E ctrl_gr_set_ctxsw_preemption_mode_v1A_0E;
     rpc_ctrl_gr_set_ctxsw_preemption_mode_v ctrl_gr_set_ctxsw_preemption_mode_v;
@@ -11175,7 +12733,6 @@ typedef union rpc_generic_union {
     rpc_ctrl_get_p2p_caps_v2_v ctrl_get_p2p_caps_v2_v;
     rpc_ctrl_subdevice_get_p2p_caps_v21_02 ctrl_subdevice_get_p2p_caps_v21_02;
     rpc_ctrl_subdevice_get_p2p_caps_v ctrl_subdevice_get_p2p_caps_v;
-    rpc_ctrl_subdevice_get_vgpu_heap_stats_v28_03 ctrl_subdevice_get_vgpu_heap_stats_v28_03;
     rpc_ctrl_subdevice_get_vgpu_heap_stats_v28_06 ctrl_subdevice_get_vgpu_heap_stats_v28_06;
     rpc_ctrl_subdevice_get_vgpu_heap_stats_v ctrl_subdevice_get_vgpu_heap_stats_v;
     rpc_ctrl_dbg_clear_all_sm_error_states_v1A_0C ctrl_dbg_clear_all_sm_error_states_v1A_0C;
@@ -11210,8 +12767,9 @@ typedef union rpc_generic_union {
     rpc_ctrl_get_ce_pce_mask_v ctrl_get_ce_pce_mask_v;
     rpc_ctrl_get_zbc_clear_table_entry_v1A_0E ctrl_get_zbc_clear_table_entry_v1A_0E;
     rpc_ctrl_get_zbc_clear_table_entry_v ctrl_get_zbc_clear_table_entry_v;
-    rpc_ctrl_get_nvlink_status_v23_04 ctrl_get_nvlink_status_v23_04;
+    rpc_ctrl_get_nvlink_status_v2B_11 ctrl_get_nvlink_status_v2B_11;
     rpc_ctrl_get_nvlink_status_v28_09 ctrl_get_nvlink_status_v28_09;
+    rpc_ctrl_get_nvlink_status_v2D_01 ctrl_get_nvlink_status_v2D_01;
     rpc_ctrl_get_nvlink_status_v ctrl_get_nvlink_status_v;
     rpc_ctrl_get_p2p_caps_v1F_0D ctrl_get_p2p_caps_v1F_0D;
     rpc_ctrl_get_p2p_caps_v ctrl_get_p2p_caps_v;
@@ -11227,19 +12785,19 @@ typedef union rpc_generic_union {
     rpc_ctrl_bind_pm_resources_v ctrl_bind_pm_resources_v;
     rpc_ctrl_alloc_pma_stream_v1A_14 ctrl_alloc_pma_stream_v1A_14;
     rpc_ctrl_alloc_pma_stream_v ctrl_alloc_pma_stream_v;
-    rpc_ctrl_pma_stream_update_get_put_v1A_14 ctrl_pma_stream_update_get_put_v1A_14;
     rpc_ctrl_pma_stream_update_get_put_v29_0B ctrl_pma_stream_update_get_put_v29_0B;
     rpc_ctrl_pma_stream_update_get_put_v ctrl_pma_stream_update_get_put_v;
     rpc_ctrl_fb_get_info_v2_v27_00 ctrl_fb_get_info_v2_v27_00;
-    rpc_ctrl_fb_get_info_v2_v25_0A ctrl_fb_get_info_v2_v25_0A;
+    rpc_ctrl_fb_get_info_v2_v2B_00 ctrl_fb_get_info_v2_v2B_00;
     rpc_ctrl_fb_get_info_v2_v ctrl_fb_get_info_v2_v;
     rpc_ctrl_fifo_set_channel_properties_v1A_16 ctrl_fifo_set_channel_properties_v1A_16;
     rpc_ctrl_fifo_set_channel_properties_v ctrl_fifo_set_channel_properties_v;
     rpc_ctrl_gpu_evict_ctx_v1A_1C ctrl_gpu_evict_ctx_v1A_1C;
     rpc_ctrl_gpu_evict_ctx_v ctrl_gpu_evict_ctx_v;
+    rpc_ctrl_fb_get_fs_info_v2B_07 ctrl_fb_get_fs_info_v2B_07;
     rpc_ctrl_fb_get_fs_info_v26_04 ctrl_fb_get_fs_info_v26_04;
-    rpc_ctrl_fb_get_fs_info_v24_00 ctrl_fb_get_fs_info_v24_00;
     rpc_ctrl_fb_get_fs_info_v ctrl_fb_get_fs_info_v;
+    rpc_ctrl_grmgr_get_gr_fs_info_v2B_09 ctrl_grmgr_get_gr_fs_info_v2B_09;
     rpc_ctrl_grmgr_get_gr_fs_info_v1A_1D ctrl_grmgr_get_gr_fs_info_v1A_1D;
     rpc_ctrl_grmgr_get_gr_fs_info_v ctrl_grmgr_get_gr_fs_info_v;
     rpc_ctrl_stop_channel_v1A_1E ctrl_stop_channel_v1A_1E;
@@ -11265,6 +12823,8 @@ typedef union rpc_generic_union {
     rpc_ctrl_internal_promote_fault_method_buffers_v1E_07 ctrl_internal_promote_fault_method_buffers_v1E_07;
     rpc_ctrl_internal_promote_fault_method_buffers_v ctrl_internal_promote_fault_method_buffers_v;
     rpc_ctrl_internal_memsys_set_zbc_referenced_v1F_05 ctrl_internal_memsys_set_zbc_referenced_v1F_05;
+    rpc_ctrl_internal_memsys_set_zbc_referenced_v2B_0E ctrl_internal_memsys_set_zbc_referenced_v2B_0E;
+    rpc_ctrl_internal_memsys_set_zbc_referenced_v2E_08 ctrl_internal_memsys_set_zbc_referenced_v2E_08;
     rpc_ctrl_internal_memsys_set_zbc_referenced_v2A_00 ctrl_internal_memsys_set_zbc_referenced_v2A_00;
     rpc_ctrl_internal_memsys_set_zbc_referenced_v ctrl_internal_memsys_set_zbc_referenced_v;
     rpc_ctrl_fabric_memory_describe_v1E_0C ctrl_fabric_memory_describe_v1E_0C;
@@ -11272,19 +12832,26 @@ typedef union rpc_generic_union {
     rpc_ctrl_fabric_mem_stats_v1E_0C ctrl_fabric_mem_stats_v1E_0C;
     rpc_ctrl_fabric_mem_stats_v ctrl_fabric_mem_stats_v;
     rpc_ctrl_bus_set_p2p_mapping_v29_08 ctrl_bus_set_p2p_mapping_v29_08;
-    rpc_ctrl_bus_set_p2p_mapping_v21_03 ctrl_bus_set_p2p_mapping_v21_03;
     rpc_ctrl_bus_set_p2p_mapping_v ctrl_bus_set_p2p_mapping_v;
     rpc_ctrl_bus_unset_p2p_mapping_v21_03 ctrl_bus_unset_p2p_mapping_v21_03;
     rpc_ctrl_bus_unset_p2p_mapping_v ctrl_bus_unset_p2p_mapping_v;
     rpc_ctrl_gpu_get_info_v2_v25_11 ctrl_gpu_get_info_v2_v25_11;
+    rpc_ctrl_gpu_get_info_v2_v2B_03 ctrl_gpu_get_info_v2_v2B_03;
+    rpc_ctrl_gpu_get_info_v2_v2B_0C ctrl_gpu_get_info_v2_v2B_0C;
+    rpc_ctrl_gpu_get_info_v2_v30_0C ctrl_gpu_get_info_v2_v30_0C;
+    rpc_ctrl_gpu_get_info_v2_v2B_13 ctrl_gpu_get_info_v2_v2B_13;
+    rpc_ctrl_gpu_get_info_v2_v2B_05 ctrl_gpu_get_info_v2_v2B_05;
     rpc_ctrl_gpu_get_info_v2_v2A_04 ctrl_gpu_get_info_v2_v2A_04;
+    rpc_ctrl_gpu_get_info_v2_v2E_0C ctrl_gpu_get_info_v2_v2E_0C;
     rpc_ctrl_gpu_get_info_v2_v ctrl_gpu_get_info_v2_v;
+    rpc_update_gpm_guest_buffer_info_v2B_07 update_gpm_guest_buffer_info_v2B_07;
     rpc_update_gpm_guest_buffer_info_v27_01 update_gpm_guest_buffer_info_v27_01;
     rpc_update_gpm_guest_buffer_info_v update_gpm_guest_buffer_info_v;
     rpc_ctrl_internal_quiesce_pma_channel_v1C_08 ctrl_internal_quiesce_pma_channel_v1C_08;
     rpc_ctrl_internal_quiesce_pma_channel_v ctrl_internal_quiesce_pma_channel_v;
     rpc_ctrl_internal_sriov_promote_pma_stream_v1C_0C ctrl_internal_sriov_promote_pma_stream_v1C_0C;
     rpc_ctrl_internal_sriov_promote_pma_stream_v ctrl_internal_sriov_promote_pma_stream_v;
+    rpc_ctrl_exec_partitions_create_v2E_01 ctrl_exec_partitions_create_v2E_01;
     rpc_ctrl_exec_partitions_create_v24_05 ctrl_exec_partitions_create_v24_05;
     rpc_ctrl_exec_partitions_create_v ctrl_exec_partitions_create_v;
     rpc_ctrl_fla_setup_instance_mem_block_v21_05 ctrl_fla_setup_instance_mem_block_v21_05;
@@ -11331,16 +12898,16 @@ typedef union rpc_generic_union {
     rpc_invalidate_tlb_v invalidate_tlb_v;
     rpc_get_brand_caps_v25_12 get_brand_caps_v25_12;
     rpc_get_brand_caps_v get_brand_caps_v;
-    rpc_gsp_set_system_info_v17_00 gsp_set_system_info_v17_00;
-    rpc_gsp_set_system_info_v gsp_set_system_info_v;
     rpc_gsp_rm_alloc_v03_00 gsp_rm_alloc_v03_00;
     rpc_gsp_rm_alloc_v gsp_rm_alloc_v;
     rpc_gsp_rm_control_v03_00 gsp_rm_control_v03_00;
     rpc_gsp_rm_control_v gsp_rm_control_v;
     rpc_dump_protobuf_component_v18_12 dump_protobuf_component_v18_12;
     rpc_dump_protobuf_component_v dump_protobuf_component_v;
-    rpc_run_cpu_sequencer_v17_00 run_cpu_sequencer_v17_00;
-    rpc_run_cpu_sequencer_v run_cpu_sequencer_v;
+    rpc_load_exec_generic_bootloader_v1_00 load_exec_generic_bootloader_v1_00;
+    rpc_load_exec_generic_bootloader_v load_exec_generic_bootloader_v;
+    rpc_load_exec_hs_binary_v1_00 load_exec_hs_binary_v1_00;
+    rpc_load_exec_hs_binary_v load_exec_hs_binary_v;
     rpc_post_event_v17_00 post_event_v17_00;
     rpc_post_event_v post_event_v;
     rpc_rc_triggered_v17_02 rc_triggered_v17_02;
@@ -11389,8 +12956,14 @@ typedef union rpc_generic_union {
     rpc_nvlink_inband_received_data_4096_v nvlink_inband_received_data_4096_v;
     rpc_nvlink_is_gpu_degraded_v17_00 nvlink_is_gpu_degraded_v17_00;
     rpc_nvlink_is_gpu_degraded_v nvlink_is_gpu_degraded_v;
+    rpc_gpu_gfm_state_change_v17_00 gpu_gfm_state_change_v17_00;
+    rpc_gpu_gfm_state_change_v gpu_gfm_state_change_v;
     rpc_nvlink_fatal_error_recovery_v17_00 nvlink_fatal_error_recovery_v17_00;
     rpc_nvlink_fatal_error_recovery_v nvlink_fatal_error_recovery_v;
+    rpc_nvlink_traffic_quiesce_notify_v17_00 nvlink_traffic_quiesce_notify_v17_00;
+    rpc_nvlink_traffic_quiesce_notify_v nvlink_traffic_quiesce_notify_v;
+    rpc_nvlink_abm_fabric_health_mask_update_v01_00 nvlink_abm_fabric_health_mask_update_v01_00;
+    rpc_nvlink_abm_fabric_health_mask_update_v nvlink_abm_fabric_health_mask_update_v;
     rpc_update_gsp_trace_v01_00 update_gsp_trace_v01_00;
     rpc_update_gsp_trace_v update_gsp_trace_v;
     rpc_gsp_post_nocat_record_v01_00 gsp_post_nocat_record_v01_00;
@@ -11424,10 +12997,25 @@ typedef union rpc_generic_union {
     rpc_recovery_action_v recovery_action_v;
     rpc_ctrl_subdevice_get_libos_heap_stats_v29_02 ctrl_subdevice_get_libos_heap_stats_v29_02;
     rpc_ctrl_subdevice_get_libos_heap_stats_v ctrl_subdevice_get_libos_heap_stats_v;
+    rpc_ctrl_exec_partitions_export_v2E_01 ctrl_exec_partitions_export_v2E_01;
     rpc_ctrl_exec_partitions_export_v29_0C ctrl_exec_partitions_export_v29_0C;
     rpc_ctrl_exec_partitions_export_v ctrl_exec_partitions_export_v;
     rpc_setup_hibernation_buffer_v2A_06 setup_hibernation_buffer_v2A_06;
     rpc_setup_hibernation_buffer_v setup_hibernation_buffer_v;
+    rpc_ctrl_cmd_internal_gpu_check_cts_id_valid_v2B_12 ctrl_cmd_internal_gpu_check_cts_id_valid_v2B_12;
+    rpc_ctrl_cmd_internal_gpu_check_cts_id_valid_v ctrl_cmd_internal_gpu_check_cts_id_valid_v;
+    rpc_trigger_bugcheck_v01_00 trigger_bugcheck_v01_00;
+    rpc_trigger_bugcheck_v trigger_bugcheck_v;
+    rpc_update_grid_displayless_params_v01_00 update_grid_displayless_params_v01_00;
+    rpc_update_grid_displayless_params_v update_grid_displayless_params_v;
+    rpc_bind_bar2_v01_00 bind_bar2_v01_00;
+    rpc_bind_bar2_v bind_bar2_v;
+    rpc_init_gsp_trace_crash_buffer_v03_00 init_gsp_trace_crash_buffer_v03_00;
+    rpc_init_gsp_trace_crash_buffer_v init_gsp_trace_crash_buffer_v;
+    rpc_ctrl_gpu_set_migration_block_v2E_0B ctrl_gpu_set_migration_block_v2E_0B;
+    rpc_ctrl_gpu_set_migration_block_v ctrl_gpu_set_migration_block_v;
+    rpc_send_guest_stun_completion_v30_07 send_guest_stun_completion_v30_07;
+    rpc_send_guest_stun_completion_v send_guest_stun_completion_v;
 } rpc_generic_union;
 
 #endif
@@ -11470,6 +13058,24 @@ static NV_STATUS get_union_member_index_rpc_alloc_object_v29_06_params(void *msg
     if ((NvS32)(NV_OFFSETOF(rpc_alloc_object_v29_06, hClass) + sizeof(param->hClass)) > bytes_remaining)
         return NV_ERR_BUFFER_TOO_SMALL;
     *index = _get_union_member_index_alloc_object_params_v29_06(param->hClass);
+    return NV_OK;
+}
+static NV_STATUS get_union_member_index_rpc_alloc_object_v2B_04_params(void *msg, NvS32 bytes_remaining, uint32_t* index)
+{
+    rpc_alloc_object_v2B_04 *param = msg;
+
+    if ((NvS32)(NV_OFFSETOF(rpc_alloc_object_v2B_04, hClass) + sizeof(param->hClass)) > bytes_remaining)
+        return NV_ERR_BUFFER_TOO_SMALL;
+    *index = _get_union_member_index_alloc_object_params_v2B_04(param->hClass);
+    return NV_OK;
+}
+static NV_STATUS get_union_member_index_rpc_alloc_object_v2C_01_params(void *msg, NvS32 bytes_remaining, uint32_t* index)
+{
+    rpc_alloc_object_v2C_01 *param = msg;
+
+    if ((NvS32)(NV_OFFSETOF(rpc_alloc_object_v2C_01, hClass) + sizeof(param->hClass)) > bytes_remaining)
+        return NV_ERR_BUFFER_TOO_SMALL;
+    *index = _get_union_member_index_alloc_object_params_v2B_04(param->hClass);
     return NV_OK;
 }
 static NV_STATUS get_union_member_index_rpc_get_engine_utilization_v1F_0E_params(void *msg, NvS32 bytes_remaining, uint32_t* index)

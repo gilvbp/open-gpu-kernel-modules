@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2013-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2013-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -45,7 +45,7 @@ vmmCreateVaspace_IMPL
     OBJVMM     *pVmm,
     NvU32       classId,
     NvU32       vaspaceId,
-    NvU32       gpuMask,
+    OBJGPU     *pGpu,
     NvU64       vaStart,
     NvU64       vaLimit,
     NvU64       vaStartInternal,
@@ -68,7 +68,7 @@ vmmCreateVaspace_IMPL
     // cases, the vaspaceId is used to correlate the vaspace with the GPU (it
     // is the GPU ID).
     //
-    if (gpuMask == 0)
+    if (pGpu == NULL)
     {
         NV_ASSERT_OR_RETURN(IO_VASPACE_A == classId, NV_ERR_INVALID_ARGUMENT);
     }
@@ -107,6 +107,7 @@ vmmCreateVaspace_IMPL
                 return NV_OK;
             }
             break;
+
         default: // Unsupported class
             addressTranslation = AT_GPU;
             pClassInfo         = NULL;
@@ -127,7 +128,7 @@ vmmCreateVaspace_IMPL
 
     (*ppVAS)->addressTranslation = addressTranslation;
     (*ppVAS)->vaspaceId          = vaspaceId;
-    (*ppVAS)->gpuMask            = gpuMask;
+    (*ppVAS)->pGpu               = pGpu;
 
     vaspaceIncRefCnt(*ppVAS);
 

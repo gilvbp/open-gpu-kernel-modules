@@ -35,18 +35,20 @@ NVDPLibConnectorPtr nvDPCreateConnector(NVConnectorEvoPtr pConnectorEvo);
 void nvDPNotifyLongPulse(NVConnectorEvoPtr pConnectorEvo,
                          NvBool connected);
 
+// Client-forced connection without physical HPD (fake EDID / forceConnected).
+void nvDPSetClientForcedConnected(NVConnectorEvoPtr pConnectorEvo,
+                        NvBool enabled);
+
 void nvDPNotifyShortPulse(NVDPLibConnectorPtr pNVDpLibConnector);
 
 void nvDPDestroyConnector(NVDPLibConnectorPtr pNVDpLibConnector);
-
-NvBool nvDPIsLinkAwaitingTransition(NVConnectorEvoPtr pConnectorEvo);
 
 NVDPLibModesetStatePtr nvDPLibCreateModesetState(
     const NVDispEvoRec *pDispEvo,
     const NvU32 head,
     const NvU32 displayId,
     const NVDpyIdList dpyIdList,
-    const enum NvKmsDpyAttributeCurrentColorSpaceValue colorSpace,
+    const enum NvKmsDpyAttributeCurrentColorFormatValue colorFormat,
     const enum NvKmsDpyAttributeColorBpcValue colorBpc,
     const NVHwModeTimingsEvo *pTimings,
     const NVDscInfoEvoRec *pDscInfo);
@@ -90,6 +92,9 @@ enum NVDpLinkMode {
 enum NVDpLinkMode nvDPGetActiveLinkMode(NVDPLibConnectorPtr pDpLibConnector);
 
 void nvDPSetLinkHandoff(NVDPLibConnectorPtr pDpLibConnector, NvBool enable);
+
+NvBool nvDPIsFECForceEnabled(NVConnectorEvoPtr pConnectorEvo);
+NvBool nvDPForceEnableFEC(NVConnectorEvoPtr pConnectorEvo, NvBool enable);
 
 #ifdef __cplusplus
 };

@@ -71,7 +71,7 @@ static inline NvU32 NVKMS_KAPI_NOTIFIER_OFFSET(NvU32 head,
         NVKMS_KAPI_NOTIFIER_SIZE;
 }
 
-NvBool nvKmsKapiAllocateNotifiers(struct NvKmsKapiDevice *device, NvBool inVideoMemory);
+NvBool nvKmsKapiAllocateNotifiers(struct NvKmsKapiDevice *device);
 NvBool nvKmsKapiAllocateSemaphores(struct NvKmsKapiDevice *device, NvBool inVideoMemory);
 
 void nvKmsKapiFreeNisoSurface(struct NvKmsKapiDevice *device,
@@ -93,7 +93,6 @@ void nvKmsKapiSignalDisplaySemaphore(struct NvKmsKapiDevice *device,
 void nvKmsKapiCancelDisplaySemaphore(struct NvKmsKapiDevice *device,
                                      NvU32 index);
 
-NvU32 nvKmsKapiGetDisplaySemaphoreOffset(struct NvKmsKapiDevice *device,
-                                         NvU32 index);
+NvU32 nvKmsKapiGetDisplaySemaphoreOffset(NvU32 index);
 
 #endif /* __NVKMS_KAPI_NOTIFIERS_H__ */

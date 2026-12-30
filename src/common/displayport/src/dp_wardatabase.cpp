@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -96,6 +96,12 @@ void ConnectorImpl::applyOuiWARs()
 
 void ConnectorImpl2x::applyOuiWARs()
 {
+    //
+    // The regkey only extends the SW auto-read WAR to any OUI.
+    // It does not bypass the DP tunneling or RM capability checks.
+    //
+    bool bSwAutoReadWarNeeded = main->getRegkeyDatabase().bEnableDpTunSwAutoReadWarAllSinks;
+
     switch (ouiId)
     {
         // Novatek Microelectronics Corp.
@@ -112,6 +118,34 @@ void ConnectorImpl2x::applyOuiWARs()
                 }
             }
             break;
+        case 0xAD6000:
+            if ((modelName[0] == 'M') &&
+                (modelName[1] == 'C') &&
+                (modelName[2] == '2') &&
+                (modelName[3] == '9') &&
+                (modelName[4] == '0'))
+            {
+                bForceHeadShutdownPerMonitor = true;
+                bApplyStuffDummySymbolsWAR = true;
+                bStuffDummySymbolsFor128b132b = false;
+                bStuffDummySymbolsFor8b10b = true;
+            }
+            break;
+
+        //
+        // Realtek DP sink (OUI 00:E0:4C), any model.
+        //
+        case 0x4CE000:
+            bSwAutoReadWarNeeded = true;
+            break;
+    }
+
+    if (bSwAutoReadWarNeeded &&
+        hal->isDpInTunnelingSupported() &&
+        main->isDpTunnelingHwBugWarEnabled())
+    {
+        main->setDpWarFlag(NV0073_CTRL_DP_WAR_SW_AUTO_READ_ENABLE, true);
+        this->bSwAutoReadWarActive = true;
     }
 }
 
@@ -446,6 +480,11 @@ void Edid::applyEdidWorkArounds(NvU32 warFlag, const DpMonitorDenylistData *pDen
                         DP_PRINTF(DP_NOTICE, "DP-WAR> Sharp EDP implements only Legacy interrupt address range");
                     }
                     break;
+
+                    case 0x157F:
+                    // Bug 5317617 - ALPM doesn't work with Sharp panel at lower link rates.
+                    this->WARFlags.forceMaxLinkConfig = true;
+                    break;
             }
             break;
 
@@ -499,16 +538,25 @@ void Edid::applyEdidWorkArounds(NvU32 warFlag, const DpMonitorDenylistData *pDen
 
         // LG
         case 0xE430:
-            if (ProductID == 0x0469)
+            switch (ProductID)
             {
-                //
-                // The LG display can't be driven at FHD with 2*RBR.
-                // Force max link config
-                //
-                this->WARFlags.forceMaxLinkConfig = true;
-                DP_PRINTF(DP_NOTICE, "DP-WAR> Force maximum link config WAR required on LG panel.");
-                DP_PRINTF(DP_NOTICE, "DP-WAR>   bug 1649626");
-                break;
+                case 0x0469:
+                {
+                    //
+                    // The LG display can't be driven at FHD with 2*RBR.
+                    // Force max link config
+                    //
+                    this->WARFlags.forceMaxLinkConfig = true;
+                    DP_PRINTF(DP_NOTICE, "DP-WAR> Force maximum link config WAR required on LG panel.");
+                    DP_PRINTF(DP_NOTICE, "DP-WAR>   bug 1649626");
+                    break;
+                }
+                case 0x06DB:
+                {
+                    this->WARFlags.useLegacyAddress = true;
+                    DP_PRINTF(DP_NOTICE, "DP-WAR> LG eDP implements only Legacy interrupt address range");
+                    break;
+                }
             }
             break;
         case 0x8F34:
@@ -550,10 +598,19 @@ void Edid::applyEdidWorkArounds(NvU32 warFlag, const DpMonitorDenylistData *pDen
 
         // Unigraf
         case 0xC754:
+            {
+                DP_PRINTF(DP_NOTICE, "DP-WAR> Unigraf device, keep link alive during detection and force max link config during mode-set\n");
+                this->WARFlags.keepLinkAlive = true;
+                this->WARFlags.forceMaxLinkConfig = true;
+            }
+            break;
+
+        // M42De 
         case 0x1863:
             {
-                DP_PRINTF(DP_NOTICE, "DP-WAR> Unigraf device, keep link alive during detection\n");
+                DP_PRINTF(DP_NOTICE, "DP-WAR> M42De device, keep link alive during detection and force max link config during mode-set\n");
                 this->WARFlags.keepLinkAlive = true;
+                this->WARFlags.forceMaxLinkConfig = true;
             }
             break;
 
@@ -599,10 +656,14 @@ void Edid::applyEdidWorkArounds(NvU32 warFlag, const DpMonitorDenylistData *pDen
             else if (ProductID == 0x5B9A)
             {
                 this->WARFlags.bDisableDscMaxBppLimit = true;
+                this->WARFlags.bApplyDscMinBppForDpTunneling = true;
+                this->WARData.minDscBppX16ForDpTunneling = 148U;
                 DP_PRINTF(DP_NOTICE, "DP-WAR> Disable DSC max BPP limit of 16 for DSC.");
+                DP_PRINTF(DP_NOTICE, "DP-WAR> Apply minimum DSC BPP for LG 27GN950 in DP tunneling mode.");
             }
             else if (ProductID == 0x5CA7 || ProductID == 0x9E9D || ProductID == 0x9EA0 || ProductID == 0x9EA5 || ProductID == 0x5CB7 ||
-                     ProductID == 0x9EA8 || ProductID == 0x9EAF || ProductID == 0x7846 || ProductID == 0x7849 || ProductID == 0x5CB5)
+                     ProductID == 0x9EA8 || ProductID == 0x9EAF || ProductID == 0x7846 || ProductID == 0x7849 || ProductID == 0x5CB5 ||
+                     ProductID == 0x77E0 || ProductID == 0x9EB9 || ProductID == 0x5BBF)
             {
                 this->WARFlags.bForceHeadShutdownOnModeTransition = true;
                 DP_PRINTF(DP_NOTICE, "DP-WAR> Force head shutdown on Mode transition.");
@@ -615,12 +676,13 @@ void Edid::applyEdidWorkArounds(NvU32 warFlag, const DpMonitorDenylistData *pDen
                 this->WARFlags.bSkipCableIdCheck = true;
                 DP_PRINTF(DP_NOTICE, "DP-WAR> Panel does not expose cable capability. Ignoring it. Bug 4968411");
             }
-            else if(ProductID == 0x24b5 || ProductID == 0x32f2)
+            else if(ProductID == 0x24b5 || ProductID == 0x32f2 || ProductID == 0x27BC)
             {
                 //
                 // Asus ROG PG248QP  (0x24b5) Bug 5100062
                 // Asus ROG PG32UCDM (0x32f2) Bug 5088957
-                //
+                // Asus ROG PG27AQN  (0x27BC) Bug 5300665
+
                 this->WARFlags.bForceHeadShutdown = true;
                 DP_PRINTF(DP_NOTICE, "DP-WAR> Force head shutdown.");
             }
@@ -648,6 +710,21 @@ void Edid::applyEdidWorkArounds(NvU32 warFlag, const DpMonitorDenylistData *pDen
             {
                 this->WARFlags.bDisableDownspread = true;
                 DP_PRINTF(DP_NOTICE, "DP-WAR> VRT monitor does not work with GB20x when downspread is enabled. Disabling downspread.");
+            }
+            break;
+        case 0xAC10:
+            switch (ProductID)
+            {
+                case 0x42AD:
+                case 0x42AC:
+                    this->WARFlags.bApplyStuffDummySymbolsWAR   = true;
+                    this->WARData.bStuffDummySymbolsFor128b132b = true;
+                    this->WARData.bStuffDummySymbolsFor8b10b    = false;
+                    break;
+                case 0xA21F:
+                    this->WARFlags.bForceHeadShutdown = true;
+                    DP_PRINTF(DP_NOTICE, "DP-WAR> Force head shutdown for Dell AW2524H.");
+                    break;
             }
             break;
         default:

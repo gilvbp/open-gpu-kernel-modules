@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -36,6 +36,7 @@
 #include "nvrm_registry.h"
 #include "core/thread_state.h"
 #include "diagnostics/tracer.h"
+#include "diagnostics/op_event_log.h"
 #include "rmosxfac.h"
 #include "tls/tls.h"
 #include "rmapi/rmapi.h"
@@ -57,9 +58,10 @@
 #include "compute/fabric.h"
 #include "gpu_mgr/gpu_db.h"
 #include "core/bin_data.h"
+#include "gpu/mem_mgr/carveout_mgr.h"
 
 #if RMCFG_FEATURE_GSPRM_BULLSEYE || defined(GSPRM_BULLSEYE_ENABLE)
-#include "diagnostics/code_coverage_mgr.h"
+#include "diagnostics/instrumentation_manager.h"
 #endif
 
 // local static functions
@@ -86,6 +88,7 @@ static sysChildObject sysChildObjects[] =
     { NV_OFFSETOF(OBJSYS, pHypervisor),     classInfo(OBJHYPERVISOR),   NV_TRUE },
     { NV_OFFSETOF(OBJSYS, pOS),             classInfo(OBJOS),           NV_FALSE }, //  OS: Wrapper macros must be enabled to use :CONSTRUCT.
     { NV_OFFSETOF(OBJSYS, pCl),             classInfo(OBJCL),           NV_TRUE },
+    { NV_OFFSETOF(OBJSYS, pCarveoutMgr),    classInfo(CarveoutMgr), NV_TRUE },
     { NV_OFFSETOF(OBJSYS, pGpuMgr),         classInfo(OBJGPUMGR),       NV_TRUE },
     { NV_OFFSETOF(OBJSYS, pGsyncMgr),       classInfo(OBJGSYNCMGR),     NV_TRUE },
     { NV_OFFSETOF(OBJSYS, pGpuAcct),        classInfo(GpuAccounting),   NV_TRUE },
@@ -97,7 +100,7 @@ static sysChildObject sysChildObjects[] =
     { NV_OFFSETOF(OBJSYS, pFabric),         classInfo(Fabric),          NV_TRUE },
     { NV_OFFSETOF(OBJSYS, pGpuDb),          classInfo(GpuDb),           NV_TRUE },
 #if RMCFG_FEATURE_GSPRM_BULLSEYE || defined(GSPRM_BULLSEYE_ENABLE)
-    { NV_OFFSETOF(OBJSYS, pCodeCovMgr),     classInfo(CodeCoverageManager),  NV_TRUE },
+    { NV_OFFSETOF(OBJSYS, pInstrumentationManager),     classInfo(InstrumentationManager),  NV_TRUE },
 #endif
 };
 
@@ -197,7 +200,7 @@ sysConstruct_IMPL(OBJSYS *pSys)
     }
 
     // Use the monotonic system clock for a unique value
-    osGetCurrentTime(&sec, &uSec);
+    osGetSystemTime(&sec, &uSec);
     pSys->rmInstanceId = (NvU64)sec * 1000000 + (NvU64)uSec;
 
     {
@@ -238,6 +241,10 @@ sysConstruct_IMPL(OBJSYS *pSys)
     if (status != NV_OK)
         goto failed;
 
+    status = opEventLogConstruct();
+    if (status != NV_OK)
+        goto failed;
+
     bindataInitialize();
 
     return NV_OK;
@@ -245,6 +252,8 @@ sysConstruct_IMPL(OBJSYS *pSys)
 failed:
 
     _sysDestroyMemExportCache(pSys);
+
+    opEventLogDestruct();
 
     _sysDeleteChildObjects(pSys);
 
@@ -266,6 +275,8 @@ sysDestruct_IMPL(OBJSYS *pSys)
 
     _sysDestroyMemExportCache(pSys);
     _sysDestroyMemExportClient(pSys);
+
+    opEventLogDestruct();
 
     //
     // Any of these operations might fail but go ahead and
@@ -801,6 +812,18 @@ sysInitRegistryOverrides_IMPL
         pSys->setProperty(pSys, PDB_PROP_SYS_ENABLE_FORCE_SHARED_LOCK, !!data32);
     }
 
+    if (osReadRegistryDword(pGpu, NV_REG_STR_RM_ALLOW_UNKNOWN_4PART_IDS, &data32)
+            == NV_OK)
+    {
+        pSys->setProperty(pSys, PDB_PROP_SYS_ALLOW_UNKNOWN_4PART_IDS, !!data32);
+    }
+
+    if (osReadRegistryDword(pGpu, NV_REG_STR_RM_DXGKRNL_NUDGE_BUG_5785851_WAR,
+                            &data32) == NV_OK)
+    {
+        pSys->setProperty(pSys, PDB_PROP_SYS_DXGKRNL_NUDGE_BUG_5785851_WAR, !!data32);
+    }
+
     gpumgrSetGpuNvlinkBwModeFromRegistry(pGpu);
 }
 
@@ -863,16 +886,29 @@ _sysRefreshAllGpuRecoveryAction
 }
 
 void
-sysSetRecoveryRebootRequired_IMPL
+sysSetRecoveryOsRebootRequired_IMPL
 (
     OBJSYS  *pSys,
     NvBool   bRebootRequired
 )
 {
-    if (!!pSys->getProperty(pSys, PDB_PROP_SYS_RECOVERY_REBOOT_REQUIRED) != !!bRebootRequired)
+    if (!!pSys->getProperty(pSys, PDB_PROP_SYS_RECOVERY_OS_REBOOT_REQUIRED) != !!bRebootRequired)
     {
-        pSys->setProperty(pSys, PDB_PROP_SYS_RECOVERY_REBOOT_REQUIRED, bRebootRequired);
+        pSys->setProperty(pSys, PDB_PROP_SYS_RECOVERY_OS_REBOOT_REQUIRED, bRebootRequired);
         osQueueSystemWorkItem(_sysRefreshAllGpuRecoveryAction, NULL);
     }
 }
 
+void
+sysSetRecoverySystemRebootRequired_IMPL
+(
+    OBJSYS  *pSys,
+    NvBool   bRebootRequired
+)
+{
+    if (!!pSys->getProperty(pSys, PDB_PROP_SYS_RECOVERY_SYSTEM_REBOOT_REQUIRED) != !!bRebootRequired)
+    {
+        pSys->setProperty(pSys, PDB_PROP_SYS_RECOVERY_SYSTEM_REBOOT_REQUIRED, bRebootRequired);
+        osQueueSystemWorkItem(_sysRefreshAllGpuRecoveryAction, NULL);
+    }
+}

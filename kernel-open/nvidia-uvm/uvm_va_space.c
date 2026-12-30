@@ -1,5 +1,5 @@
 /*******************************************************************************
-    Copyright (c) 2015-2025 NVIDIA Corporation
+    Copyright (c) 2015-2026 NVIDIA Corporation
 
     Permission is hereby granted, free of charge, to any person obtaining a copy
     of this software and associated documentation files (the "Software"), to
@@ -33,7 +33,10 @@
 #include "uvm_thread_context.h"
 #include "uvm_hal.h"
 #include "uvm_map_external.h"
+#include "uvm_va_range_dmabuf.h"
 #include "uvm_ats.h"
+#include "uvm_gpu_replayable_faults.h"
+#include "uvm_gpu_non_replayable_faults.h"
 #include "uvm_gpu_access_counters.h"
 #include "uvm_hmm.h"
 #include "uvm_va_space_mm.h"
@@ -41,7 +44,14 @@
 #include "uvm_common.h"
 #include "nv_uvm_interface.h"
 #include "nv-kthread-q.h"
+#include "uvm_hmm.h"
 #include <linux/mmzone.h>
+
+static bool uvm_disable_sam_migration = true;
+MODULE_PARM_DESC(uvm_disable_sam_migration,
+                 "Disable migration of system allocated memory for CDMM/HMM "
+                 "Default: true (migration is disabled). ");
+module_param(uvm_disable_sam_migration, bool, 0444);
 
 static bool processor_mask_array_test(const uvm_processor_mask_t *mask,
                                       uvm_processor_id_t mask_id,
@@ -103,9 +113,10 @@ static NV_STATUS register_gpu_peers(uvm_va_space_t *va_space, uvm_gpu_t *gpu)
         if (uvm_id_equal(other_gpu->id, gpu->id))
             continue;
 
-        // Enable NVLINK and SMC peers.
+        // Enable NVLINK, BAR1 and SMC peers.
         if (uvm_gpus_are_smc_peers(gpu, other_gpu) ||
-            uvm_parent_gpu_peer_link_type(gpu->parent, other_gpu->parent) >= UVM_GPU_LINK_NVLINK_1) {
+            (uvm_parent_gpu_peer_link_type(gpu->parent, other_gpu->parent) >= UVM_GPU_LINK_NVLINK_1) ||
+            uvm_parent_gpus_are_bar1_peers(gpu->parent, other_gpu->parent)) {
             NV_STATUS status = enable_peers(va_space, gpu, other_gpu);
             if (status != NV_OK)
                 return status;
@@ -163,7 +174,7 @@ static bool va_space_check_processors_masks(uvm_va_space_t *va_space)
         }
 
         UVM_ASSERT(uvm_processor_mask_subset(&va_space->has_native_atomics[uvm_id_value(processor)],
-                                             &va_space->can_access[uvm_id_value(processor)]));
+                                             &va_space->accessible_from[uvm_id_value(processor)]));
 
         for_each_id_in_mask(other_processor, &va_space->can_access[uvm_id_value(processor)])
             UVM_ASSERT(processor_mask_array_test(va_space->accessible_from, other_processor, processor));
@@ -173,6 +184,60 @@ static bool va_space_check_processors_masks(uvm_va_space_t *va_space)
     }
 
     return true;
+}
+
+static void uvm_va_space_init_pageable_mem_access_enabled(uvm_va_space_t *va_space)
+{
+    va_space->pageable.access_enabled = false;
+
+    // Any pageable memory access requires that we have mm_struct association
+    // via va_space_mm.
+    if (!uvm_va_space_mm_enabled(va_space))
+        return;
+
+    if (va_space->initialization_flags & UVM_INIT_FLAGS_DISABLE_PAGEABLE_ACCESS)
+        return;
+
+    if ((g_uvm_global.ats.supported && g_uvm_global.ats.enabled) || uvm_hmm_is_enabled_system_wide())
+        va_space->pageable.access_enabled = true;
+}
+
+static void uvm_va_space_init_pageable_migrations_enabled(uvm_va_space_t *va_space)
+{
+    va_space->pageable.migrations_enabled = false;
+
+    if (!va_space->pageable.access_enabled)
+        return;
+
+    if ((!NVCPU_IS_AARCH64 || g_uvm_global.cdmm_enabled) && uvm_disable_sam_migration)
+        return;
+
+    if (!(va_space->initialization_flags & UVM_INIT_FLAGS_DISABLE_PAGEABLE_MIGRATIONS))
+        va_space->pageable.migrations_enabled = true;
+}
+
+NV_STATUS uvm_test_get_pageable_mem_type(UVM_TEST_GET_PAGEABLE_MEM_TYPE_PARAMS *params, struct file *filp)
+{
+    uvm_va_space_t *va_space = uvm_va_space_get(filp);
+
+    uvm_va_space_down_read(va_space);
+
+    if (va_space->pageable.access_enabled) {
+        if (va_space->pageable.migrations_enabled)
+            params->type = UVM_TEST_PAGEABLE_MEM_TYPE_MIGRATION;
+        else
+            params->type = UVM_TEST_PAGEABLE_MEM_TYPE_ACCESS;
+    }
+    else if (uvm_va_space_mm_enabled(va_space)) {
+        params->type = UVM_TEST_PAGEABLE_MEM_TYPE_MMU_NOTIFIER;
+    }
+    else {
+        params->type = UVM_TEST_PAGEABLE_MEM_TYPE_NONE;
+    }
+
+    uvm_va_space_up_read(va_space);
+
+    return NV_OK;
 }
 
 NV_STATUS uvm_va_space_create(struct address_space *mapping, uvm_va_space_t **va_space_ptr, NvU64 flags)
@@ -199,13 +264,6 @@ NV_STATUS uvm_va_space_create(struct address_space *mapping, uvm_va_space_t **va
     uvm_range_tree_init(&va_space->va_range_tree);
     uvm_init_rwsem(&va_space->ats.lock, UVM_LOCK_ORDER_LEAF);
 
-    // Init to 0 since we rely on atomic_inc_return behavior to return 1 as the
-    // first ID.
-    atomic64_set(&va_space->range_group_id_counter, 0);
-
-    INIT_RADIX_TREE(&va_space->range_groups, NV_UVM_GFP_FLAGS);
-    uvm_range_tree_init(&va_space->range_group_ranges);
-
     bitmap_zero(va_space->enabled_peers, UVM_MAX_UNIQUE_GPU_PAIRS);
 
     // CPU is not explicitly registered in the va space
@@ -213,10 +271,6 @@ NV_STATUS uvm_va_space_create(struct address_space *mapping, uvm_va_space_t **va
     processor_mask_array_set(va_space->accessible_from, UVM_ID_CPU, UVM_ID_CPU);
     processor_mask_array_set(va_space->can_copy_from, UVM_ID_CPU, UVM_ID_CPU);
     processor_mask_array_set(va_space->has_native_atomics, UVM_ID_CPU, UVM_ID_CPU);
-
-    // CPU always participates in system-wide atomics
-    uvm_processor_mask_set(&va_space->system_wide_atomics_enabled_processors, UVM_ID_CPU);
-    uvm_processor_mask_set(&va_space->faultable_processors, UVM_ID_CPU);
 
     // Initialize the CPU/GPU affinity array. New CPU NUMA nodes are added at
     // GPU registration time, but they are never freed on unregister_gpu
@@ -261,6 +315,16 @@ NV_STATUS uvm_va_space_create(struct address_space *mapping, uvm_va_space_t **va
 
     va_space->initialization_flags = flags;
 
+    va_space->pageable.cdmm_enabled = true;
+
+    uvm_va_space_init_pageable_mem_access_enabled(va_space);
+    uvm_va_space_init_pageable_migrations_enabled(va_space);
+
+    if (g_uvm_global.ats.enabled && !g_uvm_global.cdmm_enabled)
+        atomic_set(&va_space->ats.state, UVM_ATS_VA_SPACE_ATS_UNSET);
+    else
+        uvm_va_space_ats_set(va_space, UVM_ATS_VA_SPACE_ATS_UNSUPPORTED);
+
     status = uvm_va_space_mm_register(va_space);
     if (status != NV_OK)
         goto fail;
@@ -296,18 +360,23 @@ fail:
 
 static void va_space_parent_gpu_unregister(uvm_va_space_t *va_space, uvm_parent_gpu_t *parent)
 {
-    uvm_egm_numa_node_info_t *node_info;
-
-    if (!uvm_va_space_single_gpu_in_parent(va_space, parent) ||
-        !parent->egm.enabled ||
-        parent->closest_cpu_numa_node == NUMA_NO_NODE)
+    if (!uvm_va_space_single_gpu_in_parent(va_space, parent))
         return;
 
-    node_info = uvm_va_space_get_egm_numa_node_info(va_space, parent->closest_cpu_numa_node);
-    uvm_parent_processor_mask_clear(&node_info->parent_gpus, parent->id);
+    if (uvm_parent_gpu_egm_enabled(parent) && parent->closest_cpu_numa_node != NUMA_NO_NODE) {
+        uvm_egm_numa_node_info_t *node_info = uvm_va_space_get_egm_numa_node_info(va_space,
+                                                                                  parent->closest_cpu_numa_node);
+        uvm_parent_processor_mask_clear(&node_info->parent_gpus, parent->id);
 
-    // Clear local EGM routing
-    node_info->routing_table[uvm_parent_id_gpu_index(parent->id)] = NULL;
+        // Clear local EGM routing
+        if (uvm_parent_gpu_egm_is_legacy(parent))
+            node_info->routing_table[uvm_parent_id_gpu_index(parent->id)] = NULL;
+    }
+
+    if (uvm_parent_processor_mask_test(&va_space->test.non_replayable_delay_set, parent->id)) {
+        atomic_set(&parent->fault_buffer.non_replayable.test.sleep_per_iteration_us, 0);
+        uvm_parent_processor_mask_clear(&va_space->test.non_replayable_delay_set, parent->id);
+    }
 }
 
 // This function does *not* release the GPU, nor the GPU's PCIE peer pairings.
@@ -349,8 +418,8 @@ static void unregister_gpu(uvm_va_space_t *va_space,
         if (test_bit(pair_index, va_space->enabled_peers)) {
             disable_peers(va_space, gpu, peer_gpu, deferred_free_list);
 
-            // Only PCIE peers need to be globally released. NVLINK and MIG
-            // peers are brought up and torn down automatically within
+            // Only PCIE peers need to be globally released. NVLINK, BAR1, and
+            // SMC peers are brought up and torn down automatically within
             // add_gpu() and remove_gpu().
             if (peers_to_release && uvm_parent_gpu_peer_link_type(gpu->parent, peer_gpu->parent) == UVM_GPU_LINK_PCIE)
                 uvm_processor_mask_set(peers_to_release, peer_gpu->id);
@@ -358,16 +427,6 @@ static void unregister_gpu(uvm_va_space_t *va_space,
     }
 
     va_space_parent_gpu_unregister(va_space, gpu->parent);
-
-    if (gpu->parent->isr.replayable_faults.handling) {
-        UVM_ASSERT(uvm_processor_mask_test(&va_space->faultable_processors, gpu->id));
-        uvm_processor_mask_clear(&va_space->faultable_processors, gpu->id);
-        uvm_processor_mask_clear(&va_space->system_wide_atomics_enabled_processors, gpu->id);
-    }
-    else {
-        UVM_ASSERT(uvm_processor_mask_test(&va_space->non_faultable_processors, gpu->id));
-        uvm_processor_mask_clear(&va_space->non_faultable_processors, gpu->id);
-    }
 
     processor_mask_array_clear(va_space->can_access, gpu->id, gpu->id);
     processor_mask_array_clear(va_space->can_access, gpu->id, UVM_ID_CPU);
@@ -395,8 +454,11 @@ static void unregister_gpu(uvm_va_space_t *va_space,
 
     uvm_processor_mask_clear(&va_space->registered_gpus, gpu->id);
 
-    if (gpu->parent->is_integrated_gpu)
+    if (gpu->parent->is_integrated_gpu) {
         va_space->num_integrated_gpus--;
+        uvm_processor_mask_clear(&va_space->integrated_gpus, gpu->id);
+        UVM_ASSERT(va_space->num_integrated_gpus >= 0);
+    }
 
     // Remove the GPU from the CPU/GPU affinity masks
     if (gpu->parent->closest_cpu_numa_node != -1) {
@@ -503,8 +565,6 @@ void uvm_va_space_destroy(uvm_va_space_t *va_space)
         UVM_ASSERT(va_range->type != UVM_VA_RANGE_TYPE_CHANNEL);
         uvm_va_range_destroy(va_range, &deferred_free_list);
     }
-
-    uvm_range_group_radix_tree_destroy(va_space);
 
     // Unregister all GPUs in the VA space. Note that this does not release the
     // GPUs nor peers. We do that below.
@@ -692,8 +752,7 @@ uvm_gpu_t *uvm_va_space_get_gpu_by_mem_info(uvm_va_space_t *va_space, const UvmG
     uvm_gpu_t *gpu;
 
     uvm_assert_rwsem_locked(&va_space->lock);
-
-    for_each_va_space_gpu(gpu, va_space) {
+    for_each_va_space_gpu (gpu, va_space) {
         if (uvm_uuid_eq(&gpu->uuid, &mem_info->uuid) ||
             (gpu->parent->smc.enabled && uvm_uuid_eq(&gpu->parent->uuid, &mem_info->uuid)))
             return gpu;
@@ -702,31 +761,20 @@ uvm_gpu_t *uvm_va_space_get_gpu_by_mem_info(uvm_va_space_t *va_space, const UvmG
     return NULL;
 }
 
-bool uvm_va_space_can_read_duplicate(uvm_va_space_t *va_space, uvm_gpu_t *changing_gpu)
-{
-    NvU32 count = va_space->num_non_faultable_gpu_va_spaces;
-
-    if (changing_gpu && !uvm_processor_mask_test(&va_space->faultable_processors, changing_gpu->id)) {
-        if (uvm_processor_mask_test(&va_space->registered_gpu_va_spaces, changing_gpu->id)) {
-            // A non-faultable GPU is getting removed.
-            UVM_ASSERT(count > 0);
-            --count;
-        }
-        else {
-            // A non-faultable GPU is getting added.
-            ++count;
-        }
-    }
-
-    return count == 0;
-}
-
 static void va_space_parent_gpu_register(uvm_va_space_t *va_space, uvm_parent_gpu_t *parent)
 {
     uvm_egm_numa_node_info_t *node_info;
 
+    // If EGM is enabled and is not "legacy" EGM, we don't exit early.
+    // The GPU needs to be set in the parents_gpus processor mask
+    // since it's connected to the local node. Even if EGM is not
+    // enabled on the GPU, it could access memory on remote nodes
+    // through GPUs that are EGM-enabled.
+    // Being in the parent_gpus mask is required in order to
+    // successfully find the correct routing table if the GPU is
+    // not EGM-enabled.
     if (!uvm_va_space_single_gpu_in_parent(va_space, parent) ||
-        !parent->egm.enabled ||
+        (uvm_parent_gpu_egm_is_legacy(parent) && !uvm_parent_gpu_egm_enabled(parent)) ||
         parent->closest_cpu_numa_node == -1)
         return;
 
@@ -743,7 +791,8 @@ static void va_space_parent_gpu_register(uvm_va_space_t *va_space, uvm_parent_gp
     // This is done here because local EGM routing does need not any peers.
     // So, if there are no peers to this GPU, local EGM accesses should
     // still be possible.
-    if (parent->egm.enabled)
+    // Local EGM accesses are only done on "legacy" EGM.
+    if (uvm_parent_gpu_egm_enabled(parent) && uvm_parent_gpu_egm_is_legacy(parent))
         node_info->routing_table[uvm_parent_id_gpu_index(parent->id)] = parent;
 }
 
@@ -759,11 +808,11 @@ NV_STATUS uvm_va_space_register_gpu(uvm_va_space_t *va_space,
     NV_STATUS status;
     uvm_va_range_t *va_range;
     uvm_gpu_t *gpu;
-    uvm_gpu_t *other_gpu;
     bool gpu_can_access_sysmem = true;
     uvm_processor_mask_t *peers_to_release = NULL;
+    bool enable_devmem = !(va_space->initialization_flags & UVM_INIT_FLAGS_DISABLE_PAGEABLE_MIGRATIONS);
 
-    status = uvm_gpu_retain_by_uuid(gpu_uuid, user_rm_device, &va_space->test.parent_gpu_error, &gpu);
+    status = uvm_gpu_retain_by_uuid(gpu_uuid, user_rm_device, &va_space->test.parent_gpu_error, enable_devmem, &gpu);
     if (status != NV_OK)
         return status;
 
@@ -791,23 +840,53 @@ NV_STATUS uvm_va_space_register_gpu(uvm_va_space_t *va_space,
         goto done;
     }
 
-    // Mixing coherent and non-coherent GPUs is not supported
-    for_each_va_space_gpu(other_gpu, va_space) {
-        if (uvm_parent_gpu_is_coherent(gpu->parent) != uvm_parent_gpu_is_coherent(other_gpu->parent)) {
-            status = NV_ERR_INVALID_DEVICE;
-            goto done;
+    if (!uvm_processor_mask_get_gpu_count(&va_space->registered_gpus)) {
+        if (!gpu->parent->is_integrated_gpu) {
+            va_space->pageable.cdmm_enabled = !gpu->mem_info.numa.enabled;
+        } else {
+            // Whether NUMA is enabled for a GPU is determined by the platform
+            // setting issued from RM. Since iGPUs never support NUMA mode,
+            // require CDMM to be enabled platform wide.
+            va_space->pageable.cdmm_enabled = g_uvm_global.cdmm_enabled;
+        }
+
+        // HACK: Kernels with the bug UVM_CAN_USE_DEVICE_PRIVATE_MEMREMAP_PAGES
+        // tests for requries us to disable migration on non-coherent GPUs.
+        // Ideally, we'd reject registering those GPUs on a VA space with
+        // migration enabled. Unfortunately, doing this would require a big
+        // rework our test suite.
+        //
+        // Fixing the tests is fairly involved, so the hackfix we're doing here
+        // is unconditionally disabling migration if there are any non-ATS
+        // (i.e. non-coherent) devices in the system. This still allows for
+        // migration on systems that have only coherent devices.
+        //
+        // TODO: Bug 5969467
+        if (va_space->pageable.cdmm_enabled &&
+            va_space->pageable.migrations_enabled &&
+            g_uvm_global.have_non_ats_devices &&
+            !UVM_CAN_USE_DEVICE_PRIVATE_MEMREMAP_PAGES()) {
+                va_space->pageable.migrations_enabled = NV_FALSE;
+        }
+
+        // Destroy any HMM blocks if CDMM or HMM mode isn't detected.
+        if (!va_space->pageable.cdmm_enabled)
+            uvm_hmm_va_space_destroy(va_space);
+    }
+    else {
+        uvm_gpu_t *other_gpu;
+        for_each_va_space_gpu(other_gpu, va_space) {
+            if (other_gpu->mem_info.numa.enabled != gpu->mem_info.numa.enabled) {
+                status = NV_ERR_INVALID_DEVICE;
+                goto done;
+            }
         }
     }
 
     if (gpu->parent->is_integrated_gpu) {
-        // TODO: Bug 5003533 [UVM][T264/GB10B] Multiple iGPU support
-        if (uvm_processor_mask_get_gpu_count(&va_space->registered_gpus)) {
-            status = NV_ERR_INVALID_DEVICE;
-            goto done;
-        }
-
         UVM_ASSERT(gpu->mem_info.size == 0);
         va_space->num_integrated_gpus++;
+        uvm_processor_mask_set(&va_space->integrated_gpus, gpu->id);
     }
 
     // The VA space's mm is being torn down, so don't allow more work
@@ -839,19 +918,6 @@ NV_STATUS uvm_va_space_register_gpu(uvm_va_space_t *va_space,
 
     uvm_processor_mask_set(&va_space->registered_gpus, gpu->id);
 
-    if (gpu->parent->isr.replayable_faults.handling) {
-        UVM_ASSERT(!uvm_processor_mask_test(&va_space->faultable_processors, gpu->id));
-        uvm_processor_mask_set(&va_space->faultable_processors, gpu->id);
-
-        UVM_ASSERT(!uvm_processor_mask_test(&va_space->system_wide_atomics_enabled_processors, gpu->id));
-        // System-wide atomics are enabled by default
-        uvm_processor_mask_set(&va_space->system_wide_atomics_enabled_processors, gpu->id);
-    }
-    else {
-        UVM_ASSERT(!uvm_processor_mask_test(&va_space->non_faultable_processors, gpu->id));
-        uvm_processor_mask_set(&va_space->non_faultable_processors, gpu->id);
-    }
-
     // All GPUs have native atomics on their own memory
     processor_mask_array_set(va_space->has_native_atomics, gpu->id, gpu->id);
 
@@ -861,14 +927,20 @@ NV_STATUS uvm_va_space_register_gpu(uvm_va_space_t *va_space,
     }
 
     if (uvm_parent_gpu_is_coherent(gpu->parent)) {
-        processor_mask_array_set(va_space->has_native_atomics, gpu->id, UVM_ID_CPU);
+        processor_mask_array_set(va_space->has_native_atomics, UVM_ID_CPU, gpu->id);
 
-        if (gpu->mem_info.numa.enabled) {
+        // For CDMM mode if struct pages were initialized (parent devmem is not NULL)
+        // then the GPU memory becomes accessible from the CPU (it is possible to call
+        // vm_insert_page for GPU memory)
+        if (gpu->mem_info.numa.enabled || uvm_devmem_cdmm_present(gpu->parent)) {
             processor_mask_array_set(va_space->can_access, UVM_ID_CPU, gpu->id);
             processor_mask_array_set(va_space->accessible_from, gpu->id, UVM_ID_CPU);
-            processor_mask_array_set(va_space->has_native_atomics, UVM_ID_CPU, gpu->id);
+            processor_mask_array_set(va_space->has_native_atomics, gpu->id, UVM_ID_CPU);
         }
     }
+
+    if (gpu->parent->is_integrated_gpu)
+        processor_mask_array_set(va_space->has_native_atomics, UVM_ID_CPU, gpu->id);
 
     // All processors have direct access to their own memory
     processor_mask_array_set(va_space->can_access, gpu->id, gpu->id);
@@ -923,10 +995,19 @@ NV_STATUS uvm_va_space_register_gpu(uvm_va_space_t *va_space,
         *numa_enabled = NV_TRUE;
         *numa_node_id = (NvS32)uvm_gpu_numa_node(gpu);
     }
+    else if (gpu->parent->is_integrated_gpu || gpu->parent->cdmm_enabled) {
+        *numa_enabled = NV_FALSE;
+        *numa_node_id = (NvS32)gpu->parent->closest_cpu_numa_node;
+    }
     else {
         *numa_enabled = NV_FALSE;
         *numa_node_id = -1;
     }
+
+    if (g_uvm_global.ats.enabled && uvm_parent_gpu_supports_ats(gpu->parent) && !g_uvm_global.cdmm_enabled)
+        uvm_va_space_ats_set(va_space, UVM_ATS_VA_SPACE_ATS_SUPPORTED);
+    else
+        uvm_va_space_ats_set(va_space, UVM_ATS_VA_SPACE_ATS_UNSUPPORTED);
 
     goto done;
 
@@ -1094,8 +1175,33 @@ static void disable_egm_peers(uvm_va_space_t *va_space, uvm_gpu_t *gpu0, uvm_gpu
             uvm_parent_processor_mask_t proc_mask;
             uvm_parent_gpu_id_t peer_parent_id;
 
+            if (!uvm_parent_gpu_egm_is_legacy(gpu0->parent)) {
+                uvm_va_range_managed_t *va_range;
+                uvm_for_each_va_range_managed (va_range, va_space) {
+                    uvm_va_block_t *va_block;
+
+                    for_each_va_block_in_va_range (va_range, va_block)
+                        uvm_va_block_unmap_egm(va_block, gpu0->parent);
+                }
+            }
+
             uvm_parent_processor_mask_copy(&proc_mask, &node_info->parent_gpus);
             uvm_parent_processor_mask_clear(&proc_mask, gpu0->parent->id);
+
+            // EGM requires creating mappings on routing GPUs. This requires
+            // quiescing all access to remote EGM memory. In turn, this make
+            // re-assigning new remote GPU as the routing GPU racy.
+            // "Legacy" EGM, on the other hand, does not need any remapping,
+            // re-routing is only based on simple address calculation.
+            // So, for non-legacy EGM, we just remove the routing GPU, even
+            // though there could be other GPUs connected to the NUMA node.
+            // TODO: Bug 6196507: Re-assign routing GPU to the next GPU in
+            //       the mask.
+            if (!uvm_parent_gpu_egm_is_legacy(gpu0->parent)) {
+                node_info->routing_table[uvm_parent_id_gpu_index(gpu1->parent->id)] = NULL;
+                continue;
+            }
+
             peer_parent_id = uvm_parent_processor_mask_find_first_gpu_id(&proc_mask);
             if (!UVM_PARENT_ID_IS_VALID(peer_parent_id)) {
                 node_info->routing_table[uvm_parent_id_gpu_index(gpu1->parent->id)] = NULL;
@@ -1150,7 +1256,7 @@ static void disable_peers(uvm_va_space_t *va_space,
 
 static void enable_egm_peers(uvm_va_space_t *va_space, uvm_gpu_t *gpu0, uvm_gpu_t *gpu1)
 {
-    if (gpu0->parent->egm.enabled) {
+    if (uvm_parent_gpu_egm_enabled(gpu0->parent)) {
         uvm_egm_numa_node_info_t *node_info;
         int nid;
 
@@ -1160,8 +1266,24 @@ static void enable_egm_peers(uvm_va_space_t *va_space, uvm_gpu_t *gpu0, uvm_gpu_
             // same NUMA node. Otherwise, we want accesses from it to this CPU NUMA
             // node to use gpu1's local EGM accesses.
             if (!node_info->routing_table[uvm_parent_id_gpu_index(gpu1->parent->id)] &&
-                !uvm_parent_processor_mask_test(&node_info->parent_gpus, gpu1->parent->id))
+                gpu0->parent->closest_cpu_numa_node != gpu1->parent->closest_cpu_numa_node) {
                 node_info->routing_table[uvm_parent_id_gpu_index(gpu1->parent->id)] = gpu0->parent;
+                if (!uvm_parent_gpu_egm_is_legacy(gpu0->parent)) {
+                    uvm_va_range_managed_t *va_range;
+
+                    uvm_for_each_va_range_managed (va_range, va_space) {
+                        uvm_va_block_t *va_block;
+
+                        for_each_va_block_in_va_range (va_range, va_block) {
+                            // We can ignore the status of uvm_va_block_map_egm().
+                            // It it succeeded, accesses will be over gLinks. If
+                            // not, they will take the cLink path. Either way
+                            // there is no reason to fail the peer setup.
+                            uvm_va_block_map_egm(va_block, gpu0->parent);
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1169,7 +1291,6 @@ static void enable_egm_peers(uvm_va_space_t *va_space, uvm_gpu_t *gpu0, uvm_gpu_
 static NV_STATUS enable_peers(uvm_va_space_t *va_space, uvm_gpu_t *gpu0, uvm_gpu_t *gpu1)
 {
     NV_STATUS status = NV_OK;
-    uvm_gpu_va_space_t *gpu_va_space0, *gpu_va_space1;
     NvU32 pair_index;
     uvm_va_range_t *va_range;
     LIST_HEAD(deferred_free_list);
@@ -1186,16 +1307,6 @@ static NV_STATUS enable_peers(uvm_va_space_t *va_space, uvm_gpu_t *gpu0, uvm_gpu
     pair_index = uvm_gpu_pair_index(gpu0->id, gpu1->id);
 
     UVM_ASSERT(!test_bit(pair_index, va_space->enabled_peers));
-
-    // If both GPUs have registered GPU VA spaces already, their big page sizes
-    // must match.
-    gpu_va_space0 = uvm_gpu_va_space_get(va_space, gpu0);
-    gpu_va_space1 = uvm_gpu_va_space_get(va_space, gpu1);
-    if (gpu_va_space0 &&
-        gpu_va_space1 &&
-        gpu_va_space0->page_tables.big_page_size != gpu_va_space1->page_tables.big_page_size) {
-        return NV_ERR_NOT_COMPATIBLE;
-    }
 
     processor_mask_array_set(va_space->can_access, gpu0->id, gpu1->id);
     processor_mask_array_set(va_space->can_access, gpu1->id, gpu0->id);
@@ -1279,6 +1390,13 @@ static bool uvm_va_space_pcie_peer_enabled(uvm_va_space_t *va_space, uvm_gpu_t *
 {
     return !processor_mask_array_test(va_space->has_fast_link, gpu0->id, gpu1->id) &&
            !uvm_gpus_are_smc_peers(gpu0, gpu1) &&
+           !uvm_parent_gpus_are_bar1_peers(gpu0->parent, gpu1->parent) &&
+           uvm_va_space_peer_enabled(va_space, gpu0, gpu1);
+}
+
+static bool uvm_va_space_bar1_peer_enabled(uvm_va_space_t *va_space, uvm_gpu_t *gpu0, uvm_gpu_t *gpu1)
+{
+    return uvm_parent_gpus_are_bar1_peers(gpu0->parent, gpu1->parent) &&
            uvm_va_space_peer_enabled(va_space, gpu0, gpu1);
 }
 
@@ -1386,6 +1504,7 @@ static NV_STATUS uvm_gpu_va_space_set_page_dir(uvm_gpu_va_space_t *gpu_va_space)
         return status;
     }
 
+    // The aperture here refers to sysmem, which uses UVM_APERTURE_SYS
     if (tree_alloc->addr.aperture == UVM_APERTURE_SYS)
         gpu_va_space->page_tables.pdb_rm_dma_address = uvm_gpu_phys_address(UVM_APERTURE_SYS, dma_address);
 
@@ -1473,7 +1592,6 @@ static void destroy_gpu_va_space(uvm_gpu_va_space_t *gpu_va_space)
 
     uvm_ats_unbind_gpu(gpu_va_space);
 
-
     uvm_gpu_va_space_release(gpu_va_space);
 }
 
@@ -1516,35 +1634,23 @@ static NV_STATUS create_gpu_va_space(uvm_gpu_t *gpu,
 
     // If ATS support in the UVM driver isn't enabled, fail registration of GPU
     // VA spaces which have ATS enabled.
-    if (!g_uvm_global.ats.enabled && gpu_va_space->ats.enabled) {
-        UVM_INFO_PRINT("GPU VA space requires ATS, but ATS is not supported or enabled\n");
-        status = NV_ERR_INVALID_FLAGS;
-        goto error;
-    }
 
     // If this GPU VA space uses ATS then pageable memory access must not have
     // been disabled in the VA space.
-    if (gpu_va_space->ats.enabled && !uvm_va_space_pageable_mem_access_supported(va_space)) {
+    // The VA space can be in an ATS_UNSET state and accept either ATS or non-ATS.
+    if (gpu_va_space->ats.enabled && !va_space->pageable.access_enabled) {
         UVM_INFO_PRINT("GPU VA space requires ATS, but pageable memory access is not supported\n");
         status = NV_ERR_INVALID_FLAGS;
         goto error;
     }
 
-    // RM allows the creation of VA spaces on Pascal with 128k big pages. We
-    // don't support that, so just fail those attempts.
-    //
-    // TODO: Bug 1789555: Remove this check once RM disallows this case.
-    if (!gpu->parent->arch_hal->mmu_mode_hal(gpu_address_space_info.bigPageSize)) {
-        status = NV_ERR_INVALID_FLAGS;
-        goto error;
-    }
+    UVM_ASSERT(gpu_address_space_info.bigPageSize == UVM_BIG_PAGE_SIZE);
 
     // Set up this GPU's page tables
     UVM_ASSERT(gpu_va_space->page_tables.root == NULL);
     status = uvm_page_tree_init(gpu,
                                 gpu_va_space,
                                 UVM_PAGE_TREE_TYPE_USER,
-                                gpu_address_space_info.bigPageSize,
                                 uvm_get_page_tree_location(gpu),
                                 &gpu_va_space->page_tables);
     if (status != NV_OK) {
@@ -1571,9 +1677,6 @@ static void add_gpu_va_space(uvm_gpu_va_space_t *gpu_va_space)
 
     UVM_ASSERT(va_space);
     uvm_assert_rwsem_locked_write(&va_space->lock);
-
-    if (!uvm_processor_mask_test(&va_space->faultable_processors, gpu->id))
-        va_space->num_non_faultable_gpu_va_spaces++;
 
     uvm_processor_mask_set(&va_space->registered_gpu_va_spaces, gpu->id);
     va_space->gpu_va_spaces[uvm_id_gpu_index(gpu->id)] = gpu_va_space;
@@ -1610,21 +1713,19 @@ static NV_STATUS check_gpu_va_space(uvm_gpu_va_space_t *gpu_va_space)
     if (va_space->disallow_new_registers)
         return NV_ERR_PAGE_TABLE_NOT_AVAIL;
 
-    // This GPU VA space must match its big page size with all enabled peers.
-    // Also, the new GPU VA space must have the same ATS setting as previously-
-    // registered GPU VA spaces
-    for_each_va_space_gpu_in_mask(other_gpu, va_space, &va_space->registered_gpu_va_spaces) {
-        UVM_ASSERT(other_gpu != gpu);
+    if (!va_space->pageable.cdmm_enabled) {
+        // In NUMA mode, the new GPU VA space must have the same ATS setting as
+        // previously registered GPU VA spaces
+        for_each_va_space_gpu_in_mask(other_gpu, va_space, &va_space->registered_gpu_va_spaces) {
+            UVM_ASSERT(other_gpu != gpu);
 
-        other_gpu_va_space = uvm_gpu_va_space_get(va_space, other_gpu);
-        if (other_gpu_va_space->ats.enabled != gpu_va_space->ats.enabled)
-            return NV_ERR_INVALID_FLAGS;
+            other_gpu_va_space = uvm_gpu_va_space_get(va_space, other_gpu);
+            if (other_gpu_va_space->ats.enabled != gpu_va_space->ats.enabled)
+                return NV_ERR_INVALID_FLAGS;
 
-        if (!test_bit(uvm_gpu_pair_index(gpu->id, other_gpu->id), va_space->enabled_peers))
-            continue;
-
-        if (gpu_va_space->page_tables.big_page_size != other_gpu_va_space->page_tables.big_page_size)
-            return NV_ERR_NOT_COMPATIBLE;
+            if (!test_bit(uvm_gpu_pair_index(gpu->id, other_gpu->id), va_space->enabled_peers))
+                continue;
+        }
     }
 
     return NV_OK;
@@ -1782,11 +1883,6 @@ static void remove_gpu_va_space(uvm_gpu_va_space_t *gpu_va_space,
 
     gpu = gpu_va_space->gpu;
 
-    if (!uvm_processor_mask_test(&va_space->faultable_processors, gpu->id)) {
-        UVM_ASSERT(va_space->num_non_faultable_gpu_va_spaces);
-        va_space->num_non_faultable_gpu_va_spaces--;
-    }
-
     uvm_processor_mask_clear(&va_space->registered_gpu_va_spaces, gpu->id);
     va_space->gpu_va_spaces[uvm_id_gpu_index(gpu->id)] = NULL;
     gpu_va_space->state = UVM_GPU_VA_SPACE_STATE_DEAD;
@@ -1933,19 +2029,39 @@ out:
     return closest_id;
 }
 
-static void uvm_deferred_free_object_channel(uvm_deferred_free_object_t *object,
-                                             uvm_parent_processor_mask_t *flushed_parent_gpus)
+// Avoid redundant buffer flushes in deferred free by tracking the parent GPUs
+// on which the flush already happened. These buffers are shared by all GPU
+// instances under the parent, so flushing a buffer on one GPU instance will
+// also flush it for all other instances on that parent GPU.
+typedef struct
+{
+    uvm_parent_processor_mask_t replayable;
+    uvm_parent_processor_mask_t non_replayable;
+    uvm_parent_processor_mask_t access_counters;
+} flushed_gpus_t;
+
+static void uvm_deferred_free_object_channel(uvm_deferred_free_object_t *object, flushed_gpus_t *flushed_gpus)
 {
     uvm_user_channel_t *channel = container_of(object, uvm_user_channel_t, deferred_free);
     uvm_gpu_t *gpu = channel->gpu;
 
-    // Flush out any faults with this instance pointer still in the buffer. This
-    // prevents us from re-allocating the same instance pointer for a new
-    // channel and mis-attributing old faults to it.
-    if (gpu->parent->replayable_faults_supported &&
-        !uvm_parent_processor_mask_test(flushed_parent_gpus, gpu->parent->id)) {
-        uvm_gpu_fault_buffer_flush(gpu);
-        uvm_parent_processor_mask_set(flushed_parent_gpus, gpu->parent->id);
+    // Flush this instance pointer out of the buffers. This prevents us from re-
+    // allocating the same instance pointer for a new channel and mis-
+    // attributing old notifications to it.
+
+    // All channels can generate non-replayable faults, so all must flush
+    if (!uvm_parent_processor_mask_test_and_set(&flushed_gpus->non_replayable, gpu->parent->id))
+        uvm_parent_gpu_non_replayable_buffer_flush(gpu->parent);
+
+    // Only the GR engine can generate replayable faults and access counter
+    // notifications
+    if (channel->engine_type == UVM_GPU_CHANNEL_ENGINE_TYPE_GR) {
+        if (!uvm_parent_processor_mask_test_and_set(&flushed_gpus->replayable, gpu->parent->id))
+            uvm_gpu_replayable_buffer_flush(gpu);
+
+        if (gpu->parent->access_counters_supported &&
+            !uvm_parent_processor_mask_test_and_set(&flushed_gpus->access_counters, gpu->parent->id))
+            uvm_parent_gpu_access_counter_buffer_flush(gpu->parent);
     }
 
     uvm_user_channel_destroy_detached(channel);
@@ -1954,20 +2070,18 @@ static void uvm_deferred_free_object_channel(uvm_deferred_free_object_t *object,
 void uvm_deferred_free_object_list(struct list_head *deferred_free_list)
 {
     uvm_deferred_free_object_t *object, *next;
-    uvm_parent_processor_mask_t flushed_parent_gpus;
+    flushed_gpus_t flushed_gpus;
 
-    // flushed_parent_gpus prevents redundant fault buffer flushes by tracking
-    // the parent GPUs on which the flush already happened. Flushing the fault
-    // buffer on one GPU instance will flush it for all other instances on that
-    // parent GPU.
-    uvm_parent_processor_mask_zero(&flushed_parent_gpus);
+    uvm_parent_processor_mask_zero(&flushed_gpus.replayable);
+    uvm_parent_processor_mask_zero(&flushed_gpus.non_replayable);
+    uvm_parent_processor_mask_zero(&flushed_gpus.access_counters);
 
     list_for_each_entry_safe(object, next, deferred_free_list, list_node) {
         list_del(&object->list_node);
 
         switch (object->type) {
             case UVM_DEFERRED_FREE_OBJECT_TYPE_CHANNEL:
-                uvm_deferred_free_object_channel(object, &flushed_parent_gpus);
+                uvm_deferred_free_object_channel(object, &flushed_gpus);
                 break;
             case UVM_DEFERRED_FREE_OBJECT_GPU_VA_SPACE:
                 destroy_gpu_va_space(container_of(object, uvm_gpu_va_space_t, deferred_free));
@@ -1977,6 +2091,10 @@ void uvm_deferred_free_object_list(struct list_head *deferred_free_list)
                 break;
             case UVM_DEFERRED_FREE_OBJECT_TYPE_DEVICE_P2P_MEM:
                 uvm_va_range_free_device_p2p_mem(container_of(object, uvm_device_p2p_mem_t, deferred_free));
+                break;
+            case UVM_DEFERRED_FREE_OBJECT_TYPE_DMA_BUF_ATTACHMENT:
+                uvm_va_range_dma_buf_attach_deferred_free(
+                        container_of(object, uvm_dma_buf_attach_deferred_t, deferred_free));
                 break;
             default:
                 UVM_ASSERT_MSG(0, "Invalid type %d\n", object->type);
@@ -2016,6 +2134,7 @@ NV_STATUS uvm_api_enable_peer_access(UVM_ENABLE_PEER_ACCESS_PARAMS *params, stru
 
     uvm_mutex_lock(&g_uvm_global.global_lock);
     status = retain_pcie_peers_from_uuids(va_space, &params->gpuUuidA, &params->gpuUuidB, &gpu0, &gpu1);
+
     uvm_mutex_unlock(&g_uvm_global.global_lock);
     if (status != NV_OK)
         return status;
@@ -2086,40 +2205,6 @@ error:
     return status;
 }
 
-bool uvm_va_space_pageable_mem_access_supported(uvm_va_space_t *va_space)
-{
-    // Any pageable memory access requires that we have mm_struct association
-    // via va_space_mm.
-    if (!uvm_va_space_mm_enabled(va_space))
-        return false;
-
-    // We might have systems with both ATS and HMM support. ATS gets priority.
-    if (g_uvm_global.ats.supported)
-        return g_uvm_global.ats.enabled;
-
-    return uvm_hmm_is_enabled(va_space);
-}
-
-NV_STATUS uvm_test_get_pageable_mem_access_type(UVM_TEST_GET_PAGEABLE_MEM_ACCESS_TYPE_PARAMS *params,
-                                                 struct file *filp)
-{
-    uvm_va_space_t *va_space = uvm_va_space_get(filp);
-
-    params->type = UVM_TEST_PAGEABLE_MEM_ACCESS_TYPE_NONE;
-
-    if (uvm_va_space_pageable_mem_access_supported(va_space)) {
-        if (g_uvm_global.ats.enabled)
-            params->type = UVM_TEST_PAGEABLE_MEM_ACCESS_TYPE_ATS_DRIVER;
-        else
-            params->type = UVM_TEST_PAGEABLE_MEM_ACCESS_TYPE_HMM;
-    }
-    else if (uvm_va_space_mm_enabled(va_space)) {
-        params->type = UVM_TEST_PAGEABLE_MEM_ACCESS_TYPE_MMU_NOTIFIER;
-    }
-
-    return NV_OK;
-}
-
 NV_STATUS uvm_test_flush_deferred_work(UVM_TEST_FLUSH_DEFERRED_WORK_PARAMS *params, struct file *filp)
 {
     UvmTestDeferredWorkType work_type = params->work_type;
@@ -2133,7 +2218,7 @@ NV_STATUS uvm_test_flush_deferred_work(UVM_TEST_FLUSH_DEFERRED_WORK_PARAMS *para
     }
 }
 
-NV_STATUS uvm_test_enable_nvlink_peer_access(UVM_TEST_ENABLE_NVLINK_PEER_ACCESS_PARAMS *params, struct file *filp)
+NV_STATUS uvm_test_enable_static_peer_access(UVM_TEST_ENABLE_STATIC_PEER_ACCESS_PARAMS *params, struct file *filp)
 {
     uvm_va_space_t *va_space = uvm_va_space_get(filp);
     NV_STATUS status = NV_OK;
@@ -2150,17 +2235,18 @@ NV_STATUS uvm_test_enable_nvlink_peer_access(UVM_TEST_ENABLE_NVLINK_PEER_ACCESS_
         !gpu1 ||
         uvm_id_equal(gpu0->id, gpu1->id) ||
         uvm_gpus_are_smc_peers(gpu0, gpu1) ||
-        uvm_parent_gpu_peer_link_type(gpu0->parent, gpu1->parent) < UVM_GPU_LINK_NVLINK_1) {
+        ((uvm_parent_gpu_peer_link_type(gpu0->parent, gpu1->parent) < UVM_GPU_LINK_NVLINK_1) &&
+         !uvm_parent_gpus_are_bar1_peers(gpu0->parent, gpu1->parent))) {
         uvm_va_space_up_write(va_space);
         return NV_ERR_INVALID_DEVICE;
     }
 
     pair_index = uvm_gpu_pair_index(gpu0->id, gpu1->id);
 
-    // NVLink peers are automatically enabled in the VA space at VA space
-    // registration time. In order to avoid tests having to keep track of the
-    // different initial state for PCIe and NVLink peers, we just return NV_OK
-    // if NVLink peer were already enabled.
+    // NVLink and BAR1 peers are automatically enabled in the VA space at VA
+    // space registration time. In order to avoid tests having to keep track of
+    // the different initial state for PCIe and NVLink peers, we just return
+    // NV_OK if NVLink peer were already enabled.
     if (test_bit(pair_index, va_space->enabled_peers))
         status = NV_OK;
     else
@@ -2171,7 +2257,7 @@ NV_STATUS uvm_test_enable_nvlink_peer_access(UVM_TEST_ENABLE_NVLINK_PEER_ACCESS_
     return status;
 }
 
-NV_STATUS uvm_test_disable_nvlink_peer_access(UVM_TEST_DISABLE_NVLINK_PEER_ACCESS_PARAMS *params, struct file *filp)
+NV_STATUS uvm_test_disable_static_peer_access(UVM_TEST_DISABLE_STATIC_PEER_ACCESS_PARAMS *params, struct file *filp)
 {
     uvm_va_space_t *va_space = uvm_va_space_get(filp);
     NV_STATUS status = NV_OK;
@@ -2193,7 +2279,8 @@ NV_STATUS uvm_test_disable_nvlink_peer_access(UVM_TEST_DISABLE_NVLINK_PEER_ACCES
         goto error;
     }
 
-    if (!uvm_va_space_nvlink_peer_enabled(va_space, gpu0, gpu1)) {
+    if (!uvm_va_space_nvlink_peer_enabled(va_space, gpu0, gpu1) &&
+        !uvm_va_space_bar1_peer_enabled(va_space, gpu0, gpu1)) {
         status = NV_ERR_INVALID_DEVICE;
         goto error;
     }
@@ -2228,6 +2315,7 @@ NV_STATUS uvm_test_va_space_inject_error(UVM_TEST_VA_SPACE_INJECT_ERROR_PARAMS *
     va_space->test.parent_gpu_error.isr_access_counters_alloc = params->gpu_isr_access_counters_alloc;
     va_space->test.parent_gpu_error.isr_access_counters_alloc_stats_cpu =
         params->gpu_isr_access_counters_alloc_stats_cpu;
+    va_space->test.parent_gpu_error.disable_devmem = params->disable_devmem;
 
     return NV_OK;
 }
@@ -2386,6 +2474,9 @@ uvm_service_block_context_t *uvm_service_block_context_alloc(struct mm_struct *m
     if (!service_context)
         return NULL;
 
+    if (UVM_IS_DEBUG())
+        memset(service_context, 0xff, sizeof(*service_context));
+
     service_context->block_context = uvm_va_block_context_alloc(mm);
     if (!service_context->block_context) {
         uvm_kvfree(service_context);
@@ -2479,13 +2570,11 @@ static void service_block_context_cpu_free(uvm_service_block_context_t *service_
     uvm_spin_unlock(&g_cpu_service_block_context_list_lock);
 }
 
-static vm_fault_t uvm_va_space_cpu_fault(uvm_va_space_t *va_space,
-                                         struct vm_area_struct *vma,
-                                         struct vm_fault *vmf,
-                                         bool is_hmm)
+static vm_fault_t uvm_va_space_cpu_fault(uvm_va_space_t *va_space, struct vm_fault *vmf, bool is_hmm)
 {
     uvm_va_block_t *va_block;
-    NvU64 fault_addr = nv_page_fault_va(vmf);
+    NvU64 fault_addr = vmf->address;
+    struct vm_area_struct *vma = vmf->vma;
     bool is_write = vmf->flags & FAULT_FLAG_WRITE;
     NV_STATUS status = uvm_global_get_status();
     bool tools_enabled;
@@ -2517,6 +2606,10 @@ static vm_fault_t uvm_va_space_cpu_fault(uvm_va_space_t *va_space,
         goto unlock;
     }
 
+    // The loop can exit early (before uvm_va_block_cpu_fault()), at which
+    // point the did_migrate flag can be un-initialized. It is later checked
+    // to determine if the fault was a major fault.
+    service_context->cpu_fault.did_migrate = false;
     service_context->cpu_fault.wakeup_time_stamp = 0;
     service_context->num_retries = 0;
 
@@ -2538,6 +2631,7 @@ static vm_fault_t uvm_va_space_cpu_fault(uvm_va_space_t *va_space,
     // for the purpose of lock ordering and we don't rely on it being in write
     // anywhere so just record it as read mode in all cases.
     uvm_record_lock_mmap_lock_read(vma->vm_mm);
+
 
     do {
         bool do_sleep = false;
@@ -2686,18 +2780,13 @@ convert_error:
     }
 }
 
-vm_fault_t uvm_va_space_cpu_fault_managed(uvm_va_space_t *va_space,
-                                          struct vm_area_struct *vma,
-                                          struct vm_fault *vmf)
+vm_fault_t uvm_va_space_cpu_fault_managed(uvm_va_space_t *va_space, struct vm_fault *vmf)
 {
-    UVM_ASSERT(va_space == uvm_va_space_get(vma->vm_file));
-
-    return uvm_va_space_cpu_fault(va_space, vma, vmf, false);
+    UVM_ASSERT(va_space == uvm_va_space_get(vmf->vma->vm_file));
+    return uvm_va_space_cpu_fault(va_space, vmf, false);
 }
 
-vm_fault_t uvm_va_space_cpu_fault_hmm(uvm_va_space_t *va_space,
-                                      struct vm_area_struct *vma,
-                                      struct vm_fault *vmf)
+vm_fault_t uvm_va_space_cpu_fault_hmm(uvm_va_space_t *va_space, struct vm_fault *vmf)
 {
-    return uvm_va_space_cpu_fault(va_space, vma, vmf, true);
+    return uvm_va_space_cpu_fault(va_space, vmf, true);
 }

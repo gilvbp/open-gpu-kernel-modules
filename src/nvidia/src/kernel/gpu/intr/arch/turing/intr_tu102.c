@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2017-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2017-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -25,12 +25,12 @@
 #include "kernel/gpu/intr/intr.h"
 #include "gpu/gpu.h"
 #include "kernel/gpu/intr/engine_idx.h"
+#include "kernel/gpu/gr/kernel_graphics.h"
 #include "gpu/bif/kernel_bif.h"
 #include "gpu/timer/objtmr.h"
 #include "gpu/uvm/uvm.h"
 #include "os/os.h"
 #include "vgpu/vgpu_events.h"
-#include "vgpu/rpc.h"
 #include "gpu/mmu/kern_gmmu.h"
 #include "libraries/nvport/nvport.h"
 #include "gpu/disp/kern_disp.h"
@@ -127,6 +127,7 @@ intrStateLoad_TU102
         if ((pEntry->intrVectorNonStall != NV_INTR_VECTOR_INVALID)
             )
         {
+            NV_PRINTF(LEVEL_INFO, "Enabling non-stall interrupt vector 0x%x\n", pEntry->intrVectorNonStall);
             intrEnableLeaf_HAL(pGpu, pIntr, pEntry->intrVectorNonStall);
         }
     }
@@ -184,7 +185,9 @@ intrCacheIntrFields_TU102
     // interrupts (other interrupts are either not disabled or disabled
     // selectively at leaf level)
     //
-    pIntr->intrTopEnMask |= intrGetIntrTopLockedMask(pGpu, pIntr);
+    pIntr->intrTopEnMask |= intrGetIntrTopLockedMask_HAL(pIntr);
+
+    intrCachePreemptIntrVectors_HAL(pGpu, pIntr);
 
     // Cache client owned, shared interrupt, and display vectors for ease of use later
     pIntr->accessCntrIntrVector      = intrGetVectorFromEngineId(pGpu, pIntr, MC_ENGINE_IDX_ACCESS_CNTR, NV_FALSE);
@@ -225,19 +228,17 @@ intrCacheIntrFields_TU102
         // assumed to be true)
         //
         NV2080_INTR_CATEGORY_SUBTREE_MAP uvmOwned;
-        NvU32 accessCntrSubtree = NV_CTRL_INTR_GPU_VECTOR_TO_SUBTREE(
-            pIntr->accessCntrIntrVector);
+        NvU64 accessCntrSubtreeMask = NVBIT64(NV_CTRL_INTR_GPU_VECTOR_TO_SUBTREE(
+                                      pIntr->accessCntrIntrVector));
         NV_ASSERT_OK_OR_RETURN(
             intrGetSubtreeRange(pIntr,
                                 NV2080_INTR_CATEGORY_UVM_OWNED,
                                 &uvmOwned));
-        if (!(uvmOwned.subtreeStart <= accessCntrSubtree &&
-              accessCntrSubtree     <= uvmOwned.subtreeEnd))
+        if (uvmOwned.subtreeMask != accessCntrSubtreeMask)
         {
             NV_PRINTF(LEVEL_ERROR,
                 "UVM owned interrupt vector for access counter is in an unexpected subtree\n"
-                "Expected range = [0x%x, 0x%x], actual = 0x%x\n",
-                uvmOwned.subtreeStart, uvmOwned.subtreeEnd, accessCntrSubtree);
+                "Expected mask = 0x%llx, actual = 0x%llx\n", uvmOwned.subtreeMask, accessCntrSubtreeMask);
             DBG_BREAKPOINT();
             status = NV_ERR_GENERIC;
             goto exit;
@@ -254,15 +255,17 @@ intrCacheIntrFields_TU102
         // Assert to make sure we have only one client shared subtree.
         // The below code assumes that.
         //
-        NV_ASSERT_OR_RETURN(uvmShared.subtreeStart == uvmShared.subtreeEnd,
-                            NV_ERR_INVALID_STATE);
+        NvU64 lowestSubtreeIdx = uvmShared.subtreeMask;
+        // This is a destructive operation
+        LOWESTBITIDX_64(lowestSubtreeIdx);
+        NV_ASSERT_OR_RETURN(ONEBITSET(uvmShared.subtreeMask), NV_ERR_INVALID_STATE);
 
         // Now cache the leaf enable mask for the subtree shared with the client
         NvU32 leafEnHi = intrReadRegLeafEnSet_HAL(pGpu, pIntr,
-            NV_CTRL_INTR_SUBTREE_TO_LEAF_IDX_START(uvmShared.subtreeStart),
+            NV_CTRL_INTR_SUBTREE_TO_LEAF_IDX_START(lowestSubtreeIdx),
             NULL);
         NvU32 leafEnLo = intrReadRegLeafEnSet_HAL(pGpu, pIntr,
-            NV_CTRL_INTR_SUBTREE_TO_LEAF_IDX_END(uvmShared.subtreeStart),
+            NV_CTRL_INTR_SUBTREE_TO_LEAF_IDX_END(lowestSubtreeIdx),
             NULL);
 
         pIntr->uvmSharedCpuLeafEn = ((NvU64)(leafEnHi) << 32) | leafEnLo;
@@ -465,8 +468,11 @@ _intrEnableStall_TU102
         // Assert to make sure we have only one client shared subtree.
         // The below code assumes that.
         //
-        NV_ASSERT(uvmShared.subtreeStart == uvmShared.subtreeEnd);
-        idx = uvmShared.subtreeStart;
+        NvU64 lowestSubtreeIdx = uvmShared.subtreeMask;
+        // This is a destructive operation
+        LOWESTBITIDX_64(lowestSubtreeIdx);
+        NV_ASSERT(ONEBITSET(uvmShared.subtreeMask));
+        idx = lowestSubtreeIdx;
     }
 
     if (NvU64_HI32(pIntr->uvmSharedCpuLeafEn) != 0)
@@ -554,8 +560,11 @@ _intrDisableStall_TU102
         // Assert to make sure we have only one client shared subtree.
         // The below code assumes that.
         //
-        NV_ASSERT(uvmShared.subtreeStart == uvmShared.subtreeEnd);
-        idx = uvmShared.subtreeStart;
+        NvU64 lowestSubtreeIdx = uvmShared.subtreeMask;
+        // This is a destructive operation
+        LOWESTBITIDX_64(lowestSubtreeIdx);
+        NV_ASSERT(ONEBITSET(uvmShared.subtreeMask));
+        idx = lowestSubtreeIdx;
     }
 
     if (!gpuIsStateLoaded(pGpu))
@@ -654,7 +663,65 @@ intrClearLeafVector_TU102
 }
 
 /*!
+ * @brief Checks if the given interrupt is pending at the top level INTR_CTRL interrupt tree
+ *
+ * @param[in]   pGpu          OBJGPU pointer
+ * @param[in]   pIntr         Intr pointer
+ * @param[in]   engIdx        the MC_ENGINE_IDX
+ * @param[in]   intrVector    intrVector if known already
+ * @param[in]   pThreadState  thread state node pointer
+ */
+NvBool
+intrIsPending_TU102
+(
+    OBJGPU            *pGpu,
+    Intr              *pIntr,
+    NvU16              engIdx,
+    NvU32              intrVector,
+    THREAD_STATE_NODE *pThreadState
+)
+{
+    NvBool bPending = NV_FALSE;
+    MC_ENGINE_BITVECTOR engines;
+
+    NV_ASSERT(engIdx < MC_ENGINE_IDX_MAX);
+
+    if (intrVector == NV_INTR_VECTOR_INVALID)
+    {
+        //
+        // Don't assert if intrVector is invalid since it
+        // may just be auxiliary.
+        //
+        INTR_TABLE_ENTRY *pEntry = intrGetInterruptTableEntryFromEngineId(
+                  pGpu, pIntr, engIdx, NV_FALSE);
+        NV_ASSERT_OR_RETURN(pEntry != NULL, NV_FALSE);
+        intrVector = pEntry->intrVector;
+    }
+
+    if (intrVector != NV_INTR_VECTOR_INVALID)
+    {
+        bPending = intrIsVectorPending_HAL(pGpu, pIntr, intrVector, pThreadState);
+
+        if (bPending)
+        {
+            return NV_TRUE;
+        }
+    }
+
+    bitVectorClrAll(&engines);
+    intrGetAuxiliaryPendingStall_HAL(pGpu, pIntr, &engines, NV_FALSE, engIdx, pThreadState);
+
+    return bitVectorTest(&engines, engIdx);
+}
+
+/*!
  * @brief Checks if the given interrupt vector is pending at the dev_ctrl LEAF level
+ *        This is an internal implementation of the intr module and should not be
+ *        used directly by other modules. Other modules should use intrIsPending_HAL
+ *        for a generic interface that works across generations and doesn't expose the
+ *        intrVector to the module. Extenuating circumstances, such as the interrupt
+ *        table not being initialized, can still use this.
+ *
  *
  * @param[in]   pGpu          OBJGPU pointer
  * @param[in]   pIntr         Intr pointer
@@ -755,12 +822,84 @@ intrGetLocklessVectorsInRmSubtree_TU102
     }
 }
 
+/*!
+ * @brief read all leaf interrupt registers into an array
+ *
+ * @param[in]   pGpu       OBJGPU pointer
+ * @param[in]   pIntr      Intr pointer
+ * @param[in]   bUseCachedRegVal       whether to use the cached value of leaf 4 instead of reading it
+ * @param[in]   cachedStaticRegVal     the cached value of leaf 4 if bUseCachedRegVal is true
+ * @param[out]  pLeafVals  array that leaf values will be returned in.
+ *                         assumes that it is sufficiently large
+ */
+static NV_STATUS
+_intrGetLeafStatus_TU102
+(
+    OBJGPU             *pGpu,
+    Intr               *pIntr,
+    NvBool              bUseCachedRegVal,
+    NvU32               cachedStaticRegVal,
+    NvU32              *pLeafVals,
+    THREAD_STATE_NODE  *pThreadState
+)
+{
+    NvU32 subtreeIndex;
+    NvU32 leafIndex;
+    NvU32 lastLeafIndex;
+
+    FOR_EACH_INDEX_IN_MASK(64, subtreeIndex,
+                           intrGetIntrTopLegacyStallMask_HAL(pIntr))
+    {
+        //
+        // The leafIndex and lastLeafIndex is computed from legacy stall tree.
+        // RM ensure that these two numbers are less than NV_MAX_INTR_LEAVES before.
+        // calling into this function.
+        //
+        leafIndex = NV_CTRL_INTR_SUBTREE_TO_LEAF_IDX_START(subtreeIndex);
+        lastLeafIndex = NV_CTRL_INTR_SUBTREE_TO_LEAF_IDX_END(subtreeIndex);
+
+        if (pIntr->getProperty(pIntr, PDB_PROP_INTR_READ_ONLY_EVEN_NUMBERED_INTR_LEAF_REGS))
+        {
+            //
+            // Since we know that on Turing, only one leaf per subtree has valid
+            // interrupts, optimize to only read those leaf registers.
+            //
+            if ((leafIndex == 4) && bUseCachedRegVal)
+            {
+                pLeafVals[leafIndex] = cachedStaticRegVal;
+            }
+            else
+            {
+                pLeafVals[leafIndex] = intrReadRegLeaf_HAL(pGpu, pIntr, leafIndex, pThreadState);
+            }
+        }
+        else
+        {
+            for (; leafIndex <= lastLeafIndex; leafIndex++)
+            {
+                if ((leafIndex == 4) && bUseCachedRegVal)
+                {
+                    pLeafVals[leafIndex] = cachedStaticRegVal;
+                }
+                else
+                {
+                    pLeafVals[leafIndex] = intrReadRegLeaf_HAL(pGpu, pIntr, leafIndex, pThreadState);
+                }
+
+            }
+        }
+    } FOR_EACH_INDEX_IN_MASK_END
+
+    return NV_OK;
+}
 
 /*!
  * @brief Gets list of engines with pending stalling interrupts as per the interrupt trees
  *
  * @param[in]  pGpu
  * @param[in]  pIntr
+ * @param[in]  bUseCachedRegVal       whether to use the cached value of leaf 4 instead of reading it
+ * @param[in]  cachedStaticRegVal     the cached value of leaf 4 if bUseCachedRegVal is true
  * @param[out] pEngines     List of engines that have pending stall interrupts
  * @param[in]  pThreadState
  *
@@ -771,11 +910,12 @@ intrGetPendingStallEngines_TU102
 (
     OBJGPU              *pGpu,
     Intr                *pIntr,
+    NvBool               bUseCachedRegVal,
+    NvU32                cachedStaticRegVal,
     MC_ENGINE_BITVECTOR *pEngines,
     THREAD_STATE_NODE   *pThreadState
 )
 {
-    KernelGmmu *pKernelGmmu = GPU_GET_KERNEL_GMMU(pGpu);
     InterruptTable    *pIntrTable;
     InterruptTableIter iter;
     NvU64 sanityCheckSubtreeMask = 0;
@@ -783,10 +923,15 @@ intrGetPendingStallEngines_TU102
     NV_ASSERT(numIntrLeaves <= NV_MAX_INTR_LEAVES);
     NvU32 intrLeafValues[NV_MAX_INTR_LEAVES];
 
-    sanityCheckSubtreeMask = intrGetIntrTopLegacyStallMask(pIntr);
+    sanityCheckSubtreeMask = intrGetIntrTopLegacyStallMask_HAL(pIntr);
 
     portMemSet(intrLeafValues, 0, numIntrLeaves * sizeof(NvU32));
-    bitVectorClrAll(pEngines);
+
+    // there are cached values in pEngines already, so don't clear it
+    if (!bUseCachedRegVal)
+    {
+        bitVectorClrAll(pEngines);
+    }
 
     // dev_ctrl tree is not used for legacy-vGPU
     if (IS_VIRTUAL_WITHOUT_SRIOV(pGpu))
@@ -794,7 +939,12 @@ intrGetPendingStallEngines_TU102
         return NV_OK;
     }
 
-    NV_ASSERT_OK_OR_RETURN(intrGetLeafStatus_HAL(pGpu, pIntr, intrLeafValues, pThreadState));
+    NV_ASSERT_OK_OR_RETURN(_intrGetLeafStatus_TU102(pGpu,
+                                                    pIntr,
+                                                    bUseCachedRegVal,
+                                                    cachedStaticRegVal,
+                                                    intrLeafValues,
+                                                    pThreadState));
     NV_ASSERT_OK_OR_RETURN(intrGetInterruptTable_HAL(pGpu, pIntr, &pIntrTable));
 
     for (iter = vectIterAll(pIntrTable); vectIterNext(&iter);)
@@ -850,7 +1000,78 @@ intrGetPendingStallEngines_TU102
         bitVectorSet(pEngines, pEntry->mcEngine);
     }
 
-    if (pKernelGmmu != NULL)
+    return NV_OK;
+}
+
+
+void intrGetAuxiliaryPendingStall_TU102
+(
+    OBJGPU              *pGpu,
+    Intr                *pIntr,
+    MC_ENGINE_BITVECTOR *pEngines,
+    NvBool               bGetAll,
+    NvU16                engIdx,
+    THREAD_STATE_NODE   *pThreadState
+)
+{
+    KernelGmmu            *pKernelGmmu = GPU_GET_KERNEL_GMMU(pGpu);
+    OBJTMR                *pTmr = GPU_GET_TIMER(pGpu);
+    KernelDisplay         *pKernelDisplay = GPU_GET_KERNEL_DISPLAY(pGpu);
+    KernelGraphicsManager *pKernelGraphicsManager = GPU_GET_KERNEL_GRAPHICS_MANAGER(pGpu);
+    NvU8 i;
+
+    if ((bGetAll || (engIdx == MC_ENGINE_IDX_VGPU)) &&
+        (IS_VIRTUAL(pGpu) && vgpuGetPendingEvent(pGpu, pThreadState)))
+    {
+        bitVectorSet(pEngines, MC_ENGINE_IDX_VGPU);
+    }
+
+    // No register reads here, no need to filter on engIdx
+    if ((pKernelDisplay != NULL) && kdispGetDeferredVblankHeadMask(pKernelDisplay))
+    {
+        // Deferred vblank is pending which we need to handle
+        if (pKernelDisplay->getProperty(pKernelDisplay, PDB_PROP_KDISP_HAS_SEPARATE_LOW_LATENCY_LINE))
+            bitVectorSet(pEngines, MC_ENGINE_IDX_DISP_LOW);
+        else
+            bitVectorSet(pEngines, MC_ENGINE_IDX_DISP);
+    }
+
+    // No register reads here, no need to filter on engIdx
+    if ((pKernelGraphicsManager != NULL) && (fecsGetCtxswLogConsumerCount(pGpu, pKernelGraphicsManager) > 0))
+    {
+        //
+        // WARNING: This loop must not call any GR HALs or
+        //          access any PGRAPH registers
+        //
+        for (i = 0; i < GPU_MAX_GRS; i++)
+        {
+            KernelGraphics *pKernelGraphics = GPU_GET_KERNEL_GRAPHICS(pGpu, i);
+            if ((pKernelGraphics != NULL) &&
+                kgraphicsIsIntrDrivenCtxswLoggingEnabled(pGpu, pKernelGraphics) &&
+                fecsIsIntrPending(pGpu, pKernelGraphics))
+            {
+                bitVectorSet(pEngines, MC_ENGINE_IDX_GRn_FECS_LOG(i));
+            }
+        }
+    }
+
+    if ((bGetAll || (engIdx == MC_ENGINE_IDX_TMR)) && (pTmr != NULL))
+    {
+        NvU32 retVal;
+
+        tmrGetIntrStatus_HAL(pGpu, pTmr, &retVal, pThreadState);
+        if (retVal != 0)
+        {
+            bitVectorSet(pEngines, MC_ENGINE_IDX_TMR);
+        }
+    }
+
+    if (bGetAll || (engIdx == MC_ENGINE_IDX_GMMU))
+    {
+        intrGetGmmuInterrupts(pGpu, pIntr, pEngines, pThreadState);
+    }
+
+    if ((bGetAll || (engIdx == MC_ENGINE_IDX_GMMU)) && (pKernelGmmu != NULL))
     {
         NvBool bRmOwnsReplayableFault = !!(pKernelGmmu->uvmSharedIntrRmOwnsMask & RM_UVM_SHARED_INTR_MASK_MMU_REPLAYABLE_FAULT_NOTIFY);
         NvBool bRmOwnsAccessCntr      = !!(pKernelGmmu->uvmSharedIntrRmOwnsMask & RM_UVM_SHARED_INTR_MASK_HUB_ACCESS_COUNTER_NOTIFY);
@@ -876,8 +1097,8 @@ intrGetPendingStallEngines_TU102
         }
     }
 
-    return NV_OK;
 }
+
 
 /*!
  * @brief Checks and services MMU non=replayable fault interrupts that may not
@@ -958,8 +1179,6 @@ intrRetriggerTopLevel_TU102
     // Toggle the top level interrupt enables for all interrupts whose top
     // level enables are not toggled during RM lock acquire/release.
     //
-    if (pGpu->getProperty(pGpu, PDB_PROP_GPU_ALTERNATE_TREE_HANDLE_LOCKLESS) &&
-        pGpu->getProperty(pGpu, PDB_PROP_GPU_ALTERNATE_TREE_ENABLED))
     {
         //
         // 1. If the alternate tree (nonstall tree) is handled "lockless", it
@@ -1015,54 +1234,99 @@ intrRetriggerTopLevel_TU102
 }
 
 /*!
- * @brief read all leaf interrupt registers into an array
+ * @brief Gets list of engines with pending stalling interrupts as per the interrupt trees
  *
- * @param[in]   pGpu       OBJGPU pointer
- * @param[in]   pIntr      Intr pointer
- * @param[out]  pLeafVals  array that leaf values will be returned in.
- *                         assumes that it is sufficiently large
+ * @param[in]  pGpu
+ * @param[in]  pIntr
+ * @param[out] pStaticRegVal cached value of the main static interrupt register. For Turing+, it's leaf 4
+ * @param[out] pEngines      List of engines that have pending stall interrupts
+ * @param[in]  pThreadState
+ *
+ * @return NV_OK if the list of engines that have pending stall interrupts was retrieved
  */
 NV_STATUS
-intrGetLeafStatus_TU102
+intrGetPendingDispLowLatencyAndStaticReg_TU102
 (
-    OBJGPU             *pGpu,
-    Intr               *pIntr,
-    NvU32              *pLeafVals,
-    THREAD_STATE_NODE  *pThreadState
+    OBJGPU              *pGpu,
+    Intr                *pIntr,
+    NvU32               *pStaticRegVal,
+    MC_ENGINE_BITVECTOR *pEngines,
+    THREAD_STATE_NODE   *pThreadState
 )
 {
-    NvU32 subtreeIndex;
-    NvU32 leafIndex;
+    NvU32 bit;
+    NvU32 val;
 
-    FOR_EACH_INDEX_IN_MASK(64, subtreeIndex,
-                           intrGetIntrTopLegacyStallMask(pIntr))
+    *pStaticRegVal = 0;
+    bitVectorClrAll(pEngines);
+
+    if (IS_GPU_GC6_STATE_ENTERED(pGpu))
     {
-        leafIndex = NV_CTRL_INTR_SUBTREE_TO_LEAF_IDX_START(subtreeIndex);
-        if (pIntr->getProperty(pIntr, PDB_PROP_INTR_READ_ONLY_EVEN_NUMBERED_INTR_LEAF_REGS))
-        {
-            //
-            // Since we know that on Turing, only one leaf per subtree has valid
-            // interrupts, optimize to only read those leaf registers.
-            //
-            pLeafVals[leafIndex] = intrReadRegLeaf_HAL(pGpu, pIntr, leafIndex, pThreadState);
-        }
-        else
-        {
-            for (; leafIndex <= NV_CTRL_INTR_SUBTREE_TO_LEAF_IDX_END(subtreeIndex); leafIndex++)
-            {
-                pLeafVals[leafIndex] = intrReadRegLeaf_HAL(pGpu, pIntr, leafIndex, pThreadState);
-            }
-        }
-    } FOR_EACH_INDEX_IN_MASK_END
+        return NV_ERR_GPU_NOT_FULL_POWER;
+    }
+
+    if (!API_GPU_ATTACHED_SANITY_CHECK(pGpu))
+    {
+        return NV_ERR_GPU_IS_LOST;
+    }
+
+    val = intrReadRegLeaf_HAL(pGpu, pIntr, 4, pThreadState);
+    *pStaticRegVal = val;
+
+    if (pIntr->displayIntrVector == NV_INTR_VECTOR_INVALID)
+    {
+        *pStaticRegVal = val;
+        return NV_OK;
+    }
+
+    bit = NV_CTRL_INTR_GPU_VECTOR_TO_LEAF_BIT(pIntr->displayIntrVector);
+
+    if (val & NVBIT32(bit))
+        bitVectorSet(pEngines, MC_ENGINE_IDX_DISP);
+
+    //
+    // Clear the value since it is already evaluated into the pEngines and we don't
+    // want to re-evaluate it from the static reg later
+    // on turing, we still do want to evaluate this for non-low latency
+    // and that is already taken into account in the  pEngines that we return
+    //
+    *pStaticRegVal = (val &~ NVBIT32(bit));
 
     return NV_OK;
 }
 
+NV_STATUS
+intrGetRemainingPendingStall_TU102
+(
+    OBJGPU              *pGpu,
+    Intr                *pIntr,
+    NvU32                staticRegVal,
+    MC_ENGINE_BITVECTOR *pEngines,
+    THREAD_STATE_NODE   *pThreadState
+)
+{
+    if (IS_GPU_GC6_STATE_ENTERED(pGpu))
+    {
+        return NV_ERR_GPU_NOT_FULL_POWER;
+    }
+
+    if (!API_GPU_ATTACHED_SANITY_CHECK(pGpu))
+    {
+        return NV_ERR_GPU_IS_LOST;
+    }
+
+    NV_ASSERT_OK_OR_RETURN(intrGetPendingStallEngines_HAL(pGpu, pIntr, NV_TRUE, staticRegVal, pEngines, pThreadState));
+    intrGetAuxiliaryPendingStall_HAL(pGpu, pIntr, pEngines, NV_TRUE, MC_ENGINE_IDX_NULL, pThreadState);
+
+    return NV_OK;
+}
+
+
+
 /*!
  * @brief Returns a bitfield with only MC_ENGINE_IDX_DISP set if it's pending in hardware
  *        On Turing+, there are multiple stall interrupt registers, and reading them
- *        all in the top half would be expensive. To saitsfy bug 3220319, only find out
- *        if display interrupt is pending. Fix this in bug 3279300.
+ *        all in the top half would be expensive.
  *        The MC_ENGINE_IDX_DISP that this function reports conflates both the low latency display
  *        interrupts and other display interrupts in architectures supported by this HAL.
  *
@@ -1115,10 +1379,7 @@ intrGetPendingLowLatencyHwDisplayIntr_TU102
  * The PMC_INTR_MASK HW registers were deprecated in Pascal, but the Pascal-Volta interrupt
  * code still emulates them in SW. The Turing+ code did not implement any of the masking code,
  * but as seen in bug 3152190, the ability to leave the display interupt unmasked is still
- * needed. The ability to unmask the interrupts to enable them to show up in interrupt registers
- * is not needed, so this call is not needed at callsites that just do that
- * (_intrEnterCriticalSection / _intrExitCriticalSection)
- * This whole interrupts code mess needs refactored - bug 3279300
+ * needed.
  *
  * @param[in] pGpu
  * @param[in] pIntr
@@ -1185,7 +1446,8 @@ intrDumpState_TU102
     }
 
     NV_PRINTF(LEVEL_INFO, "MC Interrupt table:\n");
-    intrGetInterruptTable_HAL(pGpu, pIntr, &pIntrTable);
+    NV_ASSERT_OR_RETURN_VOID(
+        intrGetInterruptTable_HAL(pGpu, pIntr, &pIntrTable) == NV_OK);
 
     for (i = 0, iter = vectIterAll(pIntrTable); vectIterNext(&iter); i++)
     {
@@ -1209,25 +1471,31 @@ intrInitSubtreeMap_TU102
     Intr   *pIntr
 )
 {
+    NvU8 i;
     NV2080_INTR_CATEGORY_SUBTREE_MAP *pCategoryEngine =
         &pIntr->subtreeMap[NV2080_INTR_CATEGORY_ESCHED_DRIVEN_ENGINE];
-    pCategoryEngine->subtreeStart = NV_CPU_INTR_STALL_SUBTREE_START;
-    pCategoryEngine->subtreeEnd   = NV_CPU_INTR_STALL_SUBTREE_LAST;
+    for (i = NV_CPU_INTR_STALL_SUBTREE_START; i <= NV_CPU_INTR_STALL_SUBTREE_LAST; i++)
+    {
+        pCategoryEngine->subtreeMask |= NVBIT64(i);
+    }
 
     NV2080_INTR_CATEGORY_SUBTREE_MAP *pCategoryEngineNotification =
         &pIntr->subtreeMap[NV2080_INTR_CATEGORY_ESCHED_DRIVEN_ENGINE_NOTIFICATION];
-    pCategoryEngineNotification->subtreeStart = NV_VIRTUAL_FUNCTION_PRIV_CPU_INTR_TOP_SUBTREE(0);
-    pCategoryEngineNotification->subtreeEnd   = NV_VIRTUAL_FUNCTION_PRIV_CPU_INTR_TOP_SUBTREE(0);
+    pCategoryEngineNotification->subtreeMask |= NVBIT64(NV_VIRTUAL_FUNCTION_PRIV_CPU_INTR_TOP_SUBTREE(0));
 
     NV2080_INTR_CATEGORY_SUBTREE_MAP *pCategoryUvmOwned =
         &pIntr->subtreeMap[NV2080_INTR_CATEGORY_UVM_OWNED];
-    pCategoryUvmOwned->subtreeStart = NV_CPU_INTR_UVM_SUBTREE_START;
-    pCategoryUvmOwned->subtreeEnd   = NV_CPU_INTR_UVM_SUBTREE_LAST;
+    for (i = NV_CPU_INTR_UVM_SUBTREE_START; i <= NV_CPU_INTR_UVM_SUBTREE_LAST; i++)
+    {
+        pCategoryUvmOwned->subtreeMask |= NVBIT64(i);
+    }
 
     NV2080_INTR_CATEGORY_SUBTREE_MAP *pCategoryUvmShared =
         &pIntr->subtreeMap[NV2080_INTR_CATEGORY_UVM_SHARED];
-    pCategoryUvmShared->subtreeStart = NV_CPU_INTR_UVM_SHARED_SUBTREE_START;
-    pCategoryUvmShared->subtreeEnd   = NV_CPU_INTR_UVM_SHARED_SUBTREE_LAST;
+    for (i = NV_CPU_INTR_UVM_SHARED_SUBTREE_START; i <= NV_CPU_INTR_UVM_SHARED_SUBTREE_LAST; i++)
+    {
+        pCategoryUvmShared->subtreeMask |= NVBIT64(i);
+    }
 
     return NV_OK;
 }
@@ -1267,6 +1535,9 @@ intrGetIntrTopNonStallMask_TU102
     ct_assert(NV_CPU_INTR_NOSTALL_SUBTREE_HIGHEST < NV_VIRTUAL_FUNCTION_PRIV_CPU_INTR_LEAF__SIZE_1);
     ct_assert(NV_CPU_INTR_NOSTALL_SUBTREE_HIGHEST < NV_VIRTUAL_FUNCTION_PRIV_CPU_INTR_LEAF_EN_SET__SIZE_1);
     ct_assert(NV_CPU_INTR_NOSTALL_SUBTREE_HIGHEST < NV_VIRTUAL_FUNCTION_PRIV_CPU_INTR_LEAF_EN_CLEAR__SIZE_1);
+
+    // Guarantee that there is only one INTR_TOP for intrGetPendingNonStall_TU102
+    ct_assert(NV_CPU_INTR_NOSTALL_SUBTREE_HIGHEST < 32);
 
     NvU64 mask = intrGetIntrTopCategoryMask(pIntr,
         NV2080_INTR_CATEGORY_ESCHED_DRIVEN_ENGINE_NOTIFICATION);
@@ -1316,4 +1587,33 @@ intrDecodeStallIntrEn_TU102
         default:
             return INTERRUPT_TYPE_MULTI;
     }
+}
+
+NvU64
+intrGetIntrTopLegacyStallMask_TU102
+(
+    Intr   *pIntr
+)
+{
+    NvU64 ret =
+        intrGetIntrTopCategoryMask(pIntr, NV2080_INTR_CATEGORY_ESCHED_DRIVEN_ENGINE) |
+        intrGetIntrTopCategoryMask(pIntr, NV2080_INTR_CATEGORY_UVM_OWNED) |
+        intrGetIntrTopCategoryMask(pIntr, NV2080_INTR_CATEGORY_UVM_SHARED);
+
+    // Sanity check that Intr.subtreeMap is initialized
+    NV_ASSERT_OR_RETURN(ret != 0, ret);
+    return ret;
+}
+
+NvU64
+intrGetIntrTopLockedMask_TU102
+(
+    Intr   *pIntr
+)
+{
+    NvU64 ret = intrGetIntrTopCategoryMask(pIntr, NV2080_INTR_CATEGORY_ESCHED_DRIVEN_ENGINE);
+
+    // Sanity check that Intr.subtreeMap is initialized
+    NV_ASSERT_OR_RETURN(ret != 0, ret);
+    return ret;
 }

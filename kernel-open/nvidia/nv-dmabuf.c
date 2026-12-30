@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2022-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -82,9 +82,6 @@ typedef struct nv_dma_buf_file_private
     // RM-private info for MIG configs
     void                    *mig_info;
 
-    // Flag to indicate if dma-buf mmap is allowed
-    NvBool                   can_mmap;
-
     //
     // Flag to indicate if phys addresses are static and can be
     // fetched during dma-buf create/reuse instead of in map.
@@ -104,6 +101,48 @@ typedef struct nv_dma_buf_file_private
     // limitations. On such systems, IOMMU map/unmap will be skipped.
     //
     NvBool                   skip_iommu;
+
+    //
+    // Flag to skip p2p and PCI topology checks in attach.
+    // Set for sysmem allocations which have native struct pages
+    // and do not require peer-to-peer validation.
+    //
+    NvBool                   skip_p2p_check;
+
+    struct
+    {
+        // True if the map attributes are cached
+        NvBool               cached;
+
+        // Flag to indicate if dma-buf mmap is allowed
+        NvBool               can_mmap;
+
+        //
+        // Flag to indicate if client/user is allowed dma-buf mmap or not.
+        // That way user can enable mmap for testing/specific
+        // use cases and not for any all handles.
+        //
+        NvU64                allow_mmap;
+
+        // RM-private info for cache type settings (cached/uncached/writecombined).
+        NvU32                cache_type;
+
+        // Flag to indicate if dma-buf is RO or RW memory.
+        NvBool               read_only_mem;
+
+        // Memory type info: see nv_memory_type_t.
+        nv_memory_type_t     memory_type;
+
+        //
+        // True if the dma-buf will use the struct page / dma_map_sg_attrs
+        // path (nv_dma_buf_map_pages). Set unconditionally for sysmem
+        // (native struct page), or for DEFAULT mapping type on coherent
+        // platforms (NUMA-onlined vidmem, CDMM vidmem via dev_pagemap).
+        // Used to drive map/unmap routing.
+        //
+        NvBool               mem_has_struct_page;
+    } map_attrs;
+
 } nv_dma_buf_file_private_t;
 
 static void
@@ -220,7 +259,7 @@ nv_inc_and_check_one_phys_refcount(
     return is_one;
 }
 
-// Must be called with RMAPI lock and GPU lock taken
+// Must be called with RMAPI lock and all-GPU lock taken
 static void
 nv_dma_buf_undup_mem_handles_unlocked(
     nvidia_stack_t            *sp,
@@ -251,6 +290,28 @@ nv_dma_buf_undup_mem_handles_unlocked(
     }
 }
 
+// Must be called with RMAPI lock taken
+static void
+nv_dma_buf_undup_mem_handles_gpus_locked(
+    nvidia_stack_t            *sp,
+    NvU32                      start_index,
+    NvU32                      num_objects,
+    nv_dma_buf_file_private_t *priv
+)
+{
+    NV_STATUS status;
+
+    status = rm_acquire_all_gpus_lock(sp);
+    if (WARN_ON(status != NV_OK))
+    {
+        return;
+    }
+
+    nv_dma_buf_undup_mem_handles_unlocked(sp, start_index, num_objects, priv);
+
+    rm_release_all_gpus_lock(sp);
+}
+
 static void
 nv_dma_buf_undup_mem_handles(
     nvidia_stack_t            *sp,
@@ -267,17 +328,8 @@ nv_dma_buf_undup_mem_handles(
         return;
     }
 
-    status = rm_acquire_all_gpus_lock(sp);
-    if (WARN_ON(status != NV_OK))
-    {
-        goto unlock_api_lock;
-    }
+    nv_dma_buf_undup_mem_handles_gpus_locked(sp, index, num_objects, priv);
 
-    nv_dma_buf_undup_mem_handles_unlocked(sp, index, num_objects, priv);
-
-    rm_release_all_gpus_lock(sp);
-
-unlock_api_lock:
     rm_release_api_lock(sp);
 }
 
@@ -309,6 +361,10 @@ nv_dma_buf_dup_mem_handles(
     {
         NvHandle h_memory_duped = 0;
         void *mem_info = NULL;
+        nv_memory_type_t memory_type = NV_MEMORY_TYPE_SYSTEM;
+        NvBool can_mmap;
+        NvU32 cache_type;
+        NvBool read_only_mem;
 
         if (priv->handles[index].h_memory != 0)
         {
@@ -331,11 +387,66 @@ nv_dma_buf_dup_mem_handles(
                                            params->handles[i],
                                            params->offsets[i],
                                            params->sizes[i],
+                                           priv->mapping_type,
                                            &h_memory_duped,
-                                           &mem_info);
+                                           &mem_info,
+                                           &can_mmap,
+                                           &cache_type,
+                                           &read_only_mem,
+                                           &memory_type);
         if (status != NV_OK)
         {
             goto failed;
+        }
+
+        // Reset can_mmap if user doesn't allow mmap
+        if (!priv->map_attrs.allow_mmap)
+        {
+            can_mmap = NV_FALSE;
+        }
+
+        if (priv->map_attrs.cached)
+        {
+            if ((can_mmap      != priv->map_attrs.can_mmap) ||
+                (cache_type    != priv->map_attrs.cache_type) ||
+                (read_only_mem != priv->map_attrs.read_only_mem) ||
+                (memory_type   != priv->map_attrs.memory_type))
+            {
+                // Creating mixed dma_buf is not supported.
+                status = NV_ERR_INVALID_ARGUMENT;
+                goto failed;
+            }
+        }
+        else
+        {
+            // Store the handle's mmap, RO and cache type info.
+            priv->map_attrs.can_mmap            = can_mmap;
+            priv->map_attrs.cache_type          = cache_type;
+            priv->map_attrs.read_only_mem       = read_only_mem;
+            priv->map_attrs.memory_type         = memory_type;
+
+            //
+            // mem_has_struct_page drives map/unmap routing (pages vs PFN
+            // path).
+            //
+            // Set unconditionally for sysmem (native struct page).
+            //
+            // For coherent platforms with DEFAULT mapping type, the
+            // struct page path covers:
+            // 1. GPU memory with struct page from memory onlining (NUMA)
+            // 2. CDMM mode using MEMORY_DEVICE_COHERENT pages from UVM
+            //
+            // FORCE_PCIE on coherent platforms forces the BAR1 PFN path
+            // instead of C2C pages, so mem_has_struct_page is false.
+            //
+            priv->map_attrs.mem_has_struct_page =
+                (memory_type == NV_MEMORY_TYPE_SYSTEM) ||
+                ((priv->mapping_type == NV_DMABUF_EXPORT_MAPPING_TYPE_DEFAULT) &&
+                 priv->nv->coherent);
+
+            priv->skip_p2p_check = (memory_type == NV_MEMORY_TYPE_SYSTEM);
+
+            priv->map_attrs.cached              = NV_TRUE;
         }
 
         priv->attached_size += params->sizes[i];
@@ -362,9 +473,15 @@ nv_dma_buf_dup_mem_handles(
     return NV_OK;
 
 failed:
-    nv_dma_buf_undup_mem_handles_unlocked(sp, params->index, count, priv);
-
+    //
+    // Undup requires taking all-GPUs lock.
+    // So if single GPU lock was taken,
+    // release it first so all-GPUs lock can be taken in
+    // nv_dma_buf_undup_mem_handles().
+    //
     rm_release_gpu_lock(sp, priv->nv);
+
+    nv_dma_buf_undup_mem_handles_gpus_locked(sp, params->index, count, priv);
 
 unlock_api_lock:
     rm_release_api_lock(sp);
@@ -472,7 +589,7 @@ nv_dma_buf_get_phys_addresses (
     nvidia_stack_t *sp = NULL;
     NvBool api_lock_taken = NV_FALSE;
     NvBool gpu_lock_taken = NV_FALSE;
-    NvU32 i;
+    NvU32 i = 0;
     int rc = 0;
 
     if (!nv_inc_and_check_one_phys_refcount(priv, start_index, handle_count))
@@ -548,6 +665,11 @@ nv_dma_buf_get_phys_addresses (
     return NV_OK;
 
 unmap_handles:
+    //
+    // Restore pre-call refcounts so nv_put_phys_addresses() can unmap handles
+    // that were first mapped by this call.
+    //
+    (void) nv_dec_and_check_zero_phys_refcount(priv, start_index, i);
     nv_put_phys_addresses(sp, priv, start_index, i);
 
     if (gpu_lock_taken)
@@ -565,7 +687,8 @@ free_sp:
     nv_kmem_cache_free_stack(sp);
 
 failed:
-    nv_reset_phys_refcount(priv, start_index, handle_count);
+    (void) nv_dec_and_check_zero_phys_refcount(priv, start_index + i,
+                                              handle_count - i);
 
     return status;
 }
@@ -582,7 +705,8 @@ nv_dma_buf_unmap_pages(
         return;
     }
 
-    dma_unmap_sg(dev, sgt->sgl, sgt->nents, DMA_BIDIRECTIONAL);
+    dma_unmap_sg_attrs(dev, sgt->sgl, sgt->orig_nents,
+                       DMA_BIDIRECTIONAL, DMA_ATTR_SKIP_CPU_SYNC);
 }
 
 static void
@@ -620,7 +744,7 @@ nv_dma_buf_get_sg_count (
 )
 {
     NvU32 dma_max_seg_size, i;
-    NvU32 nents = 0;
+    NvU64 nents = 0;
 
     dma_max_seg_size = NV_ALIGN_DOWN(dma_get_max_seg_size(dev), PAGE_SIZE);
     if (dma_max_seg_size < PAGE_SIZE)
@@ -643,9 +767,14 @@ nv_dma_buf_get_sg_count (
         }
     }
 
+    if (WARN_ON(nents > (NvU64)UINT_MAX))
+    {
+        return 0;
+    }
+
     *max_seg_size = dma_max_seg_size;
 
-    return nents;
+    return (NvU32)nents;
 }
 
 static struct sg_table*
@@ -656,22 +785,50 @@ nv_dma_buf_map_pages (
 {
     struct sg_table *sgt = NULL;
     struct scatterlist *sg;
+    void *pgmap;
     NvU32 dma_max_seg_size = 0;
     NvU32 i, nents;
+    NvBool pagemap_ref = NV_FALSE;
     int rc;
 
     nents = nv_dma_buf_get_sg_count(dev, priv, &dma_max_seg_size);
+    if (nents == 0)
+    {
+        return ERR_PTR(-EINVAL);
+    }
 
     NV_KZALLOC(sgt, sizeof(struct sg_table));
     if (sgt == NULL)
     {
-        return NULL;
+        return ERR_PTR(-ENOMEM);
     }
 
     rc = sg_alloc_table(sgt, nents, GFP_KERNEL);
     if (rc != 0)
     {
         goto free_sgt;
+    }
+
+    if ((priv->nv->coherent_gpu_mem_mode == NV_COHERENT_GPU_MEM_MODE_DRIVER) &&
+        (priv->map_attrs.memory_type != NV_MEMORY_TYPE_SYSTEM))
+    {
+        //
+        // For CDMM mode, on pre-6.18 kernels, we must use the
+        // MEMORY_DEVICE_COHERENT pages allocated by UVM to use in the DMA mapping.
+        // This dependency will go away with 6.18 introducing dma_map_phys for which
+        // struct page is not required.
+        // Take a refcount on the dev_pagemap created for GPU memory by UVM here.
+        // Sysmem has native struct pages and does not need dev_pagemap.
+        //
+        pgmap = nv_dma_get_dev_pagemap(priv->handles[0].memArea.pRanges[0].start);
+        if (pgmap == NULL)
+        {
+            nv_printf(NV_DBG_ERRORS,
+                      "NVRM: Failed to get a reference on dev_pagemap in CDMM(driver) mode\n");
+            rc = -EOPNOTSUPP;
+            goto free_table;
+        }
+        pagemap_ref = NV_TRUE;
     }
 
     sg = sgt->sgl;
@@ -693,10 +850,11 @@ nv_dma_buf_map_pages (
 
                 if ((page == NULL) || (sg == NULL))
                 {
-                    goto free_table;
+                    rc = -ENOMEM;
+                    goto put_pgmap;
                 }
 
-                sg_set_page(sg, page, sg_len, NV_GET_OFFSET_IN_PAGE(dma_addr));
+                sg_set_page(sg, page, sg_len, offset_in_page(dma_addr));
                 dma_addr += sg_len;
                 dma_len -= sg_len;
                 sg = sg_next(sg);
@@ -707,14 +865,33 @@ nv_dma_buf_map_pages (
     WARN_ON(sg != NULL);
 
     // DMA map the sg_table
-    rc = dma_map_sg(dev, sgt->sgl, sgt->orig_nents, DMA_BIDIRECTIONAL);
+    rc = dma_map_sg_attrs(dev, sgt->sgl, sgt->orig_nents, DMA_BIDIRECTIONAL, DMA_ATTR_SKIP_CPU_SYNC);
     if (rc <= 0)
     {
-        goto free_table;
+        nv_printf(NV_DBG_ERRORS, "NVRM: Failed to map pages for dma-buf\n");
+        rc = -EIO;
+        goto put_pgmap;
     }
     sgt->nents = rc;
 
+    // Reset page pointers in the sgt for CDMM mode after mapping
+    if (pagemap_ref)
+    {
+        for_each_sg(sgt->sgl, sg, sgt->nents, i)
+        {
+            sg_assign_page(sg, NULL);
+        }
+
+        nv_dma_put_dev_pagemap(pgmap);
+    }
+
     return sgt;
+
+put_pgmap:
+    if (pagemap_ref)
+    {
+        nv_dma_put_dev_pagemap(pgmap);
+    }
 
 free_table:
     sg_free_table(sgt);
@@ -722,7 +899,7 @@ free_table:
 free_sgt:
     NV_KFREE(sgt, sizeof(struct sg_table));
 
-    return NULL;
+    return ERR_PTR(rc);
 }
 
 static struct sg_table*
@@ -745,11 +922,15 @@ nv_dma_buf_map_pfns (
     peer_dma_dev.addressable_range.limit = (NvU64)dev->dma_mask;
 
     nents = nv_dma_buf_get_sg_count(dev, priv, &dma_max_seg_size);
+    if (nents == 0)
+    {
+        return ERR_PTR(-EINVAL);
+    }
 
     NV_KZALLOC(sgt, sizeof(struct sg_table));
     if (sgt == NULL)
     {
-        return NULL;
+        return ERR_PTR(-ENOMEM);
     }
 
     rc = sg_alloc_table(sgt, nents, GFP_KERNEL);
@@ -766,16 +947,18 @@ nv_dma_buf_map_pfns (
 
         for (index = 0; index < range_count; index++)
         {
-            NvU64 dma_addr = priv->handles[i].memArea.pRanges[index].start;
+            NvU64 phys_addr = priv->handles[i].memArea.pRanges[index].start;
             NvU64 dma_len  = priv->handles[i].memArea.pRanges[index].size;
 
             // Break the scatterlist into dma_max_seg_size chunks
             while(dma_len != 0)
             {
+                NvU64 dma_addr = phys_addr;
                 NvU32 sg_len = NV_MIN(dma_len, dma_max_seg_size);
 
                 if (sg == NULL)
                 {
+                    rc = -ENOMEM;
                     goto unmap_pfns;
                 }
 
@@ -785,6 +968,9 @@ nv_dma_buf_map_pfns (
                                              (sg_len >> PAGE_SHIFT), &dma_addr);
                     if (status != NV_OK)
                     {
+                        nv_printf(NV_DBG_ERRORS, "NVRM: Failed to map PFNs for dma-buf,"
+                                                 "status: 0x%x\n", status);
+                        rc = -EIO;
                         goto unmap_pfns;
                     }
                 }
@@ -792,7 +978,7 @@ nv_dma_buf_map_pfns (
                 sg_set_page(sg, NULL, sg_len, 0);
                 sg_dma_address(sg) = (dma_addr_t) dma_addr;
                 sg_dma_len(sg) = sg_len;
-                dma_addr += sg_len;
+                phys_addr += sg_len;
                 dma_len -= sg_len;
                 mapped_nents++;
                 sg = sg_next(sg);
@@ -818,7 +1004,107 @@ unmap_pfns:
 free_sgt:
     NV_KFREE(sgt, sizeof(struct sg_table));
 
-    return NULL;
+    return ERR_PTR(rc);
+}
+
+static int
+nv_dma_buf_attach(
+    struct dma_buf *buf,
+#if defined(NV_DMA_BUF_OPS_ATTACH_ARG2_DEV)
+    struct device *dev,
+#endif
+    struct dma_buf_attachment *attachment
+)
+{
+    int rc = 0;
+    nv_dma_buf_file_private_t *priv = buf->priv;
+    struct pci_dev *pci_dev;
+
+    mutex_lock(&priv->lock);
+
+    if (priv->num_objects != priv->total_objects)
+    {
+        nv_printf(NV_DBG_ERRORS, "NVRM: dma-buf is not ready\n");
+        rc = -ENXIO;
+        goto unlock_priv;
+    }
+
+#if defined(NV_DMA_BUF_ATTACHMENT_HAS_PEER2PEER)
+    if ((attachment->importer_ops != NULL) &&
+        (!attachment->peer2peer) &&
+        (!priv->map_attrs.mem_has_struct_page))
+    {
+        nv_printf(NV_DBG_ERRORS,
+                  "NVRM: dma-buf attach failed: "
+                  "importer unable to handle MMIO without struct page\n");
+        rc = -ENOTSUPP;
+        goto unlock_priv;
+    }
+#endif
+
+    if (!dev_is_pci(attachment->dev))
+    {
+        //
+        // Tegra supports dma-buf FD import for non-PCI devices (GPU -> VIC).
+        // If the device is non-PCI, perform no action and return.
+        //
+        goto unlock_priv;
+    }
+
+    pci_dev = to_pci_dev(attachment->dev);
+
+    if (priv->map_attrs.memory_type == NV_MEMORY_TYPE_FRAMEBUFFER)
+    {
+        if (rm_is_nvidia_gpu_device((pci_dev->class >> 16) & 0xFF,
+                                    (pci_dev->class >> 8) & 0xFF,
+                                    pci_dev->vendor,
+                                    pci_dev->device))
+        {
+            nv_printf(NV_DBG_ERRORS, "NVRM: attaching GPU is not supported\n");
+            rc = -ENOTSUPP;
+            goto unlock_priv;
+        }
+    }
+
+    if (priv->skip_p2p_check)
+    {
+        goto unlock_priv;
+    }
+
+    if (priv->mapping_type == NV_DMABUF_EXPORT_MAPPING_TYPE_FORCE_PCIE)
+    {
+        if (!nv_pci_is_valid_topology_for_direct_pci(priv->nv, pci_dev))
+        {
+            nv_printf(NV_DBG_ERRORS,
+                      "NVRM: dma-buf attach failed: "
+                      "topology not supported for mapping type FORCE_PCIE\n");
+            rc = -ENOTSUPP;
+            goto unlock_priv;
+        }
+
+        priv->skip_iommu = NV_TRUE;
+    }
+    else
+    {
+        nv_dma_device_t peer_dma_dev = {{ 0 }};
+
+        peer_dma_dev.dev = &pci_dev->dev;
+        peer_dma_dev.addressable_range.limit = pci_dev->dma_mask;
+
+        if (!nv_grdma_pci_topology_supported(priv->nv, &peer_dma_dev))
+        {
+            nv_printf(NV_DBG_ERRORS,
+                      "NVRM: dma-buf attach failed: "
+                      "PCI topology not supported for dma-buf\n");
+            rc = -ENOTSUPP;
+            goto unlock_priv;
+        }
+    }
+
+unlock_priv:
+    mutex_unlock(&priv->lock);
+
+    return rc;
 }
 
 static struct sg_table*
@@ -832,36 +1118,7 @@ nv_dma_buf_map(
     struct dma_buf *buf = attachment->dmabuf;
     nv_dma_buf_file_private_t *priv = buf->priv;
 
-    //
-    // On non-coherent platforms, and on coherent platforms requesting
-    // PCIe mapping, importers must be able to handle peer MMIO resources
-    // not backed by struct page.
-    //
-#if defined(NV_DMA_BUF_HAS_DYNAMIC_ATTACHMENT) && \
-    defined(NV_DMA_BUF_ATTACHMENT_HAS_PEER2PEER)
-    if (((!priv->nv->coherent) ||
-         (priv->mapping_type == NV_DMABUF_EXPORT_MAPPING_TYPE_FORCE_PCIE)) &&
-        dma_buf_attachment_is_dynamic(attachment) &&
-        !attachment->peer2peer)
-    {
-        nv_printf(NV_DBG_ERRORS,
-                  "NVRM: failed to map dynamic attachment with no P2P support\n");
-        return NULL;
-    }
-#endif
-
     mutex_lock(&priv->lock);
-
-    if (priv->mapping_type == NV_DMABUF_EXPORT_MAPPING_TYPE_FORCE_PCIE)
-    {
-        if(!nv_pci_is_valid_topology_for_direct_pci(priv->nv, attachment->dev))
-        {
-            nv_printf(NV_DBG_ERRORS,
-                      "NVRM: topology not supported for mapping type FORCE_PCIE\n");
-            return NULL;
-        }
-        priv->skip_iommu = NV_TRUE;
-    }
 
     if (priv->num_objects != priv->total_objects)
     {
@@ -873,16 +1130,14 @@ nv_dma_buf_map(
         status = nv_dma_buf_get_phys_addresses(priv, 0, priv->num_objects);
         if (status != NV_OK)
         {
+            nv_printf(NV_DBG_ERRORS, "NVRM: Failed to get phys addresses for dma-buf, "
+                                     "status: 0x%x\n", status);
+            sgt = ERR_PTR(-EIO);
             goto unlock_priv;
         }
     }
 
-    //
-    // For MAPPING_TYPE_FORCE_PCIE on coherent platforms,
-    // get the BAR1 PFN scatterlist instead of C2C pages.
-    //
-    if ((priv->nv->coherent) &&
-        (priv->mapping_type == NV_DMABUF_EXPORT_MAPPING_TYPE_DEFAULT))
+    if (priv->map_attrs.mem_has_struct_page)
     {
         sgt = nv_dma_buf_map_pages(attachment->dev, priv);
     }
@@ -890,7 +1145,7 @@ nv_dma_buf_map(
     {
         sgt = nv_dma_buf_map_pfns(attachment->dev, priv);
     }
-    if (sgt == NULL)
+    if (IS_ERR(sgt))
     {
         goto unmap_handles;
     }
@@ -908,7 +1163,7 @@ unmap_handles:
 unlock_priv:
     mutex_unlock(&priv->lock);
 
-    return NULL;
+    return sgt;
 }
 
 static void
@@ -923,8 +1178,7 @@ nv_dma_buf_unmap(
 
     mutex_lock(&priv->lock);
 
-    if ((priv->nv->coherent) &&
-        (priv->mapping_type == NV_DMABUF_EXPORT_MAPPING_TYPE_DEFAULT))
+    if (priv->map_attrs.mem_has_struct_page)
     {
         nv_dma_buf_unmap_pages(attachment->dev, sgt, priv);
     }
@@ -995,12 +1249,53 @@ nv_dma_buf_release(
     nv_dma_buf_free_file_private(priv);
     buf->priv = NULL;
 
-    nvidia_dev_put(nv->gpu_id, sp);
+    nvidia_dev_put(nv->gpu_id, sp, NV_FALSE /* reset_aware */);
 
     nv_kmem_cache_free_stack(sp);
 
     return;
 }
+
+static void
+nv_dma_buf_vma_open(struct vm_area_struct *vma)
+{
+    nv_dma_buf_file_private_t *priv = NV_VMA_PRIVATE(vma);
+    NV_STATUS status;
+
+    if (priv == NULL)
+    {
+        return;
+    }
+
+    mutex_lock(&priv->lock);
+
+    status = nv_dma_buf_get_phys_addresses(priv, 0, priv->num_objects);
+    WARN_ON(status != NV_OK);
+
+    mutex_unlock(&priv->lock);
+}
+
+static void
+nv_dma_buf_vma_release(struct vm_area_struct *vma)
+{
+    nv_dma_buf_file_private_t *priv = NV_VMA_PRIVATE(vma);
+
+    if (priv == NULL)
+    {
+        return;
+    }
+
+    mutex_lock(&priv->lock);
+
+    nv_dma_buf_put_phys_addresses(priv, 0, priv->num_objects);
+
+    mutex_unlock(&priv->lock);
+}
+
+static struct vm_operations_struct nv_dma_buf_vma_ops = {
+    .open   = nv_dma_buf_vma_open,
+    .close  = nv_dma_buf_vma_release,
+};
 
 static int
 nv_dma_buf_mmap(
@@ -1008,15 +1303,214 @@ nv_dma_buf_mmap(
     struct vm_area_struct *vma
 )
 {
-    // TODO: Check can_mmap flag
+    int ret = 0;
+    NvU32 i = 0;
+    NV_STATUS status;
+    nv_dma_buf_file_private_t *priv = buf->priv;
+    unsigned long addr = vma->vm_start;
+    NvU64 total_skip_size = 0;
+    NvU64 total_map_len  = NV_VMA_SIZE(vma);
+    NvU64 off_in_range_array = 0;
+    NvU32 index;
 
-    return -ENOTSUPP;
+    if (priv == NULL)
+    {
+        nv_printf(NV_DBG_ERRORS, "NVRM: nv_dma_buf_mmap: priv == NULL.\n");
+        return -EINVAL;
+    }
+
+    mutex_lock(&priv->lock);
+
+    if (!priv->map_attrs.can_mmap)
+    {
+        nv_printf(NV_DBG_ERRORS,
+                  "NVRM: nv_dma_buf_mmap: mmap is not allowed can_mmap[%d] \n",
+                  priv->map_attrs.can_mmap);
+        ret = -ENOTSUPP;
+        goto unlock_priv;
+    }
+
+    if ((priv->num_objects != priv->total_objects) ||
+        (priv->attached_size != priv->total_size))
+    {
+        nv_printf(NV_DBG_ERRORS,
+                  "NVRM: nv_dma_buf_mmap: mmap of partially attached dma-buf is not supported\n");
+        ret = -EINVAL;
+        goto unlock_priv;
+    }
+
+    // Check for offset overflow.
+    if ((NV_VMA_OFFSET(vma) + NV_VMA_SIZE(vma)) < NV_VMA_OFFSET(vma))
+    {
+        ret = -EOVERFLOW;
+        goto unlock_priv;
+    }
+
+    if ((NV_VMA_OFFSET(vma) + NV_VMA_SIZE(vma)) > priv->total_size)
+    {
+        nv_printf(NV_DBG_ERRORS,
+                  "NVRM: nv_dma_buf_mmap: Vaddr_start[%llx] Vaddr_end[%llx] "
+                  "vm_pgoff[%llx] page_offset[%llx] "
+                  "page_prot[%x] total_size[%llx] \n",
+                  vma->vm_start, vma->vm_end, NV_VMA_PGOFF(vma),
+                  NV_VMA_OFFSET(vma), pgprot_val(vma->vm_page_prot),
+                  priv->total_size);
+        ret = -EINVAL;
+        goto unlock_priv;
+    }
+
+    nv_printf(NV_DBG_INFO,
+              "NVRM: nv_dma_buf_mmap: Vaddr_start[%llx] Vaddr_end[%llx] "
+              "os_page_size[%llx] vm_pgoff[%llx] page_offset[%llx] "
+              "page_prot[%x] total_size[%llx] total_map_len[%llx] \n",
+              vma->vm_start, vma->vm_end, PAGE_SIZE, NV_VMA_PGOFF(vma),
+              NV_VMA_OFFSET(vma), pgprot_val(vma->vm_page_prot), priv->total_size,
+              total_map_len);
+
+    //
+    // If the GPU has BAR1 < FB, it is possible that the allocation
+    // is not yet mapped to BAR1, if not already mapped for IO.
+    // So this needs to be done prior to mmap.
+    // Even if user requests mmap at an offset/size, we still map the whole
+    // buffer to BAR1 since the buffer can't be bigger than BAR1 space.
+    // That is because dma-buf map callback doesn't allow partial mapping.
+    //
+    status = nv_dma_buf_get_phys_addresses(priv, 0, priv->num_objects);
+    if (status != NV_OK)
+    {
+        ret = -EIO;
+        goto unlock_priv;
+    }
+
+    // Find the first range from which map should start.
+    for (i = 0; i < priv->num_objects; i++)
+    {
+        NvU32 range_count = priv->handles[i].memArea.numRanges;
+
+        for (index = 0; index < range_count; index++)
+        {
+            NvU64 len = priv->handles[i].memArea.pRanges[index].size;
+
+            total_skip_size += len;
+            //
+            // Skip memArea.pRanges[index] until to find out the
+            // first mapping page start in the memArea range_count.
+            // skip pages which lie outside of offset/map length.
+            //
+            if (NV_VMA_OFFSET(vma) >= total_skip_size)
+            {
+                continue;
+            }
+            total_skip_size   -= len;
+
+            //
+            // First mapping page start can be anywhere in the specific
+            // memArea.pRanges[index]. So adjust off_in_range_array accordingly.
+            //
+            off_in_range_array = (NV_VMA_OFFSET(vma) - total_skip_size);
+            total_skip_size   += off_in_range_array;
+            goto found_start_page;
+        }
+    }
+
+    // Could not find first map page.
+    nv_printf(NV_DBG_ERRORS,
+              "NVRM: [nv_dma_buf_mmap-failed] Could not find first map page \n");
+    ret = -EINVAL;
+    goto put_phys_addrs;
+
+found_start_page:
+
+    // RO and cache type settings
+    vma->vm_page_prot = nv_encode_caching(vma->vm_page_prot,
+                                          rm_disable_iomap_wc() ?
+                                              NV_MEMORY_UNCACHED :
+                                              priv->map_attrs.cache_type);
+
+    if (priv->map_attrs.read_only_mem)
+    {
+        vma->vm_page_prot = NV_PGPROT_READ_ONLY(vma->vm_page_prot);
+        nv_vm_flags_clear(vma, VM_WRITE);
+        nv_vm_flags_clear(vma, VM_MAYWRITE);
+    }
+
+    nv_vm_flags_set(vma, VM_SHARED | VM_DONTEXPAND | VM_DONTDUMP | VM_DONTCOPY);
+
+    // Create user mapping
+    for (; (i < priv->num_objects) && (addr < vma->vm_end); i++)
+    {
+        NvU32 range_count = priv->handles[i].memArea.numRanges;
+
+        for (; (index < range_count && (addr < vma->vm_end)); index++)
+        {
+            NvU64 len     = priv->handles[i].memArea.pRanges[index].size;
+            NvU64 map_len = 0;
+            NvU64 phy_addr;
+
+            phy_addr = (priv->handles[i].memArea.pRanges[index].start + off_in_range_array);
+            len     -= off_in_range_array;
+
+            // Reset to 0, after its initial use.
+            off_in_range_array = 0;
+
+            map_len = NV_MIN(len, total_map_len);
+
+            //
+            // nv_remap_page_range() map a contiguous physical address space
+            // into the user virtual space.
+            // Use PFN based mapping api to create the mapping for
+            // reserved carveout (OS invisible memory, not managed by OS) too.
+            // Basically nv_remap_page_range() works for all kind of memory regions.
+            // These are the downsides of using nv_remap_page_range()
+            // 1. We can't use vm_insert_pages() batching API, so perf overhead to
+            //    map every page individually.
+            // 2. We can't support use case to call pin_user_pages() on dma-buf's CPU VA.
+            // We will revisit this code path in the future if needed.
+            //
+            ret = nv_remap_page_range(vma, addr, phy_addr, map_len,
+                                      vma->vm_page_prot);
+            if (ret)
+            {
+                nv_printf(NV_DBG_ERRORS,
+                          "NVRM: nv_dma_buf_mmap: remap_pfn_range - failed\n", ret);
+                // Partial mapping is going to be freed by kernel if nv_dma_buf_mmap() fails.
+                goto put_phys_addrs;
+            }
+
+            BUG_ON(!(vma->vm_flags & VM_PFNMAP));
+
+            nv_printf(NV_DBG_INFO,
+                      "NVRM: nv_dma_buf_mmap: index[%u] range_count[%u] Vaddr[%llx] "
+                      "page_prot[%x] phyAddr[%llx] mapLen[%llx] len[%llx] "
+                      "total_map_len[%llx] \n",
+                      index, range_count, addr, pgprot_val(vma->vm_page_prot), phy_addr,
+                      map_len, len, total_map_len);
+
+            total_map_len -= map_len;
+            addr          += map_len;
+        }
+        index = 0;
+    }
+
+    NV_VMA_PRIVATE(vma) = priv;
+    vma->vm_ops = &nv_dma_buf_vma_ops;
+
+    mutex_unlock(&priv->lock);
+
+    return 0;
+
+put_phys_addrs:
+    nv_dma_buf_put_phys_addresses(priv, 0, priv->num_objects);
+
+unlock_priv:
+    mutex_unlock(&priv->lock);
+
+    return ret;
 }
 
-#if defined(NV_DMA_BUF_OPS_HAS_KMAP) || \
-    defined(NV_DMA_BUF_OPS_HAS_MAP)
+#if defined(NV_DMA_BUF_OPS_HAS_MAP)
 static void*
-nv_dma_buf_kmap_stub(
+nv_dma_buf_map_stub(
     struct dma_buf *buf,
     unsigned long page_num
 )
@@ -1025,7 +1519,7 @@ nv_dma_buf_kmap_stub(
 }
 
 static void
-nv_dma_buf_kunmap_stub(
+nv_dma_buf_unmap_stub(
     struct dma_buf *buf,
     unsigned long page_num,
     void *addr
@@ -1035,10 +1529,9 @@ nv_dma_buf_kunmap_stub(
 }
 #endif
 
-#if defined(NV_DMA_BUF_OPS_HAS_KMAP_ATOMIC) || \
-    defined(NV_DMA_BUF_OPS_HAS_MAP_ATOMIC)
+#if defined(NV_DMA_BUF_OPS_HAS_MAP_ATOMIC)
 static void*
-nv_dma_buf_kmap_atomic_stub(
+nv_dma_buf_map_atomic_stub(
     struct dma_buf *buf,
     unsigned long page_num
 )
@@ -1047,7 +1540,7 @@ nv_dma_buf_kmap_atomic_stub(
 }
 
 static void
-nv_dma_buf_kunmap_atomic_stub(
+nv_dma_buf_unmap_atomic_stub(
     struct dma_buf *buf,
     unsigned long page_num,
     void *addr
@@ -1063,29 +1556,19 @@ nv_dma_buf_kunmap_atomic_stub(
 // The actual implementations of these interfaces is not really required
 // for the export operation to work.
 //
-// Same functions are used for kmap*/map* because of this commit:
-// f9b67f0014cb: dma-buf: Rename dma-ops to prevent conflict with kunmap_atomic
-//
 static const struct dma_buf_ops nv_dma_buf_ops = {
+    .attach        = nv_dma_buf_attach,
     .map_dma_buf   = nv_dma_buf_map,
     .unmap_dma_buf = nv_dma_buf_unmap,
     .release       = nv_dma_buf_release,
     .mmap          = nv_dma_buf_mmap,
-#if defined(NV_DMA_BUF_OPS_HAS_KMAP)
-    .kmap          = nv_dma_buf_kmap_stub,
-    .kunmap        = nv_dma_buf_kunmap_stub,
-#endif
-#if defined(NV_DMA_BUF_OPS_HAS_KMAP_ATOMIC)
-    .kmap_atomic   = nv_dma_buf_kmap_atomic_stub,
-    .kunmap_atomic = nv_dma_buf_kunmap_atomic_stub,
-#endif
 #if defined(NV_DMA_BUF_OPS_HAS_MAP)
-    .map          = nv_dma_buf_kmap_stub,
-    .unmap        = nv_dma_buf_kunmap_stub,
+    .map          = nv_dma_buf_map_stub,
+    .unmap        = nv_dma_buf_unmap_stub,
 #endif
 #if defined(NV_DMA_BUF_OPS_HAS_MAP_ATOMIC)
-    .map_atomic   = nv_dma_buf_kmap_atomic_stub,
-    .unmap_atomic = nv_dma_buf_kunmap_atomic_stub,
+    .map_atomic   = nv_dma_buf_map_atomic_stub,
+    .unmap_atomic = nv_dma_buf_unmap_atomic_stub,
 #endif
 };
 
@@ -1119,12 +1602,12 @@ nv_dma_buf_create(
         return NV_ERR_NO_MEMORY;
     }
 
-    priv->total_objects = params->totalObjects;
-    priv->total_size    = params->totalSize;
-    priv->nv            = nv;
-    priv->can_mmap      = NV_FALSE;
-    priv->mapping_type  = params->mappingType;
-    priv->skip_iommu    = NV_FALSE;
+    priv->total_objects        = params->totalObjects;
+    priv->total_size           = params->totalSize;
+    priv->nv                   = nv;
+    priv->mapping_type         = params->mappingType;
+    priv->skip_iommu           = NV_FALSE;
+    priv->map_attrs.allow_mmap = params->bAllowMmap;
 
     rc = nv_kmem_cache_alloc_stack(&sp);
     if (rc != 0)
@@ -1133,7 +1616,7 @@ nv_dma_buf_create(
         goto cleanup_priv;
     }
 
-    rc = nvidia_dev_get(gpu_id, sp);
+    rc = nvidia_dev_get(gpu_id, sp, NV_FALSE /* reset_aware */);
     if (rc != 0)
     {
         status = NV_ERR_OPERATING_SYSTEM;
@@ -1160,6 +1643,14 @@ nv_dma_buf_create(
         goto cleanup_client_and_device;
     }
 
+    if (priv->map_attrs.allow_mmap &&
+        !priv->map_attrs.can_mmap)
+    {
+        nv_printf(NV_DBG_ERRORS, "NVRM: mmap is not allowed for the specific handles\n");
+        status = NV_ERR_NOT_SUPPORTED;
+        goto cleanup_handles;
+    }
+
     // Get CPU static phys addresses if possible to do so at this time.
     if (priv->static_phys_addrs)
     {
@@ -1171,24 +1662,17 @@ nv_dma_buf_create(
         }
     }
 
-#if (NV_DMA_BUF_EXPORT_ARGUMENT_COUNT == 1)
     {
         DEFINE_DMA_BUF_EXPORT_INFO(exp_info);
 
-        exp_info.ops   = &nv_dma_buf_ops;
-        exp_info.size  = params->totalSize;
-        exp_info.flags = O_RDWR | O_CLOEXEC;
-        exp_info.priv  = priv;
+        exp_info.ops      = &nv_dma_buf_ops;
+        exp_info.size     = params->totalSize;
+        exp_info.flags    = O_RDWR | O_CLOEXEC;
+        exp_info.priv     = priv;
+        exp_info.exp_name = "nv_dmabuf";
 
         buf = dma_buf_export(&exp_info);
     }
-#elif (NV_DMA_BUF_EXPORT_ARGUMENT_COUNT == 4)
-    buf = dma_buf_export(priv, &nv_dma_buf_ops,
-                         params->totalSize, O_RDWR | O_CLOEXEC);
-#elif (NV_DMA_BUF_EXPORT_ARGUMENT_COUNT == 5)
-    buf = dma_buf_export(priv, &nv_dma_buf_ops,
-                         params->totalSize, O_RDWR | O_CLOEXEC, NULL);
-#endif
 
     if (IS_ERR(buf))
     {
@@ -1233,7 +1717,7 @@ cleanup_client_and_device:
                                      priv->h_subdevice, priv->mig_info);
 
 cleanup_device:
-    nvidia_dev_put(gpu_id, sp);
+    nvidia_dev_put(gpu_id, sp, NV_FALSE /* reset_aware */);
 
 cleanup_sp:
     nv_kmem_cache_free_stack(sp);
@@ -1287,7 +1771,8 @@ nv_dma_buf_reuse(
 
     if ((priv->total_objects < params->numObjects) ||
         (params->index > (priv->total_objects - params->numObjects)) ||
-        (params->mappingType != priv->mapping_type))
+        (params->mappingType != priv->mapping_type) ||
+        (params->bAllowMmap  != priv->map_attrs.allow_mmap))
     {
         status = NV_ERR_INVALID_ARGUMENT;
         goto unlock_priv;
@@ -1394,6 +1879,7 @@ NV_STATUS NV_API_CALL nv_dma_import_dma_buf
 (
     nv_dma_device_t *dma_dev,
     struct dma_buf *dma_buf,
+    NvBool is_ro_device_map,
     NvU32 *size,
     struct sg_table **sgt,
     nv_dma_buf_t **import_priv
@@ -1433,7 +1919,19 @@ NV_STATUS NV_API_CALL nv_dma_import_dma_buf
         goto dma_buf_attach_fail;
     }
 
-    map_sgt = dma_buf_map_attachment(dma_attach, DMA_BIDIRECTIONAL);
+    if (is_ro_device_map)
+    {
+        // Try RO only dma mapping.
+        nv_dma_buf->direction = DMA_TO_DEVICE;
+        nv_printf(NV_DBG_INFO,
+                  "NVRM: nv_dma_import_dma_buf -Try RO [DMA_TO_DEVICE] only mapping \n");
+    }
+    else
+    {
+        nv_dma_buf->direction = DMA_BIDIRECTIONAL;
+    }
+
+    map_sgt = dma_buf_map_attachment(dma_attach, nv_dma_buf->direction);
     if (IS_ERR_OR_NULL(map_sgt))
     {
         nv_printf(NV_DBG_ERRORS, "Can't map dma attachment!\n");
@@ -1468,6 +1966,7 @@ NV_STATUS NV_API_CALL nv_dma_import_from_fd
 (
     nv_dma_device_t *dma_dev,
     NvS32 fd,
+    NvBool is_ro_device_map,
     NvU32 *size,
     struct sg_table **sgt,
     nv_dma_buf_t **import_priv
@@ -1484,7 +1983,8 @@ NV_STATUS NV_API_CALL nv_dma_import_from_fd
     }
 
     status = nv_dma_import_dma_buf(dma_dev,
-                                   dma_buf, size, sgt, import_priv);
+                                   dma_buf, is_ro_device_map, size,
+                                   sgt, import_priv);
     dma_buf_put(dma_buf);
 
     return status;
@@ -1508,7 +2008,7 @@ void NV_API_CALL nv_dma_release_dma_buf
 
     nv_dma_buf = (nv_dma_buf_t *)import_priv;
     dma_buf_unmap_attachment(nv_dma_buf->dma_attach, nv_dma_buf->sgt,
-                                DMA_BIDIRECTIONAL);
+                             nv_dma_buf->direction);
     dma_buf_detach(nv_dma_buf->dma_buf, nv_dma_buf->dma_attach);
     dma_buf_put(nv_dma_buf->dma_buf);
 

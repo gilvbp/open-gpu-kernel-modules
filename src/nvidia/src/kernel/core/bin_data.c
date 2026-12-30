@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2016-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2016-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -28,189 +28,25 @@
 #include "core/bin_data.h"
 #include "bin_data_pvt.h"
 #include "os/os.h"
-#include "nvRmReg.h"
+#include "nvrm_registry.h"
 #include "gpu_mgr/gpu_mgr.h"
+
+// defined in g_bindata.c or g_bindata_<HAL>.c
+extern BINDATA_CONST BINDATA_STORAGE_PVT g_bindata_pvt[];
+extern const NvU64 g_bindata_fingerprint;
+extern const NvU32 g_bindata_pvt_count;
 
 /*
  * Private helper functions
  */
-static NV_STATUS   _bindataWriteStorageToBuffer(const BINDATA_STORAGE *pBinStorage, NvU8 *pBuffer);
-static const NvU8 *_bindataGetBindataPtr(const BINDATA_RUNTIME_INFO *pBinInfo);
 
 /*!
- * Initialize a BINDATA_RUNTIME_INFO structure for use, this function does not allocate any
- * memory for data storage, only the data structure itself.
- *
- * @param[in]   pBinStorage      The BINDATA_STORAGE structure related to this
- *                               binary resource.
- *
- * @param[out]  ppBinInfo        Location where the prepared BINDATA_RUNTIME_INFO data structure
- *                               will be stored to.
- *
- * @return      'NV_OK'          If all initialization operations were successful.
- *
- */
-NV_STATUS
-bindataAcquire
-(
-    const BINDATA_STORAGE *pBinStorage,
-    PBINDATA_RUNTIME_INFO *ppBinInfo
-)
-{
-    NV_STATUS              status         = NV_OK;
-    PBINDATA_RUNTIME_INFO  pBinInfo       = NULL;
-    const NvU8            *pData          = NULL;
-
-    // paged memory access check
-    osPagedSegmentAccessCheck();
-
-    NV_ASSERT_OR_RETURN(ppBinInfo != NULL, NV_ERR_INVALID_ARGUMENT);
-    NV_ASSERT_OR_RETURN(pBinStorage != NULL, NV_ERR_INVALID_ARGUMENT);
-
-    // resource data should never be NULL
-    NV_ASSERT_OR_RETURN(((const BINDATA_STORAGE_PVT *) pBinStorage)->pData != NULL, NV_ERR_INVALID_ARGUMENT);
-
-
-    // allocate memory for the internal structure
-    pBinInfo = portMemAllocNonPaged(sizeof(BINDATA_RUNTIME_INFO));
-    if (pBinInfo == NULL)
-    {
-        status = NV_ERR_NO_MEMORY;
-        NV_PRINTF(LEVEL_ERROR,
-                  "Memory allocation of %u bytes failed, return code %u\n",
-                  (NvU32)sizeof(BINDATA_RUNTIME_INFO), status);
-        DBG_BREAKPOINT();
-        goto FAIL;
-    }
-
-    portMemSet(pBinInfo, 0, sizeof(BINDATA_RUNTIME_INFO));
-
-    pBinInfo->pBinStoragePvt = (const BINDATA_STORAGE_PVT *) pBinStorage;
-
-    // if resource is compressed, also initialize the GZ state struct
-    if (pBinInfo->pBinStoragePvt->bCompressed)
-    {
-        pData = _bindataGetBindataPtr(pBinInfo);
-
-        NV_ASSERT_OK_OR_GOTO(status,
-                             utilGzAllocate((const NvU8*)pData,
-                                            pBinInfo->pBinStoragePvt->actualSize,
-                                            &(pBinInfo->pGzState)),
-                             FAIL);
-    }
-
-    *ppBinInfo = pBinInfo;
-
-    return status;
-
-FAIL:
-    portMemFree(pBinInfo);
-
-    return status;
-}
-
-/*!
- * Acquire helper function to implement data decompression. This function
- * inflates the amount of bytes given by nBytes and write to buffer.
- *
- * This helper does NOT allocate any memory, so buffer is assumed to have
- * at least nBytes in size.
- *
- * Being exposed to public interface, this function, however, is only designed
- * for special uses.
- *
- * @param[in]   pBinInfo    Bindata runtime information
- * @param[out]  pBuffer     Buffer area for writing the acquired data
- * @param[in]   nBytes      Number of bytes to acquire (chunk size)
- *
- * @return      'NV_OK'     If the chunk acquire was successful.
- *
- */
-NV_STATUS
-bindataGetNextChunk
-(
-    PBINDATA_RUNTIME_INFO pBinInfo,
-    NvU8                 *pBuffer,
-    NvU32                 nBytes
-)
-{
-    NvU32               nBytesInflated;
-    const NvU8         *pData = NULL;
-    // paged memory access check
-    osPagedSegmentAccessCheck();
-
-    NV_ASSERT_OR_RETURN(pBinInfo != NULL, NV_ERR_INVALID_ARGUMENT);
-    NV_ASSERT_OR_RETURN(pBuffer != NULL, NV_ERR_INVALID_ARGUMENT);
-    NV_ASSERT_OR_RETURN(nBytes + pBinInfo->currDataPos <= pBinInfo->pBinStoragePvt->actualSize,
-                      NV_ERR_INVALID_ARGUMENT);
-
-pData = _bindataGetBindataPtr(pBinInfo);
-
-    // if the resource is compressed, the pGzState structure must be initialized
-    if (pBinInfo->pBinStoragePvt->bCompressed == NV_TRUE && pBinInfo->pGzState == NULL)
-    {
-        NV_PRINTF(LEVEL_ERROR, "must call bindataAcquire() first!\n");
-        DBG_BREAKPOINT();
-        return NV_ERR_INVALID_DATA;
-    }
-
-    if (pBinInfo->pBinStoragePvt->bCompressed)
-    {
-        if ((nBytesInflated = utilGzGetData(pBinInfo->pGzState,
-                                            pBinInfo->currDataPos,
-                                            nBytes,
-                                            pBuffer)) != nBytes)
-        {
-            NV_PRINTF(LEVEL_ERROR,
-                      "failed to get inflated data, got %u bytes, expecting %u\n",
-                      nBytesInflated, nBytes);
-            DBG_BREAKPOINT();
-            return NV_ERR_INFLATE_COMPRESSED_DATA_FAILED;
-        }
-    }
-    else
-    {
-        portMemCopy(pBuffer, nBytes, (NvU8*)(pData) + pBinInfo->currDataPos, nBytes);
-    }
-
-    pBinInfo->currDataPos += nBytes;
-
-    return NV_OK;
-}
-
-/*!
- * Release the previously acquired binary resource.
- *
- * @param[in]   pBinInfo     Bindata runtime information
- *
- * @return      void
- */
-void
-bindataRelease
-(
-    PBINDATA_RUNTIME_INFO pBinInfo
-)
-{
-    if (pBinInfo == NULL)
-    {
-        return;
-    }
-
-    if (pBinInfo->pGzState != NULL)
-    {
-        utilGzDestroy(pBinInfo->pGzState);
-    }
-
-    portMemFree(pBinInfo);
-}
-
-/*!
- * Helper function to get appropriate pointer to bindata, depending on whether it was loaded 
+ * Helper function to get appropriate pointer to bindata, depending on whether it was loaded
  * from disk or compiled with the driver
  */
-static const NvU8 *_bindataGetBindataPtr(const BINDATA_RUNTIME_INFO *pBinInfo)
+static const NvU8 *_bindataGetBindataPtr(const BINDATA_STORAGE_PVT *pBinStoragePvt)
 {
-    return pBinInfo->pBinStoragePvt->pData;
+    return pBinStoragePvt->pData;
 }
 
 /*!
@@ -220,6 +56,7 @@ static const NvU8 *_bindataGetBindataPtr(const BINDATA_RUNTIME_INFO *pBinInfo)
  *
  * @param[in]   pBinStorage     Bindata storage
  * @param[in]   pBuffer         Pointer of given buffer
+ * @param[in]   bufferSize      Size of given buffer
  *
  * @return      'NV_OK'         If the ucode was written to memory buffer successfully
  */
@@ -231,56 +68,41 @@ bindataWriteToBuffer
     NvU32                  bufferSize
 )
 {
+    const BINDATA_STORAGE_PVT *pBinStoragePvt = (const BINDATA_STORAGE_PVT *) pBinStorage;
+    NvU32                      nBytesInflated;
+    const NvU8                *pData;
+
     // paged memory access check
     osPagedSegmentAccessCheck();
-
-    NV_ASSERT_OR_RETURN(bufferSize >= bindataGetBufferSize(pBinStorage), NV_ERR_BUFFER_TOO_SMALL);
-
-    return _bindataWriteStorageToBuffer(pBinStorage, pBuffer);
-}
-
-
-/*!
- * Retrieve data from Bindata storage and write it to the given memory buffer.
- *
- * @param[in]   pBinStorage     Bindata storage
- * @param[in]   pBuffer         Pointer of given buffer
- *
- * @return      'NV_OK'         If the ucode was written to memory buffer successfully
- */
-NV_STATUS
-_bindataWriteStorageToBuffer
-(
-    const BINDATA_STORAGE *pBinStorage,
-    NvU8                  *pBuffer
-)
-{
-    NV_STATUS             status  = NV_OK;
-    PBINDATA_RUNTIME_INFO pBinInfo = NULL;
 
     NV_ASSERT_OR_RETURN(pBinStorage != NULL, NV_ERR_INVALID_ARGUMENT);
     NV_ASSERT_OR_RETURN(pBuffer != NULL, NV_ERR_INVALID_ARGUMENT);
 
-    if ((status = bindataAcquire(pBinStorage, &pBinInfo)) != NV_OK)
+    pData = _bindataGetBindataPtr(pBinStoragePvt);
+    NV_ASSERT_OR_RETURN(pData != NULL, NV_ERR_INVALID_ARGUMENT);
+
+    if (pBinStoragePvt->flags & BINDATA_FLAG_COMPRESSED)
     {
-        DBG_BREAKPOINT();
-        goto EXIT;
+        if ((nBytesInflated = utilGzGetData(pData,
+                                            bufferSize,
+                                            0,
+                                            bufferSize,
+                                            pBuffer)) != bufferSize)
+        {
+            NV_PRINTF(LEVEL_ERROR,
+                      "failed to get inflated data, got %u bytes, expecting %u\n",
+                      nBytesInflated, bufferSize);
+            DBG_BREAKPOINT();
+            return NV_ERR_INFLATE_COMPRESSED_DATA_FAILED;
+        }
+    }
+    else
+    {
+        portMemCopy(pBuffer, bufferSize, pData, bufferSize);
     }
 
-    if ((status = bindataGetNextChunk(pBinInfo,
-                                      pBuffer,
-                                      pBinInfo->pBinStoragePvt->actualSize)) != NV_OK)
-    {
-        DBG_BREAKPOINT();
-        goto EXIT;
-    }
-
-EXIT:
-
-    bindataRelease(pBinInfo);
-    return status;
+    return NV_OK;
 }
-
 
 NvU32
 bindataGetBufferSize
@@ -341,6 +163,19 @@ void bindataInitialize(void)
 
 void bindataDestroy(void)
 {
+
+#if BINDATA_IS_MUTABLE
+    for (NvU32 i = 0; i < g_bindata_pvt_count; i++)
+    {
+        BINDATA_STORAGE_PVT *pMutablePvt = (BINDATA_STORAGE_PVT *)&g_bindata_pvt[i];
+        if (pMutablePvt->flags & BINDATA_FLAG_HEAP_ALLOCATED)
+        {
+            portMemFree((void*)pMutablePvt->pData);
+            pMutablePvt->pData = NULL;
+            pMutablePvt->flags &= ~BINDATA_FLAG_HEAP_ALLOCATED;
+        }
+    }
+#endif
 }
 
 /*!
@@ -364,8 +199,13 @@ NV_STATUS bindataStorageAcquireData(
 
     {
         NvU32 bufferSize = bindataGetBufferSize(pBinStorage);
-        *ppData = portMemAllocNonPaged(bufferSize);
 
+        if (bufferSize == 0)
+        {
+            return NV_ERR_INVALID_DATA;
+        }
+
+        *ppData = portMemAllocNonPaged(bufferSize);
         if (*ppData == NULL)
         {
             NV_PRINTF(LEVEL_ERROR, "bindata memory alloc failed\n");
@@ -373,17 +213,17 @@ NV_STATUS bindataStorageAcquireData(
         }
 
         status = bindataWriteToBuffer(pBinStorage, (NvU8 *)*ppData, bufferSize);
-
         if (status != NV_OK)
         {
             NV_PRINTF(LEVEL_ERROR,
-                    "bindataWriteToBuffer failed. Freeing alloced memory, return code %u\n", status);
+                      "bindataWriteToBuffer failed. Freeing alloced memory, return code %u\n", status);
             portMemFree((void*)*ppData);
             *ppData = NULL;
             return status;
         }
     }
-    return status;
+
+    return NV_OK;
 }
 
 /*!
@@ -401,7 +241,7 @@ void bindataStorageReleaseData(
     }
 }
 
-// File Overriding Feature is only enabled under MODS
+// File Overriding Feature - enabled via RMCFG_FEATURE_BINDATA_LOAD_FROM_FILE
 
 void bindataMarkReferenced(const BINDATA_STORAGE *pBinStorage)
 {
@@ -410,16 +250,12 @@ void bindataMarkReferenced(const BINDATA_STORAGE *pBinStorage)
         // Cast away the constness
         BINDATA_STORAGE_PVT *pMutablePvt = (BINDATA_STORAGE_PVT *)pBinStorage;
         NV_ASSERT(pMutablePvt->pData != NULL || pMutablePvt->actualSize != 0);
-        pMutablePvt->bReferenced = NV_TRUE;
+        pMutablePvt->flags |= BINDATA_FLAG_REFERENCED;
     }
 }
 
 void* bindataGetNextUnreferencedStorage(NvU32 *pIdx, NvU32 *pDataSize)
 {
-    extern BINDATA_STORAGE_PVT g_bindata_pvt[];
-    extern const NvU32 g_bindata_pvt_count;
-
-
     NV_ASSERT_OR_RETURN((pIdx != NULL), NULL);
 
     // This API makes no sense if the data is const, so just bail out early.
@@ -430,7 +266,7 @@ void* bindataGetNextUnreferencedStorage(NvU32 *pIdx, NvU32 *pDataSize)
     (*pIdx)++;
     while (*pIdx < g_bindata_pvt_count)
     {
-        if (!g_bindata_pvt[*pIdx].bReferenced && g_bindata_pvt[*pIdx].pData != NULL)
+        if (!(g_bindata_pvt[*pIdx].flags & BINDATA_FLAG_REFERENCED) && g_bindata_pvt[*pIdx].pData != NULL)
         {
             *pDataSize = g_bindata_pvt[*pIdx].compressedSize;
             return (void*)g_bindata_pvt[*pIdx].pData;
@@ -444,8 +280,18 @@ void* bindataGetNextUnreferencedStorage(NvU32 *pIdx, NvU32 *pDataSize)
 
 void bindataDestroyStorage(NvU32 idx)
 {
-    extern BINDATA_STORAGE_PVT g_bindata_pvt[];
+#if BINDATA_IS_MUTABLE
+    //
+    // This is only called when donating the bindata storage to malloc.
+    // If the storage already came to malloc, we should just free it and not
+    // do this donate dance. But, if we _are_ doing it, then we have to ensure
+    // no one frees it afterwards, or the chunk will show up on the heap twice.
+    //
+    NV_ASSERT(!(g_bindata_pvt[idx].flags & BINDATA_FLAG_HEAP_ALLOCATED));
+    g_bindata_pvt[idx].flags = 0;
     g_bindata_pvt[idx].pData = NULL;
     g_bindata_pvt[idx].actualSize = 0;
     g_bindata_pvt[idx].compressedSize = 0;
+#endif
 }
+

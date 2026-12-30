@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2018-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -72,8 +72,8 @@ NV_STATUS
 bitVectorClr_IMPL
 (
     NV_BITVECTOR *pBitVector,
-    NvU16 bitVectorLast,
-    NvU16 idx
+    NvU32 bitVectorLast,
+    NvU32 idx
 )
 {
     NvU64 *qword;
@@ -159,8 +159,8 @@ NV_STATUS
 bitVectorSet_IMPL
 (
     NV_BITVECTOR *pBitVector,
-    NvU16 bitVectorLast,
-    NvU16 idx
+    NvU32 bitVectorLast,
+    NvU32 idx
 )
 {
     NvU64 *qword;
@@ -168,6 +168,7 @@ bitVectorSet_IMPL
     NvU32 qwordOffset = NV_BITVECTOR_OFFSET(idx);
 
     NV_ASSERT_OR_RETURN(NULL != pBitVector, NV_ERR_INVALID_ARGUMENT);
+    NV_ASSERT_OR_RETURN(idx < bitVectorLast, NV_ERR_INVALID_ARGUMENT);
 
     qword = (NvU64 *)&pBitVector->qword;
     qword[qwordIdx] |= NVBIT64(qwordOffset);
@@ -222,8 +223,8 @@ NV_STATUS
 bitVectorInv_IMPL
 (
     NV_BITVECTOR *pBitVector,
-    NvU16 bitVectorLast,
-    NvU16 idx
+    NvU32 bitVectorLast,
+    NvU32 idx
 )
 {
     NvU64 *qword;
@@ -231,6 +232,7 @@ bitVectorInv_IMPL
     NvU32 qwordOffset = NV_BITVECTOR_OFFSET(idx);
 
     NV_ASSERT_OR_RETURN(NULL != pBitVector, NV_ERR_INVALID_ARGUMENT);
+    NV_ASSERT_OR_RETURN(idx < bitVectorLast, NV_ERR_INVALID_ARGUMENT);
 
     qword = (NvU64 *)&pBitVector->qword;
     qword[qwordIdx] ^= NVBIT64(qwordOffset);
@@ -468,8 +470,8 @@ NvBool
 bitVectorTest_IMPL
 (
     const NV_BITVECTOR *pBitVector,
-    NvU16 bitVectorLast,
-    NvU16 idx
+    NvU32 bitVectorLast,
+    NvU32 idx
 )
 {
     const NvU64 *qword;
@@ -831,12 +833,21 @@ bitVectorToRaw_IMPL
 )
 {
     const NvLength byteSize = NV_BITVECTOR_BYTE_SIZE(bitVectorLast);
+    const NvLength copySize = NV_MIN(rawMaskSize, byteSize);
 
     NV_ASSERT_OR_RETURN(NULL != pBitVector, NV_ERR_INVALID_ARGUMENT);
     NV_ASSERT_OR_RETURN(NULL != pRawMask, NV_ERR_INVALID_ARGUMENT);
-    NV_ASSERT_OR_RETURN(rawMaskSize >= byteSize, NV_ERR_BUFFER_TOO_SMALL);
+    NV_ASSERT_OR_RETURN(rawMaskSize > 0, NV_ERR_BUFFER_TOO_SMALL);
 
-    portMemCopy(pRawMask, byteSize, &pBitVector->qword, byteSize);
+    // Copy the minimum of what fits in the buffer and the bitvector size
+    portMemCopy(pRawMask, copySize, &pBitVector->qword, copySize);
+    
+    // Zero out any remaining bytes in the buffer if it's larger than the bitvector
+    if (rawMaskSize > byteSize)
+    {
+        portMemSet((NvU8 *)pRawMask + byteSize, 0, rawMaskSize - byteSize);
+    }
+    
     return NV_OK;
 }
 
@@ -853,12 +864,18 @@ bitVectorFromRaw_IMPL
 )
 {
     const NvLength byteSize = NV_BITVECTOR_BYTE_SIZE(bitVectorLast);
+    const NvLength copySize = NV_MIN(rawMaskSize, byteSize);
 
     NV_ASSERT_OR_RETURN(NULL != pBitVector, NV_ERR_INVALID_ARGUMENT);
     NV_ASSERT_OR_RETURN(NULL != pRawMask, NV_ERR_INVALID_ARGUMENT);
-    NV_ASSERT_OR_RETURN(rawMaskSize >= byteSize, NV_ERR_BUFFER_TOO_SMALL);
-
-    portMemCopy(&pBitVector->qword, byteSize, pRawMask, byteSize);
+    NV_ASSERT_OR_RETURN(rawMaskSize > 0, NV_ERR_BUFFER_TOO_SMALL);
+ 
+    // Zero the bitvector first
+    portMemSet(&pBitVector->qword, 0, byteSize);
+    
+    // Copy the available data from the raw mask (zero-extend if smaller)
+    portMemCopy(&pBitVector->qword, copySize, pRawMask, copySize);
+    
     return NV_OK;
 }
 
@@ -984,5 +1001,98 @@ bitVectorLowestNBits_IMPL
     }
 
     return NV_OK;
+}
+
+/**
+ * @brief Gets slice from pSrcBitVector for a range and stores it in pDstBitVector
+ *
+ * @param[in]  pSrcBitVector     Source bitvector
+ * @param[in]  srcBitVectorLast  Size of source bitvector
+ * @param[out] pDstBitVector     Destination bitvector
+ * @param[in]  dstBitVectorLast  Size of destination bitvector
+ * @param[in]  range             Range to extract from source
+ *
+ * @note The extracted slice is shifted to start at bit 0 in the destination
+ */
+NV_STATUS
+bitVectorGetSliceToBitVector_IMPL
+(
+    const NV_BITVECTOR *pSrcBitVector,
+    NvU16 srcBitVectorLast,
+    NV_BITVECTOR *pDstBitVector,
+    NvU16 dstBitVectorLast,
+    NV_RANGE range
+)
+{
+    NvU32 srcBit, dstBit = 0;
+    NV_STATUS status = NV_OK;
+
+    NV_ASSERT_OR_RETURN(pSrcBitVector != NULL, NV_ERR_INVALID_ARGUMENT);
+    NV_ASSERT_OR_RETURN(pDstBitVector != NULL, NV_ERR_INVALID_ARGUMENT);
+    NV_ASSERT_OR_RETURN(range.hi != NV_U64_MAX, NV_ERR_INVALID_ARGUMENT); // detect underflow
+    NV_ASSERT_OR_RETURN(rangeContains(rangeMake(0, srcBitVectorLast - 1), range),
+                        NV_ERR_INVALID_ARGUMENT);
+    NV_ASSERT_OR_RETURN(rangeLength(range) <= dstBitVectorLast, NV_ERR_INVALID_ARGUMENT);
+
+    // Clear the destination bitvector first
+    status = bitVectorClrAll_IMPL(pDstBitVector, dstBitVectorLast);
+    if (status != NV_OK)
+    {
+        return status;
+    }
+
+    // Copy each bit from source range to destination starting at bit 0
+    for (srcBit = (NvU32)range.lo; srcBit <= (NvU32)range.hi; srcBit++, dstBit++)
+    {
+        if (bitVectorTest_IMPL(pSrcBitVector, srcBitVectorLast, srcBit))
+        {
+            status = bitVectorSet_IMPL(pDstBitVector, dstBitVectorLast, dstBit);
+            if (status != NV_OK)
+            {
+                return status;
+            }
+        }
+    }
+
+    return NV_OK;
+}
+
+/**
+ * @brief Gets slice from pSrcBitVector at offset with size and stores it in pDstBitVector
+ *
+ * @param[in]  pSrcBitVector     Source bitvector
+ * @param[in]  srcBitVectorLast  Size of source bitvector
+ * @param[out] pDstBitVector     Destination bitvector
+ * @param[in]  dstBitVectorLast  Size of destination bitvector
+ * @param[in]  offset            Starting bit offset in source
+ * @param[in]  size              Number of bits to extract
+ *
+ * @note The extracted slice is shifted to start at bit 0 in the destination
+ */
+NV_STATUS
+bitVectorGetSliceToBitVectorAtOffset_IMPL
+(
+    const NV_BITVECTOR *pSrcBitVector,
+    NvU16 srcBitVectorLast,
+    NV_BITVECTOR *pDstBitVector,
+    NvU16 dstBitVectorLast,
+    NvU32 offset,
+    NvU32 size
+)
+{
+    NV_RANGE range;
+
+    NV_ASSERT_OR_RETURN(pSrcBitVector != NULL, NV_ERR_INVALID_ARGUMENT);
+    NV_ASSERT_OR_RETURN(pDstBitVector != NULL, NV_ERR_INVALID_ARGUMENT);
+    NV_ASSERT_OR_RETURN(size > 0, NV_ERR_INVALID_ARGUMENT);
+    NV_ASSERT_OR_RETURN(offset + size <= srcBitVectorLast, NV_ERR_INVALID_ARGUMENT);
+
+    // Create range from offset and size
+    range = rangeMake(offset, offset + size - 1);
+
+    // Call the range-based function
+    return bitVectorGetSliceToBitVector_IMPL(pSrcBitVector, srcBitVectorLast,
+                                           pDstBitVector, dstBitVectorLast,
+                                           range);
 }
 

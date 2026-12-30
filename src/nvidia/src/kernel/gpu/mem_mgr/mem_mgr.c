@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -84,8 +84,6 @@ memmgrConstructEngine_IMPL
 {
     NV_STATUS rmStatus;
 
-    pMemoryManager->overrideInitHeapMin = 0;
-    pMemoryManager->overrideHeapMax     = ~0ULL;
     pMemoryManager->Ram.fbOverrideSizeMb = ~0ULL;
     pMemoryManager->localEgmPeerId = BUS_INVALID_PEER;
     pMemoryManager->localEgmNodeId = -1;
@@ -102,6 +100,25 @@ memmgrConstructEngine_IMPL
 
     _memmgrInitRegistryOverridesAtConstruct(pGpu, pMemoryManager);
 
+    if (pGpu->pGpuArch->bGpuArchIsZeroFb || pGpu->getProperty(pGpu, PDB_PROP_GPU_BROKEN_FB))
+    {
+        // Disabling reserving Zero FB address on 0FB chips.
+        pMemoryManager->bReserveZeroFbAddressAsRegion = NV_FALSE;
+    }
+
+    //
+    // Bug 6044888: disable the zero-FB-address reservation on SR-IOV hosts.
+    // The LTSS-interrupts workaround from bug 5806897 is not needed there:
+    // VFs own the FB slice and the PF does not enter S3 with active VFs.
+    // Exception: cGPU runs S3 suspend/resume even under SR-IOV and requires
+    // the reservation.
+    //
+    if (gpuIsSriovEnabled(pGpu)
+       )
+    {
+        pMemoryManager->bReserveZeroFbAddressAsRegion = NV_FALSE;
+    }
+
     return NV_OK;
 }
 
@@ -113,10 +130,19 @@ memmgrDestruct_IMPL
 {
     NvU32 i;
 
+    OBJGPU *pGpu = ENG_GET_GPU(pMemoryManager);
+
+    memmgrDestroyScanoutCarveoutHeap_HAL(pGpu, pMemoryManager);
+
     for (i = 0; i < NUM_FBSR_TYPES; i++)
     {
         objDelete(pMemoryManager->pFbsr[i]);
         pMemoryManager->pFbsr[i] = NULL;
+    }
+
+    if (pMemoryManager->pHeap != NULL && pMemoryManager->pHeap->pPmaObject != NULL)
+    {
+        pmaDestroy(pMemoryManager->pHeap->pPmaObject);
     }
 
     objDelete(pMemoryManager->pHeap);
@@ -139,6 +165,60 @@ _memmgrInitRegistryOverridesAtConstruct
     MemoryManager *pMemoryManager
 )
 {
+    NvU32 NV_ATTRIBUTE_UNUSED data32;
+    const char *pRsvdHeapSizeRegkey;
+
+    if (osReadRegistryDword(pGpu, NV_REG_STR_RM_ENABLE_LARGE_PAGE_SYSMEM_DEFAULT, &data32) == NV_OK)
+    {
+        if (data32 == NV_REG_STR_RM_ENABLE_LARGE_PAGE_SYSMEM_DEFAULT_ENABLE)
+        {
+            pMemoryManager->bSysmemPageSizeDefaultAllowLargePages = NV_TRUE;
+        }
+        else
+        {
+            pMemoryManager->bSysmemPageSizeDefaultAllowLargePages = NV_FALSE;
+        }
+
+        NV_PRINTF(LEVEL_NOTICE, "Large page sysmem default override to 0x%x via regkey.\n",
+            pMemoryManager->bSysmemPageSizeDefaultAllowLargePages);
+    }
+
+    if (osReadRegistryDword(
+            pGpu, NV_REG_STR_RM_FORCE_ENABLE_FLA_SYSMEM, &data32) == NV_OK)
+    {
+        if (data32 ==
+                NV_REG_STR_RM_FORCE_ENABLE_FLA_SYSMEM_TRUE)
+        {
+            pMemoryManager->bForceEnableFlaSysmem = NV_TRUE;
+            NV_PRINTF(LEVEL_NOTICE,
+                "Enabled FLA+sysmem via regkey.\n");
+        }
+    }
+
+    // This value is used in StatePreInit. So, read the value at Construct
+    pMemoryManager->unprotectedVidmemSize = 0;
+    if (osReadRegistryDword(pGpu, NV_REG_STR_RM_CC_UNPROTECTED_VIDMEM_SIZE_IN_MB, &data32) == NV_OK)
+    {
+        if (gpuIsCCMultiGpuProtectedPcieModeEnabled(pGpu))
+        {
+            pMemoryManager->unprotectedVidmemSize = (NvU64)data32 << 20;
+            NV_PRINTF(LEVEL_INFO, "Unprotected vidmem size: 0x%llx bytes\n",
+                      pMemoryManager->unprotectedVidmemSize);
+        }
+        else
+        {
+            NV_PRINTF(LEVEL_ERROR, "Ignoring the RmCCUnprotectedVidmemSizeInMB regkey as PPCIe is OFF\n");
+        }
+    }
+
+    pRsvdHeapSizeRegkey = RMCFG_FEATURE_PLATFORM_GSP ? NV_REG_STR_RM_RSVD_HEAP_SIZE_GSP_MB :
+                                                   NV_REG_STR_RM_RSVD_HEAP_SIZE_KERNEL_MB;
+
+    pMemoryManager->rsvdHeapSizeOverride = 0;
+    if (osReadRegistryDword(pGpu, pRsvdHeapSizeRegkey, &data32) == NV_OK)
+    {
+        pMemoryManager->rsvdHeapSizeOverride = (NvU64)data32 << 20;
+    }
 }
 
 static void
@@ -176,30 +256,6 @@ _memmgrInitRegistryOverrides(OBJGPU *pGpu, MemoryManager *pMemoryManager)
         pMemoryManager->bFastScrubberEnabled = NV_FALSE;
     }
 
-    if (NV_OK == osReadRegistryDword(pGpu, NV_REG_STR_RM_SYSMEM_PAGE_SIZE, &data32))
-    {
-        switch (data32)
-        {
-            case RM_PAGE_SIZE:
-            case RM_PAGE_SIZE_64K:
-            case RM_PAGE_SIZE_HUGE:
-            case RM_PAGE_SIZE_512M:
-                break;
-            default:
-                NV_ASSERT(0);
-                NV_PRINTF(LEVEL_ERROR,
-                          "Sysmem page size 0x%x not supported! Defaulting to 4KB\n",
-                          data32);
-                data32 = RM_PAGE_SIZE;
-        }
-        pMemoryManager->sysmemPageSize = data32;
-    }
-    else
-    {
-        pMemoryManager->sysmemPageSize = RM_PAGE_SIZE;
-
-    }
-
     if (osReadRegistryDword(pGpu, NV_REG_STR_RM_ALLOW_SYSMEM_LARGE_PAGES, &data32) == NV_OK)
     {
         pMemoryManager->bAllowSysmemHugePages = data32 ? NV_TRUE : NV_FALSE;
@@ -216,6 +272,29 @@ _memmgrInitRegistryOverrides(OBJGPU *pGpu, MemoryManager *pMemoryManager)
         pMemoryManager->rsvdMemorySizeIncrement = (NvU64)data32 << 20;
         NV_PRINTF(LEVEL_ERROR,
                   "User specified increase in reserved size = %d MBs\n", data32);
+    }
+
+    if ((pMemoryManager->rsvdHeapSizeOverride != 0) &&
+        (pMemoryManager->rsvdMemorySizeIncrement != 0))
+    {
+        NV_PRINTF(LEVEL_ERROR,
+                  "RmRsvdHeapSize is set, so ignoring rsvdMemorySizeIncrement 0x%llx\n",
+                  pMemoryManager->rsvdMemorySizeIncrement);
+        pMemoryManager->rsvdMemorySizeIncrement = 0;
+    }
+    
+    pMemoryManager->overrideMaxContextSizeRsvdMemory = NV_REG_STR_RM_OVERRIDE_MAX_CONTEXT_SIZE_RSVD_MEMORY_MB_DEFAULT;
+    if (osReadRegistryDword(pGpu, NV_REG_STR_RM_OVERRIDE_MAX_CONTEXT_SIZE_RSVD_MEMORY_MB, &data32) == NV_OK)
+    {
+        if (data32 > 0)
+        {
+            pMemoryManager->overrideMaxContextSizeRsvdMemory = (NvU64)data32 << 20;
+            NV_PRINTF(LEVEL_ERROR, "User specified max context size = %d MBs\n", data32);
+        }
+        else
+        {
+            NV_PRINTF(LEVEL_ERROR, "Invalid value for RMOverrideMaxContextSizeRsvdMemoryMB: %d\n", data32);
+        }
     }
 
     if (osReadRegistryDword(pGpu,
@@ -296,6 +375,11 @@ _memmgrInitRegistryOverrides(OBJGPU *pGpu, MemoryManager *pMemoryManager)
         }
     }
 
+    if (pMemoryManager->bLocalizedMemorySupported)
+    {
+        pMemoryManager->localizedMask = NVBIT64(memmgrGetLocalizedOffset_HAL(pGpu, pMemoryManager));
+    }
+
     if (osReadRegistryDword(pGpu, NV_REG_STR_DISABLE_GLOBAL_CE_UTILS, &data32) == NV_OK &&
         data32 == NV_REG_STR_DISABLE_GLOBAL_CE_UTILS_YES)
     {
@@ -311,24 +395,19 @@ _memmgrInitRegistryOverrides(OBJGPU *pGpu, MemoryManager *pMemoryManager)
         }
     }
 
-    if (osReadRegistryDword(pGpu, NV_REG_STR_RM_64K_BUG_5123775_WAR, &data32) == NV_OK)
+    if (pMemoryManager->bSparseFabricSupported &&
+        osReadRegistryDword(pGpu, NV_REG_STR_RM_ALLOC_FABRIC_AS_SPARSE, &data32) == NV_OK)
     {
-        NV_PRINTF(LEVEL_ERROR, "BUG 5123775 WAR: isEnabled %d\n", data32);
-        if (data32)
-        {
-            pMemoryManager->bug64kPage5123775War = NV_TRUE;
-        }
-        else
-        {
-            pMemoryManager->bug64kPage5123775War = NV_FALSE;
-        }
+        pMemoryManager->bAllocFabricAsSparse = data32;
+        NV_PRINTF(LEVEL_INFO, "Overriding fabric sparse behavior to 0x%x.\n", data32);
     }
-    else
-    {
-        pMemoryManager->bug64kPage5123775War = NV_FALSE;
-    } 
 
     pMemoryManager->bCePhysicalVidmemAccessNotSupported = gpuIsSelfHosted(pGpu);
+
+    if ((osReadRegistryDword(pGpu, NV_REG_STR_RM_DISABLE_COMPRESSIBLE_PTE_KINDS, &data32) == NV_OK) && (data32 == NV_REG_STR_RM_DISABLE_COMPRESSIBLE_PTE_KINDS_TRUE))
+    {
+        pMemoryManager->bDisableCompressiblePteKinds = NV_TRUE;
+    }
 }
 
 NV_STATUS
@@ -340,7 +419,7 @@ memmgrStatePreInitLocked_IMPL
 {
     KernelMemorySystem *pKernelMemorySystem = GPU_GET_KERNEL_MEMORY_SYSTEM(pGpu);
 
-    if (IS_GSP_CLIENT(pGpu) || IS_VIRTUAL(pGpu))
+    if ((IS_GSP_CLIENT(pGpu) && !IS_DCE_CLIENT(pGpu)) || IS_VIRTUAL(pGpu))
     {
         //
         // Temporary hack to get OpenRM working without breaking SLI
@@ -353,11 +432,23 @@ memmgrStatePreInitLocked_IMPL
     // Determine the size of reserved memory
     NV_ASSERT_OK_OR_RETURN(memmgrPreInitReservedMemory_HAL(pGpu, pMemoryManager));
 
-    if (pKernelMemorySystem->pStaticConfig->bDisableCompbitBacking)
+    if (pKernelMemorySystem != NULL &&
+        pKernelMemorySystem->pStaticConfig->bDisableCompbitBacking)
     {
         pMemoryManager->bUseVirtualCopyOnSuspend = NV_FALSE;
     }
-    
+
+    {
+        NV_STATUS status;
+
+        status = memmgrSocInitScanoutCarveout(pGpu, pMemoryManager);
+        if ((status != NV_OK) && (status != NV_ERR_NOT_SUPPORTED))
+        {
+            NV_PRINTF(LEVEL_ERROR, "Failed to init carveout Memory: 0x%x\n", status);
+            return status;
+        }
+    }
+
     return NV_OK;
 }
 
@@ -396,7 +487,8 @@ memmgrTestCeUtils
     }
 
     NV_ASSERT_OK_OR_GOTO(status,
-        memdescCreate(&pVidMemDesc, pGpu, sizeof vidmemData, RM_PAGE_SIZE, NV_TRUE, ADDR_FBMEM,
+        memdescCreate(&pVidMemDesc, pGpu, sizeof vidmemData, RM_PAGE_SIZE, NV_TRUE,
+                      pGpu->pGpuArch->bGpuArchIsZeroFb ? ADDR_SYSMEM : ADDR_FBMEM,
                       NV_MEMORY_UNCACHED, MEMDESC_FLAGS_NONE),
         failed);
     memdescTagAlloc(status,
@@ -406,7 +498,8 @@ memmgrTestCeUtils
 
     NV_ASSERT_OK_OR_GOTO(status,
         memdescCreate(&pSysMemDesc, pGpu, sizeof sysmemData, 0, NV_TRUE,
-                      RMCFG_FEATURE_PLATFORM_GSP ? ADDR_FBMEM : ADDR_SYSMEM,
+                      (RMCFG_FEATURE_PLATFORM_GSP && !pGpu->pGpuArch->bGpuArchIsZeroFb) ?
+                           ADDR_FBMEM : ADDR_SYSMEM,
                       NV_MEMORY_UNCACHED, MEMDESC_FLAGS_NONE),
         failed);
     memdescTagAlloc(status, NV_FB_ALLOC_RM_INTERNAL_OWNER_UNNAMED_TAG_138,
@@ -441,13 +534,21 @@ memmgrInitInternalChannels_IMPL
 {
     NV_ASSERT_OK_OR_RETURN(memmgrScrubHandlePostSchedulingEnable_HAL(pGpu, pMemoryManager));
 
+    if (!RMCFG_FEATURE_PLATFORM_GSP &&
+        (pGpu->pGpuArch->bGpuArchIsZeroFb ||
+         pGpu->getProperty(pGpu, PDB_PROP_GPU_BROKEN_FB) ||
+         pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_ALL_INST_IN_SYSMEM)))
+    {
+        // CeUtils doesn't give any perf boost to sysmem accesses on CPU, but on GSP it does
+        NV_PRINTF(LEVEL_INFO, "Skipping global CeUtils creation (supported platform but useless)\n");
+
+        return NV_OK;
+    }
+
     if (pMemoryManager->bDisableGlobalCeUtils ||
-        pGpu->getProperty(pGpu, PDB_PROP_GPU_BROKEN_FB) ||
-        pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_ALL_INST_IN_SYSMEM) ||
-        pGpu->getProperty(pGpu, PDB_PROP_GPU_ZERO_FB) ||
         gpuIsCacheOnlyModeEnabled(pGpu) ||
         (IS_VIRTUAL(pGpu) && !IS_VIRTUAL_WITH_FULL_SRIOV(pGpu)) ||
-        IS_SIMULATION(pGpu) ||
+        !IS_SILICON(pGpu) ||
         IsDFPGA(pGpu))
     {
         NV_PRINTF(LEVEL_INFO, "Skipping global CeUtils creation (unsupported platform)\n");
@@ -457,7 +558,7 @@ memmgrInitInternalChannels_IMPL
 
     if (hypervisorIsVgxHyper() || (IS_VGPU_GSP_PLUGIN_OFFLOAD_ENABLED(pGpu) && !IS_VIRTUAL(pGpu)) ||
         IS_MIG_ENABLED(pGpu) ||
-        gpuIsCCorApmFeatureEnabled(pGpu) ||
+        gpuIsCCFeatureEnabled(pGpu) ||
         IsSLIEnabled(pGpu) ||
         gpuIsSelfHosted(pGpu) ||
         NVCPU_IS_PPC64LE)
@@ -580,6 +681,39 @@ memmgrRegisterSuspendCallbacks(MemoryManager *pMemoryManager)
     return NV_OK;
 }
 
+void memmgrReserveZeroFbAddressAsRegion
+(
+    OBJGPU        *pGpu,
+    MemoryManager *pMemoryManager
+)
+{
+    FB_REGION_DESCRIPTOR zeroAddressFbRegion;
+    NvU32 regionId;
+    NvU64 regionSize = RM_PAGE_SIZE_64K;
+    NV_STATUS status;
+
+    portMemSet(&zeroAddressFbRegion, 0, sizeof(zeroAddressFbRegion));
+
+    zeroAddressFbRegion.base           = pMemoryManager->Ram.fbRegion[0].base;
+    zeroAddressFbRegion.limit          = regionSize - 1;
+    zeroAddressFbRegion.bRsvdRegion    = NV_TRUE;
+    zeroAddressFbRegion.bInternalHeap  = NV_TRUE;
+    zeroAddressFbRegion.bLostOnSuspend = NV_TRUE;
+
+    NV_PRINTF(LEVEL_INFO, "Registering zero Fb Address region of size: %llx, base: %llx, regionSize: %llx \n",
+              zeroAddressFbRegion.limit, zeroAddressFbRegion.base, regionSize);
+
+    NV_ASSERT_OK_OR_ELSE(status,
+        memmgrInsertFbRegion(pGpu, pMemoryManager, &zeroAddressFbRegion, &regionId),
+        return);
+
+    // We expect that the FB region starts at 0
+    NV_ASSERT(regionId == 0);
+
+    pMemoryManager->Ram.fbUsableMemSize -= regionSize;
+}
+
+
 NV_STATUS
 memmgrStateInitLocked_IMPL
 (
@@ -604,8 +738,6 @@ memmgrStateInitLocked_IMPL
 
     memmgrScrubRegistryOverrides_HAL(pGpu, pMemoryManager);
 
-    memmgrScrubInit_HAL(pGpu, pMemoryManager);
-
     if (GPU_GET_KERNEL_FIFO(pGpu) != NULL)
     {
         NV_ASSERT_OK_OR_RETURN(kfifoAddSchedulingHandler(pGpu,
@@ -613,6 +745,22 @@ memmgrStateInitLocked_IMPL
                     memmgrPostSchedulingEnableHandler, NULL,
                     memmgrPreSchedulingDisableHandler, NULL));
     }
+
+    // Reserve 0 FB address, so that it doesn't collide with CBC base HW Init value of 0.
+    if (!IS_GSP_CLIENT(pGpu) && pMemoryManager->bReserveZeroFbAddressAsRegion)
+    {
+        memmgrReserveZeroFbAddressAsRegion(pGpu, pMemoryManager);
+    }
+
+    //
+    // If a region of FB or system memory is actively being used for console
+    // display memory on this GPU, mark it reserved in-place.
+    // In case of legacy SLI on Linux, console size is only known at StateInit
+    //
+
+    memmgrReserveConsoleRegion_HAL(pGpu, pMemoryManager);
+
+    NV_ASSERT_OK_OR_RETURN(memmgrAllocateConsoleRegion_HAL(pGpu, pMemoryManager));
 
     //
     // Allocate framebuffer heap.  All memory must be allocated from here to keep the world
@@ -714,6 +862,10 @@ memmgrStateInitLocked_IMPL
         NV_ASSERT_OK_OR_GOTO(status, memmgrRegisterSuspendCallbacks(pMemoryManager), failed);
     }
 
+    // Program the unprotected vidmem segments in HW
+    NV_ASSERT_OK_OR_GOTO(status,
+        memmgrCommitUnprotectedVidmemSegments_HAL(pGpu, pMemoryManager), failed);
+
 failed:
     if (status != NV_OK)
     {
@@ -725,6 +877,8 @@ failed:
         memmgrStateDestroy(pGpu, pMemoryManager);
         return status;
     }
+
+    memacctInitGpuInfo(pGpu);
 
     return NV_OK;
 }
@@ -738,7 +892,7 @@ memmgrVerifyGspDmaOps_IMPL
 {
     KernelBus *pKernelBus = GPU_GET_KERNEL_BUS(pGpu);
     NV_STATUS status = NV_OK;
-    MEMORY_DESCRIPTOR *pMemDesc;
+    MEMORY_DESCRIPTOR *pMemDesc = NULL;
     NvU8 *pTestBuffer;
     NvU32 testData = 0xdeadbeef;
     TRANSFER_SURFACE surf = {0};
@@ -757,7 +911,7 @@ memmgrVerifyGspDmaOps_IMPL
 
     status = memdescCreate(&pMemDesc, pGpu, RM_PAGE_SIZE, RM_PAGE_SIZE,
                            NV_TRUE, ADDR_FBMEM, NV_MEMORY_UNCACHED, 0);
-    NV_ASSERT_OR_RETURN(status == NV_OK, status);
+    NV_ASSERT_OR_GOTO(status == NV_OK, failed);
 
     memdescTagAlloc(status,
                     NV_FB_ALLOC_RM_INTERNAL_OWNER_UNNAMED_TAG_20, pMemDesc);
@@ -800,6 +954,25 @@ failed:
     return status;
 }
 
+/*!
+ * @brief Check if any ZBC surface is referenced
+ */
+static NvBool
+_memmgrIsZbcSurfaceReferenced
+(
+    OBJGPU *pGpu,
+    MemoryManager *pMemoryManager
+)
+{
+    NvU32 i;
+    for (i = 0; i < NV_ARRAY_ELEMENTS(pMemoryManager->zbcSurfaces); i++)
+    {
+        if (pMemoryManager->zbcSurfaces[i] != 0)
+            return NV_TRUE;
+    }
+    return NV_FALSE;
+}
+
 NV_STATUS
 memmgrStateLoad_IMPL
 (
@@ -808,19 +981,6 @@ memmgrStateLoad_IMPL
     NvU32 flags
 )
 {
-    // If fbOverrideSizeMb is set, finish setting up the FB parameters now that state init has finished
-    memmgrFinishHandleSizeOverrides_HAL(pGpu, pMemoryManager);
-
-    if ((flags & GPU_STATE_FLAGS_PRESERVING) &&
-        !(flags & GPU_STATE_FLAGS_GC6_TRANSITION))
-    {
-        //
-        // Only do initialization scrubs (i.e. RM reserved region) on
-        // non-GC6 transitions since GC6 cycles leave FB powered.
-        //
-        memmgrScrubInit_HAL(pGpu, pMemoryManager);
-    }
-
     // Dump FB regions
     memmgrDumpFbRegions(pGpu, pMemoryManager);
 
@@ -836,7 +996,7 @@ memmgrStatePreUnload_IMPL
 )
 {
     KernelMemorySystem *pKernelMemorySystem = GPU_GET_KERNEL_MEMORY_SYSTEM(pGpu);
-    NV_ASSERT((flags & GPU_STATE_FLAGS_PRESERVING) || pMemoryManager->zbcSurfaces == 0);
+    NV_ASSERT((flags & GPU_STATE_FLAGS_PRESERVING) || !_memmgrIsZbcSurfaceReferenced(pGpu, pMemoryManager));
 
     if ((flags & GPU_STATE_FLAGS_PRESERVING))
     {
@@ -852,7 +1012,7 @@ memmgrStatePreUnload_IMPL
         osNumaOnliningEnabled(pGpu->pOsGpuInfo) &&
         pKernelMemorySystem->memPartitionNumaInfo[0].bInUse)
     {
-        pmaNumaOfflined(&pMemoryManager->pHeap->pmaObject);
+        pmaNumaOfflined(pMemoryManager->pHeap->pPmaObject);
     }
 
     return NV_OK;
@@ -866,16 +1026,7 @@ memmgrStateUnload_IMPL
     NvU32 flags
 )
 {
-    if ((flags & GPU_STATE_FLAGS_PRESERVING) &&
-        !(flags & GPU_STATE_FLAGS_GC6_TRANSITION))
-    {
-        //
-        // Initialiation scrubs only happen during StateLoad on non-GC6
-        // transitions.
-        //
-        memmgrScrubDestroy_HAL(pGpu, pMemoryManager);
-    }
-
+    // TODO: MPV
     return NV_OK;
 }
 
@@ -890,6 +1041,8 @@ memmgrStateDestroy_IMPL
     Heap *pHeap = MEMORY_MANAGER_GET_HEAP(pMemoryManager);
     NvU32 i;
 
+    memacctRemoveGpu(pGpu);
+
     _memmgrFreeInternalClientObjects(pMemoryManager);
 
     gpuDestroyRusdMemory(pGpu);
@@ -897,33 +1050,35 @@ memmgrStateDestroy_IMPL
     // Destroys the SW state of the page level pools
     memmgrPageLevelPoolsDestroy(pGpu, pMemoryManager);
 
+    // GSP unload can process pending ECC events after MemoryManager state destroy.
+    // Disable page offlining before its backing heap is destroyed.
+    pMemoryManager->bEnableDynamicPageOfflining = NV_FALSE;
+
     // Destroy the heap entirely, and all associated structures
-    if (pHeap)
+    if (pHeap != NULL)
     {
         kmemsysPreHeapDestruct_HAL(pGpu, pKernelMemorySystem);
+
+        if (pHeap->pPmaObject != NULL)
+        {
+            pmaDestroy(pHeap->pPmaObject);
+        }
 
         objDelete(pHeap);
         pMemoryManager->pHeap = NULL;
     }
 
+    memmgrReleaseConsoleRegion(pGpu, pMemoryManager);
+
     // RMCONFIG: only if FBSR engine is enabled
     if (RMCFG_MODULE_FBSR)
     {
-        //
-        // Cleanup fbsrReservedRanges
-        // GSP_HEAP range is allocated, every other range is described
-        //
+        // Cleanup described fbsrReservedRanges
         if (pMemoryManager->fbsrReservedRanges[FBSR_RESERVED_INST_MEMORY_BEFORE_BAR2PTE] != NULL)
             memdescDestroy(pMemoryManager->fbsrReservedRanges[FBSR_RESERVED_INST_MEMORY_BEFORE_BAR2PTE]);
 
         if (pMemoryManager->fbsrReservedRanges[FBSR_RESERVED_INST_MEMORY_AFTER_BAR2PTE] != NULL)
             memdescDestroy(pMemoryManager->fbsrReservedRanges[FBSR_RESERVED_INST_MEMORY_AFTER_BAR2PTE]);
-
-        if (pMemoryManager->fbsrReservedRanges[FBSR_RESERVED_INST_MEMORY_GSP_HEAP] != NULL)
-        {
-            memdescFree(pMemoryManager->fbsrReservedRanges[FBSR_RESERVED_INST_MEMORY_GSP_HEAP]);
-            memdescDestroy(pMemoryManager->fbsrReservedRanges[FBSR_RESERVED_INST_MEMORY_GSP_HEAP]);
-        }
 
         if (pMemoryManager->fbsrReservedRanges[FBSR_RESERVED_INST_MEMORY_GSP_NON_WPR] != NULL)
             memdescDestroy(pMemoryManager->fbsrReservedRanges[FBSR_RESERVED_INST_MEMORY_GSP_NON_WPR]);
@@ -933,7 +1088,6 @@ memmgrStateDestroy_IMPL
 
         pMemoryManager->fbsrReservedRanges[FBSR_RESERVED_INST_MEMORY_BEFORE_BAR2PTE] = NULL;
         pMemoryManager->fbsrReservedRanges[FBSR_RESERVED_INST_MEMORY_AFTER_BAR2PTE]  = NULL;
-        pMemoryManager->fbsrReservedRanges[FBSR_RESERVED_INST_MEMORY_GSP_HEAP]       = NULL;
         pMemoryManager->fbsrReservedRanges[FBSR_RESERVED_INST_MEMORY_GSP_NON_WPR]    = NULL;
         pMemoryManager->fbsrReservedRanges[FBSR_RESERVED_INST_MEMORY_VGA_WORKSPACE]  = NULL;
 
@@ -959,7 +1113,7 @@ memmgrStateDestroy_IMPL
             memmgrPostSchedulingEnableHandler, NULL,
             memmgrPreSchedulingDisableHandler, NULL);
     }
-    memmgrScrubDestroy_HAL(pGpu, pMemoryManager);
+
 }
 
 static NV_STATUS
@@ -989,6 +1143,96 @@ _memmgrCreateChildObjects
     return status;
 }
 
+/*!
+ * Ensures the top reserved FB region is large enough to cover the address range
+ * above ACTUAL_TOP which is required by MIG configuration.
+ */
+static NV_STATUS
+_memmgrEnsureTopRsvdCoversActualTop
+(
+    OBJGPU *pGpu,
+    MemoryManager *pMemoryManager
+)
+{
+    KernelMemorySystem *pKernelMemorySystem = GPU_GET_KERNEL_MEMORY_SYSTEM(pGpu);
+    KernelMIGManager *pKernelMIGManager = GPU_GET_KERNEL_MIG_MANAGER(pGpu);
+    NvU64 fbSize;
+    NvU64 actualTopAddr;
+    NvU64 requiredTopRsvd;
+    NV_STATUS status;
+    NvBool bCprMemEnabled = NV_FALSE;    
+    PFB_REGION_DESCRIPTOR pLastUsableRegion = NULL;
+
+    //
+    // For AMAPLIB to enable MIG, RM needs to provide BOTTOM/MIDDLE/ACTUAL_TOP value
+    // to AMAPLIB. Besides, MIDDLE value (which is TOTAL FB size - top reserved region)
+    // should be less than ACTUAL_TOP. Otherwise, AMAPLIB will not enable MIG.
+    //
+    // So here we are checking if this requirement is met. If not, insert an additional
+    // reserved region so that the top reservation will cover more than [ACTUAL_TOP, FB_END].
+    //
+    // For OpenRM, MIDDLE value is determined by top reserved region in CPU-RM. So we don't
+    // need to do this check for GSP-RM.
+    //
+
+    if (RMCFG_FEATURE_PLATFORM_GSP || !kmigmgrIsMIGSupported(pGpu, pKernelMIGManager))
+        return NV_OK;
+
+    bCprMemEnabled = gpuIsCCFeatureEnabled(pGpu);
+    bCprMemEnabled =
+        bCprMemEnabled || gpuIsTdispFeatureEnabled(pGpu);
+    pLastUsableRegion = memmgrGetLastUsableFbRegion(pGpu, pMemoryManager, &bCprMemEnabled, NV_TRUE);
+
+    NV_CHECK_OR_RETURN(LEVEL_ERROR, pLastUsableRegion != NULL, NV_OK);
+
+    status = kmemsysReadMIGMemoryCfg_HAL(pGpu, pKernelMemorySystem);
+    // Chips like AMODEL supports MIG but don't have interface reading ACTUAL_TOP will return unsupported
+    if (status == NV_ERR_NOT_SUPPORTED)
+    {
+        NV_PRINTF(LEVEL_WARNING, "Can't get MIG memory configuration. Skipping ACTUAL_TOP check.\n");
+        return NV_OK;
+    }
+    NV_ASSERT_OK_OR_RETURN(status);
+
+    fbSize = pMemoryManager->Ram.fbAddrSpaceSizeMb << 20;
+
+    // memBoundaryCfgC is ACTUAL_TOP in units of 64KB
+    actualTopAddr = ((NvU64)pKernelMemorySystem->memBoundaryCfgTable.memBoundaryCfgC) << RM_PAGE_SHIFT_64K;
+
+    // The required top reserved size must be > (FB_END - ACTUAL_TOP) and aligned to 64KB
+    if ((actualTopAddr != 0) && (actualTopAddr < fbSize))
+    {
+        requiredTopRsvd = NV_ALIGN_DOWN64((actualTopAddr - RM_PAGE_SIZE_64K), RM_PAGE_SIZE_64K);
+
+        if (requiredTopRsvd < pLastUsableRegion->limit + 1)
+        {
+            FB_REGION_DESCRIPTOR extraRegion;
+            NvU64 size = pLastUsableRegion->limit - requiredTopRsvd + 1;
+
+            portMemSet(&extraRegion, 0, sizeof(extraRegion));
+            extraRegion.base = requiredTopRsvd;
+            extraRegion.limit = requiredTopRsvd + size - 1;
+            extraRegion.rsvdSize = 0;
+            extraRegion.bRsvdRegion = NV_TRUE;
+            extraRegion.performance = 0;
+            extraRegion.bSupportCompressed = NV_FALSE;
+            extraRegion.bSupportISO = NV_FALSE;
+            extraRegion.bProtected = bCprMemEnabled;
+            extraRegion.bInternalHeap = NV_FALSE;
+            extraRegion.bLostOnSuspend = NV_TRUE;
+
+            NV_ASSERT_OK_OR_RETURN(memmgrInsertFbRegion(pGpu, pMemoryManager, &extraRegion, NULL));
+
+            NV_PRINTF(LEVEL_INFO,
+                      "Inserted an additional reserved region [0x%llx, 0x%llx] to cover ACTUAL_TOP gap.\n",
+                      extraRegion.base, extraRegion.limit);
+                      
+            pMemoryManager->Ram.fbUsableMemSize -= size;
+        }
+    }
+    return NV_OK;
+}
+
 NV_STATUS
 memmgrCreateHeap_IMPL
 (
@@ -998,42 +1242,41 @@ memmgrCreateHeap_IMPL
     Heap               *newHeap;
     OBJGPU             *pGpu                = ENG_GET_GPU(pMemoryManager);
     KernelMemorySystem *pKernelMemorySystem = GPU_GET_KERNEL_MEMORY_SYSTEM(pGpu);
-    NvU64               rsvdSize;
     NvU64               size;
     NV_STATUS           status              = NV_OK;
-
-    // If we're using FB regions then rsvd memory is already marked as a reserved region
-    if ((pMemoryManager->Ram.numFBRegions == 0) || (IS_VIRTUAL_WITH_SRIOV(pGpu)))
-    {
-        if (pMemoryManager->bReservedMemAtBottom)
-        {
-            // rsvd memory is already accounted for in heapStart
-            rsvdSize = 0;
-        }
-        else
-        {
-            rsvdSize = pMemoryManager->rsvdMemorySize;
-        }
-    }
-    else
-        rsvdSize = 0;
-
-    // for vGPU, add extra FB tax incurred by host RM to reserved size
-    rsvdSize += memmgrGetFbTaxSize_HAL(pGpu, pMemoryManager);
-
-    //
-    // Fix up region descriptions to match with any FB override size
-    //
-    memmgrHandleSizeOverrides_HAL(pGpu, pMemoryManager);
 
     //
     // Calculate the FB heap size as the address space size, then deduct any reserved memory
     //
     size = pMemoryManager->Ram.fbAddrSpaceSizeMb << 20;
-    size -= NV_MIN(size, rsvdSize);
+    if (IS_VIRTUAL_WITHOUT_SRIOV(pGpu) || IS_VIRTUAL_WITH_HEAVY_SRIOV(pGpu))
+    {
+        //
+        // guest tries to map the entire heap size
+        // plugin doesn't allow to touch fb tax
+        //
+        NvU64 fbTax = memmgrGetFbTaxSize_HAL(pGpu, pMemoryManager);
+
+        NV_ASSERT_OR_RETURN(fbTax <= size, NV_ERR_INVALID_STATE);
+        size -= fbTax;
+    }
 
     if((size != 0) || (pMemoryManager->bScanoutSysmem))
     {
+        if (size != 0 &&
+            ((memmgrIsPmaEnabled(pMemoryManager) && memmgrIsPmaSupportedOnPlatform(pMemoryManager)) ||
+                RMCFG_FEATURE_PLATFORM_GSP))
+        {
+            memmgrCalcReservedFbSpace(pGpu, pMemoryManager);
+            NV_ASSERT_OK_OR_RETURN(memmgrRegionSetupCommon(pGpu, pMemoryManager));
+            NV_ASSERT_OK_OR_RETURN(_memmgrEnsureTopRsvdCoversActualTop(pGpu, pMemoryManager));
+        }
+
+        //
+        // Fix up region descriptions to match with any FB override size
+        //
+        NV_ASSERT_OK_OR_RETURN(memmgrHandleSizeOverrides_HAL(pGpu, pMemoryManager));
+
         status = objCreate(&newHeap, pMemoryManager, Heap);
         if (status != NV_OK)
         {
@@ -1045,51 +1288,36 @@ memmgrCreateHeap_IMPL
         if (memmgrIsPmaEnabled(pMemoryManager) &&
             memmgrIsPmaSupportedOnPlatform(pMemoryManager))
         {
-            portMemSet(&pMemoryManager->pHeap->pmaObject, 0, sizeof(pMemoryManager->pHeap->pmaObject));
-            status = memmgrPmaInitialize(pGpu, pMemoryManager, &pMemoryManager->pHeap->pmaObject);
+            status = memmgrPmaInitialize(pGpu, pMemoryManager, &(pMemoryManager->pHeap->pPmaObject));
             NV_ASSERT_OR_RETURN(status == NV_OK, status);
         }
 
         status = heapInit(pGpu, newHeap,
-                          pMemoryManager->heapStartOffset,
-                          size - pMemoryManager->heapStartOffset, HEAP_TYPE_RM_GLOBAL, GPU_GFID_PF, NULL);
+                          0,
+                          size, HEAP_TYPE_RM_GLOBAL, GPU_GFID_PF, NULL);
         NV_ASSERT_OK_OR_RETURN(status);
 
         if ((memmgrIsPmaInitialized(pMemoryManager)) && (pMemoryManager->pHeap->bHasFbRegions))
         {
             status = memmgrPmaRegisterRegions(pGpu, pMemoryManager, pMemoryManager->pHeap,
-                                              &pMemoryManager->pHeap->pmaObject);
+                                              pMemoryManager->pHeap->pPmaObject);
             NV_ASSERT_OR_RETURN(status == NV_OK, status);
-        }
-
-        NV_ASSERT_OK_OR_RETURN(memmgrValidateFBEndReservation_HAL(pGpu, pMemoryManager));
-
-        NV_ASSERT_OK_OR_RETURN(memmgrReserveMemoryForFakeWPR_HAL(pGpu, pMemoryManager));
-
-        NV_ASSERT_OK_OR_RETURN(memmgrReserveMemoryForPmu_HAL(pGpu, pMemoryManager));
-
-        // Reserve vidmem for FSP usage, including FRTS, WPR2
-        status = memmgrReserveMemoryForFsp(pGpu, pMemoryManager);
-        if (status != NV_OK)
-        {
-            NV_PRINTF(LEVEL_ERROR, "Failed to reserve vidmem for WPR and FRTS.\n");
-            return status;
         }
 
         if (!IsSLIEnabled(pGpu))
         {
-            // Do the actual blacklisting of pages from the heap
-            if (newHeap->blackListAddresses.count != 0)
-            {
-                status = heapBlackListPages(pGpu, newHeap);
+        // Do the actual blacklisting of pages from the heap
+        if (newHeap->blackListAddresses.count != 0)
+        {
+            status = heapBlackListPages(pGpu, newHeap);
 
-                if (status != NV_OK)
-                {
-                    // Warn and continue
-                    NV_PRINTF(LEVEL_WARNING, "Error 0x%x creating blacklist\n",
-                              status);
-                }
+            if (status != NV_OK)
+            {
+                // Warn and continue
+                NV_PRINTF(LEVEL_WARNING, "Error 0x%x creating blacklist\n",
+                          status);
             }
+        }
         }
 
         NV_ASSERT_OK_OR_RETURN(kmemsysPostHeapCreate_HAL(pGpu, pKernelMemorySystem));
@@ -1187,6 +1415,9 @@ _memmgrAllocInternalClientObjects
         goto failed;
     }
 
+    pMemoryManager->hThirdPartyP2P = 0;
+
+    if (gpuIsClassSupported(pGpu, NV50_THIRD_PARTY_P2P))
     {
         NV503C_ALLOC_PARAMETERS params;
         NvHandle hThirdPartyP2P = 0;
@@ -1215,7 +1446,6 @@ _memmgrAllocInternalClientObjects
         {
             NV_PRINTF(LEVEL_WARNING, "Error creating internal ThirdPartyP2P object: %x\n",
                       status);
-            pMemoryManager->hThirdPartyP2P = 0;
         }
         else
         {
@@ -1260,7 +1490,7 @@ memmgrGetUsedRamSize_IMPL
     heapGetSize(pHeap, &heapTotalSpace);
     if (memmgrIsPmaInitialized(pMemoryManager))
     {
-        pmaGetFreeMemory(&pHeap->pmaObject, &pmaFreeSpace);
+        pmaGetFreeMemory(pHeap->pPmaObject, &pmaFreeSpace);
         *pFbUsedSize = heapTotalSpace - heapFreeSpace - pmaFreeSpace;
     }
     else
@@ -1275,10 +1505,12 @@ memmgrGetUsedRamSize_IMPL
     //
     if (IS_GSP_CLIENT(pGpu))
     {
-        KernelGsp *pKernelGsp       = GPU_GET_KERNEL_GSP(pGpu);
-        GspFwWprMeta *pWprMeta      = pKernelGsp->pWprMeta;
-        NvU64      gspWprRegionSize = (pWprMeta->frtsOffset + pWprMeta->frtsSize) -
-                                      (pWprMeta->nonWprHeapOffset + pWprMeta->nonWprHeapSize);
+        KernelGsp *pKernelGsp = GPU_GET_KERNEL_GSP(pGpu);
+        NvU64 gspWprRegionSize;
+
+        gspWprRegionSize =
+            (pKernelGsp->srRegionsInfo.frtsOffset + pKernelGsp->srRegionsInfo.frtsSize) -
+            (pKernelGsp->srRegionsInfo.nonWprHeapOffset + pKernelGsp->srRegionsInfo.nonWprHeapSize);
 
         *pFbUsedSize = *pFbUsedSize - gspWprRegionSize;
 
@@ -1304,6 +1536,38 @@ memmgrGetUsedRamSize_IMPL
     }
 
     return NV_OK;
+}
+
+/*!
+ * @brief Check that there is zero PMA usage.
+ *
+ * @returns NV_OK or NV_ERR_INVALID_STATE when PMA usage is non-zero
+ */
+NV_STATUS
+memmgrCheckZeroPmaUsage_IMPL
+(
+    OBJGPU        *pGpu,
+    MemoryManager *pMemoryManager
+)
+{
+    Heap *pHeap = GPU_GET_HEAP(pGpu);
+
+   if (memmgrIsPmaInitialized(pMemoryManager))
+    {
+        NvU64 freeMem;
+        NvU64 totalMem;
+        pmaGetFreeMemory(pHeap->pPmaObject, &freeMem);
+        pmaGetTotalMemory(pHeap->pPmaObject, &totalMem);
+
+        if (freeMem != totalMem)
+        {
+            NV_PRINTF(LEVEL_ERROR, "PMA usage is non-zero, freeMem = 0x%llx bytes totalMem  = 0x%llx bytes\n",
+                freeMem, totalMem);
+            return NV_ERR_INVALID_STATE;
+        }
+    }
+
+   return NV_OK;
 }
 
 NV_STATUS
@@ -1430,7 +1694,7 @@ memmgrLargePageSupported_IMPL
         }
         else
         {
-            isSupported = (pMemoryManager->sysmemPageSize != RM_PAGE_SIZE);
+            isSupported = (osGetPageSize() != RM_PAGE_SIZE);
         }
     }
     else
@@ -1517,94 +1781,89 @@ memmgrGetMappableRamSizeMb_IMPL(MemoryManager *pMemoryManager)
 {
     return pMemoryManager->Ram.mapRamSizeMb;
 }
-//
-// ZBC clear create/destroy routines.
-//
 
-NV_STATUS
-memmgrFillMemdescForPhysAttr_IMPL
+
+static NvU64
+_memmgrPickDefaultSysmemPageSize
 (
     OBJGPU *pGpu,
     MemoryManager *pMemoryManager,
-    PMEMORY_DESCRIPTOR pMemDesc,
-    ADDRESS_TRANSLATION addressTranslation,
-    NvU64 *pOffset,
-    NvU32 *pMemAperture,
-    NvU32 *pMemKind,
-    NvU32 *pZCullId,
-    NvU32 *pGpuCacheAttr,
-    NvU32 *pGpuP2PCacheAttr,
-    NvU64 *contigSegmentSize
+    NvU64 memSize,
+    NvU32 attr,
+    NvU32 attr2,
+    NvBool bClientAllocation
 )
 {
-    NvU64 surfOffset = *pOffset, surfBase, surfLimit;
-    NvU32 zcbitmap;
+    KernelGmmu *pKernelGmmu = GPU_GET_KERNEL_GMMU(pGpu);
+    NvU64 pageSize;
+    NvU64 supportedPageMask = osGetSupportedSysmemPageSizeMask();
+    // Only client allocations support the retrying an allocation.
+    NvBool bDefaultAllowLargePages = (pMemoryManager->bSysmemPageSizeDefaultAllowLargePages && bClientAllocation);
 
-    surfBase  = memdescGetPhysAddr(pMemDesc, addressTranslation, 0);
-    surfLimit = surfBase + pMemDesc->Size - 1;
-    *pMemKind = memdescGetPteKind(pMemDesc);
-
-    *pOffset  = memdescGetPhysAddr(pMemDesc, addressTranslation, surfOffset);
-
-    if (memdescGetAddressSpace(pMemDesc) == ADDR_FBMEM )
-        *pMemAperture = NV0041_CTRL_CMD_GET_SURFACE_PHYS_ATTR_APERTURE_VIDMEM;
-    else if (memdescGetAddressSpace(pMemDesc) == ADDR_SYSMEM)
-        *pMemAperture = NV0041_CTRL_CMD_GET_SURFACE_PHYS_ATTR_APERTURE_SYSMEM;
-    else if (memdescGetAddressSpace(pMemDesc) == ADDR_EGM)
-        *pMemAperture = NV0041_CTRL_CMD_GET_SURFACE_PHYS_ATTR_APERTURE_SYSMEM;
-    else if (memdescGetAddressSpace(pMemDesc) == ADDR_VIRTUAL )
+    // If large pages are not supported, return the OS page size.
+    if (!bDefaultAllowLargePages)
     {
-        //
-        // XXX we could theoretically find whatever phys mem object is plugged
-        // in at surfOffset w/in the virt object... that'd mean scanning
-        // pMemory->DmaMappingList
-        //
-        return NV_ERR_NOT_SUPPORTED;
+        return osGetPageSize();
     }
-    else
-        return NV_ERR_GENERIC;
 
-    if (memdescGetGpuCacheAttrib(pMemDesc) == NV_MEMORY_CACHED)
+    // Choose largest page size that fits the allocation
+    if (kgmmuIsHugePageSupported(pKernelGmmu) &&
+        (memSize >= RM_PAGE_SIZE_HUGE) &&
+        (supportedPageMask & RM_PAGE_SIZE_HUGE))
     {
-        *pGpuCacheAttr = NV0041_CTRL_GET_SURFACE_PHYS_ATTR_GPU_CACHED;
+        pageSize = RM_PAGE_SIZE_HUGE;
     }
-    else if (memdescGetGpuCacheAttrib(pMemDesc) == NV_MEMORY_UNCACHED)
+    else if (((memSize >= kgmmuGetMinBigPageSize(pKernelGmmu))  &&
+              (supportedPageMask & kgmmuGetMaxBigPageSize_HAL(pKernelGmmu))) ||
+              FLD_TEST_DRF(OS32, _ATTR2, _SMMU_ON_GPU, _ENABLE, attr2))
     {
-        *pGpuCacheAttr = NV0041_CTRL_GET_SURFACE_PHYS_ATTR_GPU_UNCACHED;
+        pageSize = kgmmuGetMaxBigPageSize_HAL(pKernelGmmu);
     }
     else
     {
-        *pGpuCacheAttr = NV0041_CTRL_GET_SURFACE_PHYS_ATTR_GPU_CACHED_UNKNOWN;
+        pageSize = osGetPageSize();
     }
 
-    if (memdescGetGpuP2PCacheAttrib(pMemDesc) == NV_MEMORY_CACHED)
+    return pageSize;
+}
+
+static NvU64
+_memmgrPickDefaultGpuPageSize
+(
+    OBJGPU *pGpu,
+    MemoryManager *pMemoryManager,
+    NvU64 memSize,
+    NvU32 memFormat,
+    NvU32 attr,
+    NvU32 attr2,
+    NvBool bClientAllocation
+)
+{
+    KernelGmmu *pKernelGmmu = GPU_GET_KERNEL_GMMU(pGpu);
+    NvU64 pageSize;
+    NvBool bUseDefaultHugePagesize = NV_TRUE;
+
+    // WDDMV2 Windows it expect default page size to be 4K /64KB /128KB. See bug 200743528.
+
+    if (kgmmuIsHugePageSupported(pKernelGmmu) &&
+        (memSize >= RM_PAGE_SIZE_HUGE) &&
+        bUseDefaultHugePagesize)
     {
-        *pGpuP2PCacheAttr = NV0041_CTRL_GET_SURFACE_PHYS_ATTR_GPU_CACHED;
+        pageSize = RM_PAGE_SIZE_HUGE;
     }
-    else if (memdescGetGpuP2PCacheAttrib(pMemDesc) == NV_MEMORY_UNCACHED)
+    else if ((memFormat != NVOS32_ATTR_FORMAT_PITCH) ||
+             (memSize >= kgmmuGetMinBigPageSize(pKernelGmmu)) ||
+             bClientAllocation ||
+             FLD_TEST_DRF(OS32, _ATTR2, _SMMU_ON_GPU, _ENABLE, attr2))
     {
-        *pGpuP2PCacheAttr = NV0041_CTRL_GET_SURFACE_PHYS_ATTR_GPU_UNCACHED;
+        pageSize = kgmmuGetMaxBigPageSize_HAL(pKernelGmmu);
     }
     else
     {
-        *pGpuP2PCacheAttr = NV0041_CTRL_GET_SURFACE_PHYS_ATTR_GPU_CACHED_UNKNOWN;
+        pageSize = RM_PAGE_SIZE;
     }
 
-    zcbitmap = FB_HWRESID_ZCULL_VAL_FERMI(memdescGetHwResId(pMemDesc)); //bitmap form... need a scalar
-    for ( *pZCullId = 0;  zcbitmap; zcbitmap >>= 1, *pZCullId += 1) {;;;}
-    *pZCullId -= 1; // side effect if there is no zcull id of setting ~0
-
-    *contigSegmentSize = surfLimit - (surfBase + surfOffset) + 1;
-
-    if ( !memdescGetContiguity(pMemDesc, addressTranslation))
-    {
-        // XXX overly conservative.  we could scan the PTEs to find out if more pages are contig.
-        NvU64 surfOffsetLimitSame4KBPage = (4*1024)*((surfBase + surfOffset)/(4*1024)) + (4*1024) - 1;
-        if ( surfLimit >= surfOffsetLimitSame4KBPage )
-            *contigSegmentSize = surfOffsetLimitSame4KBPage - (surfBase + surfOffset) + 1;
-    }
-
-    return NV_OK;
+    return pageSize;
 }
 
 NvU64
@@ -1671,13 +1930,12 @@ memmgrDeterminePageSize_IMPL
         {
             if (RM_ATTR_PAGE_SIZE_BIG == pageSizeAttr ||
                 RM_ATTR_PAGE_SIZE_HUGE == pageSizeAttr ||
-                RM_ATTR_PAGE_SIZE_256GB == pageSizeAttr ||
-                RM_ATTR_PAGE_SIZE_512MB == pageSizeAttr)
+                RM_ATTR_PAGE_SIZE_512MB == pageSizeAttr ||
+                RM_ATTR_PAGE_SIZE_256GB == pageSizeAttr)
             {
                 NV_PRINTF(LEVEL_ERROR,
                           "Big/Huge/512MB/256GB page size not supported in sysmem.\n");
-
-                NV_ASSERT_OR_RETURN(0, 0);
+                return 0;
             }
             else
             {
@@ -1690,41 +1948,22 @@ memmgrDeterminePageSize_IMPL
             {
                 case RM_ATTR_PAGE_SIZE_INVALID:
                     NV_PRINTF(LEVEL_ERROR, "invalid page size attr\n");
-                    NV_ASSERT_OR_RETURN(0, 0);
+                    return 0;
 
                 case RM_ATTR_PAGE_SIZE_DEFAULT:
                 {
-                    NvBool bUseDefaultHugePagesize = NV_TRUE;
-                    // WDDMV2 Windows it expect default page size to be 4K /64KB /128KB
-
-                    //
-                    // For sysmem, the default should select the native OS page size
-                    // as clients tend to make an assumption about the default flag.
-                    // TODO: 4691005
-                    //
-                    if (RMCFG_FEATURE_PLATFORM_UNIX && (addrSpace == ADDR_SYSMEM))
+                    if (addrSpace == ADDR_SYSMEM)
                     {
-                        pageSize = osGetPageSize();
-                        break;
+                        pageSize = _memmgrPickDefaultSysmemPageSize(pGpu, pMemoryManager,
+                                                                    memSize, *pRetAttr, *pRetAttr2,
+                                                                    hClient != 0);
                     }
-
-                    if (bUseDefaultHugePagesize &&
-                        kgmmuIsHugePageSupported(pKernelGmmu) &&
-                        (memSize >= RM_PAGE_SIZE_HUGE) && (addrSpace != ADDR_SYSMEM ||
-                        pMemoryManager->sysmemPageSize == RM_PAGE_SIZE_HUGE))
+                    else
                     {
-                        pageSize = RM_PAGE_SIZE_HUGE;
-                        break;
+                        pageSize = _memmgrPickDefaultGpuPageSize(pGpu, pMemoryManager,
+                                                                 memSize, memFormat, *pRetAttr, *pRetAttr2,
+                                                                 hClient != 0);
                     }
-                    else if ((memFormat != NVOS32_ATTR_FORMAT_PITCH) ||
-                             (memSize >= kgmmuGetMinBigPageSize(pKernelGmmu)) || hClient ||
-                             FLD_TEST_DRF(OS32, _ATTR2, _SMMU_ON_GPU, _ENABLE, *pRetAttr2))
-                    {
-                        pageSize = kgmmuGetMaxBigPageSize_HAL(pKernelGmmu);
-                        break;
-                    }
-
-                    pageSize = RM_PAGE_SIZE;
                     break;
                 }
 
@@ -1743,7 +1982,7 @@ memmgrDeterminePageSize_IMPL
                     }
                     else
                     {
-                        NV_ASSERT_OR_RETURN(0, 0);
+                        return 0;
                     }
                     break;
 
@@ -1754,7 +1993,7 @@ memmgrDeterminePageSize_IMPL
                     }
                     else
                     {
-                        NV_ASSERT_OR_RETURN(0, 0);
+                        return 0;
                     }
                     break;
 
@@ -1765,11 +2004,11 @@ memmgrDeterminePageSize_IMPL
                     }
                     else
                     {
-                        NV_ASSERT_OR_RETURN(0, 0);
+                        return 0;
                     }
                     break;
                 default:
-                    NV_ASSERT(0);
+                    return 0;
             }
         }
     }
@@ -1799,8 +2038,9 @@ memmgrDeterminePageSize_IMPL
             *pRetAttr = FLD_SET_DRF(OS32, _ATTR, _PAGE_SIZE, _HUGE, *pRetAttr);
             *pRetAttr2 = FLD_SET_DRF(OS32, _ATTR2, _PAGE_SIZE_HUGE, _256GB,  *pRetAttr2);
             break;
+
         default:
-            NV_ASSERT(0);
+            return 0;
     }
 
     return pageSize;
@@ -1860,59 +2100,6 @@ memmgrSetPlatformPmaSupport_IMPL
     return (NV_OK);
 }
 
-/*!
- * Allocate console region in CPU-RM based on region table passed from Physical RM
- */
-NV_STATUS
-memmgrAllocateConsoleRegion_IMPL
-(
-    OBJGPU *pGpu,
-    MemoryManager *pMemoryManager,
-    FB_REGION_DESCRIPTOR *pConsoleFbRegion
-)
-{
-
-    NV_STATUS status     = NV_OK;
-    NvU32     consoleRegionId = 0x0;
-    NvU64     regionSize;
-
-    if (pMemoryManager->Ram.ReservedConsoleDispMemSize > 0)
-    {
-        pMemoryManager->Ram.fbRegion[consoleRegionId].bLostOnSuspend = NV_FALSE;
-        pMemoryManager->Ram.fbRegion[consoleRegionId].bPreserveOnSuspend = NV_TRUE;
-
-        pConsoleFbRegion->base = pMemoryManager->Ram.fbRegion[consoleRegionId].base;
-        pConsoleFbRegion->limit = pMemoryManager->Ram.fbRegion[consoleRegionId].limit;
-
-        regionSize = pConsoleFbRegion->limit - pConsoleFbRegion->base + 1;
-
-        // Once the console is reserved, we don't expect to reserve it again
-        NV_ASSERT_OR_RETURN(pMemoryManager->Ram.pReservedConsoleMemDesc == NULL,
-                        NV_ERR_STATE_IN_USE);
-
-        status = memdescCreate(&pMemoryManager->Ram.pReservedConsoleMemDesc, pGpu,
-                            regionSize, RM_PAGE_SIZE_64K, NV_TRUE, ADDR_FBMEM,
-                            NV_MEMORY_UNCACHED,
-                            MEMDESC_FLAGS_SKIP_RESOURCE_COMPUTE);
-        if (status != NV_OK)
-        {
-            pConsoleFbRegion->base = pConsoleFbRegion->limit = 0;
-            return status;
-        }
-
-        memdescDescribe(pMemoryManager->Ram.pReservedConsoleMemDesc, ADDR_FBMEM,
-                        pConsoleFbRegion->base, regionSize);
-        memdescSetPageSize(pMemoryManager->Ram.pReservedConsoleMemDesc,
-                    AT_GPU, RM_PAGE_SIZE);
-
-
-        NV_PRINTF(LEVEL_INFO, "Allocating console region of size: %llx, at base : %llx \n ",
-                        regionSize, pConsoleFbRegion->base);
-    }
-
-    return status;
-}
-
 void
 memmgrReleaseConsoleRegion_IMPL
 (
@@ -1920,8 +2107,8 @@ memmgrReleaseConsoleRegion_IMPL
     MemoryManager *pMemoryManager
 )
 {
-    memdescDestroy(pMemoryManager->Ram.pReservedConsoleMemDesc);
-    pMemoryManager->Ram.pReservedConsoleMemDesc = NULL;
+    memdescDestroy(pMemoryManager->pReservedConsoleMemDesc);
+    pMemoryManager->pReservedConsoleMemDesc = NULL;
 }
 
 PMEMORY_DESCRIPTOR
@@ -1931,7 +2118,7 @@ memmgrGetReservedConsoleMemDesc_IMPL
     MemoryManager *pMemoryManager
 )
 {
-    return pMemoryManager->Ram.pReservedConsoleMemDesc;
+    return pMemoryManager->pReservedConsoleMemDesc;
 }
 
 /*!
@@ -1996,6 +2183,7 @@ memmgrCalcReservedFbSpace_IMPL
     NvBool  bAllocProtected = NV_FALSE;
 
     bAllocProtected = gpuIsCCFeatureEnabled(pGpu);
+    bAllocProtected = bAllocProtected || gpuIsTdispFeatureEnabled(pGpu);
 
     //
     // This is a hack solely for Vista (on Vista the OS controls the majority of heap).
@@ -2077,9 +2265,9 @@ memmgrCalcReservedFbSpace_IMPL
         NV_ASSERT(!pMemoryManager->Ram.fbRegion[idxSlowRegion].bRsvdRegion);
 
         //
-        // Whenever Hopper CC is enabled, it is mandatory to put allocations
-        // like page tables, CBC and fault buffers in CPR region. Cannot put
-        // reserved memory in protected region in non CC cases
+        // Whenever CC or TDISP is enabled, allocations such as page tables,
+        // CBC, and fault buffers must be in protected memory. Reserved memory
+        // cannot be put in protected memory when neither mode is enabled.
         //
         if (!bAllocProtected)
         {
@@ -2101,31 +2289,6 @@ memmgrCalcReservedFbSpace_IMPL
     }
 }
 
-/*!
- * Init channel size
- *
- * @param[in]  pChannel       OBJCHANNEL pointer
- * @param[in]  numCopyBlocks  Number of copies that should fit in the push buffer
- *
- * @returns NV_STATUS
- */
-void
-memmgrMemUtilsSetupChannelBufferSizes_IMPL
-(
-    MemoryManager *pMemoryManager,
-    OBJCHANNEL    *pChannel,
-    NvU32          numCopyBlocks
-)
-{
-    // set channel specific sizes
-    pChannel->channelPbSize            = numCopyBlocks * MEMUTILS_SIZE_PER_BLOCK_INBYTES;
-    pChannel->channelNotifierSize      = MEMUTILS_CHANNEL_NOTIFIER_SIZE;
-    pChannel->channelNumGpFifioEntries = MEMUTILS_NUM_GPFIFIO_ENTRIES;
-    pChannel->methodSizePerBlock       = MEMUTILS_SIZE_PER_BLOCK_INBYTES;
-    pChannel->channelSize              = pChannel->channelPbSize + MEMUTILS_CHANNEL_GPFIFO_SIZE + MEMUTILS_CHANNEL_SEMAPHORE_SIZE;
-    pChannel->semaOffset               = pChannel->channelPbSize + MEMUTILS_CHANNEL_GPFIFO_SIZE;
-    pChannel->finishPayloadOffset      = pChannel->semaOffset + 4;
-}
 
 NV_STATUS memmgrFree_IMPL
 (
@@ -2174,11 +2337,9 @@ NV_STATUS memmgrFree_IMPL
     }
 
     // Free up the memory allocated by PMA.
-    if (pMemDesc->pPmaAllocInfo)
+    if (pMemDesc->pPmaAllocInfo != NULL)
     {
-        FB_ALLOC_INFO        *pFbAllocInfo       = NULL;
-        FB_ALLOC_PAGE_FORMAT *pFbAllocPageFormat = NULL;
-        OBJGPU               *pMemdescOwnerGpu   = NULL;
+        OBJGPU *pMemdescOwnerGpu = NULL;
 
         //
         // A memdesc can be duped under a peer device. In that case, before
@@ -2200,78 +2361,25 @@ NV_STATUS memmgrFree_IMPL
                 // For now just assert!
                 //
                 NV_ASSERT(0);
-                memdescDestroy(pMemDesc);
                 goto pma_free_exit;
             }
         }
 
         pMemdescOwnerGpu = pMemDesc->pGpu;
 
-        //
-        // Similar to the above WAR, if portMem alocations fail for any reason,
-        // just assert and return NV_OK to ensure that the rest of the clean up
-        // happens correctly.
-        //
-        pFbAllocInfo = portMemAllocNonPaged(sizeof(FB_ALLOC_INFO));
-        if (pFbAllocInfo == NULL)
+        // Disabling scrub on free for non compressible surfaces
+        if (RMCFG_FEATURE_MODS_FEATURES &&
+            !memmgrIsKind_HAL(GPU_GET_MEMORY_MANAGER(pMemdescOwnerGpu),
+                              FB_IS_KIND_COMPRESSIBLE,
+                              memdescGetPteKind(pMemDesc)))
         {
-            NV_ASSERT(0);
-            goto pma_free_exit;
+            pmaFreeFlag = PMA_FREE_SKIP_SCRUB;
         }
 
-        pFbAllocPageFormat = portMemAllocNonPaged(sizeof(FB_ALLOC_PAGE_FORMAT));
-        if (pFbAllocPageFormat == NULL) {
-            NV_ASSERT(0);
-            goto pma_free_exit;
-        }
-
-        portMemSet(pFbAllocInfo, 0, sizeof(FB_ALLOC_INFO));
-        portMemSet(pFbAllocPageFormat, 0, sizeof(FB_ALLOC_PAGE_FORMAT));
-        pFbAllocInfo->hClient = hClient;
-        pFbAllocInfo->hDevice = hDevice;
-        pFbAllocInfo->pageFormat = pFbAllocPageFormat;
-
-        //
-        // Do not release any HW resources associated with this allocation
-        // until the last reference to the allocation is freed. Passing
-        // hwresid = 0 and format = pitch to memmgrFreeHwResources will ensure
-        // that no comptags/zcull/zbc resources are freed.
-        //
-        if (pMemDesc->RefCount == 1)
-        {
-            pFbAllocInfo->hwResId = memdescGetHwResId(pMemDesc);
-            pFbAllocInfo->format  = memdescGetPteKind(pMemDesc);
-        }
-        else
-        {
-            pFbAllocInfo->hwResId = 0;
-            pFbAllocInfo->format = 0;
-        }
-        pFbAllocInfo->offset  = offsetAlign;
-        pFbAllocInfo->size    = pMemDesc->Size;
-
-        // Free any HW resources allocated.
-        memmgrFreeHwResources(pMemdescOwnerGpu,
-                GPU_GET_MEMORY_MANAGER(pMemdescOwnerGpu), pFbAllocInfo);
-
-        if (pMemDesc->pPmaAllocInfo != NULL)
-        {
-            // Disabling scrub on free for non compressible surfaces
-            if (RMCFG_FEATURE_PLATFORM_MODS &&
-                !memmgrIsKind_HAL(GPU_GET_MEMORY_MANAGER(pMemdescOwnerGpu),
-                                  FB_IS_KIND_COMPRESSIBLE,
-                                  memdescGetPteKind(pMemDesc)))
-            {
-                pmaFreeFlag = PMA_FREE_SKIP_SCRUB;
-            }
-
-            vidmemPmaFree(pMemdescOwnerGpu, pHeap, pMemDesc->pPmaAllocInfo, pmaFreeFlag);
-            NV_PRINTF(LEVEL_INFO, "Freeing PMA allocation\n");
-        }
+        vidmemPmaFree(pMemdescOwnerGpu, pHeap, pMemDesc->pPmaAllocInfo, pmaFreeFlag);
+        NV_PRINTF(LEVEL_INFO, "Freeing PMA allocation\n");
 
 pma_free_exit:
-        portMemFree(pFbAllocInfo);
-        portMemFree(pFbAllocPageFormat);
         memdescDestroy(pMemDesc);
 
         return NV_OK;
@@ -2303,7 +2411,7 @@ memmgrSetPartitionableMem_IMPL
     //
     // Find out the first and the last region for which internal heap or
     // bRsvdRegion is true. In Ampere we should never have more than two
-    // discontigous RM reserved region
+    // discontiguous RM reserved region
     // To-Do - Bug 2301972 - Make sure that reserved memory is aligned to VMMU
     // segments
     //
@@ -2396,21 +2504,16 @@ memmgrSetPartitionableMem_IMPL
         NvU32 numPmaRegions;
         NvU32 pmaConfig = PMA_QUERY_NUMA_ONLINED;
 
-        NV_ASSERT_OK_OR_RETURN(pmaGetRegionInfo(&pHeap->pmaObject,
+        NV_ASSERT_OK_OR_RETURN(pmaGetRegionInfo(pHeap->pPmaObject,
             &numPmaRegions, &pFirstPmaRegionDesc));
 
         base = pFirstPmaRegionDesc->base;
-        pmaGetFreeMemory(&pHeap->pmaObject, &freeMem);
-        pmaGetTotalMemory(&pHeap->pmaObject, &size);
+        pmaGetFreeMemory(pHeap->pPmaObject, &freeMem);
+        pmaGetTotalMemory(pHeap->pPmaObject, &size);
 
-        NV_ASSERT_OK(pmaQueryConfigs(&pHeap->pmaObject, &pmaConfig));
+        NV_ASSERT_OK(pmaQueryConfigs(pHeap->pPmaObject, &pmaConfig));
 
         //
-        // MIG won't be used alongside APM and hence the check below is of no use
-        // Even if we enable the check for APM the check will fail given that after
-        // enabling "scrub on free" using virtual CE writes, memory gets consumed by
-        // page tables backing the scrubber channel virtual mappings and hence the
-        // calculation below no longer holds good
         // In case of HCC, structures like PB, GPFIFO and USERD for scrubber and golden
         // channels are required to be in CPR vidmem. This changes the calculation below
         // We can ignore this for the non-MIG case.
@@ -2418,30 +2521,16 @@ memmgrSetPartitionableMem_IMPL
         // When FB memory is onlined as NUMA node, kernel can directly alloc FB memory
         // and hence free memory can not be expected to be same as total memory.
         //
-        if ((!gpuIsCCorApmFeatureEnabled(pGpu) || IS_MIG_ENABLED(pGpu)) &&
+        if ((!gpuIsCCFeatureEnabled(pGpu) || IS_MIG_ENABLED(pGpu)) &&
             !(pmaConfig & PMA_QUERY_NUMA_ONLINED))
         {
-            NvU64 maxUsedPmaSize = 2 * RM_PAGE_SIZE_128K;
             //
             // PMA should be completely free at this point, otherwise we risk
             // not setting the right partitionable range (pmaGetLargestFree's
             // offset argument is not implemented as of this writing, so we
-            // only get the base address of the region that contains it). There
-            // is a known allocation from the top-level scrubber/CeUtils channel that
-            // is expected to be no larger than 128K. Issue a warning for any
-            // other uses.
+            // only get the base address of the region that contains it).
             //
-            if ((size > maxUsedPmaSize) &&
-                (freeMem < (size - maxUsedPmaSize)))
-            {
-                NV_PRINTF(LEVEL_ERROR,
-                    "Assumption that PMA is empty (after accounting for the top-level scrubber and CeUtils) is not met!\n");
-                NV_PRINTF(LEVEL_ERROR,
-                    "    free space = 0x%llx bytes, total space = 0x%llx bytes\n",
-                    freeMem, size);
-                NV_ASSERT_OR_RETURN(freeMem >= (size - maxUsedPmaSize),
-                                    NV_ERR_INVALID_STATE);
-            }
+            NV_ASSERT_OK_OR_RETURN(memmgrCheckZeroPmaUsage(pGpu, pMemoryManager));
         }
     }
 
@@ -2552,13 +2641,14 @@ memmgrGetKindComprForGpu_KERNEL
 {
     NvU32               ctagId = FB_HWRESID_CTAGID_VAL_FERMI(memdescGetHwResId(pMemDesc));
     NvU32               kind   = memdescGetPteKindForGpu(pMemDesc, pMappingGpu);
-    const MEMORY_SYSTEM_STATIC_CONFIG *pMappingMemSysConfig =
-        kmemsysGetStaticConfig(pMappingGpu, GPU_GET_KERNEL_MEMORY_SYSTEM(pMappingGpu));
 
     // Compression is not supported on memory not backed by a GPU
     if (pMemDesc->pGpu != NULL && memmgrIsKind_HAL(pMemoryManager, FB_IS_KIND_COMPRESSIBLE, kind) &&
         (ctagId == 0 || ctagId == FB_HWRESID_CTAGID_VAL_FERMI(-1)))
     {
+        const MEMORY_SYSTEM_STATIC_CONFIG *pMappingMemSysConfig =
+            kmemsysGetStaticConfig(pMappingGpu, GPU_GET_KERNEL_MEMORY_SYSTEM(pMappingGpu));
+
         portMemSet(pComprInfo, 0, sizeof(*pComprInfo));
 
         pComprInfo->kind = kind;
@@ -2638,7 +2728,7 @@ memmgrSetMIGPartitionableBAR1Range_IMPL
     NvU64 partitionableBar1Start;
     NvU64 partitionableBar1End;
 
-    if (pGpu->getProperty(pGpu, PDB_PROP_GPU_ZERO_FB))
+    if (pGpu->pGpuArch->bGpuArchIsZeroFb)
         return NV_OK;
 
     NV_ASSERT_OR_RETURN(pBar1VAS != NULL, NV_ERR_INVALID_STATE);
@@ -2729,7 +2819,7 @@ memmgrAllocMIGGPUInstanceMemory_PF
             if (kmigmgrGetSwizzIdInUseMask(pGpu, pKernelMIGManager) == 0x0)
             {
                 // Remove swizz Id 0 / baremetal GPU memory NUMA node
-                pmaNumaOfflined(&GPU_GET_HEAP(pGpu)->pmaObject);
+                pmaNumaOfflined(GPU_GET_HEAP(pGpu)->pPmaObject);
                 kmemsysNumaRemoveMemory_HAL(pGpu, pKernelMemorySystem, 0);
             }
 
@@ -2859,10 +2949,9 @@ _memmgrInitMIGMemoryPartitionHeap
     if (memmgrIsPmaEnabled(pMemoryManager) &&
         memmgrIsPmaSupportedOnPlatform(pMemoryManager))
     {
-        portMemSet(&pMemoryPartitionHeap->pmaObject, 0, sizeof(pMemoryPartitionHeap->pmaObject));
         NV_ASSERT_OK_OR_GOTO(
             status,
-            memmgrPmaInitialize(pGpu, pMemoryManager, &pMemoryPartitionHeap->pmaObject),
+            memmgrPmaInitialize(pGpu, pMemoryManager, &(pMemoryPartitionHeap->pPmaObject)),
             fail);
 
         if (bNumaEnabled)
@@ -2880,7 +2969,7 @@ _memmgrInitMIGMemoryPartitionHeap
             //
             NV_ASSERT_OK_OR_GOTO(
                 status,
-                pmaNumaOnlined(&pMemoryPartitionHeap->pmaObject,
+                pmaNumaOnlined(pMemoryPartitionHeap->pPmaObject,
                                pKernelMemorySystem->memPartitionNumaInfo[swizzId].numaNodeId,
                                pKernelMemorySystem->coherentCpuFbBase,
                                pKernelMemorySystem->numaOnlineSize),
@@ -2903,24 +2992,24 @@ _memmgrInitMIGMemoryPartitionHeap
         NV_ASSERT_OK_OR_GOTO(
             status,
             memmgrPmaRegisterRegions(pGpu, pMemoryManager, pMemoryPartitionHeap,
-                                     &pMemoryPartitionHeap->pmaObject),
+                                     pMemoryPartitionHeap->pPmaObject),
             fail);
     }
 
     if (!IsSLIEnabled(pGpu))
     {
-        // Do the actual blacklisting of pages from the heap
-        if (pMemoryPartitionHeap->blackListAddresses.count != 0)
-        {
-            status = heapBlackListPages(pGpu, pMemoryPartitionHeap);
+    // Do the actual blacklisting of pages from the heap
+    if (pMemoryPartitionHeap->blackListAddresses.count != 0)
+    {
+        status = heapBlackListPages(pGpu, pMemoryPartitionHeap);
 
-            if (status != NV_OK)
-            {
-                // Warn and continue
-                NV_PRINTF(LEVEL_WARNING, "Error 0x%x creating blacklist\n",
-                          status);
-            }
+        if (status != NV_OK)
+        {
+            // Warn and continue
+            NV_PRINTF(LEVEL_WARNING, "Error 0x%x creating blacklist\n",
+                      status);
         }
+    }
     }
 
     return NV_OK;
@@ -2929,6 +3018,11 @@ fail:
 
     if (pMemoryPartitionHeap != NULL)
     {
+        if (pMemoryPartitionHeap->pPmaObject != NULL)
+        {
+            pmaDestroy(pMemoryPartitionHeap->pPmaObject);
+        }
+
         objDelete(pMemoryPartitionHeap);
         *ppMemoryPartitionHeap = NULL;
     }
@@ -2958,6 +3052,11 @@ memmgrFreeMIGGPUInstanceMemory_IMPL
     if (!kmigmgrIsMemoryPartitioningNeeded_HAL(pGpu, pKernelMIGManager, swizzId))
         return NV_OK;
 
+    if (*ppMemoryPartitionHeap != NULL && (*ppMemoryPartitionHeap)->pPmaObject != NULL)
+    {
+        pmaDestroy((*ppMemoryPartitionHeap)->pPmaObject);
+    }
+
     objDelete(*ppMemoryPartitionHeap);
     *ppMemoryPartitionHeap = NULL;
 
@@ -2978,7 +3077,7 @@ memmgrFreeMIGGPUInstanceMemory_IMPL
                                      &numaNodeId));
             // Baremetal NUMA node id should be same as pGpu->numaNodeId
             NV_ASSERT_OR_RETURN(numaNodeId == pGpu->numaNodeId, NV_ERR_INVALID_STATE);
-            NV_ASSERT_OK_OR_RETURN(pmaNumaOnlined(&GPU_GET_HEAP(pGpu)->pmaObject,
+            NV_ASSERT_OK_OR_RETURN(pmaNumaOnlined(GPU_GET_HEAP(pGpu)->pPmaObject,
                                                   pGpu->numaNodeId,
                                                   pKernelMemorySystem->coherentCpuFbBase,
                                                   pKernelMemorySystem->numaOnlineSize));
@@ -3045,17 +3144,19 @@ memmgrPageLevelPoolsCreate_IMPL
         pFmt = kgmmuFmtGet(pKernelGmmu, GMMU_FMT_VERSION_DEFAULT, 0);
         NV_ASSERT_OR_RETURN(NULL != pFmt, NV_ERR_INVALID_ARGUMENT);
 
-        status = rmMemPoolSetup((void *)&pHeap->pmaObject, &pMemoryManager->pPageLevelReserve,
+        status = rmMemPoolSetup((void *)pHeap->pPmaObject, &pMemoryManager->pPageLevelReserve,
                                     (pFmt->version == GMMU_FMT_VERSION_1) ? POOL_CONFIG_GMMU_FMT_1 : POOL_CONFIG_GMMU_FMT_2);
 
         NV_ASSERT(NV_OK == status);
 
         //
-        // Allocate the pool in CPR in case of Confidential Compute
-        // When Hopper Confidential Compute is enabled, page tables
-        // cannot be in non-CPR region
+        // Allocate the pool in protected memory for CC and TDISP.
+        // Page tables cannot be in an unprotected region in either mode.
         //
-        if (gpuIsCCFeatureEnabled(pGpu) && (status == NV_OK))
+        NvBool bCprMemEnabled = gpuIsCCFeatureEnabled(pGpu);
+
+        bCprMemEnabled = bCprMemEnabled || gpuIsTdispFeatureEnabled(pGpu);
+        if (bCprMemEnabled && (status == NV_OK))
         {
             rmMemPoolAllocateProtectedMemory(pMemoryManager->pPageLevelReserve, NV_TRUE);
         }
@@ -3119,7 +3220,8 @@ memmgrPageLevelPoolsGetInfo_IMPL
     }
 
     // If memory partitioning is enabled, then use per-partition pool allocator
-    if (bMemPartitioningEnabled)
+    if (bMemPartitioningEnabled &&
+        !kmigmgrIsDeviceUsingDeviceProfiling(pGpu, pKernelMIGManager, pDevice))
     {
         MIG_INSTANCE_REF ref;
         NV_ASSERT_OK_OR_RETURN(
@@ -3149,35 +3251,74 @@ _memmgrPmaStatsUpdateCb
     RUSD_BAR1_MEMORY_INFO *pBar1Info;
     NvU64 freeMem = freeFrames << PMA_PAGE_SHIFT;
     NvU64 totalMem = 0;
+    NV_STATUS status;
+    NvU32 gfid;
+    NvBool bUpdateStaticBar1Size = NV_FALSE;
 
     NV_ASSERT_OR_RETURN_VOID(pGpu != NULL);
-
-    pSharedData = gpushareddataWriteStart(pGpu, pmaMemoryInfo);
-    MEM_WR64(&pSharedData->freePmaMemory, freeMem);
-    gpushareddataWriteFinish(pGpu, pmaMemoryInfo);
-
-    if (pKernelBus == NULL)
-    {
-        return;
-    }
 
     //
     // VGPU GFID check just accesses calling context, and the TLS database mantains its own global lock.
     // Thus, following call to kbusIsStaticBar1Enabled should be thread-safe even when RM lock not held.
     //
-    if ((!kbusIsStaticBar1Enabled(pGpu, pKernelBus)) || kbusIsBar1Disabled(pKernelBus))
+    if ((pKernelBus != NULL) && kbusIsStaticBar1Enabled(pGpu, pKernelBus) && !kbusIsBar1Disabled(pKernelBus))
+    {
+        NvBool bZeroRusd = kbusIsBar1Disabled(pKernelBus);
+
+        bZeroRusd = bZeroRusd || IS_MIG_ENABLED(pGpu);
+
+        // bar1Size is not owned here, no need to update anything if zero RUSD
+        if (!bZeroRusd)
+        {
+            NV_ASSERT_OK_OR_ELSE(status, vgpuGetCallingContextGfid(pGpu, &gfid), return);
+
+            //
+            // Check for NULL on pRusdBar1Lock in case it is not yet initialized during init.
+            // The bus code will init the value itself when BAR1 comes up.
+            //
+            if (pKernelBus->bar1[gfid].pRusdBar1Lock != NULL)
+    {
+                portSyncSpinlockAcquire(pKernelBus->bar1[gfid].pRusdBar1Lock);
+                bUpdateStaticBar1Size = NV_TRUE;
+            }
+        }
+    }
+
+    pSharedData = gpushareddataWriteStart(pGpu, pmaMemoryInfo);
+    MEM_WR64(&pSharedData->freePmaMemory, freeMem);
+    gpushareddataWriteFinish(pGpu, pmaMemoryInfo);
+
+    if (!bUpdateStaticBar1Size)
     {
         return;
     }
 
-    totalMem = MEM_RD64(&pSharedData->totalPmaMemory);
+    // static BAR1 update
+    {
+        NvU64 freeSize = 0;
+        NvU32 bar1AvailSize = 0;
+        NvU64 fbInUse;
 
-    pBar1Info = gpushareddataWriteStart(pGpu, bar1MemoryInfo);
+        // no need to update bar1size
+        //
+        // We access this structure locklessly and can't iterate the
+        // VASpace's structures which may change underneath us
+        // Use the cached value of the free size which always has a valid value
+        //
+        freeSize = pKernelBus->bar1[gfid].vasFreeSize;
 
-    MEM_WR32(&pBar1Info->bar1AvailSize, MEM_RD32(&pBar1Info->bar1Size) -
-        ((totalMem - freeMem) >> 10)); // Available size in KB
+        totalMem = MEM_RD64(&pSharedData->totalPmaMemory);
+        fbInUse = totalMem - freeMem;
 
-    gpushareddataWriteFinish(pGpu, bar1MemoryInfo);
+         // Available size in KB
+        bar1AvailSize = (freeSize + pKernelBus->bar1[gfid].staticBar1.size - fbInUse) / 1024;
+
+        pBar1Info = gpushareddataWriteStart(pGpu, bar1MemoryInfo);
+        MEM_WR32(&pBar1Info->bar1AvailSize, bar1AvailSize);
+        gpushareddataWriteFinish(pGpu, bar1MemoryInfo);
+    }
+
+        portSyncSpinlockRelease(pKernelBus->bar1[gfid].pRusdBar1Lock);
 }
 
 static void
@@ -3194,7 +3335,7 @@ _memmgrInitRUSDHeapSize
 
     NV_ASSERT_OR_RETURN_VOID(memmgrIsPmaInitialized(pMemoryManager));
 
-    pPma = &pMemoryManager->pHeap->pmaObject;
+    pPma = pMemoryManager->pHeap->pPmaObject;
     pmaGetTotalMemory(pPma, &bytesTotal);
     bytesTotal -= ((NvU64)pKernelMemorySystem->fbOverrideStartKb << 10);
 
@@ -3219,12 +3360,13 @@ memmgrPmaInitialize_IMPL
 (
     OBJGPU        *pGpu,
     MemoryManager *pMemoryManager,
-    PMA           *pPma
+    PMA          **ppPma
 )
 {
     NvU32 pmaInitFlags = PMA_INIT_NONE;
     NV_STATUS status = NV_OK;
     NvBool bNumaEnabled = osNumaOnliningEnabled(pGpu->pOsGpuInfo);
+    PMA          *pPma;
 
     NV_ASSERT(memmgrIsPmaEnabled(pMemoryManager) &&
               memmgrIsPmaSupportedOnPlatform(pMemoryManager));
@@ -3257,12 +3399,14 @@ memmgrPmaInitialize_IMPL
         }
     }
 
-    status = pmaInitialize(pPma, pmaInitFlags);
+    status = pmaInitialize(ppPma, pmaInitFlags);
     if (status != NV_OK)
     {
         NV_PRINTF(LEVEL_ERROR, "Failed to initialize PMA!\n");
         return status;
     }
+
+    pPma = *ppPma;
 
     pmaRegisterUpdateStatsCb(pPma, _memmgrPmaStatsUpdateCb, pGpu);
 
@@ -3316,9 +3460,19 @@ memmgrInitFbRegions_IMPL
         if (!gpuIsCacheOnlyModeEnabled(pGpu))
         {
             pMemoryManager->Ram.mapRamSizeMb = pMemoryManager->Ram.fbAddrSpaceSizeMb = 32;
-            NV_PRINTF(LEVEL_ERROR,
+            NV_PRINTF(LEVEL_INFO,
                       "Bug 594534: HACK: Report 32MB of framebuffer instead of reading registers.\n");
 
+        }
+
+        //
+        // The carveout needs support from firmware side which is not
+        // configured in all the platforms.
+        //
+        if (memmgrInitZeroFbRegionsHal_HAL(pGpu, pMemoryManager) != NV_OK)
+        {
+            NV_PRINTF(LEVEL_INFO,
+                      "Failed to setup carveout. Carevout functionality is disabled\n");
         }
 
         return NV_OK;
@@ -3328,7 +3482,7 @@ memmgrInitFbRegions_IMPL
 
     NV_ASSERT_OK_OR_RETURN(memmgrReserveVbiosVgaRegions_HAL(pGpu, pMemoryManager));
 
-    NV_ASSERT_OK_OR_RETURN(memmgrInitFbRegionsHal_HAL(pGpu, pMemoryManager));
+    NV_ASSERT_OK_OR_RETURN(memmgrCreateUnprotectedVidmemCarveout_HAL(pGpu, pMemoryManager));
 
     //
     // Build a list of regions sorted by allocation priority
@@ -3502,15 +3656,6 @@ memmgrPmaRegisterRegions_IMPL
         pmaRegionIdx++;
     }
 
-    //
-    // bug #200354346, make sure the RM reserved region(s) are
-    // scrubbed during the region creation itself. Top Down scrubber,
-    // skips the RM reserved region(s) because the assumption is, they
-    // are pre-scrubbed.
-    //
-    if (heapType != HEAP_TYPE_PARTITION_LOCAL)
-        memmgrScrubInternalRegions_HAL(pGpu, pMemoryManager);
-
 _pmaInitFailed:
     portMemFree(pBlacklistPages);
 
@@ -3572,7 +3717,7 @@ memmgrGetClientFbAddrSpaceSize_IMPL
 
     if (bIsPmaEnabled)
     {
-        pmaGetClientAddrSpaceSize(&pHeap->pmaObject, &size);
+        pmaGetClientAddrSpaceSize(pHeap->pPmaObject, &size);
     }
     else
     {
@@ -3646,7 +3791,7 @@ memmgrGetFreeMemoryForAllMIGGPUInstances_IMPL
         pHeap = pKernelMIGGPUInstance->pMemoryPartitionHeap;
 
         if (memmgrIsPmaInitialized(pMemoryManager))
-            pmaGetFreeMemory(&pHeap->pmaObject, &val);
+            pmaGetFreeMemory(pHeap->pPmaObject, &val);
         else
             heapGetFree(pHeap, &val);
 
@@ -3684,7 +3829,7 @@ memmgrGetTotalMemoryForAllMIGGPUInstances_IMPL
         pHeap = pKernelMIGGPUInstance->pMemoryPartitionHeap;
 
         if (memmgrIsPmaInitialized(pMemoryManager))
-            pmaGetTotalMemory(&pHeap->pmaObject, &val);
+            pmaGetTotalMemory(pHeap->pPmaObject, &val);
         else
             heapGetSize(pHeap, &val);
 
@@ -3709,7 +3854,7 @@ memmgrGetTopLevelScrubberStatus_IMPL
     if (memmgrIsPmaInitialized(pMemoryManager))
     {
         Heap *pHeap = GPU_GET_HEAP(pGpu);
-        NV_ASSERT_OK(pmaQueryConfigs(&pHeap->pmaObject, &pmaConfigs));
+        NV_ASSERT_OK(pmaQueryConfigs(pHeap->pPmaObject, &pmaConfigs));
         bTopLevelScrubberEnabled = (pmaConfigs & PMA_QUERY_SCRUB_ENABLED) != 0x0;
         bTopLevelScrubberConstructed = (pmaConfigs & PMA_QUERY_SCRUB_VALID) != 0x0;
     }
@@ -3815,74 +3960,6 @@ memmgrDiscoverMIGPartitionableMemoryRange_VF
     return NV_OK;
 }
 
-NV_STATUS
-memmgrAllocReservedFBRegionMemdesc_IMPL
-(
-    OBJGPU                       *pGpu,
-    MemoryManager                *pMemoryManager,
-    MEMORY_DESCRIPTOR           **ppMemdesc,
-    NvU64                         rangeStart,
-    NvU64                         allocSize,
-    NvU64                         memdescFlags,
-    NV_FB_ALLOC_RM_INTERNAL_OWNER allocTag
-)
-{
-    NV_STATUS status = NV_OK;
-
-    NV_ASSERT_OR_RETURN(ppMemdesc != NULL, NV_ERR_INVALID_ARGUMENT);
-
-    NV_ASSERT_OK_OR_GOTO(status,
-        memdescCreate(ppMemdesc, pGpu, allocSize,
-                            RM_PAGE_SIZE, NV_TRUE, ADDR_FBMEM,
-                            NV_MEMORY_UNCACHED, memdescFlags),
-        memmgrAllocReservedFBRegionMemdesc_IMPL_exit);
-
-    memdescSetPageSize(*ppMemdesc, AT_GPU, RM_PAGE_SIZE);
-    memdescDescribe(*ppMemdesc, ADDR_FBMEM, rangeStart, allocSize);
-    memdescSetHeapOffset(*ppMemdesc, rangeStart);
-
-    memdescTagAlloc(status, allocTag, *ppMemdesc);
-    NV_ASSERT_OK_OR_GOTO(status, status, memmgrAllocReservedFBRegionMemdesc_IMPL_exit);
-
-memmgrAllocReservedFBRegionMemdesc_IMPL_exit:
-    if ((status != NV_OK) && (*ppMemdesc != NULL))
-    {
-        NV_PRINTF(LEVEL_ERROR, "Cannot allocate the memory with range allocation\n");
-        memdescDestroy(*ppMemdesc);
-        *ppMemdesc = NULL;
-    }
-
-    return status;
-}
-
-
-NV_STATUS
-memmgrReserveMemoryForFsp_IMPL
-(
-    OBJGPU *pGpu,
-    MemoryManager *pMemoryManager
-)
-{
-    KernelFsp *pKernelFsp = GPU_GET_KERNEL_FSP(pGpu);
-
-    //
-    // If we sent FSP commands to boot ACR, we need to allocate the surfaces
-    // used by FSP and ACR as WPR/FRTS here from the reserved heap
-    //
-    if (pKernelFsp && (!pKernelFsp->getProperty(pKernelFsp, PDB_PROP_KFSP_DISABLE_FRTS_VIDMEM) &&
-        (pKernelFsp->getProperty(pKernelFsp, PDB_PROP_KFSP_BOOT_COMMAND_OK))))
-    {
-
-        // For GSP-RM flow, we don't need to allocate WPR since it is handled by CPU
-        if (pKernelFsp->getProperty(pKernelFsp, PDB_PROP_KFSP_GSP_MODE_GSPRM))
-        {
-            return NV_OK;
-        }
-
-    }
-    return NV_OK;
-}
-
 NvU64
 memmgrGetVgpuHostRmReservedFb_KERNEL
 (
@@ -3974,9 +4051,12 @@ memmgrStatePostLoad_IMPL
                 RM_API *pRmApi = GPU_GET_PHYSICAL_RMAPI(pGpu);
                 NV_STATUS status;
 
-                params.egmPeerId = pMemoryManager->localEgmPeerId;
+                params.egmPeerId   = pMemoryManager->localEgmPeerId;
+                params.egmPhysAddr = pMemoryManager->localEgmBasePhysAddr;
+                params.egmSize     = pMemoryManager->localEgmSize;
+                params.egmNodeId   = pMemoryManager->localEgmNodeId;
 
-                // Call physical HSHUB to program the EGM PeerId settings.
+                // Configure physical HSHUB and propagate local EGM state to GSP-RM.
 
                 status = pRmApi->Control(pRmApi,
                                          pGpu->hInternalClient,
@@ -4025,6 +4105,9 @@ memmgrInitCeUtils_IMPL
     const MEMORY_SYSTEM_STATIC_CONFIG *pMemorySystemConfig =
         kmemsysGetStaticConfig(pGpu, GPU_GET_KERNEL_MEMORY_SYSTEM(pGpu));
     NV0050_ALLOCATION_PARAMETERS ceUtilsParams = {0};
+    KernelMIGManager *pKernelMIGManager = GPU_GET_KERNEL_MIG_MANAGER(pGpu);
+    KERNEL_MIG_GPU_INSTANCE *pKernelMIGGPUInstance = NULL;
+    NvBool bMIGInUse = IS_MIG_IN_USE(pGpu);
 
     NV_ASSERT_OR_RETURN(pMemoryManager->pCeUtils == NULL, NV_ERR_INVALID_STATE);
 
@@ -4044,7 +4127,23 @@ memmgrInitCeUtils_IMPL
         ceUtilsParams.flags |= DRF_DEF(0050_CEUTILS, _FLAGS, _VIRTUAL_MODE, _TRUE);
     }
 
-    NV_ASSERT_OK_OR_RETURN(objCreate(&pMemoryManager->pCeUtils, pMemoryManager, CeUtils, ENG_GET_GPU(pMemoryManager), NULL, &ceUtilsParams));
+    // CeUtils doesn't support MIG on host/baremetal
+    if (IS_VIRTUAL(pGpu) && bMIGInUse)
+    {
+        KERNEL_MIG_GPU_INSTANCE *pCurrKernelMIGGPUInstance;
+        FOR_EACH_VALID_GPU_INSTANCE(pGpu, pKernelMIGManager, pCurrKernelMIGGPUInstance)
+        {
+            if (pCurrKernelMIGGPUInstance->swizzId == 0)
+            {
+                pKernelMIGGPUInstance = pCurrKernelMIGGPUInstance;
+                break;
+            }
+        }
+        FOR_EACH_VALID_GPU_INSTANCE_END();
+    }
+
+    NV_ASSERT_OK_OR_RETURN(objCreate(&pMemoryManager->pCeUtils, pMemoryManager, CeUtils,
+                           ENG_GET_GPU(pMemoryManager), pKernelMIGGPUInstance, &ceUtilsParams));
 
     NV_STATUS status = memmgrTestCeUtils(pGpu, pMemoryManager);
     NV_ASSERT_OK(status);
@@ -4093,9 +4192,11 @@ memmgrGetInternalClientHandles_IMPL
     NvHandle *phSubdevice
 )
 {
-    if (IS_MIG_IN_USE(pGpu))
+    KernelMIGManager *pKernelMIGManager = GPU_GET_KERNEL_MIG_MANAGER(pGpu);
+
+    if (IS_MIG_IN_USE(pGpu) &&
+       !kmigmgrIsDeviceUsingDeviceProfiling(pGpu, pKernelMIGManager, pExternalDevice))
     {
-        KernelMIGManager *pKernelMIGManager = GPU_GET_KERNEL_MIG_MANAGER(pGpu);
         MIG_INSTANCE_REF pMigInstanceRef;
         KERNEL_MIG_GPU_INSTANCE *pKernelMIGGpuInstance;
 
@@ -4119,4 +4220,122 @@ memmgrGetInternalClientHandles_IMPL
     }
 
     return NV_OK;
+}
+
+
+NvU64 memmgrGetTotalRamSizeBytes_IMPL
+(
+    OBJGPU *pGpu,
+    MemoryManager *pMemoryManager,
+    KernelMemorySystem *pKernelMemorySystem,
+    Heap *pHeap,
+    Heap *pMemoryPartitionHeap,
+    NvBool bIsPmaEnabled
+)
+{
+    NvU64 size = 0;
+
+    if (pGpu->pGpuArch->bGpuArchIsZeroFb)
+    {
+        NV_PRINTF(LEVEL_INFO,
+            "[zero-FB, No local RAM] TOTAL_RAM_SIZE = 0\n");
+    }
+    else if (pMemoryPartitionHeap != NULL)
+    {
+        if (bIsPmaEnabled)
+        {
+            pmaGetTotalMemory(pHeap->pPmaObject, &size);
+        }
+        else
+        {
+            heapGetSize(pHeap, &size);
+        }
+    }
+    else
+    {
+        size = NV_MIN((pMemoryManager->Ram.fbTotalMemSizeMb << 20),
+                      (pMemoryManager->Ram.fbOverrideSizeMb << 20))
+                      - (pKernelMemorySystem->fbOverrideStartKb << 10);
+    }
+
+    return size;
+}
+
+NvU64 memmgrGetHeapFreeBytes_IMPL
+(
+    OBJGPU *pGpu,
+    MemoryManager *pMemoryManager,
+    KernelMIGManager *pKernelMIGManager,
+    Heap *pHeap,
+    NvBool bIsPmaEnabled,
+    NvBool bIsMIG
+)
+{
+    NvU64 bytesFree = 0;
+
+    if (pGpu->pGpuArch->bGpuArchIsZeroFb)
+    {
+        NV_PRINTF(LEVEL_INFO, "[zero-FB, No local HEAP] HEAP_SIZE = 0\n");
+    }
+    else if (pHeap == NULL)
+    {
+        NV_PRINTF(LEVEL_INFO, "[No HEAP] HEAP_SIZE = 0\n");
+    }
+    else if (bIsMIG)
+    {
+        NvU64 val = 0;
+
+        if (bIsPmaEnabled)
+            pmaGetFreeMemory(pHeap->pPmaObject, &val);
+        else
+            heapGetFree(pHeap, &val);
+
+        bytesFree = val;
+
+        //
+        // Add free memory across the all valid MIG GPU instances and
+        // the global heap.
+        //
+        // As MIG uses the global heap when memory is not
+        // partitioned, skip getting information from it.
+        //
+        if (kmigmgrIsMIGMemPartitioningEnabled(pGpu, pKernelMIGManager))
+        {
+            NvU64 partTotalBytesFree = 0;
+            NvU64 partTotalBytes = 0;
+            NvU32 config = PMA_QUERY_NUMA_ENABLED;
+
+            memmgrGetFreeMemoryForAllMIGGPUInstances(pGpu, pMemoryManager, &partTotalBytesFree);
+
+            //
+            // In the case of MIG+NUMA case(self hosted GPUs), NVOS32_ALLOC_FLAGS_FIXED_ADDRESS_ALLOCATE
+            // is not supported and hence the partition's memory is not accounted in the global PMA.
+            // This resulted in more free memory than the total memory resulting in the
+            // used memory(calculated as total - free) showing very large value.
+            // Now calculating the global free memory in the NUMA case as:
+            // partitions' free memory + (global total memory - all created partitions' total memory).
+            //
+            if (bIsPmaEnabled &&
+                (pmaQueryConfigs(pHeap->pPmaObject, &config) == NV_OK) &&
+                (config & PMA_QUERY_NUMA_ENABLED))
+            {
+                memmgrGetTotalMemoryForAllMIGGPUInstances(pGpu, pMemoryManager, &partTotalBytes);
+                pmaGetTotalMemory(pHeap->pPmaObject, &val);
+                bytesFree = partTotalBytesFree + (val - partTotalBytes);
+            }
+            else
+            {
+                bytesFree += partTotalBytesFree;
+            }
+        }
+    }
+    else if (bIsPmaEnabled)
+    {
+        pmaGetFreeMemory(pHeap->pPmaObject, &bytesFree);
+    }
+    else
+    {
+        heapGetFree(pHeap, &bytesFree);
+    }
+    return bytesFree;
 }

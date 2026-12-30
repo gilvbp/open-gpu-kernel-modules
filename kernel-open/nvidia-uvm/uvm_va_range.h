@@ -1,5 +1,5 @@
 /*******************************************************************************
-    Copyright (c) 2015-2024 NVIDIA Corporation
+    Copyright (c) 2015-2025 NVIDIA Corporation
 
     Permission is hereby granted, free of charge, to any person obtaining a copy
     of this software and associated documentation files (the "Software"), to
@@ -35,13 +35,13 @@
 #include "uvm_range_tree.h"
 #include "uvm_va_policy.h"
 #include "uvm_test_ioctl.h"
-#include "uvm_range_group.h"
 #include "uvm_forward_decl.h"
 #include "uvm_mmu.h"
 #include "uvm_hal_types.h"
 #include "uvm_mem.h"
 #include "uvm_tracker.h"
 #include "uvm_ioctl.h"
+#include "uvm_devmem.h"
 
 // VA Ranges are the UVM driver equivalent of Linux kernel vmas. They represent
 // user allocations of any page-aligned size. We maintain these as a separate
@@ -77,6 +77,16 @@
 //     These ranges do not have blocks. All state (page tables, mapping handles,
 //     etc) is maintained within the range.
 //
+// VA ranges with type == UVM_VA_RANGE_TYPE_DMA_BUF:
+//     These ranges track DMA-BUF buffers that have been imported. The UVM driver is
+//     responsible for mapping them to the GPU(s), but not to the CPU. These
+//     ranges do not support faulting nor migration, and they typically represent
+//     access to PCIe peer device memories not controlled by UVM or RM, and with no
+//     backing vma.
+//
+//     These ranges do not have blocks. All state (page tables, mapping handles,
+//     etc) is maintained within the range.
+//
 // VA ranges with type == UVM_VA_RANGE_TYPE_CHANNEL:
 //     These are similar to EXTERNAL ranges, except they represent internal
 //     allocations required for user channels to operate (context save areas,
@@ -85,7 +95,7 @@
 // VA ranges with type == UVM_VA_RANGE_TYPE_SKED_REFLECTED:
 //     These ranges track special SKED reflected mappings required for CNP. The
 //     mappings don't have any physical backing. They just use PTEs with a
-//     special kind, see make_sked_reflected_pte_pascal() for an example of the
+//     special kind, see make_sked_reflected_pte_turing() for an example of the
 //     PTE encoding.
 //     Notably the API that creates these ranges calls them "dynamic parallelism
 //     regions", but we use "SKED reflected ranges" internally as it's more
@@ -107,6 +117,7 @@ typedef enum
     UVM_VA_RANGE_TYPE_INVALID = 0,
     UVM_VA_RANGE_TYPE_MANAGED,
     UVM_VA_RANGE_TYPE_EXTERNAL,
+    UVM_VA_RANGE_TYPE_DMA_BUF,
     UVM_VA_RANGE_TYPE_CHANNEL,
     UVM_VA_RANGE_TYPE_SKED_REFLECTED,
     UVM_VA_RANGE_TYPE_SEMAPHORE_POOL,
@@ -123,11 +134,6 @@ typedef struct
 
     uvm_rw_semaphore_t lock;
 } uvm_vma_wrapper_t;
-
-// TODO: Bug 1733295.
-//
-//       There's a lot of state in the top-level uvm_va_range_t struct below
-//       which really belongs in the per-type structs (for example, blocks).
 
 typedef struct
 {
@@ -146,9 +152,47 @@ typedef struct
     nv_kref_t ref_count;
 } uvm_ext_gpu_mem_handle;
 
+// Common base for per-GPU range trees of sub-range mappings.
+typedef struct
+{
+    // Lock protecting the range tree.
+    uvm_mutex_t lock;
+
+    // Range tree that contains all of the mapped portions of a range which
+    // permits per-GPU sub-range mappings. The tree holds uvm_gpu_map_t
+    // instances.
+    uvm_range_tree_t tree;
+} uvm_gpu_range_tree_t;
+
+typedef uvm_gpu_range_tree_t uvm_ext_gpu_range_tree_t;
+
+typedef struct
+{
+    uvm_gpu_range_tree_t base;
+
+    // A borrowed reference to the GPU's attachment. The attachment is created
+    // at time of first mapping on the GPU, but detached after this range is
+    // destroyed as a deferred-free in UvmFree(), outside of the va_space lock.
+    // This is due to the locking requirement imposed externally by DMA-BUF.
+    struct dma_buf_attachment *attach;
+} uvm_dma_buf_gpu_range_tree_t;
+
+// Common base for per-GPU sub-range mappings.
 typedef struct
 {
     uvm_range_tree_node_t node;
+
+    // GPU on which this allocation is mapped.
+    uvm_gpu_t *gpu;
+
+    uvm_page_table_range_vec_t pt_range_vec;
+} uvm_gpu_map_t;
+
+typedef uvm_gpu_map_t uvm_dma_buf_gpu_map_t;
+
+typedef struct
+{
+    uvm_gpu_map_t base;
 
     // Handle to the physical user allocation dup'd into our client. This
     // prevents the allocation from being removed until we free it, even if the
@@ -162,9 +206,6 @@ typedef struct
     // complete, so subsequent operations on this ext_gpu_map must acquire this
     // tracker before operating on pt_range_vec.
     uvm_tracker_t tracker;
-
-    // GPU on which this allocation is mapped.
-    uvm_gpu_t *gpu;
 
     // GPU which owns the allocation. For sysmem, this is the GPU that the
     // sysmem was originally allocated under. For the allocation to remain valid
@@ -193,8 +234,8 @@ typedef struct
     // has to be valid.
     bool is_egm;
 
-    // GPU page tables mapping the allocation
-    uvm_page_table_range_vec_t pt_range_vec;
+    // Fabric memory. If true, the allocation is a fabric allocation.
+    bool is_fabricmem;
 
     // Node for the deferred free list where this allocation is stored upon
     // unmapped.
@@ -202,17 +243,18 @@ typedef struct
     // This field is unused for sparse mappings. Since they don't have physical
     // backing there is no RM object to be freed when the mapping is unmapped.
     uvm_deferred_free_object_t deferred_free;
+
+    // Flag indicating whether L2 cache invalidation is needed at unmap time.
+    // This is set by RM during mapping and used during unmap to determine if L2
+    // cache invalidation should be performed. For GPU cached system memory
+    // allocations on systems a write-back cache this is required for
+    // correctness. For GPU cached peer and system memory on systems with a
+    // write-through cache the invalidation could be done by RM at map time
+    // however this introduces overhead during performance sensitive sections.
+    bool need_l2_invalidate_at_unmap;
+
+    // Ensure uvm_ext_gpu_map_split() is updated when new fields are added.
 } uvm_ext_gpu_map_t;
-
-typedef struct
-{
-    // Lock protecting the range tree.
-    uvm_mutex_t lock;
-
-    // Range tree that contains all of the mapped portions of an External VA
-    // range. The tree holds uvm_ext_gpu_map_t instances.
-    uvm_range_tree_t tree;
-} uvm_ext_gpu_range_tree_t;
 
 struct uvm_va_range_struct
 {
@@ -223,25 +265,18 @@ struct uvm_va_range_struct
     // start and end + 1 have to be PAGE_SIZED aligned.
     uvm_range_tree_node_t node;
 
-    // Force the next split on this range to fail. Set by error injection ioctl
-    // (testing purposes only).
-    bool inject_split_error;
-
     // Force the next register_gpu_va_space to fail while adding this va_range.
     // Set by error injection ioctl (testing purposes only).
     bool inject_add_gpu_va_space_error;
 
-    // Mask of UVM-Lite GPUs for the VA range
-    //
-    // If the preferred location is set to a non-faultable GPU or the CPU,
-    // this mask contains all non-faultable GPUs that are in the accessed by
-    // mask and the preferred location itself if it's a GPU. Empty otherwise.
-    //
-    // All UVM-Lite GPUs have mappings only to the preferred location. The
-    // mappings are initially established only when the pages are resident on
-    // the preferred location, but persist after that until the preferred
-    // location is changed or a GPU stops being a UVM-Lite GPU.
-    uvm_processor_mask_t uvm_lite_gpus;
+    uvm_va_range_type_t type;
+};
+
+// Subclass of va_range state for va_range.type == UVM_VA_RANGE_TYPE_MANAGED
+struct uvm_va_range_managed_struct
+{
+    // Base class
+    uvm_va_range_t va_range;
 
     // This is a uvm_va_block_t ** array of all VA block pointers under this
     // range. The pointers can be accessed using the functions
@@ -263,15 +298,6 @@ struct uvm_va_range_struct
     //       them all at range allocation.
     atomic_long_t *blocks;
 
-    uvm_va_range_type_t type;
-};
-
-// Subclass of va_range state for va_range.type == UVM_VA_RANGE_TYPE_MANAGED
-struct uvm_va_range_managed_struct
-{
-    // Base class
-    uvm_va_range_t va_range;
-
     // This is null in the case of a zombie allocation. Zombie allocations are
     // created from unfreed allocations at termination of a process which used
     // UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE, when at least one other
@@ -281,6 +307,10 @@ struct uvm_va_range_managed_struct
     // Managed allocations only use this policy and never use the policy
     // stored in the va_block for HMM allocations.
     uvm_va_policy_t policy;
+
+    // Force the next split on this range to fail. Set by error injection ioctl
+    // (testing purposes only).
+    bool inject_split_error;
 
     uvm_perf_module_data_desc_t perf_modules_data[UVM_PERF_MODULE_TYPE_COUNT];
 };
@@ -311,6 +341,43 @@ struct uvm_va_range_external_struct
 
     // Dynamically allocated page mask allocated in
     // uvm_va_range_create_external() and used and freed in uvm_free().
+    uvm_processor_mask_t *retained_mask;
+};
+
+struct uvm_va_range_dma_buf_struct
+{
+    // Base class
+    uvm_va_range_t va_range;
+
+    struct dma_buf *dmabuf;
+
+    // Mask of GPUs which have GMMU mappings to this VA range. If a bit in this
+    // mask is set, at a minimum there must exist for the relevant GPU a DMA-BUF
+    // attachment and the attachment must be mapped.
+    // The bitmap can be safely accessed by following the locking rules:
+    //   * If the VA space lock is held for write, the mask can be read or written
+    //     normally.
+    //   * If the VA space lock is held for read, and one of the range tree locks is
+    //     held, only the bit corresponding to that GPU range tree can be accessed.
+    //     Writes must use uvm_processor_mask_set_atomic and
+    //     uvm_processor_mask_clear_atomic to avoid clobbering other bits in the
+    //     mask. If no range tree lock is held, the mask cannot be accessed.
+    //   * If the VA space lock is not held, the mask cannot be accessed
+    uvm_processor_mask_t mapped_gpus;
+
+    // Mask of GPUs that have received a move_notify() notification, prohibiting
+    // further mappings from being established on this GPU.
+    // Members of this bitmap are accessible under the same restricions that
+    // mapped_gpus members are.
+    uvm_processor_mask_t revoked_gpus;
+
+    // Per-GPU tree of mapped dma-buf allocations. This has to be per-GPU in the VA
+    // range because each GPU is able to map a completely different set of
+    // allocations to the same VA range.
+    uvm_dma_buf_gpu_range_tree_t gpu_ranges[UVM_ID_MAX_GPUS];
+
+    // Dynamically allocated page mask allocated in
+    // uvm_va_range_create_dma_buf() and used and freed in uvm_free().
     uvm_processor_mask_t *retained_mask;
 };
 
@@ -399,31 +466,6 @@ struct uvm_va_range_semaphore_pool_struct
     uvm_mutex_t tracker_lock;
 };
 
-// This represents a physical RM allocation used for device peer-to-peer access.
-// This is distinct from the va_range type because the physical allocations can be
-// shared by multiple va_ranges.
-typedef struct
-{
-    // The physical GPU memory backing device P2P ranges can be referenced by
-    // two entities - kernel device drivers and the va_range(s) that UVM uses
-    // to create CPU mappings. The physical memory can not be freed until after
-    // both entities have finished accessing it. This refcount tracks total
-    // kernel users of the memory.
-    nv_kref_t refcount;
-
-    // The number of va ranges referencing this physical range.
-    nv_kref_t va_range_count;
-
-    uvm_gpu_t *gpu;
-    NvHandle rm_memory_handle;
-    NvU64 *pfns;
-    NvU64 pfn_count;
-    NvLength page_size;
-    uvm_deferred_free_object_t deferred_free;
-    struct list_head *deferred_free_list;
-    wait_queue_head_t waitq;
-} uvm_device_p2p_mem_t;
-
 struct uvm_va_range_device_p2p_struct
 {
     uvm_va_range_t va_range;
@@ -456,6 +498,14 @@ static inline uvm_va_range_external_t *uvm_va_range_to_external(uvm_va_range_t *
     UVM_ASSERT(va_range);
     UVM_ASSERT(va_range->type == UVM_VA_RANGE_TYPE_EXTERNAL);
     return container_of(va_range, uvm_va_range_external_t, va_range);
+}
+
+// DMA-BUF Range dynamic cast
+static inline uvm_va_range_dma_buf_t *uvm_va_range_to_dma_buf(uvm_va_range_t *va_range)
+{
+    UVM_ASSERT(va_range);
+    UVM_ASSERT(va_range->type == UVM_VA_RANGE_TYPE_DMA_BUF);
+    return container_of(va_range, uvm_va_range_dma_buf_t, va_range);
 }
 
 // Channel Range dynamic cast
@@ -545,6 +595,17 @@ NV_STATUS uvm_va_range_create_external(uvm_va_space_t *va_space,
                                        NvU64 start,
                                        NvU64 length,
                                        uvm_va_range_external_t **out_external_range);
+
+// Create an external range. out_dma_buf_range is optional.
+//
+// Returns NV_ERR_UVM_ADDRESS_IN_USE if the range overlaps with an existing
+// range in the va_space tree.
+NV_STATUS uvm_va_range_create_dma_buf(uvm_va_space_t *va_space,
+                                      struct mm_struct *mm,
+                                      struct dma_buf *dmabuf,
+                                      NvU64 start,
+                                      NvU64 length,
+                                      uvm_va_range_dma_buf_t **out_dmabuf_range);
 
 // Create a channel range. out_channel_range is optional.
 //
@@ -685,6 +746,18 @@ static uvm_va_range_external_t *uvm_va_range_external_find(uvm_va_space_t *va_sp
     return uvm_va_range_to_external(va_range);
 }
 
+static uvm_va_range_dma_buf_t *uvm_va_range_dma_buf_find(uvm_va_space_t *va_space, NvU64 addr)
+{
+    uvm_va_range_t *va_range;
+
+    va_range = uvm_va_range_find(va_space, addr);
+    if (!va_range)
+        return NULL;
+    if (va_range->type != UVM_VA_RANGE_TYPE_DMA_BUF)
+        return NULL;
+    return uvm_va_range_to_dma_buf(va_range);
+}
+
 static uvm_va_range_semaphore_pool_t *uvm_va_range_semaphore_pool_find(uvm_va_space_t *va_space,
                                                                        NvU64 addr)
 {
@@ -712,6 +785,9 @@ static uvm_va_range_device_p2p_t *uvm_va_range_device_p2p_find(uvm_va_space_t *v
 }
 
 // Returns true if this va_range can be mapped via the GMMU
+//
+// UVM_VA_RANGE_TYPE_DEVICE_P2P is not GMMU mappable because these ranges are
+// CPU-only virtual addresses backed by GPU memory.
 static bool uvm_va_range_is_gmmu_mappable(uvm_va_range_t *va_range)
 {
     return va_range->type != UVM_VA_RANGE_TYPE_DEVICE_P2P;
@@ -721,8 +797,47 @@ static uvm_ext_gpu_map_t *uvm_ext_gpu_map_container(uvm_range_tree_node_t *node)
 {
     if (!node)
         return NULL;
-    return container_of(node, uvm_ext_gpu_map_t, node);
+    return container_of(node, uvm_ext_gpu_map_t, base.node);
 }
+
+static uvm_dma_buf_gpu_map_t *uvm_dma_buf_gpu_map_container(uvm_range_tree_node_t *node)
+{
+    if (!node)
+        return NULL;
+    return container_of(node, uvm_dma_buf_gpu_map_t, node);
+}
+
+// Shared range tree iteration primitives.  Both the ext and dma_buf variants
+// delegate to these; callers get typed pointers back via the container_of
+// wrappers above.
+static uvm_range_tree_node_t *uvm_gpu_range_tree_iter_first(uvm_gpu_range_tree_t *range_tree,
+                                                             NvU64 start, NvU64 end)
+{
+    return uvm_range_tree_iter_first(&range_tree->tree, start, end);
+}
+
+static uvm_range_tree_node_t *uvm_gpu_range_tree_iter_next(uvm_gpu_range_tree_t *range_tree,
+                                                            uvm_gpu_map_t *map,
+                                                            NvU64 end)
+{
+    if (!map)
+        return NULL;
+    return uvm_range_tree_iter_next(&range_tree->tree, &map->node, end);
+}
+
+// Internal base macros for GPU map iteration; use the typed variants defined
+// in uvm_map_external.h and uvm_va_range_dmabuf.h.
+#define uvm_gpu_map_for_each_in(map, va_range, gpu, start, end, iter_first, iter_next)          \
+    for ((map) = (iter_first)((va_range), (gpu), (start), (end));                               \
+         (map);                                                                                 \
+         (map) = (iter_next)((va_range), (map), (end)))
+
+#define uvm_gpu_map_for_each_in_safe(map, map_next, va_range, gpu, start, end, iter_first, iter_next)   \
+    for ((map) = (iter_first)((va_range), (gpu), (start), (end)),                                       \
+             (map_next) = (iter_next)((va_range), (map), (end));                                        \
+         (map);                                                                                         \
+         (map) = (map_next),                                                                            \
+             (map_next) = (iter_next)((va_range), (map), (end)))
 
 // Iterators for all va_ranges
 
@@ -1012,7 +1127,7 @@ static uvm_va_block_t *uvm_va_range_block(uvm_va_range_managed_t *managed_range,
     UVM_ASSERT(index < uvm_va_range_num_blocks(managed_range));
     uvm_assert_rwsem_locked(&managed_range->va_range.va_space->lock);
 
-    return (uvm_va_block_t *)atomic_long_read(&managed_range->va_range.blocks[index]);
+    return (uvm_va_block_t *)atomic_long_read(&managed_range->blocks[index]);
 }
 
 // Same as uvm_va_range_block except that the block is created if not already
@@ -1042,13 +1157,6 @@ uvm_va_block_t *uvm_va_range_block_next(uvm_va_range_managed_t *managed_range, u
 // Set the managed range preferred location (or unset it if preferred location
 // is UVM_ID_INVALID).
 //
-// Unsetting the preferred location potentially changes the range group
-// association to UVM_RANGE_GROUP_ID_NONE if the managed range was previously
-// associated with a non-migratable range group.
-//
-// Changing the preferred location also updates the mask and mappings of GPUs
-// in UVM-Lite mode.
-//
 // If mm != NULL, that mm is used for any CPU mappings which may be created as
 // a result of this call. See uvm_va_block_context_t::mm for details.
 //
@@ -1065,8 +1173,6 @@ NV_STATUS uvm_va_range_set_preferred_location(uvm_va_range_managed_t *managed_ra
 // Add a processor to the accessed_by mask and establish any new required
 // mappings.
 //
-// Also update the mask of UVM-Lite GPUs if needed.
-//
 // If mm != NULL, that mm is used for any CPU mappings which may be created as
 // a result of this call. See uvm_va_block_context_t::mm for details.
 //
@@ -1082,8 +1188,6 @@ NV_STATUS uvm_va_range_set_accessed_by(uvm_va_range_managed_t *managed_range,
 // Remove a processor from the accessed_by mask
 //
 // If out_tracker != NULL any block work will be added to that tracker.
-//
-// This also updates the mask and mappings of the UVM-Lite GPUs if required.
 void uvm_va_range_unset_accessed_by(uvm_va_range_managed_t *managed_range,
                                     uvm_processor_id_t processor_id,
                                     uvm_tracker_t *out_tracker);
@@ -1105,6 +1209,16 @@ NV_STATUS uvm_va_range_set_read_duplication(uvm_va_range_managed_t *managed_rang
 // LOCKING: If mm != NULL, the caller must hold mm->mmap_lock in at least read
 //          mode.
 NV_STATUS uvm_va_range_unset_read_duplication(uvm_va_range_managed_t *managed_range, struct mm_struct *mm);
+
+// Set discard status for all pages within the overlap of the VA range and
+// [start, end].
+//
+// LOCKING: The VA space lock should be held read mode.
+NV_STATUS uvm_va_range_discard(uvm_va_range_managed_t *va_range,
+                               uvm_va_block_context_t *va_block_context,
+                               NvU64 start,
+                               NvU64 end,
+                               NvU64 flags);
 
 // Create and destroy vma wrappers
 uvm_vma_wrapper_t *uvm_vma_wrapper_alloc(struct vm_area_struct *vma);

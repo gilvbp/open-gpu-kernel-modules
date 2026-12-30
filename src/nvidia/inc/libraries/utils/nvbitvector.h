@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2018-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -42,6 +42,7 @@ extern "C" {
 #define NV_BITVECTOR_ARRAY_SIZE(last)   (NV_BITVECTOR_IDX((last) - 1) + 1)
 #define NV_BITVECTOR_BYTE_SIZE(last)    (NV_BITVECTOR_ARRAY_SIZE((last)) * sizeof(NvU64))
 #define NV_BITVECTOR_OFFSET(index)      ((index) & ((sizeof(NvU64) * 8) - 1))
+#define NV_BITVECTOR_LAST(pBitVector)   (sizeof(((pBitVector)->last->_)) - 1U)
 
 /**
  * \anchor NV_BITVECTOR_1
@@ -107,6 +108,9 @@ struct NV_BITVECTOR
 #define MAKE_ANON_BITVECTOR(last_val)                       \
     IMPL_BITVECTOR( , last_val)
 
+#define NV_BITVECTOR_ARRAY_LENGTH(pBitVector)                \
+    (NV_ARRAY_ELEMENTS(pBitVector->qword))
+
 #define bitVectorSizeOf(pBitVector)                                         \
     bitVectorSizeOf_IMPL(&((pBitVector)->real),                             \
                          sizeof(((pBitVector)->last->_)))
@@ -134,6 +138,19 @@ struct NV_BITVECTOR
 #define bitVectorSetRange(pBitVector, range)                                \
     bitVectorSetRange_IMPL(&((pBitVector)->real),                           \
                       sizeof(((pBitVector)->last->_)), (range))
+
+#define bitVectorInv(pBitVector, idx)                                       \
+    bitVectorInv_IMPL(&((pBitVector)->real),                                \
+                      sizeof(((pBitVector)->last->_)), (idx))
+
+#define bitVectorInvRange(pBitVector, range)                                \
+    bitVectorInvRange_IMPL(&((pBitVector)->real),                           \
+                         sizeof(((pBitVector)->last->_)), (range))
+
+#define bitVectorInvAll(pBitVector)                                         \
+    bitVectorInvRange_IMPL(&((pBitVector)->real),                           \
+                         sizeof(((pBitVector)->last->_)),                   \
+                         rangeMake(0, sizeof(((pBitVector)->last->_)) - 1))
 
 #define bitVectorFromArrayU16(pBitVector, pArr, sz)                         \
     bitVectorFromArrayU16_IMPL(&((pBitVector)->real),                       \
@@ -238,6 +255,20 @@ struct NV_BITVECTOR
                           rangeMake(offset, offset + size - 1),             \
                           slice)
 
+#define bitVectorGetSliceToBitVector(pSrcBitVector, pDstBitVector, range)    \
+    bitVectorGetSliceToBitVector_IMPL(&((pSrcBitVector)->real),              \
+                                     sizeof(((pSrcBitVector)->last->_)),    \
+                                     &((pDstBitVector)->real),               \
+                                     sizeof(((pDstBitVector)->last->_)),    \
+                                     range)
+
+#define bitVectorGetSliceToBitVectorAtOffset(pSrcBitVector, pDstBitVector, offset, size) \
+    bitVectorGetSliceToBitVectorAtOffset_IMPL(&((pSrcBitVector)->real),                  \
+                                     sizeof(((pSrcBitVector)->last->_)),                 \
+                                     &((pDstBitVector)->real),                           \
+                                     sizeof(((pDstBitVector)->last->_)),                \
+                                     offset, size)
+
 #define bitVectorLowestNBits(pBitVectorDst, pBitVectorSrc,  N)              \
     bitVectorLowestNBits_IMPL(&((pBitVectorDst)->real),                     \
                           sizeof(((pBitVectorDst)->last->_)),               \
@@ -279,6 +310,94 @@ struct NV_BITVECTOR
         }                                                                   \
     }
 
+/*
+ * @brief NV_BITVECTOR_INLINE_PRINT prints out a nvbitvector up to
+ *        the first element
+ * @param[in] stmnt   should be the NV_PRINTF statement using
+ *                     NV_BITVECTOR_INLINE_FMTX_* defines for places holders
+ *                     for the string formatting
+ * @params[in] b      bitvector to be printed
+ * @params[in] l      length of bitvector in bits to print
+ *                    must be the same as the NV_BITVECTOR_INLINE_FMTX_* used
+*/
+#define NV_BITVECTOR_INLINE_FMTX "0x%llx"
+
+#define NV_BITVECTOR_INLINE_PRINTF_ARG(b) \
+	(b)->qword[0]
+
+#if defined(DEBUG) || defined(DEVELOP)
+/*!
+ * void bitvectorPrint(pBitvector)
+ * @brief Dump a human-readable formatted string representing bitvector contents.
+ * @param[in] pBitvector pointer to a NV_BITVECTOR
+ * @note  Defined as a macro such that the dumps are associated with the correct NVLOG module
+ */
+#define bitVectorPrint(pBitvector)                                         \
+{                                                                                           \
+    NvU32  rdr;                                                                             \
+    NvU32 *s;                                                                               \
+    NvU32  offset = 0;                                                                      \
+    NvU32  i;                                                                               \
+    NvU32  length;                                                                          \
+    NvU32  lengthInBytes =  NV_BITVECTOR_ARRAY_LENGTH(pBitvector) * sizeof(NvU64);          \
+    length = (lengthInBytes) / 4;                                                           \
+                                                                                            \
+    rdr = length % 4;                                                                       \
+    s = (NvU32 *)(pBitvector);                                                                          \
+                                                                                            \
+    NV_PRINTF(LEVEL_INFO, "--------------------------------------------------\n");          \
+                                                                                            \
+    NV_PRINTF(LEVEL_INFO, "             0x0       0x4       0x8       0xc\n");              \
+                                                                                            \
+    for (i = 0; i < (length / 4); i++)                                                      \
+    {                                                                                       \
+        NV_PRINTF(LEVEL_INFO, "%08x  %08x  %08x  %08x  %08x\n", offset,                     \
+                  MEM_RD32(s + 0),                                                          \
+                  MEM_RD32(s + 1),                                                          \
+                  MEM_RD32(s + 2),                                                          \
+                  MEM_RD32(s + 3));                                                         \
+                                                                                            \
+        s += 4;                                                                             \
+        offset += 16;                                                                       \
+                                                                                            \
+        if ((offset % 256) == 0)                                                            \
+        {                                                                                   \
+            NV_PRINTF(LEVEL_INFO, "--------------------------------------------------\n");  \
+        }                                                                                   \
+    }                                                                                       \
+                                                                                            \
+    switch (rdr)                                                                            \
+    {                                                                                       \
+        case 1:                                                                             \
+            NV_PRINTF(LEVEL_INFO, "%08x  %08x  ........  ........  ........\n", offset,     \
+                      MEM_RD32(s + 0));                                                     \
+            break;                                                                          \
+        case 2:                                                                             \
+            NV_PRINTF(LEVEL_INFO, "%08x  %08x  %08x  ........  ........\n", offset,         \
+                      MEM_RD32(s + 0),                                                      \
+                      MEM_RD32(s + 1));                                                     \
+            break;                                                                          \
+        case 3:                                                                             \
+            NV_PRINTF(LEVEL_INFO, "%08x  %08x  %08x  %08x  ........\n", offset,             \
+                      MEM_RD32(s + 0),                                                      \
+                      MEM_RD32(s + 1),                                                      \
+                      MEM_RD32(s + 2));                                                     \
+            break;                                                                          \
+        default:                                                                            \
+            break;                                                                          \
+    }                                                                                       \
+                                                                                            \
+    NV_PRINTF(LEVEL_INFO, "--------------------------------------------------\n");          \
+}                                                                                           \
+
+#else
+#define bitVectorPrint(pBitvector)
+#endif // defined(DEBUG)
+
+#define NV_BITVECTOR_PRINT(stmt, pBitvector) \
+	stmt; \
+	bitVectorPrint((pBitvector));
+
 NvU32
 bitVectorSizeOf_IMPL
 (
@@ -297,8 +416,8 @@ NV_STATUS
 bitVectorClr_IMPL
 (
     NV_BITVECTOR *pBitVector,
-    NvU16 bitVectorLast,
-    NvU16 idx
+    NvU32 bitVectorLast,
+    NvU32 idx
 );
 
 NV_STATUS
@@ -320,8 +439,8 @@ NV_STATUS
 bitVectorSet_IMPL
 (
     NV_BITVECTOR *pBitVector,
-    NvU16 bitVectorLast,
-    NvU16 idx
+    NvU32 bitVectorLast,
+    NvU32 idx
 );
 
 NV_STATUS
@@ -336,8 +455,8 @@ NV_STATUS
 bitVectorInv_IMPL
 (
     NV_BITVECTOR *pBitVector,
-    NvU16 bitVectorLast,
-    NvU16 idx
+    NvU32 bitVectorLast,
+    NvU32 idx
 );
 
 NV_STATUS
@@ -393,8 +512,8 @@ NvBool
 bitVectorTest_IMPL
 (
     const NV_BITVECTOR *pBitVector,
-    NvU16 bitVectorLast,
-    NvU16 idx
+    NvU32 bitVectorLast,
+    NvU32 idx
 );
 
 NV_STATUS
@@ -504,6 +623,27 @@ bitVectorLowestNBits_IMPL
     const NV_BITVECTOR *pBitVectorSrc,
     NvU16 bitVectorSrcLast,
     NvU16 n
+);
+
+NV_STATUS
+bitVectorGetSliceToBitVector_IMPL
+(
+    const NV_BITVECTOR *pSrcBitVector,
+    NvU16 srcBitVectorLast,
+    NV_BITVECTOR *pDstBitVector,
+    NvU16 dstBitVectorLast,
+    NV_RANGE range
+);
+
+NV_STATUS
+bitVectorGetSliceToBitVectorAtOffset_IMPL
+(
+    const NV_BITVECTOR *pSrcBitVector,
+    NvU16 srcBitVectorLast,
+    NV_BITVECTOR *pDstBitVector,
+    NvU16 dstBitVectorLast,
+    NvU32 offset,
+    NvU32 size
 );
 
 #ifdef __cplusplus

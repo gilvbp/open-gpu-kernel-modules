@@ -23,11 +23,11 @@
 
 #include "nvkms-dma.h"
 #include "nvkms-evo.h"
+#include "nvkms-hdmi.h"
 #include "nvkms-rm.h"
 #include "nvkms-rmapi.h"
 #include "nvkms-vrr.h"
 #include "dp/nvdp-connector-event-sink.h"
-#include "nvkms-hdmi.h"
 #include "nvkms-dpy.h"
 
 #include <ctrl/ctrl0000/ctrl0000unix.h>
@@ -79,10 +79,6 @@
  *     c. (EVO only) RM's VRR state machine is suspended.
  */
 
-static NvBool SetVrrActivePriv(NVDevEvoPtr pDevEvo,
-                               const NvU32 applyAllowVrrApiHeadMasks[NVKMS_MAX_SUBDEVICES],
-                               const NvU32 vrrActiveApiHeadMasks[NVKMS_MAX_SUBDEVICES]);
-
 static void ConfigVrrPstateSwitch(NVDispEvoPtr pDispEvo,
                                   NvBool vrrEnabled,
                                   NvBool vrrState,
@@ -91,130 +87,36 @@ static void ConfigVrrPstateSwitch(NVDispEvoPtr pDispEvo,
 
 
 /*!
- * Allocate the VRR semaphore surface.
- *
- * Only one array of VRR semaphores is needed per "head group", which for our
- * purposes means a pDevEvo.  This array is allocated when the device is
- * initialized and kept around for the lifetime of the pDevEvo.
- */
-void nvAllocVrrEvo(NVDevEvoPtr pDevEvo)
-{
-    NvU32 handle;
-    NvU64 size = NVKMS_VRR_SEMAPHORE_SURFACE_SIZE;
-
-    /* On GPUs that support the HEAD_SET_DISPLAY_RATE method (nvdisplay), we
-     * don't need a VRR semaphore surface. */
-    if (pDevEvo->hal->caps.supportsDisplayRate) {
-        return;
-    }
-
-    handle = nvGenerateUnixRmHandle(&pDevEvo->handleAllocator);
-
-    if (nvRmAllocSysmem(pDevEvo, handle, NULL, &pDevEvo->vrr.pSemaphores,
-                        size, NVKMS_MEMORY_NISO)) {
-        pDevEvo->vrr.semaphoreHandle = handle;
-    } else {
-        nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
-                    "Failed to allocate G-SYNC semaphore memory");
-        nvFreeUnixRmHandle(&pDevEvo->handleAllocator, handle);
-    }
-}
-
-void nvFreeVrrEvo(NVDevEvoPtr pDevEvo)
-{
-    if (pDevEvo->vrr.semaphoreHandle != 0) {
-        if (pDevEvo->vrr.pSemaphores != NULL) {
-            nvRmApiUnmapMemory(nvEvoGlobal.clientHandle,
-                               pDevEvo->deviceHandle,
-                               pDevEvo->vrr.semaphoreHandle,
-                               pDevEvo->vrr.pSemaphores,
-                               0);
-            pDevEvo->vrr.pSemaphores = NULL;
-        }
-        nvRmApiFree(nvEvoGlobal.clientHandle, pDevEvo->deviceHandle,
-                    pDevEvo->vrr.semaphoreHandle);
-        nvFreeUnixRmHandle(&pDevEvo->handleAllocator,
-                           pDevEvo->vrr.semaphoreHandle);
-        pDevEvo->vrr.semaphoreHandle = 0;
-    }
-}
-
-NvBool nvExportVrrSemaphoreSurface(const NVDevEvoRec *pDevEvo, int fd)
-{
-    // Export the memory as an FD.
-    NV0000_CTRL_OS_UNIX_EXPORT_OBJECT_TO_FD_PARAMS exportParams = { };
-    const NvU32 hMemory = pDevEvo->vrr.semaphoreHandle;
-    NvU32 status;
-
-    if (hMemory == 0) {
-        return FALSE;
-    }
-
-    exportParams.fd = fd;
-    exportParams.object.type = NV0000_CTRL_OS_UNIX_EXPORT_OBJECT_TYPE_RM;
-    exportParams.object.data.rmObject.hDevice = pDevEvo->deviceHandle;
-    exportParams.object.data.rmObject.hObject = hMemory;
-
-    status = nvRmApiControl(nvEvoGlobal.clientHandle,
-                           nvEvoGlobal.clientHandle,
-                           NV0000_CTRL_CMD_OS_UNIX_EXPORT_OBJECT_TO_FD,
-                           &exportParams, sizeof(exportParams));
-
-    return status == NVOS_STATUS_SUCCESS;
-}
-
-/*!
  * Return TRUE dpy support G-SYNC.
  */
 static NvBool DpyIsGsync(const NVDpyEvoRec *pDpyEvo)
 {
-    return nvIsGsyncDpyVrrType(pDpyEvo->vrr.type);
+    return nvIsGsyncDpyVrrType(pDpyEvo->vrr.type) ||
+           nvIsGsyncV2DpyVrrType(pDpyEvo->vrr.type);
 }
 
-static NvBool AnyEnabledAdaptiveSyncDpys(const NVDevEvoRec *pDevEvo)
+NvBool nvAnyActiveVrrHeads(const NVDevEvoRec *pDevEvo)
 {
-    NVDispEvoPtr pDispEvo;
-    NvU32 dispIndex;
-
-    FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
-        NvU32 head;
-
-        for (head = 0; head < pDevEvo->numHeads; head++) {
-            const NVDispHeadStateEvoRec *pHeadState =
-                &pDispEvo->headState[head];
-
-            if (nvIsAdaptiveSyncDpyVrrType(pHeadState->timings.vrr.type)) {
-                return TRUE;
-            }
-        }
-    }
-
-    return FALSE;
-}
-
-static NvBool AnyActiveVrrHeads(const NVDevEvoRec *pDevEvo)
-{
-    NvU32 sd, apiHead;
+    NvU32 apiHead;
     NVDispEvoPtr pDispEvo;
 
-    for (sd = 0; sd < pDevEvo->numSubDevices; sd++) {
-        pDispEvo = pDevEvo->gpus[sd].pDispEvo;
+    pDispEvo = pDevEvo->gpus[0].pDispEvo;
 
-        for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
-            if (!nvApiHeadIsActive(pDispEvo, apiHead)) {
-                continue;
-            }
-            
-            const NVDispApiHeadStateEvoRec *pApiHeadState =
-                &pDispEvo->apiHeadState[apiHead];
-
-            if (!pApiHeadState->vrr.active) {
-                continue;
-            }
-            
-            return NV_TRUE;
+    for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
+        if (!nvApiHeadIsActive(pDispEvo, apiHead)) {
+            continue;
         }
+        
+        const NVDispApiHeadStateEvoRec *pApiHeadState =
+            &pDispEvo->apiHeadState[apiHead];
+
+        if (!pApiHeadState->vrr.active) {
+            continue;
+        }
+        
+        return NV_TRUE;
     }
+
     return NV_FALSE;
 }
 
@@ -254,6 +156,39 @@ nvGetAllowedDpyVrrType(const NVDpyEvoRec *pDpyEvo,
                        const NvBool allowGsync,
                        const enum NvKmsAllowAdaptiveSync allowAdaptiveSync)
 {
+
+    if (nvConnectorUsesDPLib(pDpyEvo->pConnectorEvo)) {
+        if (((!nvDPLibDpyIsAdaptiveSyncSdpSupported(pDpyEvo)) ||
+             (!nvkms_enhanced_pcon_support())) &&
+            nvDPLibDpyUsesHDMIActivePcon(pDpyEvo)) {
+
+            return NVKMS_DPY_VRR_TYPE_NONE;
+        }
+    }
+
+    if (nvDpyIsHdmiEvo(pDpyEvo)) {
+        /*
+         * Do not allow HDMI VRR if refresh rate less than
+         * 50Hz or Vactive < 720.
+         */
+        if ((pTimings->vVisible < 720) || (pTimings->RRx1k < 50000)) {
+            return NVKMS_DPY_VRR_TYPE_NONE;
+        }
+
+        if (pDpyEvo->parsedEdid.valid &&
+            ((pDpyEvo->parsedEdid.info.product_id == 0x7232) &&
+             (pDpyEvo->parsedEdid.info.manuf_id == 0x2D4C))) {
+
+            const NvU32 vVisible = pTimings->vVisible;
+            const NvU32 hVisible = pTimings->hVisible;
+
+            // Filter out non-16:9 modes
+            if ((vVisible * 16) != (hVisible * 9)) {
+                return NVKMS_DPY_VRR_TYPE_NONE;
+            }
+        }
+    }
+
     /*
      * Mark these mode timings as indicating a VRR mode, even if the timings
      * don't need to be adjusted; this is used to distinguish between VRR and
@@ -269,15 +204,15 @@ nvGetAllowedDpyVrrType(const NVDpyEvoRec *pDpyEvo,
     return NVKMS_DPY_VRR_TYPE_NONE;
 }
 
-static NvBool GetEdidTimeoutMicroseconds(
+static NvBool GetEdidMinRefreshRate(
     const NVDpyEvoRec *pDpyEvo,
     const NVHwModeTimingsEvo *pTimings,
-    NvU32 *pEdidTimeoutMicroseconds)
+    NvU32 *pEdidMinRefreshRate)
 {
-    const NvU32 rr10kHz = nvGetRefreshRate10kHz(pTimings);
+    const NvU32 rrx10K = nvGetRefreshRatex10K(pTimings);
     const NVParsedEdidEvoRec *pParsedEdid = &pDpyEvo->parsedEdid;
     const NVT_DISPLAYID_2_0_INFO *pDisplayIdInfo = NULL;
-    const NvU32 nominalRefreshRateHz = rr10kHz / 10000; // XXX round?
+    const NvU32 nominalRefreshRateHz = rrx10K / 10000; // XXX round?
     NVT_PROTOCOL sinkProtocol = NVT_PROTOCOL_UNKNOWN;
     NvU32 fmin;
     
@@ -303,6 +238,7 @@ static NvBool GetEdidTimeoutMicroseconds(
                                pDisplayIdInfo,
                                nominalRefreshRateHz,
                                sinkProtocol);
+    *pEdidMinRefreshRate = fmin;
 
     if (fmin == 0) {
         if (pDpyEvo->internal && pDpyEvo->pDispEvo->vrr.hasPlatformCookie) {
@@ -310,20 +246,15 @@ static NvBool GetEdidTimeoutMicroseconds(
             /*
              * An internal notebook VRR panel must have a non-zero fmin.  The
              * recommendation from hardware is to use a default of fmin =
-             * rr/2.4.  So, compute timeoutUsec as:
-             *
-             * timeoutUsec = 10^6 / fmin
-             *             = 10^6 / (rr/2.4)
-             *             = 10^6 * (2.4/rr)
-             *             = 10^5 * 24 / rr
+             * rr/2.4.
              */
-            *pEdidTimeoutMicroseconds = 2400000 / nominalRefreshRateHz;
+            *pEdidMinRefreshRate = ((NvU64) nominalRefreshRateHz * 10) / 24;
+            *pEdidMinRefreshRate = NV_MAX(*pEdidMinRefreshRate, 1);
             return TRUE;
         }
 
         if (nvIsGsyncDpyVrrType(pDpyEvo->vrr.type)) {
             /* GSYNC can have fmin==0; i.e., the panel is self-refreshing. */
-            *pEdidTimeoutMicroseconds = 0;
             return TRUE;
         }
 
@@ -331,39 +262,33 @@ static NvBool GetEdidTimeoutMicroseconds(
         return FALSE;
     }
 
-    *pEdidTimeoutMicroseconds = 1000000 / fmin;
-
     return TRUE;
 }
 
 /*! Adjust mode timings as necessary for VRR. */
 void nvAdjustHwModeTimingsForVrrEvo(const NVDpyEvoRec *pDpyEvo,
-                                    const enum NvKmsDpyVRRType vrrType,
+                                    const enum NvKmsRequestedVrrType vrrType,
                                     const NvU32 vrrOverrideMinRefreshRate,
                                     NVHwModeTimingsEvoPtr pTimings)
 {
-    NvU32 timeoutMicroseconds;
-    NvU32 edidTimeoutMicroseconds;
+    NvU32 minRefreshRate;
+    NvU32 edidMinRefreshRate;
 
-    if (vrrType == NVKMS_DPY_VRR_TYPE_NONE) {
-        return;
-    }
-
-    if (!GetEdidTimeoutMicroseconds(pDpyEvo,
-                                    pTimings,
-                                    &edidTimeoutMicroseconds)) {
+    if (!GetEdidMinRefreshRate(pDpyEvo,
+                               pTimings,
+                               &edidMinRefreshRate)) {
         return;
     }
 
     // Allow overriding the EDID min refresh rate on Adaptive-Sync
     // displays.
-    if (nvIsAdaptiveSyncDpyVrrType(vrrType) && vrrOverrideMinRefreshRate) {
+    if (nvIsAdaptiveSyncDpyVrrType(pDpyEvo->vrr.type) && vrrOverrideMinRefreshRate) {
         NvU32 minMinRefreshRate, maxMinRefreshRate;
         NvU32 clampedMinRefreshRate;
 
         nvGetDpyMinRefreshRateValidValues(pTimings,
-                                          vrrType,
-                                          edidTimeoutMicroseconds,
+                                          pDpyEvo->vrr.type,
+                                          edidMinRefreshRate,
                                           &minMinRefreshRate,
                                           &maxMinRefreshRate);
 
@@ -373,16 +298,16 @@ void nvAdjustHwModeTimingsForVrrEvo(const NVDpyEvoRec *pDpyEvo,
         clampedMinRefreshRate =
             NV_MIN(clampedMinRefreshRate, maxMinRefreshRate);
 
-        timeoutMicroseconds = 1000000 / clampedMinRefreshRate;
+        minRefreshRate = clampedMinRefreshRate;
     } else {
-        timeoutMicroseconds = edidTimeoutMicroseconds;
+        minRefreshRate = edidMinRefreshRate;
     }
+
+    pTimings->vrr.minRefreshRate = minRefreshRate;
 
     // Disallow VRR if the refresh rate is less than 110% of the VRR minimum
     // refresh rate.
-    if (timeoutMicroseconds > 0 &&
-        nvGetRefreshRate10kHz(pTimings) <
-        (((NvU64) 1000000 * 11000) / timeoutMicroseconds)) {
+    if (nvGetRefreshRatex10K(pTimings) < ((NvU64) 11000 * minRefreshRate)) {
         return;
     }
 
@@ -391,14 +316,19 @@ void nvAdjustHwModeTimingsForVrrEvo(const NVDpyEvoRec *pDpyEvo,
      * the monitor that VRR is enabled.  It is not necessary on
      * Adaptive-Sync displays.
      */
-    if (nvIsGsyncDpyVrrType(vrrType)) {
+    if (nvIsGsyncDpyVrrType(pDpyEvo->vrr.type)) {
         pTimings->rasterSize.y += 2;
         pTimings->rasterBlankEnd.y += 2;
         pTimings->rasterBlankStart.y += 2;
     }
 
-    pTimings->vrr.timeoutMicroseconds = timeoutMicroseconds;
-    pTimings->vrr.type = vrrType;
+    switch (vrrType) {
+        case NVKMS_REQUESTED_VRR_TYPE_GAMING:
+            pTimings->vrr.type = NVKMS_VRR_TYPE_GAMING;
+            break;
+        case NVKMS_REQUESTED_VRR_TYPE_MEDIA:
+            pTimings->vrr.type = NVKMS_VRR_TYPE_MEDIA;
+    }
 }
 
 static void TellRMAboutVrrHead(NVDispEvoPtr pDispEvo,
@@ -409,7 +339,6 @@ static void TellRMAboutVrrHead(NVDispEvoPtr pDispEvo,
         NV0073_CTRL_SYSTEM_VRR_DISPLAY_INFO_PARAMS params = { };
         NvU32 ret;
 
-        params.subDeviceInstance = pDispEvo->displayOwner;
         params.displayId = pHeadState->activeRmId;
         params.bAddition = vrrPossible;
 
@@ -424,33 +353,30 @@ static void TellRMAboutVrrHead(NVDispEvoPtr pDispEvo,
     }
 }
 
-static void RmDisableVrr(NVDevEvoPtr pDevEvo)
+static void RmDisableVrr(NVDispEvoRec *pDispEvo)
 {
-    NVDispEvoPtr pDispEvo;
-    NvU32 head, dispIndex;
+    NvU32 head;
+    const NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
 
-    FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
-        for (head = 0; head < pDevEvo->numHeads; head++) {
-            ConfigVrrPstateSwitch(pDispEvo, FALSE /* vrrEnabled */,
-                                  FALSE /* vrrState */,
-                                  TRUE /* vrrDirty */,
-                                  head);
-        }
+    for (head = 0; head < pDevEvo->numHeads; head++) {
+        ConfigVrrPstateSwitch(pDispEvo, FALSE /* vrrEnabled */,
+                              FALSE /* vrrState */,
+                              TRUE /* vrrDirty */,
+                              head);
     }
-    nvAssert(pDevEvo->hal->caps.supportsDisplayRate);
 }
 
-void nvDisableVrr(NVDevEvoPtr pDevEvo)
+void nvDisableVrr(NVDispEvoRec *pDispEvo, NVEvoUpdateState *updateState)
 {
-    NVDispEvoPtr pDispEvo;
-    NvU32 head, dispIndex;
+    NvU32 apiHead, head;
+    NVDispHeadStateEvoRec *pHeadState;
+    NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
+    NVDpyEvoRec *pDpyEvo;
 
-    FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
-        for (head = 0; head < pDevEvo->numHeads; head++) {
-            NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
+    for (head = 0; head < pDevEvo->numHeads; head++) {
+        pHeadState = &pDispEvo->headState[head];
 
-            TellRMAboutVrrHead(pDispEvo, pHeadState, FALSE);
-        }
+        TellRMAboutVrrHead(pDispEvo, pHeadState, FALSE);
     }
 
     if (!pDevEvo->vrr.enabled) {
@@ -458,79 +384,65 @@ void nvDisableVrr(NVDevEvoPtr pDevEvo)
     }
 
     // set vrr on all apiHeads to inactive
-    NvU32 fullApiHeadMasks[NVKMS_MAX_SUBDEVICES];
-    NvU32 emptyApiHeadMasks[NVKMS_MAX_SUBDEVICES];
-    nvkms_memset(fullApiHeadMasks, 0xFF, sizeof(fullApiHeadMasks));
-    nvkms_memset(emptyApiHeadMasks, 0, sizeof(emptyApiHeadMasks));
+    const NvU32 fullApiHeadMask = ~0u;
+    const NvU32 emptyApiHeadMask = 0;
 
-    SetVrrActivePriv(pDevEvo, fullApiHeadMasks, emptyApiHeadMasks);
-    RmDisableVrr(pDevEvo);
+    nvSetVrrActive(pDispEvo, NULL, fullApiHeadMask, emptyApiHeadMask);
+    RmDisableVrr(pDispEvo);
 
-    FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
-        for (head = 0; head < pDevEvo->numHeads; head++) {
-            NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
+    for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
+        NVDispApiHeadStateEvoRec *pApiHeadState =
+            &pDispEvo->apiHeadState[apiHead];
+        NvBool vrrEnabled;
 
-            if ((pHeadState->pConnectorEvo != NULL) &&
-                    nvIsAdaptiveSyncDpyVrrType(pHeadState->timings.vrr.type)) {
-                if (nvConnectorUsesDPLib(pHeadState->pConnectorEvo)) {
-                    nvDPLibSetAdaptiveSync(pDispEvo, head, FALSE);
-                } else {
-                    nvHdmiSetVRR(pDispEvo, head, FALSE);
-                }
+        if (!nvApiHeadIsActive(pDispEvo, apiHead)) {
+            continue;
+        }
+
+        head = nvGetPrimaryHwHeadFromMask(pApiHeadState->hwHeadsMask);
+        nvAssert(head != NV_INVALID_HEAD);
+
+        pHeadState = &pDispEvo->headState[head];
+        nvAssert(pHeadState->pConnectorEvo != NULL);
+
+        vrrEnabled = (pHeadState->timings.vrr.type != NVKMS_VRR_TYPE_NONE);
+        pDpyEvo = nvGetOneArbitraryDpyEvo(pApiHeadState->activeDpys, pDispEvo);
+
+        if (vrrEnabled && nvIsAdaptiveSyncDpyVrrType(pDpyEvo->vrr.type)) {
+            if (nvConnectorUsesDPLib(pHeadState->pConnectorEvo)) {
+                nvDPLibSetAdaptiveSync(pDispEvo, head, FALSE);
+                nvDpyUpdateAdaptiveSyncSdp(pDpyEvo, &pApiHeadState->timings, NV_FALSE);
+            } else {
+                nvHdmiSetVRR(pDispEvo, head,
+                             FALSE, &pApiHeadState->infoFrame.empCtrl, updateState);
             }
         }
     }
 
     pDevEvo->vrr.enabled = FALSE;
-    nvAssert(!AnyActiveVrrHeads(pDevEvo));
+    nvAssert(!nvAnyActiveVrrHeads(pDevEvo));
 }
 
-static NvBool AnyEnabledGsyncDpys(const NVDevEvoRec *pDevEvo)
+static void RmEnableVrr(NVDispEvoRec *pDispEvo)
 {
-    NVDispEvoPtr pDispEvo;
-    NvU32 dispIndex;
+    NvU32 head;
+    const NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
 
-    FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
-        NvU32 head;
-
-        for (head = 0; head < pDevEvo->numHeads; head++) {
-            const NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
-
-            if (nvIsGsyncDpyVrrType(pHeadState->timings.vrr.type)) {
-                return TRUE;
-            }
-        }
+    for (head = 0; head < pDevEvo->numHeads; head++) {
+        ConfigVrrPstateSwitch(pDispEvo, TRUE /* vrrEnabled */,
+                              FALSE /* vrrState */,
+                              TRUE/* vrrDirty */,
+                              head);
     }
-
-    return FALSE;
-}
-
-static NvBool RmEnableVrr(NVDevEvoPtr pDevEvo)
-{
-    NVDispEvoPtr pDispEvo;
-    NvU32 dispIndex, head;
-
-    FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
-        for (head = 0; head < pDevEvo->numHeads; head++) {
-            ConfigVrrPstateSwitch(pDispEvo, TRUE /* vrrEnabled */,
-                                  FALSE /* vrrState */,
-                                  TRUE/* vrrDirty */,
-                                  head);
-        }
-    }
-    nvAssert(pDevEvo->hal->caps.supportsDisplayRate);
-    return TRUE;
 }
 
 void nvGetDpyMinRefreshRateValidValues(
     const NVHwModeTimingsEvo *pTimings,
     const enum NvKmsDpyVRRType vrrType,
-    const NvU32 edidTimeoutMicroseconds,
+    const NvU32 edidMinRefreshRate,
     NvU32 *minMinRefreshRate,
     NvU32 *maxMinRefreshRate)
 {
-    NvU32 edidMinRefreshRate;
-
     if (nvIsAdaptiveSyncDpyVrrType(vrrType)) {
         /*
          * Adaptive-Sync monitors must always define a nonzero minimum refresh
@@ -539,15 +451,8 @@ void nvGetDpyMinRefreshRateValidValues(
          * is not below 1hz and the maximum does not exceed the current
          * refresh rate.
          */
-        NvU32 minTimeoutMicroseconds =
-            axb_div_c(pTimings->rasterSize.y * 1000,
-                      pTimings->rasterSize.x, pTimings->pixelClock);
-        NvU32 maxRefreshRate = 1000000 / minTimeoutMicroseconds;
-
-        nvAssert(edidTimeoutMicroseconds != 0);
-
-        edidMinRefreshRate =
-            1000000 / edidTimeoutMicroseconds;
+        NvU32 maxRefreshRate = (NvU32)
+            (pTimings->pixelClockHz / ((NvU64) pTimings->rasterSize.y * pTimings->rasterSize.x));
 
         if (edidMinRefreshRate <= NVKMS_VRR_MIN_REFRESH_RATE_MAX_VARIANCE) {
             *minMinRefreshRate = 1;
@@ -564,8 +469,6 @@ void nvGetDpyMinRefreshRateValidValues(
          * refresh rate, which will be 1hz for most G-SYNC panels or 0hz for
          * true self-refresh panels.
          */
-        edidMinRefreshRate = edidTimeoutMicroseconds ?
-            1000000 / edidTimeoutMicroseconds : 0;
         *minMinRefreshRate = *maxMinRefreshRate = edidMinRefreshRate;
     }
 }
@@ -573,61 +476,71 @@ void nvGetDpyMinRefreshRateValidValues(
 /*!
  * Modify the VRR state to enable (but not activate) VRR at modeset time.
  *
- * This prepares VRR displays for VRR (through a DP MSA override for
- * Adaptive-Sync and a backporch extension for G-SYNC) and sets up the RM
+ * This prepares Adaptive-Sync VRR displays for VRR (through a DP MSA override or
+ * HDMI VRR-VTEM) and sets up the RM
  * VRR state machine (for pre-nvdisplay) but does not actually start VRR
  * flipping until nvSetVrrActive() is called at flip time.
  *
  * \param[in]  pDevEvo            The device that is enabling VRR.
  */
-void nvEnableVrr(NVDevEvoPtr pDevEvo)
+void nvEnableVrr(NVDispEvoRec *pDispEvo, NVEvoUpdateState *updateState)
 {
-    NVDispEvoPtr pDispEvo;
-    NvU32 head, dispIndex;
+    NvU32 apiHead, head;
+    NVDispHeadStateEvoRec *pHeadState;
+    NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
+    NVDpyEvoRec *pDpyEvo;
+    NvBool anyEnabledVrrHeads = FALSE;
 
     nvAssert(!pDevEvo->vrr.enabled);
 
-    FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
-        for (head = 0; head < pDevEvo->numHeads; head++) {
-            NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
+    for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
+        NVDispApiHeadStateEvoRec *pApiHeadState =
+            &pDispEvo->apiHeadState[apiHead];
+        NvBool vrrEnabled;
 
-            if ((pHeadState->pConnectorEvo != NULL) &&
-                    nvIsAdaptiveSyncDpyVrrType(pHeadState->timings.vrr.type)) {
-                if (nvConnectorUsesDPLib(pHeadState->pConnectorEvo)) {
-                    nvDPLibSetAdaptiveSync(pDispEvo, head, TRUE);
-                } else {
-                    nvHdmiSetVRR(pDispEvo, head, TRUE);
+        if (!nvApiHeadIsActive(pDispEvo, apiHead)) {
+            continue;
+        }
+
+        head = nvGetPrimaryHwHeadFromMask(pApiHeadState->hwHeadsMask);
+        nvAssert(head != NV_INVALID_HEAD);
+
+        pHeadState = &pDispEvo->headState[head];
+        nvAssert(pHeadState->pConnectorEvo != NULL);
+
+        vrrEnabled = (pHeadState->timings.vrr.type != NVKMS_VRR_TYPE_NONE);
+        pDpyEvo = nvGetOneArbitraryDpyEvo(pApiHeadState->activeDpys, pDispEvo);
+
+        anyEnabledVrrHeads = anyEnabledVrrHeads || vrrEnabled;
+
+        if (vrrEnabled && nvIsAdaptiveSyncDpyVrrType(pDpyEvo->vrr.type)) {
+            if (nvConnectorUsesDPLib(pHeadState->pConnectorEvo)) {
+                if (nvDPLibDpyIsAdaptiveSyncSdpSupported(pDpyEvo)) {
+                    nvDpyUpdateAdaptiveSyncSdp(pDpyEvo, &pApiHeadState->timings, NV_TRUE);
                 }
+                nvDPLibSetAdaptiveSync(pDispEvo, head, TRUE);
+            } else {
+                nvHdmiSetVRR(pDispEvo, head,
+                             TRUE, &pApiHeadState->infoFrame.empCtrl, updateState);
             }
         }
+
+        // To allow VRR-based mclk switching, RM needs to know which heads
+        // are driving VRR displays capable of extending vblank.  This
+        // includes all G-SYNC displays (regardless of whether the modeset
+        // indicates that G-SYNC is allowed) but only Adaptive-Sync
+        // displays which put the display into Adaptive-Sync mode by calling
+        // nvDPLibSetAdaptiveSync above.
+        TellRMAboutVrrHead(pDispEvo,
+                           pHeadState,
+                           (pDpyEvo->vrr.type != NVKMS_DPY_VRR_TYPE_NONE));
     }
 
-    FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
-        for (head = 0; head < pDevEvo->numHeads; head++) {
-            NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
-
-            // To allow VRR-based mclk switching, RM needs to know which heads
-            // are driving VRR displays capable of extending vblank.  This
-            // includes all G-SYNC displays (regardless of whether the modeset
-            // indicates that G-SYNC is allowed) but only Adaptive-Sync
-            // displays which put the display into Adaptive-Sync mode by calling
-            // nvDPLibSetAdaptiveSync above.
-            TellRMAboutVrrHead(pDispEvo,
-                               pHeadState,
-                               (pHeadState->timings.vrr.type !=
-                                NVKMS_DPY_VRR_TYPE_NONE));
-        }
-    }
-
-    if (!(AnyEnabledGsyncDpys(pDevEvo) ||
-          AnyEnabledAdaptiveSyncDpys(pDevEvo))) {
+    if (!anyEnabledVrrHeads) {
         return;
     }
 
-    if (!RmEnableVrr(pDevEvo)) {
-        return;
-    }
-
+    RmEnableVrr(pDispEvo);
     pDevEvo->vrr.enabled = TRUE;
 }
 
@@ -636,7 +549,6 @@ static void ClearElvBlock(NVDispEvoPtr pDispEvo, NvU32 head)
     const NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
     NV0073_CTRL_SYSTEM_CLEAR_ELV_BLOCK_PARAMS params = { };
 
-    params.subDeviceInstance = pDispEvo->displayOwner;
     params.displayId = pHeadState->activeRmId;
 
     if (nvRmApiControl(nvEvoGlobal.clientHandle,
@@ -657,7 +569,7 @@ static void ConfigVrrPstateSwitch(NVDispEvoPtr pDispEvo, NvBool vrrEnabled,
     const NVHwModeTimingsEvo *pTimings = &pHeadState->timings;
 
     if (nvkms_disable_vrr_memclk_switch() ||
-        (pTimings->vrr.type == NVKMS_DPY_VRR_TYPE_NONE)) {
+        (pTimings->vrr.type == NVKMS_VRR_TYPE_NONE)) {
         return;
     }
 
@@ -673,11 +585,16 @@ static void ConfigVrrPstateSwitch(NVDispEvoPtr pDispEvo, NvBool vrrEnabled,
     params.bVrrDirty = vrrDirty;
 
     if (params.bVrrDirty) {
-        NvU64 frameTimeUs = axb_div_c(pTimings->rasterSize.y * 1000ULL,
-                                      pTimings->rasterSize.x, pTimings->pixelClock);
+        NvU64 frameTimeUs = axb_div_c_64(pTimings->rasterSize.y * 1000000ULL,
+                                         pTimings->rasterSize.x, pTimings->pixelClockHz);
         NvU64 timePerLineNs = (frameTimeUs * 1000ULL) / pTimings->rasterSize.y;
 
-        NvU64 maxFrameTimeUs = pTimings->vrr.timeoutMicroseconds;
+        /*
+         * XXX TODO: maxFrameTimeUs should be (maxRasterSize / (timePerLineNs / 1000))
+         * if minRefreshRate = 0.
+         */ 
+        NvU64 maxFrameTimeUs = (pTimings->vrr.minRefreshRate) ?
+                                   (1000000ULL / pTimings->vrr.minRefreshRate) : 0;
         NvU64 maxVblankExtTimeNs = (maxFrameTimeUs - frameTimeUs) * 1000ULL;
 
         params.maxVblankExtension = maxVblankExtTimeNs / timePerLineNs;
@@ -693,8 +610,10 @@ static void ConfigVrrPstateSwitch(NVDispEvoPtr pDispEvo, NvBool vrrEnabled,
     }
 }
 
-static void SetStallLockOneDisp(NVDispEvoPtr pDispEvo, NvU32 applyAllowVrrApiHeadMask, 
-                                NvU32 enableApiHeadMask)
+static void SetVrrHwStateOneDisp(NVDispEvoPtr pDispEvo,
+                                 const struct NvKmsFlipWorkArea *pWorkArea,
+                                 NvU32 applyAllowVrrApiHeadMask,
+                                 NvU32 enableApiHeadMask)
 {
     NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
     NvBool enableVrrOnHead[NVKMS_MAX_HEADS_PER_DISP];
@@ -718,8 +637,6 @@ static void SetStallLockOneDisp(NVDispEvoPtr pDispEvo, NvU32 applyAllowVrrApiHea
         }
     }
 
-    nvPushEvoSubDevMaskDisp(pDispEvo);
-
     // Make sure any pending updates that we didn't wait for previously have
     // completed.
     nvRMSyncEvoChannel(pDevEvo, pDevEvo->core, __LINE__);
@@ -728,38 +645,53 @@ static void SetStallLockOneDisp(NVDispEvoPtr pDispEvo, NvU32 applyAllowVrrApiHea
         if (!(applyAllowVrrApiHeadMask & (1 << apiHead))) {
             continue;
         }
-
+        
         NvBool enable = enableApiHeadMask & (1 << apiHead);
 
         FOR_EACH_EVO_HW_HEAD_IN_MASK(pDispEvo->apiHeadState[apiHead].hwHeadsMask, head) {
-            const NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
-            const NvU32 timeout = pHeadState->timings.vrr.timeoutMicroseconds;
+            NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
 
             enableVrrOnHead[head] = ((pHeadState->timings.vrr.type !=
-                                        NVKMS_DPY_VRR_TYPE_NONE) && enable);
+                                        NVKMS_VRR_TYPE_NONE) && enable);
 
-            // ignores inactive heads
-            nvEvoArmLightweightSupervisor(pDispEvo, head,
-                                        enableVrrOnHead[head], TRUE);
-            if (!enableVrrOnHead[head]) {
-                ClearElvBlock(pDispEvo, head);
-            }
-            pDevEvo->hal->SetStallLock(pDispEvo, head,
-                                    enableVrrOnHead[head],
-                                    &updateState);
-
-            if (pDevEvo->hal->caps.supportsDisplayRate) {
+            if (pHeadState->timings.vrr.type == NVKMS_VRR_TYPE_GAMING) {
+                const NvU32 timeout = (pHeadState->timings.vrr.minRefreshRate) ?
+                                          (1000000ULL / pHeadState->timings.vrr.minRefreshRate) : 0;
+                // ignores inactive heads
+                nvEvoArmLightweightSupervisor(pDispEvo, head,
+                                            enableVrrOnHead[head], TRUE);
+                if (!enableVrrOnHead[head]) {
+                    ClearElvBlock(pDispEvo, head);
+                }
+                pDevEvo->hal->SetStallLock(pDispEvo, head,
+                                           enableVrrOnHead[head],
+                                           &updateState);
                 pDevEvo->hal->SetDisplayRate(pDispEvo, head,
-                                            enableVrrOnHead[head],
-                                            &updateState,
-                                            timeout);
+                                             enableVrrOnHead[head],
+                                             &updateState,
+                                             timeout);
+            } else if (pHeadState->timings.vrr.type == NVKMS_VRR_TYPE_MEDIA) {
+                NvU64 targetVTotal = pHeadState->timings.rasterSize.y;
+                NvU16 targetFraction = 0;
+
+                if (enableVrrOnHead[head] && (pWorkArea != NULL)) {
+                    targetVTotal = pWorkArea->sd[0].head[head].newState.vrr.targetVTotal;
+                    targetFraction = pWorkArea->sd[0].head[head].newState.vrr.targetFraction;
+                }
+
+                pHeadState->vrr.targetVTotal = targetVTotal;
+                pHeadState->vrr.targetFraction = targetFraction;
+
+                nvAssert(pDevEvo->hal->SetVTotalAndFraction != NULL);
+
+                pDevEvo->hal->SetVTotalAndFraction(pDevEvo, head, &pHeadState->timings,
+                                                   targetVTotal, targetFraction, &updateState);
             }
         }
     }
 
     nvEvoUpdateAndKickOff(pDispEvo, TRUE, &updateState,
                           TRUE /* releaseElv */);
-
 
     for (apiHead = 0; apiHead < NVKMS_MAX_HEADS_PER_DISP; apiHead++) {
         if (!(applyAllowVrrApiHeadMask & (1 << apiHead))) {
@@ -770,8 +702,6 @@ static void SetStallLockOneDisp(NVDispEvoPtr pDispEvo, NvU32 applyAllowVrrApiHea
                                           enableVrrOnHead[head], FALSE);
         }
     }
-
-    nvPopEvoSubDevMask(pDevEvo);
 
     for (apiHead = 0; apiHead < NVKMS_MAX_HEADS_PER_DISP; apiHead++) {
         if (!(applyAllowVrrApiHeadMask & (1 << apiHead))) {
@@ -790,89 +720,99 @@ static void SetStallLockOneDisp(NVDispEvoPtr pDispEvo, NvU32 applyAllowVrrApiHea
     }
 }
 
-static void SetStallLockOneDev(NVDevEvoPtr pDevEvo, 
-                               const NvU32 applyAllowVrrApiHeadMasks[NVKMS_MAX_SUBDEVICES], 
-                               const NvU32 enableApiHeadMasks[NVKMS_MAX_SUBDEVICES])
+static NvBool IsMediaVrrStateChanged(
+    const struct NvKmsFlipWorkArea *pWorkArea,
+    NvU32 head)
 {
-    NVDispEvoPtr pDispEvo;
-    NvU32 dispIndex;
-
-    FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
-        SetStallLockOneDisp(pDispEvo, 
-                            applyAllowVrrApiHeadMasks[dispIndex], enableApiHeadMasks[dispIndex]);
+    if (pWorkArea == NULL) {
+        return FALSE;
     }
+
+    if ((pWorkArea->sd[0].head[head].newState.vrr.targetVTotal !=
+         pWorkArea->sd[0].head[head].oldState.vrr.targetVTotal)) {
+        return TRUE;
+    }
+
+    if ((pWorkArea->sd[0].head[head].newState.vrr.targetFraction !=
+         pWorkArea->sd[0].head[head].oldState.vrr.targetFraction)) {
+        return TRUE;
+    }
+
+    return FALSE;
 }
 
 /*!
  * Modify the VRR state to activate or deactivate VRR on the heads of a pDevEvo.
  */
-static NvBool SetVrrActivePriv(NVDevEvoPtr pDevEvo,
-                               const NvU32 applyAllowVrrApiHeadMasks[NVKMS_MAX_SUBDEVICES],
-                               const NvU32 vrrActiveApiHeadMasks[NVKMS_MAX_SUBDEVICES])
+void nvSetVrrActive(NVDispEvoRec *pDispEvo,
+                    struct NvKmsFlipWorkArea *pWorkArea,
+                    const NvU32 applyAllowVrrApiHeadMask,
+                    const NvU32 vrrActiveApiHeadMask)
 {
-    NvU32 sd, apiHead;
-    NvU32 currVrrActiveApiHeadMasks[NVKMS_MAX_SUBDEVICES];
+    NvU32 apiHead;
+    NvU32 currVrrActiveApiHeadMask = 0;
     NvBool isUpdate;
-    NVDispEvoPtr pDispEvo;
+    NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
+    const NvU32 sd = pDispEvo->displayOwner;
 
-    nvkms_memset(currVrrActiveApiHeadMasks, 0, sizeof(currVrrActiveApiHeadMasks));
     isUpdate = NV_FALSE;
-    
+
     if (!pDevEvo->vrr.enabled) {
-        return NV_TRUE;
+        return;
     }
 
-    for (sd = 0; sd < pDevEvo->numSubDevices; sd++) {
-        pDispEvo = pDevEvo->pDispEvo[sd];
-        for (apiHead = 0; apiHead < NVKMS_MAX_HEADS_PER_DISP; apiHead++) {
-            if (pDispEvo->apiHeadState[apiHead].vrr.active) {
-                currVrrActiveApiHeadMasks[sd] |= (1 << apiHead);
-            }
+    for (apiHead = 0; apiHead < NVKMS_MAX_HEADS_PER_DISP; apiHead++) {
+        if (pDispEvo->apiHeadState[apiHead].vrr.active) {
+            currVrrActiveApiHeadMask |= (1 << apiHead);
         }
     }
 
     // check if we are asking to update the existing activeMasks
-    for (sd = 0; sd < pDevEvo->numSubDevices; sd++){
-        for (apiHead = 0; apiHead < NVKMS_MAX_HEADS_PER_DISP; apiHead++) {
-            if (!(applyAllowVrrApiHeadMasks[sd] & (1 << apiHead))) {
-                continue;
-            }
-            if ((vrrActiveApiHeadMasks[sd] & (1 << apiHead)) != 
-                (currVrrActiveApiHeadMasks[sd] & (1 << apiHead))) {
-                isUpdate = NV_TRUE;
-                break;
-            }
+    for (apiHead = 0; apiHead < NVKMS_MAX_HEADS_PER_DISP; apiHead++) {
+        NvU32 head =
+            nvGetPrimaryHwHeadFromMask(pDispEvo->apiHeadState[apiHead].hwHeadsMask);
+
+        if (!(applyAllowVrrApiHeadMask & (1 << apiHead))) {
+            continue;
+        }
+        if ((vrrActiveApiHeadMask & (1 << apiHead)) !=
+            (currVrrActiveApiHeadMask & (1 << apiHead))) {
+            isUpdate = NV_TRUE;
+            break;
+        }
+
+        if ((pDispEvo->apiHeadState[apiHead].timings.vrr.type == NVKMS_VRR_TYPE_MEDIA) &&
+            (vrrActiveApiHeadMask & (1 << apiHead)) &&
+            IsMediaVrrStateChanged(pWorkArea, head)) {
+
+            isUpdate = NV_TRUE;
+            break;
         }
     }
 
     if (!isUpdate) {
-        return NV_TRUE;
+        return;
     }
 
-    SetStallLockOneDev(pDevEvo, applyAllowVrrApiHeadMasks, 
-                       vrrActiveApiHeadMasks);
+    SetVrrHwStateOneDisp(pDispEvo, pWorkArea, applyAllowVrrApiHeadMask,
+                         vrrActiveApiHeadMask);
 
-    for (sd = 0; sd < pDevEvo->numSubDevices; sd++) {
-        pDispEvo = pDevEvo->gpus[sd].pDispEvo;
-        for (apiHead = 0; apiHead < NVKMS_MAX_HEADS_PER_DISP; apiHead++) {
-            if (!(applyAllowVrrApiHeadMasks[sd] & (1 << apiHead))) {
-                continue;
-            }
-            pDispEvo->apiHeadState[apiHead].vrr.active = 
-                (vrrActiveApiHeadMasks[sd] & (1 << apiHead)) > 0;
+    for (apiHead = 0; apiHead < NVKMS_MAX_HEADS_PER_DISP; apiHead++) {
+        if (!(applyAllowVrrApiHeadMask & (1 << apiHead))) {
+            continue;
         }
-    }
-    pDevEvo->vrr.flipCounter = 0;
-    return NV_TRUE;
-}
+        pDispEvo->apiHeadState[apiHead].vrr.active =
+            (vrrActiveApiHeadMask & (1 << apiHead)) > 0;
 
-void nvSetVrrActive(NVDevEvoPtr pDevEvo,
-                    const NvU32 applyAllowVrrApiHeadMasks[NVKMS_MAX_SUBDEVICES],
-                    const NvU32 vrrActiveApiHeadMasks[NVKMS_MAX_SUBDEVICES])
-{
-    if (!SetVrrActivePriv(pDevEvo, applyAllowVrrApiHeadMasks, 
-                          vrrActiveApiHeadMasks)) {
-        nvDisableVrr(pDevEvo);
+        if ((pWorkArea != NULL) &&
+            (pDispEvo->apiHeadState[apiHead].allmMode ==
+                NVKMS_ALLM_MODE_ENABLED_DYNAMIC)) {
+            NVProposedFlipStateOneApiHead *pProposedApiHead =
+                &pWorkArea->disp[sd].apiHead[apiHead].proposedFlipState;
+
+            pProposedApiHead->dirty.allmMode = TRUE;
+            pProposedApiHead->allmMode = NVKMS_ALLM_MODE_ENABLED_DYNAMIC;
+        }
     }
 }
 
@@ -903,7 +843,7 @@ void nvApplyVrrBaseFlipOverrides(const NVDispEvoRec *pDispEvo, NvU32 head,
     // RM will block the flips as necessary using the pre-update trap methods
     // based on the vrrTearing flag above.
     if (pHeadState != NULL &&
-            (pHeadState->timings.vrr.type == NVKMS_DPY_VRR_TYPE_NONE)) {
+            (pHeadState->timings.vrr.type == NVKMS_VRR_TYPE_NONE)) {
         pNew->tearing = TRUE;
         pNew->minPresentInterval = 0;
     }
@@ -914,7 +854,7 @@ void nvApplyVrrBaseFlipOverrides(const NVDispEvoRec *pDispEvo, NvU32 head,
     // non-tearing to WAR bug 2406398 which causes these transitional flips
     // to stall for up to the display's minimum refresh rate.
     if ((pHeadState != NULL) &&
-        (pHeadState->timings.vrr.type != NVKMS_DPY_VRR_TYPE_NONE) &&
+        (pHeadState->timings.vrr.type == NVKMS_VRR_TYPE_GAMING) &&
         !pOld->tearing &&
         (pOld->minPresentInterval != 0) &&
         pNew->tearing &&
@@ -924,14 +864,13 @@ void nvApplyVrrBaseFlipOverrides(const NVDispEvoRec *pDispEvo, NvU32 head,
 }
 
 void nvCancelVrrFrameReleaseTimers(NVDevEvoPtr pDevEvo,
-                                   const NvU32 applyAllowVrrApiHeadMasks[NVKMS_MAX_SUBDEVICES])
+                                   const NvU32 applyAllowVrrApiHeadMask)
 {
     NVDispEvoPtr pDispEvo;
     NvU32 dispIndex, apiHead;
 
     FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
         NvBool pendingCursorMotionUnflipped = NV_FALSE;
-        NvU32 applyAllowVrrApiHeadMask = applyAllowVrrApiHeadMasks[dispIndex];
 
         for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
             if (!(applyAllowVrrApiHeadMask & (1 << apiHead))) {
@@ -954,62 +893,11 @@ void nvCancelVrrFrameReleaseTimers(NVDevEvoPtr pDevEvo,
     }
 }
 
-/* Get active vrr type used by the flips. */
-enum NvKmsVrrFlipType nvGetActiveVrrType(const NVDevEvoRec *pDevEvo)
-{
-    /*
-     * If VRR is active, and any connected display is G-SYNC, then report that
-     * this flip was a G-SYNC flip, otherwise report it as an Adaptive-Sync
-     * flip.
-     *
-     * XXX NVKMS TODO: We could be smarter about reporting whether this flip
-     * exclusively changed surfaces on Adaptive-Sync or G-SYNC heads.
-     */
-    if (AnyActiveVrrHeads(pDevEvo)) {
-        if (AnyEnabledGsyncDpys(pDevEvo)) {
-            return NV_KMS_VRR_FLIP_GSYNC;
-        } else {
-            return NV_KMS_VRR_FLIP_ADAPTIVE_SYNC;
-        }
-    }
-
-    return NV_KMS_VRR_FLIP_NON_VRR;
-}
-
-/*!
- * Get the next VRR semaphore index to be released
- * by the client, increments the counter and handles wrapping.
- */
-NvS32 nvIncVrrSemaphoreIndex(NVDevEvoPtr pDevEvo, 
-                             const NvU32 applyAllowVrrApiHeadMasks[NVKMS_MAX_SUBDEVICES])
-{
-    NvS32 vrrSemaphoreIndex = -1;
-
-    // If there are pending unstall timers (e.g. triggered by cursor motion),
-    // cancel them now. The flip that was just requested will trigger an
-    // unstall.
-    // NOTE: This call will not cancel the frame release timer in
-    // the case where there is a vrr active head that is pending cursor motion
-    // and not currently flipping, since we need to wait for the timer for that head
-    nvCancelVrrFrameReleaseTimers(pDevEvo, applyAllowVrrApiHeadMasks);
-
-    if (AnyActiveVrrHeads(pDevEvo) && !pDevEvo->hal->caps.supportsDisplayRate) {
-        vrrSemaphoreIndex = pDevEvo->vrr.flipCounter++;
-        if (pDevEvo->vrr.flipCounter >= NVKMS_VRR_SEMAPHORE_SURFACE_COUNT) {
-            pDevEvo->vrr.flipCounter = 0;
-        }
-    }
-
-    return vrrSemaphoreIndex;
-}
-
 static void
 VrrUnstallNow(NVDispEvoPtr pDispEvo)
 {
     NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
     NvU32 apiHead, head;
-
-    nvAssert(pDevEvo->hal->caps.supportsDisplayRate);
 
     for (apiHead = 0; apiHead < NVKMS_MAX_HEADS_PER_DISP; apiHead++) {
         if (!pDispEvo->apiHeadState[apiHead].vrr.pendingCursorMotion) {
@@ -1019,7 +907,7 @@ VrrUnstallNow(NVDispEvoPtr pDispEvo)
             if (!nvHeadIsActive(pDispEvo, head)) {
                 continue;
             }
-            pDevEvo->cursorHal->ReleaseElv(pDevEvo, pDispEvo->displayOwner, head);
+            pDevEvo->cursorHal->ReleaseElv(pDevEvo, head);
         }
         pDispEvo->apiHeadState[apiHead].vrr.pendingCursorMotion = NV_FALSE;
     }
@@ -1055,20 +943,18 @@ void nvTriggerVrrUnstallMoveCursor(NVDispEvoPtr pDispEvo)
 
     NvU32 apiHead;
 
-    if (!AnyActiveVrrHeads(pDevEvo)) {
+    if (!nvAnyActiveVrrHeads(pDevEvo)) {
         return;
     }
 
-    {
-        if (!pDispEvo->vrr.unstallTimer) {
-            for (apiHead = 0; apiHead < NVKMS_MAX_HEADS_PER_DISP; apiHead++) {
-                if (pDispEvo->apiHeadState[apiHead].vrr.active) {
-                    pDispEvo->apiHeadState[apiHead].vrr.pendingCursorMotion = NV_TRUE;
-                }
+    if (!pDispEvo->vrr.unstallTimer) {
+        for (apiHead = 0; apiHead < NVKMS_MAX_HEADS_PER_DISP; apiHead++) {
+            if (pDispEvo->apiHeadState[apiHead].vrr.active) {
+                pDispEvo->apiHeadState[apiHead].vrr.pendingCursorMotion = NV_TRUE;
             }
-            pDispEvo->vrr.unstallTimer =
-                nvkms_alloc_timer(VrrUnstallTimer, pDispEvo, 0, timeoutMs * 1000);
         }
+        pDispEvo->vrr.unstallTimer =
+            nvkms_alloc_timer(VrrUnstallTimer, pDispEvo, 0, timeoutMs * 1000);
     }
 }
 
@@ -1080,7 +966,7 @@ void nvTriggerVrrUnstallSetCursorImage(NVDispEvoPtr pDispEvo,
 {
     NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
 
-    if (AnyActiveVrrHeads(pDevEvo)) {
+    if (nvAnyActiveVrrHeads(pDevEvo)) {
         if (!elvReleased) {
             // On nvdisplay, no unstall is necessary if the cursor image update
             // path did a releaseElv=true Update.
@@ -1090,23 +976,4 @@ void nvTriggerVrrUnstallSetCursorImage(NVDispEvoPtr pDispEvo,
             VrrUnstallNow(pDispEvo);
         }
     }
-}
-
-void nvVrrSignalSemaphore(NVDevEvoPtr pDevEvo, NvS32 vrrSemaphoreIndex)
-{
-    NvU32* pVrrSemaphores = (NvU32*)pDevEvo->vrr.pSemaphores;
-
-    if (!pDevEvo->vrr.pSemaphores) {
-        return;
-    }
-
-    if (vrrSemaphoreIndex < 0) {
-        return;
-    }
-
-    if (vrrSemaphoreIndex >= NVKMS_VRR_SEMAPHORE_SURFACE_COUNT) {
-        return;
-    }
-
-    pVrrSemaphores[vrrSemaphoreIndex] = 1;
 }

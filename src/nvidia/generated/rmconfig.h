@@ -5,7 +5,7 @@
 // Profile:  shipping-gpus-openrm
 // Template: templates/gt_rmconfig.h
 //
-// Chips:    TU10X, GA100, GA102, GA103, GA104, GA106, GA107, AD102, AD103, AD104, AD106, AD107, GH10X, GB100, GB102, GB10B, GB110, GB112, GB202, GB203, GB205, GB206, GB207, GB20B
+// Chips:    TU10X, GA100, GA102, GA103, GA104, GA106, GA107, AD10X, GH10X, GB10X, GB202, GB203, GB205, GB206, GB207, GB20B, GB20C, GR10X, T23XD, T26XD
 //
 
 #ifndef _RMCFG_H_
@@ -33,37 +33,21 @@
 #define RMCFG_CHIP_GH10X     1
 #define RMCFG_CHIP_GB10X     1
 #define RMCFG_CHIP_GB20X     1
+#define RMCFG_CHIP_GR10X     1
 #define RMCFG_CHIP_T12X      0
 #define RMCFG_CHIP_T13X      0
 #define RMCFG_CHIP_T21X      0
 #define RMCFG_CHIP_T18X      0
 #define RMCFG_CHIP_T19X      0
 #define RMCFG_CHIP_T23XG     0
-#define RMCFG_CHIP_T23XD     0
+#define RMCFG_CHIP_T23XD     1
+#define RMCFG_CHIP_T26XD     1
 #define RMCFG_CHIP_SIMS      0
 
 
 //
 // CHIPS - enabled or disabled
 //
-#define RMCFG_CHIP_GM107     0
-#define RMCFG_CHIP_GM108     0
-
-#define RMCFG_CHIP_GM200     0
-#define RMCFG_CHIP_GM204     0
-#define RMCFG_CHIP_GM206     0
-
-#define RMCFG_CHIP_GP100     0
-#define RMCFG_CHIP_GP102     0
-#define RMCFG_CHIP_GP104     0
-#define RMCFG_CHIP_GP106     0
-#define RMCFG_CHIP_GP107     0
-#define RMCFG_CHIP_GP108     0
-
-#define RMCFG_CHIP_GV100     0
-
-#define RMCFG_CHIP_GV11B     0
-
 #define RMCFG_CHIP_TU102     1
 #define RMCFG_CHIP_TU104     1
 #define RMCFG_CHIP_TU106     1
@@ -91,6 +75,7 @@
 #define RMCFG_CHIP_GB100     1
 #define RMCFG_CHIP_GB102     1
 #define RMCFG_CHIP_GB10B     1
+#define RMCFG_CHIP_GB10C     1
 #define RMCFG_CHIP_GB110     1
 #define RMCFG_CHIP_GB112     1
 
@@ -100,12 +85,17 @@
 #define RMCFG_CHIP_GB206     1
 #define RMCFG_CHIP_GB207     1
 #define RMCFG_CHIP_GB20B     1
+#define RMCFG_CHIP_GB20C     1
 
-#define RMCFG_CHIP_T194      0
+#define RMCFG_CHIP_GR100     1
+#define RMCFG_CHIP_GR102     1
 
 #define RMCFG_CHIP_T234      0
 
-#define RMCFG_CHIP_T234D     0
+#define RMCFG_CHIP_T234D     1
+#define RMCFG_CHIP_T238D     1
+
+#define RMCFG_CHIP_T264D     1
 
 #define RMCFG_CHIP_AMODEL    0
 
@@ -136,11 +126,25 @@
 #define RMCFG_CHIP_GK110C    0
 #define RMCFG_CHIP_GK208     0
 #define RMCFG_CHIP_GK208S    0
+#define RMCFG_CHIP_GM107     0
+#define RMCFG_CHIP_GM108     0
+#define RMCFG_CHIP_GM200     0
+#define RMCFG_CHIP_GM204     0
+#define RMCFG_CHIP_GM206     0
+#define RMCFG_CHIP_GP100     0
+#define RMCFG_CHIP_GP102     0
+#define RMCFG_CHIP_GP104     0
+#define RMCFG_CHIP_GP106     0
+#define RMCFG_CHIP_GP107     0
+#define RMCFG_CHIP_GP108     0
+#define RMCFG_CHIP_GV100     0
+#define RMCFG_CHIP_GV11B     0
 #define RMCFG_CHIP_T001_FERMI_NOT_EXIST 0
 #define RMCFG_CHIP_T124      0
 #define RMCFG_CHIP_T132      0
 #define RMCFG_CHIP_T210      0
 #define RMCFG_CHIP_T186      0
+#define RMCFG_CHIP_T194      0
 #define RMCFG_CHIP_T002_TURING_NOT_EXIST 0
 #define RMCFG_CHIP_T003_ADA_NOT_EXIST 0
 #define RMCFG_CHIP_T004_HOPPER_NOT_EXIST 0
@@ -170,9 +174,9 @@
 #define RMCFG_CHIP_MAXWELL_CLASSIC_GPUS 0
 #define RMCFG_CHIP_dPASCAL   0
 #define RMCFG_CHIP_DPASCAL   0
-#define RMCFG_CHIP_COMPUTE   1
 #define RMCFG_CHIP_PASCAL    0
 #define RMCFG_CHIP_PASCAL_CLASSIC_GPUS 0
+#define RMCFG_CHIP_COMPUTE   1
 #define RMCFG_CHIP_dVOLTA    0
 #define RMCFG_CHIP_DVOLTA    0
 #define RMCFG_CHIP_VOLTA     0
@@ -205,9 +209,15 @@
 #define RMCFG_CHIP_TEGRA_DISP 1
 #define RMCFG_CHIP_TEGRA_DISP_CLASSIC_GPUS 1
 #define RMCFG_CHIP_GB20Y     1
+#define RMCFG_CHIP_dRUBIN    1
+#define RMCFG_CHIP_DRUBIN    1
+#define RMCFG_CHIP_RUBIN     1
+#define RMCFG_CHIP_RUBIN_CLASSIC_GPUS 1
+#define RMCFG_CHIP_GR1XX     1
+#define RMCFG_CHIP_ZERO_GFX  1
 #define RMCFG_CHIP_TEGRA_BIG_GPUS 0
 #define RMCFG_CHIP_FERMI_TEGRA_BIG_GPUS 0
-#define RMCFG_CHIP_TEGRA     0
+#define RMCFG_CHIP_TEGRA     1
 #define RMCFG_CHIP_TEGRA_TEGRA_BIG_GPUS 0
 #define RMCFG_CHIP_ALL_TEGRA_BIG_GPUS 0
 #define RMCFG_CHIP_ALL_CHIPS_TEGRA_BIG_GPUS 0
@@ -220,24 +230,25 @@
 #define RMCFG_CHIP_tPASCAL   0
 #define RMCFG_CHIP_TPASCAL   0
 #define RMCFG_CHIP_PASCAL_TEGRA_BIG_GPUS 0
-#define RMCFG_CHIP_DISPLAYLESS_TEGRA_BIG_GPUS 0
 #define RMCFG_CHIP_tVOLTA    0
 #define RMCFG_CHIP_TVOLTA    0
 #define RMCFG_CHIP_VOLTA_TEGRA_BIG_GPUS 0
+#define RMCFG_CHIP_DISPLAYLESS_TEGRA_BIG_GPUS 0
 #define RMCFG_CHIP_TURING_TEGRA_BIG_GPUS 0
-#define RMCFG_CHIP_T23X      0
+#define RMCFG_CHIP_T23X      1
 #define RMCFG_CHIP_T23X_TEGRA_BIG_GPUS 0
 #define RMCFG_CHIP_tAMPERE   0
 #define RMCFG_CHIP_TAMPERE   0
 #define RMCFG_CHIP_AMPERE_TEGRA_BIG_GPUS 0
 #define RMCFG_CHIP_ADA_TEGRA_BIG_GPUS 0
 #define RMCFG_CHIP_HOPPER_TEGRA_BIG_GPUS 0
-#define RMCFG_CHIP_TEGRA_NVDISP_GPUS 0
-#define RMCFG_CHIP_T23X_TEGRA_NVDISP_GPUS 0
-#define RMCFG_CHIP_TEGRA_TEGRA_NVDISP_GPUS 0
-#define RMCFG_CHIP_TEGRA_DISP_TEGRA_NVDISP_GPUS 0
-#define RMCFG_CHIP_ALL_TEGRA_NVDISP_GPUS 0
-#define RMCFG_CHIP_ALL_CHIPS_TEGRA_NVDISP_GPUS 0
+#define RMCFG_CHIP_TEGRA_NVDISP_GPUS 1
+#define RMCFG_CHIP_T23X_TEGRA_NVDISP_GPUS 1
+#define RMCFG_CHIP_TEGRA_TEGRA_NVDISP_GPUS 1
+#define RMCFG_CHIP_TEGRA_DISP_TEGRA_NVDISP_GPUS 1
+#define RMCFG_CHIP_ALL_TEGRA_NVDISP_GPUS 1
+#define RMCFG_CHIP_ALL_CHIPS_TEGRA_NVDISP_GPUS 1
+#define RMCFG_CHIP_T26X      1
 #define RMCFG_CHIP_SIMULATION_GPUS 0
 #define RMCFG_CHIP_ALL_SIMULATION_GPUS 0
 #define RMCFG_CHIP_ALL_CHIPS_SIMULATION_GPUS 0
@@ -256,16 +267,6 @@
 #define RMCFG_FEATURE_PLATFORM_MODS_WINDOWS       0  // Running as part of MODS on Windows
 #define RMCFG_FEATURE_PLATFORM_MODS_UNIX          0  // Running as part of MODS on UNIX
 #define RMCFG_FEATURE_PLATFORM_UNIX_VMWARE        0  // Running on VMware
-#define RMCFG_FEATURE_ARCH_UNKNOWN                0  // unknown arch
-#define RMCFG_FEATURE_ARCH_X86                    0  // Intel x86, 32bit
-#define RMCFG_FEATURE_ARCH_X64                    0  // Intel 64bit
-#define RMCFG_FEATURE_ARCH_RISCV64                0  // RISCV, 64bit
-#define RMCFG_FEATURE_ARCH_AMD64                  1  // AMD, 64bit
-#define RMCFG_FEATURE_ARCH_PPC                    0  // Power PC
-#define RMCFG_FEATURE_ARCH_PPC64LE                0  // 64-bit PPC little-endian
-#define RMCFG_FEATURE_ARCH_ARM                    0  // ARM
-#define RMCFG_FEATURE_ARCH_ARM_V7                 0  // ARM v7
-#define RMCFG_FEATURE_ARCH_AARCH64                0  // AArch64
 #define RMCFG_FEATURE_RMCORE_BASE                 1  // RMCORE Base
 #define RMCFG_FEATURE_KERNEL_RM                   1  // Kernel layer of RM
 #define RMCFG_FEATURE_ORIN_PHYSICAL_RM            1  // Physical layer of RM, disabled only on Orin
@@ -289,13 +290,14 @@
 #define RMCFG_FEATURE_VIRTUALIZATION_LEGACY       0  // Virtualization legacy feature (pre-vGPU-GSP)
 #define RMCFG_FEATURE_PRESILICON                  0  // For builds that can run on simulated or emulated GPU
 #define RMCFG_FEATURE_GSP_CLIENT_RM               1  // GSP client RM
-#define RMCFG_FEATURE_DCE_CLIENT_RM               0  // DCE client RM
+#define RMCFG_FEATURE_DCE_CLIENT_RM               1  // DCE client RM
 #define RMCFG_FEATURE_PROTOBUF                    1  // Protobuf data encoding for OCA data dumps
 #define RMCFG_FEATURE_RELEASE_BUILD               1  // Release Build
 #define RMCFG_FEATURE_RM_NEW_TRACER_ETW           0  // New Event Tracing for Windows (ETW) in RM
 #define RMCFG_FEATURE_VERIF_ONLY_CONTROLS         0  // Allow verify only control cmds to be used on verif builds (determined by this feature)
 #define RMCFG_FEATURE_PAGE_RETIREMENT             1  // Offlining bad memory pages from the FB heap
 #define RMCFG_FEATURE_PMA                         1  // Physical memory allocator
+#define RMCFG_FEATURE_USE_COMMON_UCODE_BIN_SUPPORT  1  // Use common LS ucode binaries encrypted with a common key for both debug and prod platforms
 #define RMCFG_FEATURE_DEVINIT_SCRIPT              0  // VBIOS scripting engine for sharing register sequences
 #define RMCFG_FEATURE_UNIX_CONSOLE_STATE          1  // Unix console state management and display programming
 #define RMCFG_FEATURE_OLD_DAC                     1  // Legacy display support with dac code
@@ -304,6 +306,7 @@
 #define RMCFG_FEATURE_CLK2                        1  // Tracks Clocks 2.0 project
 #define RMCFG_FEATURE_GPU_LOW_POWER               1  // GPU low power Feature on Kepler and later
 #define RMCFG_FEATURE_PC_VENDOR_SPECIFIC          1  // Vendor-specific code and features for PC
+#define RMCFG_FEATURE_CAMERA                      1  // Platform and chip specific feature
 #define RMCFG_FEATURE_PEX_RESET_RECOVERY          1  // Enables the PEX Reset Recovery feature, which uses root/bridge port SBR to reset GPU when lost
 #define RMCFG_FEATURE_HWBC                        1  // Enables support bridge chip devices
 #define RMCFG_FEATURE_SPARSE_TEXTURE              1  // Enables optimization and defaults for sparse texture
@@ -312,18 +315,25 @@
 #define RMCFG_FEATURE_NVSR_ON_NVDISPLAY           1  // NVSR on Nvdisplay 
 #define RMCFG_FEATURE_MODS_FEATURES               0  // Flag for enabling MODS required features in RM
 #define RMCFG_FEATURE_MULTINODE_FABRIC_IMEX       1  // Multinode fabric memory import/export support
+#define RMCFG_FEATURE_NVIDIA_CAP_FOR_PROFILING    1  // NVIDIA Capability for Profiling
+#define RMCFG_FEATURE_NVIDIA_CAP_FOR_WPPS         1  // NVIDIA Capability for WPPS (Workload Power Profile Settings)
+#define RMCFG_FEATURE_NVIDIA_CAP_FOR_MNCC         1  // NVIDIA Capability for MNCC (Multi-Node Confidential Computing)
 #define RMCFG_FEATURE_MANUAL_TRIGGER_BA_DMA_MODE  0  // Support for manually actuated BA DMA mode data collection.
 #define RMCFG_FEATURE_RM_DRIVEN_BA_DMA_MODE       0  // Support for RM-driven BA DMA mode data collection.
 #define RMCFG_FEATURE_VBLANK_CALLBACK             1  // Vblank callback functionality within RM
-#define RMCFG_FEATURE_TEGRA_SOC_NVDISPLAY         0  // Tegra SOC NvDisplay Driver
+#define RMCFG_FEATURE_TEGRA_SOC_NVDISPLAY         1  // Tegra SOC NvDisplay Driver
 #define RMCFG_FEATURE_TEGRA_SOC_NVDISPLAY_MINIMAL  0  // Enable only those parts of display code which are needed for Tegra SOC NvDisplay Driver
-#define RMCFG_FEATURE_HEAD_REGIONAL_CRC           0  // Display Head Regional CRC support
+#define RMCFG_FEATURE_TEGRA_SOC_SCANOUT_CARVEOUT  1  // Enable scanout carveout Tegra SOC NvDisplay Driver
+#define RMCFG_FEATURE_HEAD_REGIONAL_CRC           1  // Display Head Regional CRC support
 #define RMCFG_FEATURE_FEATURE_GH180               1  // RMconfig to encapsulate GH180 features
+#define RMCFG_FEATURE_FEATURE_VR180               1  // RMconfig to encapsulate VR180 features
 #define RMCFG_FEATURE_MIG_GFX                     1  // RMconfig to encapsulate MIG With GFX support (SMG)
 #define RMCFG_FEATURE_MULTICAST_FABRIC            1  // Support for MULTICAST_FABRIC
 #define RMCFG_FEATURE_NVLINK_ERROR_THRESHOLD      1  // Support for NVLINK_ERROR_THRESHOLD
 #define RMCFG_FEATURE_LOCALIZED_MEMORY            1  // Support for Localized memory feature
 #define RMCFG_FEATURE_LTS_REPAIR                  1  // Support for LTS swapping in-field
+#define RMCFG_FEATURE_TPC_REPAIR                  1  // Support for TPC swapping in-field
+#define RMCFG_FEATURE_TIM1_VOID_TPC_REPAIR        1  // Support for TIM1 VOID TPC repair for thermal issues
 #define RMCFG_FEATURE_GSP_SEC2_ENC_CHNLMGMT_RC_WAR  1  // WAR required for RC handling. See comment #36 of bug 4406277
 #define RMCFG_FEATURE_FABRIC_LINEAR_ADDRESSING    1  // Unicast fabric memory management
 #define RMCFG_FEATURE_GSP_RM_TRACE_RATS           1
@@ -331,7 +341,12 @@
 #define RMCFG_FEATURE_TEGRA_BPMP                  1  // Tegra BPMP integration
 #define RMCFG_FEATURE_BINDATA_IMAGE               0  // Extract bindata from RM binary during compilation and save it in bindata_image.bin
 #define RMCFG_FEATURE_BINDATA_EXTRACTION          0  // Load bindata from disk.(Needs BINDATA_IMAGE to be enabled)
+#define RMCFG_FEATURE_BINDATA_LOAD_FROM_FILE      0  // Enable bindata loading from file during runtime
 #define RMCFG_FEATURE_SOC_PACKAGE_POWER_STATE     1  // RM support for SOC Package Power States
+#define RMCFG_FEATURE_DISP_POWER_GATING           1  // RM support for Display Power Gating
+#define RMCFG_FEATURE_INST_IN_SYS_SUPPORT_ACR_DEV_IN_PROGRESS  1  // RM support inst-in-sys mode ls engine boot via ACR
+#define RMCFG_FEATURE_ICU_COMPONENT_BIN_SUPPORT   1  // RM support for loading ICU component binaries instead of falcon ucode images
+#define RMCFG_FEATURE_GPU_OPERATIONAL_EVENTS      1  // Support for GPU operational event reporting
 
 
 
@@ -363,7 +378,6 @@
 #define RMCFG_CLASS_NV1_MEMORY_LOCAL_USER         1  // aka NV01_MEMORY_LOCAL_USER
 #define RMCFG_CLASS_NV01_MEMORY_USER              1  // aka NV01_MEMORY_LOCAL_USER
 #define RMCFG_CLASS_NV1_MEMORY_USER               1  // aka NV01_MEMORY_LOCAL_USER
-#define RMCFG_CLASS_NV_MEMORY_EXTENDED_USER       1  // Extended GPU Memory
 #define RMCFG_CLASS_NV01_MEMORY_VIRTUAL           1
 #define RMCFG_CLASS_NV01_MEMORY_SYSTEM_DYNAMIC    1  // aka NV01_MEMORY_VIRTUAL
 #define RMCFG_CLASS_NV1_MEMORY_SYSTEM_DYNAMIC     1  // aka NV01_MEMORY_VIRTUAL
@@ -378,7 +392,11 @@
 #define RMCFG_CLASS_NV01_MEMORY_LIST_FBMEM        1
 #define RMCFG_CLASS_NV01_MEMORY_LIST_OBJECT       1
 #define RMCFG_CLASS_NV_IMEX_SESSION               1
-#define RMCFG_CLASS_NV01_MEMORY_FLA               1
+#define RMCFG_CLASS_PROFILER_DEVICE_EVENT         1
+#define RMCFG_CLASS_PROFILER_CONTEXT_EVENT        1
+#define RMCFG_CLASS_TRACE_DEVICE_EVENT            1
+#define RMCFG_CLASS_WPPS_CONFIG_SESSION           1
+#define RMCFG_CLASS_NV_MNCC_SESSION               1
 #define RMCFG_CLASS_NV_MEMORY_EXPORT              1
 #define RMCFG_CLASS_NV_CE_UTILS                   1
 #define RMCFG_CLASS_NV_MEMORY_FABRIC              1
@@ -403,6 +421,7 @@
 #define RMCFG_CLASS_NV01_TIMER                    1
 #define RMCFG_CLASS_NV1_TIMER                     1  // aka NV01_TIMER
 #define RMCFG_CLASS_KERNEL_GRAPHICS_CONTEXT       1  // Graphics Context in Kernel side
+#define RMCFG_CLASS_KERNEL_WATCHDOG               1  // RC watchdog on CPU
 #define RMCFG_CLASS_LOCK_STRESS_OBJECT            1  // Lock Stress Testing Object
 #define RMCFG_CLASS_LOCK_TEST_RELAXED_DUP_OBJECT  1  // Relaxed Dup Lock Testing Object
 #define RMCFG_CLASS_NV50_CHANNEL_GPFIFO           1
@@ -442,9 +461,11 @@
 #define RMCFG_CLASS_NVC573_DISP_CAPABILITIES      1
 #define RMCFG_CLASS_NVC673_DISP_CAPABILITIES      1
 #define RMCFG_CLASS_NVC773_DISP_CAPABILITIES      1
+#define RMCFG_CLASS_NVC873_DISP_CAPABILITIES      1
 #define RMCFG_CLASS_NVC973_DISP_CAPABILITIES      1
 #define RMCFG_CLASS_NVCA73_DISP_CAPABILITIES      1
 #define RMCFG_CLASS_NVCB73_DISP_CAPABILITIES      1
+#define RMCFG_CLASS_NVCC73_DISP_CAPABILITIES      1
 #define RMCFG_CLASS_NV04_DISPLAY_COMMON           1
 #define RMCFG_CLASS_NV50_DEFERRED_API_CLASS       1
 #define RMCFG_CLASS_MPS_COMPUTE                   1
@@ -475,6 +496,12 @@
 #define RMCFG_CLASS_NVC770_DISPLAY                1
 #define RMCFG_CLASS_NVC771_DISP_SF_USER           1
 #define RMCFG_CLASS_NVC77D_CORE_CHANNEL_DMA       1
+#define RMCFG_CLASS_NVC870_DISPLAY                1
+#define RMCFG_CLASS_NVC871_DISP_SF_USER           1
+#define RMCFG_CLASS_NVC87A_CURSOR_IMM_CHANNEL_PIO  1
+#define RMCFG_CLASS_NVC87B_WINDOW_IMM_CHANNEL_DMA  1
+#define RMCFG_CLASS_NVC87D_CORE_CHANNEL_DMA       1
+#define RMCFG_CLASS_NVC87E_WINDOW_CHANNEL_DMA     1
 #define RMCFG_CLASS_NVC970_DISPLAY                1
 #define RMCFG_CLASS_NVC971_DISP_SF_USER           1
 #define RMCFG_CLASS_NVC97A_CURSOR_IMM_CHANNEL_PIO  1
@@ -493,6 +520,12 @@
 #define RMCFG_CLASS_NVCB7B_WINDOW_IMM_CHANNEL_DMA  1
 #define RMCFG_CLASS_NVCB7D_CORE_CHANNEL_DMA       1
 #define RMCFG_CLASS_NVCB7E_WINDOW_CHANNEL_DMA     1
+#define RMCFG_CLASS_NVCC70_DISPLAY                1
+#define RMCFG_CLASS_NVCC71_DISP_SF_USER           1
+#define RMCFG_CLASS_NVCC7A_CURSOR_IMM_CHANNEL_PIO  1
+#define RMCFG_CLASS_NVCC7B_WINDOW_IMM_CHANNEL_DMA  1
+#define RMCFG_CLASS_NVCC7D_CORE_CHANNEL_DMA       1
+#define RMCFG_CLASS_NVCC7E_WINDOW_CHANNEL_DMA     1
 #define RMCFG_CLASS_NV9010_VBLANK_CALLBACK        1
 #define RMCFG_CLASS_GF100_PROFILER                1  // Profiler Client Support
 #define RMCFG_CLASS_MAXWELL_PROFILER              1  // Base Profiler Class
@@ -512,40 +545,39 @@
 #define RMCFG_CLASS_FERMI_VASPACE_A               1  // FERMI virtual address space
 #define RMCFG_CLASS_HOPPER_SEC2_WORK_LAUNCH_A     1  // Confidential Computing Work Launch
 #define RMCFG_CLASS_GF100_HDACODEC                1
-#define RMCFG_CLASS_NVA0B0_VIDEO_DECODER          0  // Combined MSVLD, MSPPP, MSPDEC (Maxwell)
-#define RMCFG_CLASS_NVB0B0_VIDEO_DECODER          0  // Decoder Class for GM20X
-#define RMCFG_CLASS_NVB6B0_VIDEO_DECODER          0  // Decoder Class for GM206
 #define RMCFG_CLASS_NVB8B0_VIDEO_DECODER          1  // Decoder Class for Hopper
-#define RMCFG_CLASS_NVC1B0_VIDEO_DECODER          0  // Decoder Class for Pascal
-#define RMCFG_CLASS_NVC2B0_VIDEO_DECODER          0  // Decoder Class for Pascal
-#define RMCFG_CLASS_NVC3B0_VIDEO_DECODER          0  // Decoder Class for Volta
 #define RMCFG_CLASS_NVC4B0_VIDEO_DECODER          1  // Decoder Class for Turing
 #define RMCFG_CLASS_NVC6B0_VIDEO_DECODER          1  // Decoder Class for Ampere
 #define RMCFG_CLASS_NVC7B0_VIDEO_DECODER          1  // Decoder Class for Ampere
 #define RMCFG_CLASS_NVC9B0_VIDEO_DECODER          1  // Decoder Class for Ada
 #define RMCFG_CLASS_NVCDB0_VIDEO_DECODER          1  // Decoder Class for Blackwell
+#define RMCFG_CLASS_NVCEB0_VIDEO_DECODER          1  // Decoder Class for Blackwell iGPU
 #define RMCFG_CLASS_NVCFB0_VIDEO_DECODER          1  // Decoder Class for GB20X
-#define RMCFG_CLASS_NVC0B7_VIDEO_ENCODER          0
-#define RMCFG_CLASS_NVD0B7_VIDEO_ENCODER          0
-#define RMCFG_CLASS_NVC1B7_VIDEO_ENCODER          0
-#define RMCFG_CLASS_NVC2B7_VIDEO_ENCODER          0
-#define RMCFG_CLASS_NVC3B7_VIDEO_ENCODER          0
+#define RMCFG_CLASS_NVD1B0_VIDEO_DECODER          1  // Decoder Class for GB20Y
+#define RMCFG_CLASS_NVD2B0_VIDEO_DECODER          1  // Decoder Class for Rubin
 #define RMCFG_CLASS_NVC4B7_VIDEO_ENCODER          1
 #define RMCFG_CLASS_NVB4B7_VIDEO_ENCODER          1
 #define RMCFG_CLASS_NVC7B7_VIDEO_ENCODER          1
 #define RMCFG_CLASS_NVC9B7_VIDEO_ENCODER          1
+#define RMCFG_CLASS_NVCEB7_VIDEO_ENCODER          1
 #define RMCFG_CLASS_NVCFB7_VIDEO_ENCODER          1
+#define RMCFG_CLASS_NVD1B7_VIDEO_ENCODER          1
 #define RMCFG_CLASS_NVB8D1_VIDEO_NVJPG            1
 #define RMCFG_CLASS_NVC4D1_VIDEO_NVJPG            1
 #define RMCFG_CLASS_NVC9D1_VIDEO_NVJPG            1
+#define RMCFG_CLASS_NVCED0_VIDEO_NVJPG            1
 #define RMCFG_CLASS_NVCDD1_VIDEO_NVJPG            1
 #define RMCFG_CLASS_NVCFD1_VIDEO_NVJPG            1
+#define RMCFG_CLASS_NVD2D1_VIDEO_NVJPG            1
 #define RMCFG_CLASS_NVB8FA_VIDEO_OFA              1
 #define RMCFG_CLASS_NVC6FA_VIDEO_OFA              1
 #define RMCFG_CLASS_NVC7FA_VIDEO_OFA              1
 #define RMCFG_CLASS_NVC9FA_VIDEO_OFA              1
 #define RMCFG_CLASS_NVCDFA_VIDEO_OFA              1
+#define RMCFG_CLASS_NVCEFA_VIDEO_OFA              1
 #define RMCFG_CLASS_NVCFFA_VIDEO_OFA              1
+#define RMCFG_CLASS_NVD1FA_VIDEO_OFA              1
+#define RMCFG_CLASS_NVD2FA_VIDEO_OFA              1
 #define RMCFG_CLASS_KEPLER_INLINE_TO_MEMORY_B     1  // Kepler inline to memory
 #define RMCFG_CLASS_FERMI_CONTEXT_SHARE_A         1  // Context Share class
 #define RMCFG_CLASS_KEPLER_CHANNEL_GROUP_A        1  // Channel Group Class
@@ -569,6 +601,7 @@
 #define RMCFG_CLASS_ACCESS_COUNTER_NOTIFY_BUFFER  1  // Access Cntr Buffer for Gr
 #define RMCFG_CLASS_MMU_FAULT_BUFFER              1  // Volta Fault Buffer for Gr
 #define RMCFG_CLASS_MMU_VIDMEM_ACCESS_BIT_BUFFER  1  // Ampere Vidmem Access Bit Buffer
+#define RMCFG_CLASS_HOPPER_MMU_VIDMEM_ACCESS_BIT_BUFFER  1  // Hopper Vidmem Access Bit Buffer
 #define RMCFG_CLASS_PASCAL_B                      0  // Pascal Graphics 2nd Gen
 #define RMCFG_CLASS_PASCAL_COMPUTE_B              0  // Pascal Graphics Compute 2nd Gen
 #define RMCFG_CLASS_VOLTA_A                       0  // Volta Graphics
@@ -601,14 +634,19 @@
 #define RMCFG_CLASS_KEPLER_DEVICE_VGPU            1  // KEPLER virtual gpu
 #define RMCFG_CLASS_NVA081_VGPU_CONFIG            1  // virtual gpu configuration
 #define RMCFG_CLASS_NVA084_KERNEL_HOST_VGPU_DEVICE  1  // Kernel component of the host virtual gpu device
+#define RMCFG_CLASS_NVA083_GRID_DISPLAYLESS       1  // virtual display for GRID Displayless stack
 #define RMCFG_CLASS_NV0060_SYNC_GPU_BOOST         1  // Synchronized GPU Boost Class. Defines a set of GPUs for Synchronized Boost
 #define RMCFG_CLASS_GP100_UVM_SW                  1  // UVM SW class to support SW methods for fault cancel
 #define RMCFG_CLASS_NVENC_SW_SESSION              1  // GPU NVENC Software Session
 #define RMCFG_CLASS_NV_EVENT_BUFFER               1  // Event buffer class used to share event data with UMD
+#define RMCFG_CLASS_NV_OPERATIONAL_EVENT_BUFFER_BIND  1  // Operational event subscription class used with NV_EVENT_BUFFER
 #define RMCFG_CLASS_NVFBC_SW_SESSION              1  // GPU NVFBC Software Session
 #define RMCFG_CLASS_NV_CONFIDENTIAL_COMPUTE       1  // Confidential Computing Class
 #define RMCFG_CLASS_NV_COUNTER_COLLECTION_UNIT    1  // Counter Collection Unit Class
 #define RMCFG_CLASS_NV_SEMAPHORE_SURFACE          1  // GPU Semaphore encapsulation class
+#define RMCFG_CLASS_NV_SCHEDULER                  0  // GPU Scheduler class
+#define RMCFG_CLASS_CMC_API                       0  // CMC API class
+#define RMCFG_CLASS_CMC_UMD_API                   0  // CMC UMD Api class
 
 
 
@@ -627,6 +665,7 @@
 #define RMCFG_MODULE_MUTEXABLE                    0  // Base class for engines that implements mutex
 #define RMCFG_MODULE_GpuMutexMgr                  0  // GPU Mutex Manager
 #define RMCFG_MODULE_GPUMUTEXMGR                  0  // aka GpuMutexMgr
+#define RMCFG_MODULE_PXUC                         0  // PXUC Interface
 #define RMCFG_MODULE_BIF                          0  // Bus Interface
 #define RMCFG_MODULE_KERNEL_BIF                   1  // Bus Interface on Kernel(CPU) RM
 #define RMCFG_MODULE_BUS                          0  // Bus
@@ -673,18 +712,19 @@
 #define RMCFG_MODULE_TMR                          1
 #define RMCFG_MODULE_SEQ                          0  // Sequencer for backlight and LVDS control
 #define RMCFG_MODULE_VGA                          0  // Video Graphics Array
+#define RMCFG_MODULE_KERNEL_VBIOS                 1
 #define RMCFG_MODULE_VBIOS                        0
 #define RMCFG_MODULE_KERNEL_RC                    1  // Robust Channels and Watchdog Kernel API
 #define RMCFG_MODULE_RC                           0  // Robust Channels
 #define RMCFG_MODULE_NV_DEBUG_DUMP                1  // NV Debug
 #define RMCFG_MODULE_SWENG                        1  // Software Engine for all SW classes
 #define RMCFG_MODULE_GPU                          1  // GPU Control Object
-#define RMCFG_MODULE_FSP_I2C                      1  // FSP i2c Serial Interface
+#define RMCFG_MODULE_KERNEL_HFRP                  1  // Kernel controls for HFRP
 #define RMCFG_MODULE_I2C                          0  // i2c Serial Interface
 #define RMCFG_MODULE_KERNEL_I2C                   1  // Kernel controls for I2C
 #define RMCFG_MODULE_SPI                          0  // SPI Interface
 #define RMCFG_MODULE_OOB                          0  // Out-of-band Interface
-#define RMCFG_MODULE_FSP_GPIO                     1  // FSP General Purpose I/O Pins
+#define RMCFG_MODULE_KERNEL_OOB                   1  // Kernel Out-of-band Interface
 #define RMCFG_MODULE_GPIO                         0  // General Purpose I/O Pins
 #define RMCFG_MODULE_KERNEL_GPIO                  1  // Kernel controls for GPIO
 #define RMCFG_MODULE_FAN                          0  // General Purpose I/O Pins
@@ -715,10 +755,12 @@
 #define RMCFG_MODULE_HDA                          0  // High Definition Audio (HDA) Engine
 #define RMCFG_MODULE_HDACODEC                     0  // High Definition Audio (HDA) Codec Engine
 #define RMCFG_MODULE_INFOROM                      0  // InfoROM Engine
+#define RMCFG_MODULE_ECC                          0
 #define RMCFG_MODULE_KERNEL_INFOROM               1  // Kernel controls for InfoROM Engine
 #define RMCFG_MODULE_LPWR                         0  // Low Power Object. This objects manages all power saving features.
 #define RMCFG_MODULE_KERNEL_LPWR                  1  // Low Power Object. This objects manages all power saving features.
 #define RMCFG_MODULE_PGCTRL                       1  // Power Gating Controller (PGCTRL) Engine
+#define RMCFG_MODULE_LPSEC                        0  // Low Power Sequencer
 #define RMCFG_MODULE_LPWRFSM                      0  // LPWR FSM Object Engine
 
 #define RMCFG_MODULE_PGISLAND                     1  // Power Gating Island (PGISLAND)
@@ -779,6 +821,7 @@
 #define RMCFG_MODULE_GPUGRP                       1  // Group of GPU(s) that may or may not be in SLI
 #define RMCFG_MODULE_KERNEL_HWPM                  1  // Hardware Performance Monitor on Kernel(CPU) RM
 #define RMCFG_MODULE_HWPM                         0  // Hardware Performance Monitor
+#define RMCFG_MODULE_NOISE                        0  // Noise mitigation features as part of wider DVFS/power management
 #define RMCFG_MODULE_NVLINK                       0  // NVLINK High-speed GPU interconnect
 #define RMCFG_MODULE_KERNEL_NVLINK                1  // Nvlink on Kernel(CPU) RM
 #define RMCFG_MODULE_IOCTRL                       0  // NVLINK Ioctrl
@@ -787,12 +830,13 @@
 #define RMCFG_MODULE_KERNEL_HSHUB                 1  // High Speed Hub on Kernel(CPU) RM
 #define RMCFG_MODULE_GPUMON                       0  // GPU Monitoring
 #define RMCFG_MODULE_GPUBOOSTMGR                  1  // Sync Gpu Boost Manager
-#define RMCFG_MODULE_GRIDDISPLAYLESS              0  // GRID Displayless
+#define RMCFG_MODULE_GRIDDISPLAYLESS              1  // GRID Displayless
 #define RMCFG_MODULE_WINDOW                       0  // NvDisplay WINDOW channel
 #define RMCFG_MODULE_RPC                          1  // RPC Engine for VGPU
 #define RMCFG_MODULE_RPCSTRUCTURECOPY             1  // RPC structure copying for VGPU
 #define RMCFG_MODULE_NVJPG                        0  // Video JPEG (NVJPG) Engine
 #define RMCFG_MODULE_KERNEL_NVJPG                 1
+#define RMCFG_MODULE_FSP                          0  // Firmware security processor
 #define RMCFG_MODULE_KERNEL_FSP                   1  // FSP on Kernel(CPU) RM
 #define RMCFG_MODULE_GSP                          0  // GPU system processor
 #define RMCFG_MODULE_KERNEL_GSP                   1  // GSP on Kernel(CPU) RM. Used for booting RM on GSP.
@@ -802,16 +846,19 @@
 #define RMCFG_MODULE_FABRIC                       1  // NVLink Fabric
 #define RMCFG_MODULE_GPUDB                        1  // GPU DATABASE
 #define RMCFG_MODULE_NNE                          0  // Neural Net Engine (NNE)
-#define RMCFG_MODULE_DCECLIENTRM                  0  // DCE Client RM
+#define RMCFG_MODULE_DCECLIENTRM                  1  // DCE Client RM
 #define RMCFG_MODULE_DCB                          0  // Display Control Block for all display related data in VBIOS/DCB Image
 #define RMCFG_MODULE_DISPMACRO                    0  // DispMacro RM infrastructure for IED removal from VBIOS
 #define RMCFG_MODULE_CONF_COMPUTE                 1  // Confidential Compute
+#define RMCFG_MODULE_GSPLITE                      0  // GSPLITE Engines
 #define RMCFG_MODULE_KERNEL_GSPLITE               1  // Required for interfacing with GSPLITE engine from Kernel-RM.
 #define RMCFG_MODULE_DISP_MGR                     0  // Lid- and dock-related disp code for NOTEBOOK
 #define RMCFG_MODULE_PLATFORM                     1  // Object for platform related features
 #define RMCFG_MODULE_KERNEL_CCU                   1  // Counter Collection Unit Kernel(CPU) RM
 #define RMCFG_MODULE_LIBSPDM                      1  // Secure Protocol and Data Management (SPDM) library on Kernel(CPU) RM
 #define RMCFG_MODULE_SPDM                         1  // Secure Protocol and Data Management (SPDM) support Kernel(CPU)-Physical(GSP) RM
+#define RMCFG_MODULE_TDISP_MGR                    1  // TEE Device Interface Protocol support in Kernel and Physical RM
+#define RMCFG_MODULE_KEYSTORE                     1  // Crypto and key derivation Kernel RM
 
 
 
@@ -830,7 +877,7 @@
 // each defined chip, feature, etc, irrespective of it's enable/disable
 // state.
 #define _RMCFG_vet(x)  0
-#if __RMCFG_vet_enabled && defined(__GNUC__) // broken on MSVC
+#if __RMCFG_vet_enabled && defined(__GNUC__) && !defined(NVOC) // broken on MSVC and NVOC
 #  undef  _RMCFG_vet
 #  define _RMCFG_vet(x)  ((__def_RMCFG ## x) ? 0 : (0 * (1/0)))
 #endif

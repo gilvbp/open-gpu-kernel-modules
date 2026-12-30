@@ -109,6 +109,9 @@
  *         This indicates whether this SOR uses DSI-A, DSI-B or both (ganged mode).
  *       NV0073_CTRL_DFP_FLAGS_DYNAMIC_MUX_CAPABLE
  *         This indicates whether this DFP supports DDS (NV dynamic display mux).
+ *       NV0073_CTRL_DFP_FLAGS_INTERNAL_DP_TUNNELING_CAPABLE
+ *         This indicates that the DP connector uses a physical AUX port reserved
+ *         for internal DP tunneling. It does not indicate an active tunnel.
  *   UHBRSupportedByDfp
  *     Bitmask to specify the UHBR link rates supported by this dfp.
  *
@@ -130,85 +133,88 @@ typedef struct NV0073_CTRL_DFP_GET_INFO_PARAMS {
 
 /* valid display types */
 #define NV0073_CTRL_DFP_FLAGS_SIGNAL                                       2:0
-#define NV0073_CTRL_DFP_FLAGS_SIGNAL_TMDS                       (0x00000000U)
-#define NV0073_CTRL_DFP_FLAGS_SIGNAL_LVDS                       (0x00000001U)
-#define NV0073_CTRL_DFP_FLAGS_SIGNAL_SDI                        (0x00000002U)
-#define NV0073_CTRL_DFP_FLAGS_SIGNAL_DISPLAYPORT                (0x00000003U)
-#define NV0073_CTRL_DFP_FLAGS_SIGNAL_DSI                        (0x00000004U)
-#define NV0073_CTRL_DFP_FLAGS_SIGNAL_WRBK                       (0x00000005U)
+#define NV0073_CTRL_DFP_FLAGS_SIGNAL_TMDS                         (0x00000000U)
+#define NV0073_CTRL_DFP_FLAGS_SIGNAL_LVDS                         (0x00000001U)
+#define NV0073_CTRL_DFP_FLAGS_SIGNAL_SDI                          (0x00000002U)
+#define NV0073_CTRL_DFP_FLAGS_SIGNAL_DISPLAYPORT                  (0x00000003U)
+#define NV0073_CTRL_DFP_FLAGS_SIGNAL_DSI                          (0x00000004U)
+#define NV0073_CTRL_DFP_FLAGS_SIGNAL_WRBK                         (0x00000005U)
 #define NV0073_CTRL_DFP_FLAGS_LANE                                         5:3
-#define NV0073_CTRL_DFP_FLAGS_LANE_NONE                         (0x00000000U)
-#define NV0073_CTRL_DFP_FLAGS_LANE_SINGLE                       (0x00000001U)
-#define NV0073_CTRL_DFP_FLAGS_LANE_DUAL                         (0x00000002U)
-#define NV0073_CTRL_DFP_FLAGS_LANE_QUAD                         (0x00000003U)
-#define NV0073_CTRL_DFP_FLAGS_LANE_OCT                          (0x00000004U)
+#define NV0073_CTRL_DFP_FLAGS_LANE_NONE                           (0x00000000U)
+#define NV0073_CTRL_DFP_FLAGS_LANE_SINGLE                         (0x00000001U)
+#define NV0073_CTRL_DFP_FLAGS_LANE_DUAL                           (0x00000002U)
+#define NV0073_CTRL_DFP_FLAGS_LANE_QUAD                           (0x00000003U)
+#define NV0073_CTRL_DFP_FLAGS_LANE_OCT                            (0x00000004U)
 #define NV0073_CTRL_DFP_FLAGS_LIMIT                                        6:6
-#define NV0073_CTRL_DFP_FLAGS_LIMIT_DISABLE                     (0x00000000U)
-#define NV0073_CTRL_DFP_FLAGS_LIMIT_60HZ_RR                     (0x00000001U)
+#define NV0073_CTRL_DFP_FLAGS_LIMIT_DISABLE                       (0x00000000U)
+#define NV0073_CTRL_DFP_FLAGS_LIMIT_60HZ_RR                       (0x00000001U)
 #define NV0073_CTRL_DFP_FLAGS_SLI_SCALER                                   7:7
-#define NV0073_CTRL_DFP_FLAGS_SLI_SCALER_NORMAL                 (0x00000000U)
-#define NV0073_CTRL_DFP_FLAGS_SLI_SCALER_DISABLE                (0x00000001U)
+#define NV0073_CTRL_DFP_FLAGS_SLI_SCALER_NORMAL                   (0x00000000U)
+#define NV0073_CTRL_DFP_FLAGS_SLI_SCALER_DISABLE                  (0x00000001U)
 #define NV0073_CTRL_DFP_FLAGS_HDMI_CAPABLE                                 8:8
-#define NV0073_CTRL_DFP_FLAGS_HDMI_CAPABLE_FALSE                (0x00000000U)
-#define NV0073_CTRL_DFP_FLAGS_HDMI_CAPABLE_TRUE                 (0x00000001U)
+#define NV0073_CTRL_DFP_FLAGS_HDMI_CAPABLE_FALSE                  (0x00000000U)
+#define NV0073_CTRL_DFP_FLAGS_HDMI_CAPABLE_TRUE                   (0x00000001U)
 #define NV0073_CTRL_DFP_FLAGS_RANGE_LIMITED_CAPABLE                        9:9
-#define NV0073_CTRL_DFP_FLAGS_RANGE_LIMITED_CAPABLE_FALSE       (0x00000000U)
-#define NV0073_CTRL_DFP_FLAGS_RANGE_LIMITED_CAPABLE_TRUE        (0x00000001U)
+#define NV0073_CTRL_DFP_FLAGS_RANGE_LIMITED_CAPABLE_FALSE         (0x00000000U)
+#define NV0073_CTRL_DFP_FLAGS_RANGE_LIMITED_CAPABLE_TRUE          (0x00000001U)
 #define NV0073_CTRL_DFP_FLAGS_RANGE_AUTO_CAPABLE                         10:10
-#define NV0073_CTRL_DFP_FLAGS_RANGE_AUTO_CAPABLE_FALSE          (0x00000000U)
-#define NV0073_CTRL_DFP_FLAGS_RANGE_AUTO_CAPABLE_TRUE           (0x00000001U)
+#define NV0073_CTRL_DFP_FLAGS_RANGE_AUTO_CAPABLE_FALSE            (0x00000000U)
+#define NV0073_CTRL_DFP_FLAGS_RANGE_AUTO_CAPABLE_TRUE             (0x00000001U)
 #define NV0073_CTRL_DFP_FLAGS_FORMAT_YCBCR422_CAPABLE                    11:11
-#define NV0073_CTRL_DFP_FLAGS_FORMAT_YCBCR422_CAPABLE_FALSE     (0x00000000U)
-#define NV0073_CTRL_DFP_FLAGS_FORMAT_YCBCR422_CAPABLE_TRUE      (0x00000001U)
+#define NV0073_CTRL_DFP_FLAGS_FORMAT_YCBCR422_CAPABLE_FALSE       (0x00000000U)
+#define NV0073_CTRL_DFP_FLAGS_FORMAT_YCBCR422_CAPABLE_TRUE        (0x00000001U)
 #define NV0073_CTRL_DFP_FLAGS_FORMAT_YCBCR444_CAPABLE                    12:12
-#define NV0073_CTRL_DFP_FLAGS_FORMAT_YCBCR444_CAPABLE_FALSE     (0x00000000U)
-#define NV0073_CTRL_DFP_FLAGS_FORMAT_YCBCR444_CAPABLE_TRUE      (0x00000001U)
-#define NV0073_CTRL_DFP_FLAGS_TYPE_C_TO_DP_CONNECTOR                     13:13
-#define NV0073_CTRL_DFP_FLAGS_TYPE_C_TO_DP_CONNECTOR_FALSE      (0x00000000U)
-#define NV0073_CTRL_DFP_FLAGS_TYPE_C_TO_DP_CONNECTOR_TRUE       (0x00000001U)
+#define NV0073_CTRL_DFP_FLAGS_FORMAT_YCBCR444_CAPABLE_FALSE       (0x00000000U)
+#define NV0073_CTRL_DFP_FLAGS_FORMAT_YCBCR444_CAPABLE_TRUE        (0x00000001U)
+#define NV0073_CTRL_DFP_FLAGS_TYPE_C_TO_DP_CONNECTOR                    13:13
+#define NV0073_CTRL_DFP_FLAGS_TYPE_C_TO_DP_CONNECTOR_FALSE        (0x00000000U)
+#define NV0073_CTRL_DFP_FLAGS_TYPE_C_TO_DP_CONNECTOR_TRUE         (0x00000001U)
 #define NV0073_CTRL_DFP_FLAGS_HDMI_ALLOWED                               14:14
-#define NV0073_CTRL_DFP_FLAGS_HDMI_ALLOWED_FALSE                (0x00000000U)
-#define NV0073_CTRL_DFP_FLAGS_HDMI_ALLOWED_TRUE                 (0x00000001U)
+#define NV0073_CTRL_DFP_FLAGS_HDMI_ALLOWED_FALSE                  (0x00000000U)
+#define NV0073_CTRL_DFP_FLAGS_HDMI_ALLOWED_TRUE                   (0x00000001U)
 #define NV0073_CTRL_DFP_FLAGS_EMBEDDED_DISPLAYPORT                       15:15
-#define NV0073_CTRL_DFP_FLAGS_EMBEDDED_DISPLAYPORT_FALSE        (0x00000000U)
-#define NV0073_CTRL_DFP_FLAGS_EMBEDDED_DISPLAYPORT_TRUE         (0x00000001U)
+#define NV0073_CTRL_DFP_FLAGS_EMBEDDED_DISPLAYPORT_FALSE          (0x00000000U)
+#define NV0073_CTRL_DFP_FLAGS_EMBEDDED_DISPLAYPORT_TRUE           (0x00000001U)
 #define NV0073_CTRL_DFP_FLAGS_DP_LINK_CONSTRAINT                         16:16
-#define NV0073_CTRL_DFP_FLAGS_DP_LINK_CONSTRAINT_NONE           (0x00000000U)
-#define NV0073_CTRL_DFP_FLAGS_DP_LINK_CONSTRAINT_PREFER_RBR     (0x00000001U)
+#define NV0073_CTRL_DFP_FLAGS_DP_LINK_CONSTRAINT_NONE             (0x00000000U)
+#define NV0073_CTRL_DFP_FLAGS_DP_LINK_CONSTRAINT_PREFER_RBR       (0x00000001U)
 #define NV0073_CTRL_DFP_FLAGS_DP_LINK_BW                                 19:17
-#define NV0073_CTRL_DFP_FLAGS_DP_LINK_BW_1_62GBPS               (0x00000001U)
-#define NV0073_CTRL_DFP_FLAGS_DP_LINK_BW_2_70GBPS               (0x00000002U)
-#define NV0073_CTRL_DFP_FLAGS_DP_LINK_BW_5_40GBPS               (0x00000003U)
-#define NV0073_CTRL_DFP_FLAGS_DP_LINK_BW_8_10GBPS               (0x00000004U)
+#define NV0073_CTRL_DFP_FLAGS_DP_LINK_BW_1_62GBPS                 (0x00000001U)
+#define NV0073_CTRL_DFP_FLAGS_DP_LINK_BW_2_70GBPS                 (0x00000002U)
+#define NV0073_CTRL_DFP_FLAGS_DP_LINK_BW_5_40GBPS                 (0x00000003U)
+#define NV0073_CTRL_DFP_FLAGS_DP_LINK_BW_8_10GBPS                 (0x00000004U)
 #define NV0073_CTRL_DFP_FLAGS_LINK                                       21:20
-#define NV0073_CTRL_DFP_FLAGS_LINK_NONE                         (0x00000000U)
-#define NV0073_CTRL_DFP_FLAGS_LINK_SINGLE                       (0x00000001U)
-#define NV0073_CTRL_DFP_FLAGS_LINK_DUAL                         (0x00000002U)
+#define NV0073_CTRL_DFP_FLAGS_LINK_NONE                           (0x00000000U)
+#define NV0073_CTRL_DFP_FLAGS_LINK_SINGLE                         (0x00000001U)
+#define NV0073_CTRL_DFP_FLAGS_LINK_DUAL                           (0x00000002U)
 #define NV0073_CTRL_DFP_FLAGS_DP_FORCE_RM_EDID                           22:22
-#define NV0073_CTRL_DFP_FLAGS_DP_FORCE_RM_EDID_FALSE            (0x00000000U)
-#define NV0073_CTRL_DFP_FLAGS_DP_FORCE_RM_EDID_TRUE             (0x00000001U)
+#define NV0073_CTRL_DFP_FLAGS_DP_FORCE_RM_EDID_FALSE              (0x00000000U)
+#define NV0073_CTRL_DFP_FLAGS_DP_FORCE_RM_EDID_TRUE               (0x00000001U)
 #define NV0073_CTRL_DFP_FLAGS_DSI_DEVICE_ID                              24:23
-#define NV0073_CTRL_DFP_FLAGS_DSI_DEVICE_ID_DSI_NONE            (0x00000000U)
-#define NV0073_CTRL_DFP_FLAGS_DSI_DEVICE_ID_DSI_A               (0x00000001U)
-#define NV0073_CTRL_DFP_FLAGS_DSI_DEVICE_ID_DSI_B               (0x00000002U)
-#define NV0073_CTRL_DFP_FLAGS_DSI_DEVICE_ID_DSI_GANGED          (0x00000003U)
+#define NV0073_CTRL_DFP_FLAGS_DSI_DEVICE_ID_DSI_NONE              (0x00000000U)
+#define NV0073_CTRL_DFP_FLAGS_DSI_DEVICE_ID_DSI_A                 (0x00000001U)
+#define NV0073_CTRL_DFP_FLAGS_DSI_DEVICE_ID_DSI_B                 (0x00000002U)
+#define NV0073_CTRL_DFP_FLAGS_DSI_DEVICE_ID_DSI_GANGED            (0x00000003U)
 #define NV0073_CTRL_DFP_FLAGS_DP_POST_CURSOR2_DISABLED                   25:25
-#define NV0073_CTRL_DFP_FLAGS_DP_POST_CURSOR2_DISABLED_FALSE    (0x00000000U)
-#define NV0073_CTRL_DFP_FLAGS_DP_POST_CURSOR2_DISABLED_TRUE     (0x00000001U)
+#define NV0073_CTRL_DFP_FLAGS_DP_POST_CURSOR2_DISABLED_FALSE      (0x00000000U)
+#define NV0073_CTRL_DFP_FLAGS_DP_POST_CURSOR2_DISABLED_TRUE       (0x00000001U)
 #define NV0073_CTRL_DFP_FLAGS_DP_PHY_REPEATER_COUNT                      29:26
 #define NV0073_CTRL_DFP_FLAGS_DYNAMIC_MUX_CAPABLE                        30:30
-#define NV0073_CTRL_DFP_FLAGS_DYNAMIC_MUX_CAPABLE_FALSE         (0x00000000U)
-#define NV0073_CTRL_DFP_FLAGS_DYNAMIC_MUX_CAPABLE_TRUE          (0x00000001U)
+#define NV0073_CTRL_DFP_FLAGS_DYNAMIC_MUX_CAPABLE_FALSE           (0x00000000U)
+#define NV0073_CTRL_DFP_FLAGS_DYNAMIC_MUX_CAPABLE_TRUE            (0x00000001U)
+#define NV0073_CTRL_DFP_FLAGS_INTERNAL_DP_TUNNELING_CAPABLE              31:31
+#define NV0073_CTRL_DFP_FLAGS_INTERNAL_DP_TUNNELING_CAPABLE_FALSE (0x00000000U)
+#define NV0073_CTRL_DFP_FLAGS_INTERNAL_DP_TUNNELING_CAPABLE_TRUE  (0x00000001U)
 
 #define NV0073_CTRL_DFP_FLAGS2_DP_UHBR_SUPPORTED_10_0GBPS                  0:0
-#define NV0073_CTRL_DFP_FLAGS2_DP_UHBR_SUPPORTED_10_0GBPS_FALSE (0x00000000U)
-#define NV0073_CTRL_DFP_FLAGS2_DP_UHBR_SUPPORTED_10_0GBPS_TRUE  (0x00000001U)
+#define NV0073_CTRL_DFP_FLAGS2_DP_UHBR_SUPPORTED_10_0GBPS_FALSE   (0x00000000U)
+#define NV0073_CTRL_DFP_FLAGS2_DP_UHBR_SUPPORTED_10_0GBPS_TRUE    (0x00000001U)
 #define NV0073_CTRL_DFP_FLAGS2_DP_UHBR_SUPPORTED_13_5GBPS                  1:1
-#define NV0073_CTRL_DFP_FLAGS2_DP_UHBR_SUPPORTED_13_5GBPS_FALSE (0x00000000U)
-#define NV0073_CTRL_DFP_FLAGS2_DP_UHBR_SUPPORTED_13_5GBPS_TRUE  (0x00000001U)
+#define NV0073_CTRL_DFP_FLAGS2_DP_UHBR_SUPPORTED_13_5GBPS_FALSE   (0x00000000U)
+#define NV0073_CTRL_DFP_FLAGS2_DP_UHBR_SUPPORTED_13_5GBPS_TRUE    (0x00000001U)
 #define NV0073_CTRL_DFP_FLAGS2_DP_UHBR_SUPPORTED_20_0GBPS                  2:2
-#define NV0073_CTRL_DFP_FLAGS2_DP_UHBR_SUPPORTED_20_0GBPS_FALSE (0x00000000U)
-#define NV0073_CTRL_DFP_FLAGS2_DP_UHBR_SUPPORTED_20_0GBPS_TRUE  (0x00000001U)
+#define NV0073_CTRL_DFP_FLAGS2_DP_UHBR_SUPPORTED_20_0GBPS_FALSE   (0x00000000U)
+#define NV0073_CTRL_DFP_FLAGS2_DP_UHBR_SUPPORTED_20_0GBPS_TRUE    (0x00000001U)
 
 
 
@@ -285,8 +291,6 @@ typedef struct NV0073_CTRL_DFP_GET_DISPLAYPORT_DONGLE_INFO_PARAMS {
 #define NV0073_CTRL_DFP_GET_DISPLAYPORT_DONGLE_INFO_FLAGS_DP2TMDS_DONGLE_TYPE_1 (0x00000000U)
 #define NV0073_CTRL_DFP_GET_DISPLAYPORT_DONGLE_INFO_FLAGS_DP2TMDS_DONGLE_TYPE_2 (0x00000001U)
 
-
-
 /*
  * NV0073_CTRL_CMD_DFP_SET_ELD_AUDIO_CAPS
  *
@@ -349,9 +353,9 @@ typedef struct NV0073_CTRL_DFP_GET_DISPLAYPORT_DONGLE_INFO_PARAMS {
  *   NV_ERR_INVALID_PARAM_STRUCT
  *   NV_ERR_INVALID_ARGUMENT
  */
-#define NV0073_CTRL_CMD_DFP_SET_ELD_AUDIO_CAPS                         (0x731144U) /* finn: Evaluated from "(FINN_NV04_DISPLAY_COMMON_DFP_INTERFACE_ID << 8) | NV0073_CTRL_DFP_SET_ELD_AUDIO_CAP_PARAMS_MESSAGE_ID" */
+#define NV0073_CTRL_CMD_DFP_SET_ELD_AUDIO_CAPS                                  (0x731144U) /* finn: Evaluated from "(FINN_NV04_DISPLAY_COMMON_DFP_INTERFACE_ID << 8) | NV0073_CTRL_DFP_SET_ELD_AUDIO_CAP_PARAMS_MESSAGE_ID" */
 
-#define NV0073_CTRL_DFP_ELD_AUDIO_CAPS_ELD_BUFFER                      96U
+#define NV0073_CTRL_DFP_ELD_AUDIO_CAPS_ELD_BUFFER                               96U
 
 #define NV0073_CTRL_DFP_SET_ELD_AUDIO_CAP_PARAMS_MESSAGE_ID (0x44U)
 
@@ -815,6 +819,9 @@ typedef struct NV0073_CTRL_DFP_DSC_CRC_CONTROL_PARAMS {
  *   productId (in)
  *     Specifies the product ID of panel obtained from the EDID. This
  *     parameter is expected to be non-zero only in case of internal panel.
+ *   tconId (out)
+ *     RM provides an enumerated TCON specific value to help the client
+ *     identify the panel TCON. Clients can refer to the enum from sdk/nvidia/inc/dds_tcon_db.h
  *
  * Possible status values returned are:
  *   NV_OK
@@ -832,6 +839,7 @@ typedef struct NV0073_CTRL_CMD_DFP_INIT_MUX_DATA_PARAMS {
     NvU32 displayId;
     NvU16 manfId;
     NvU16 productId;
+    NvU16 tconId;
 } NV0073_CTRL_CMD_DFP_INIT_MUX_DATA_PARAMS;
 
 
@@ -1464,41 +1472,419 @@ typedef struct NV0073_CTRL_DFP_EDP_DRIVER_UNLOAD_PARAMS {
     NvU32 displayId;
 } NV0073_CTRL_DFP_EDP_DRIVER_UNLOAD_PARAMS;
 
+/*
+ * NV0073_CTRL_CMD_SYSTEM_SET_REGION_RAM_RECTANGLES
+ *
+ * @brief
+ * This command can be used to program the Rectangle regions info into
+ * Region RAM. These Rectangle regions are then used as regions of interest
+ * for Tell Tale and Frozen Frame detection.
+ *
+ * Some NVDisplay hardware has an internal RAM to support TellTale(TT)
+ * and Frozen Frame(FF) features. Each entry in this RAM is simply defined
+ * as a rectangle (x/y position, width and height). RM will load the region
+ * RAM with rectangle entries using PDISP registers.
+ *
+ * Several new Core/Window methods have been added. These methods can be
+ * programmed to specify which rectangle resources would be enabled and inform
+ * hw to start using for TT/FF checking. There are also methods that can be used
+ * to configure the manner of checking (e.g., for frozen frame detection, how
+ * many regions need to be frozen for how many frames before it's considered as
+ * a fault). As part of these methods, need to specify the index of the region
+ * RAM entry (rectangle) that needs to be checked. This ID is already specified
+ * for each rectangle as part of the info that was programmed by RM to Region RAM.
+ *
+ * The rectangles loaded onto Region RAM are not specifically tied to the current
+ * mode, and do not have to be coupled with only one single mode. Based on the
+ * current raster size, it is expected that the RM clients would choose the
+ * Rectangles that are within the raster size. Once TT/FF checking is enabled,
+ * Display HW continuously checks and will raise an interrupt event if detects an
+ * error case. If a rectangle resource is chosen that "doesn't fit" the current
+ * raster size, overlaps with another rectangle resource, etc, then HW will
+ * generate an exception for these invalid states.
+ *
+ * @params
+ *   subDeviceInstance
+ *     This parameter specifies the subdevice instance within the
+ *     NV04_DISPLAY_COMMON parent device to which the operation should be
+ *     directed. This parameter must specify a value between zero and the
+ *     total number of subdevices within the parent device. This parameter
+ *     should be set to zero for default behavior.
+ *   numRectangles
+ *     This parameter specifies the number of rectangles whose region info
+ *     has been passed as part of this control call
+ *   rectanglesInfo::rectangleID
+ *     This parameter provides the ID of the rectangle which will be used
+ *     to identify the rectangle during methods programming for TellTale
+ *     or Frozen Frame detection.
+ *   rectanglesInfo::xCoordinate
+ *     This parameter specifies the x-coordinate of the top left corner of
+ *     the rectangle in the viewport.
+ *   rectanglesInfo::yCoordinate
+ *     This parameter specifies the y-coordinate of the top left corner of
+ *     the rectangle in the viewport.
+ *   rectanglesInfo::width
+ *     This parameter specifies the width of the rectangle.
+ *   rectanglesInfo::height
+ *     This parameter specifies the height of the rectangle.
+ *
+ * Possible status values returned are:
+ *   NV_OK - Upon successfully programming Rectangles info to Region RAM
+ *   NV_ERR_INVALID_ARGUMENT - When incorrect values are passed in arguments
+ */
+#define NV0073_CTRL_CMD_SYSTEM_SET_REGION_RAM_RECTANGLES (0x731177U) /* finn: Evaluated from "(FINN_NV04_DISPLAY_COMMON_DFP_INTERFACE_ID << 8) | NV0073_CTRL_CMD_SYSTEM_SET_REGION_RAM_RECTANGLES_PARAMS_MESSAGE_ID" */
 
+#define NV0073_CTRL_CMD_SYSTEM_MAX_REGION_RAM_RECTANGLES 16U
+
+#define NV0073_CTRL_CMD_SYSTEM_SET_REGION_RAM_RECTANGLES_PARAMS_MESSAGE_ID (0x77U)
+
+typedef struct NV0073_CTRL_CMD_SYSTEM_SET_REGION_RAM_RECTANGLES_PARAMS {
+    NvU32 subDeviceInstance;
+    NvU8  numRectangles;
+
+    struct {
+        NvU8  rectangleID;
+        NvU16 xCoordinate;
+        NvU16 yCoordinate;
+        NvU16 width;
+        NvU16 height;
+    } rectanglesInfo[NV0073_CTRL_CMD_SYSTEM_MAX_REGION_RAM_RECTANGLES];
+} NV0073_CTRL_CMD_SYSTEM_SET_REGION_RAM_RECTANGLES_PARAMS;
 
 /*
- * NV0073_CTRL_CMD_DFP_SET_FORCE_BLACK_PIXELS
+ * NV0073_CTRL_CMD_SYSTEM_CONFIGURE_SAFETY_INTERRUPTS
  *
- * This command is used to force black pixels from postcomp.
+ * This command can be used to set the interrupt handling mechanism (One-time
+ * or Continuous) of TellTale and FrozenFrame/Overlap events. Also, this command
+ * can be used to Enable/Disable the safety interrupts.
  *
  *   subDeviceInstance
  *     This parameter specifies the subdevice instance within the
  *     NV04_DISPLAY_COMMON parent device to which the operation should be
  *     directed. This parameter must specify a value between zero and the
- *     total number of subdevices within the parent device.  This parameter
+ *     total number of subdevices within the parent device. This parameter
  *     should be set to zero for default behavior.
- *
- *   displayId
- *     DisplayId of the connected display.
- *
- *   bForceBlackPixels
- *     To enable or disable black pixel generation.
- *
- * Possible status values returned are:
- *      NV_OK
- *      NV_ERR_INVALID_ARGUMENT
- *      NV_ERR_NOT_SUPPORTED
- *
+ *   tellTaleEvents
+ *     The 'mode' variable holds the interrupt configuration values for
+ *     TellTale events. Clients can specify whether the interrupt needs to
+ *     be Disabled or Enabled Continuously or Enabled Only Once using the
+ *     NV0073_CTRL_CMD_SYSTEM_SAFETY_INTERRUPT_MODE_* macros. ENABLE_ONLY_ONCE
+ *     helps avoid interrupt storm by disabling the interrupt after the first
+ *     event since Safety Interrupts are generated per frame.
+ *     The 'specified' field should be used to specify if the 'mode' value at
+ *     that index should be programmed as part of the control call handling
+ *     function. This helps if Clients don't want to update the TellTale
+ *     interrupt configuration of a particular tile in this instance of the
+ *     control call invocation. If it is set to NV_TRUE, the 'mode' value
+ *     will be programmed. If NV_FALSE, 'mode' value will not be programmed.
+ *   frozenFrameEvents
+ *     The 'mode' variable holds the interrupt configuration values for
+ *     FrozenFrame events. Clients can specify whether the interrupt needs to
+ *     be Disabled or Enabled Continuously or Enabled Only Once using the
+ *     NV0073_CTRL_CMD_SYSTEM_SAFETY_INTERRUPT_MODE_* macros. ENABLE_ONLY_ONCE
+ *     helps avoid interrupt storm by disabling the interrupt after the first
+ *     event since Safety Interrupts are generated per frame.
+ *     The 'specified' field should be used to specify if the 'mode' value at
+ *     that index should be programmed as part of the control call handling
+ *     function. This helps if Clients don't want to update the Frozen Frame
+ *     interrupt configuration of a particular head in this instance of the
+ *     control call invocation. If it is set to NV_TRUE, the 'mode' value
+ *     will be programmed. If NV_FALSE, 'mode' value will not be programmed.
+ *   overlapEvents
+ *     The 'mode' variable holds the interrupt configuration values for
+ *     Overlap events. Clients can specify whether the interrupt needs to
+ *     be Disabled or Enabled Continuously or Enabled Only Once using the
+ *     NV0073_CTRL_CMD_SYSTEM_SAFETY_INTERRUPT_MODE_* macros. ENABLE_ONLY_ONCE
+ *     helps avoid interrupt storm by disabling the interrupt after the first
+ *     event since Safety Interrupts are generated per frame.
+ *     The 'specified' field should be used to specify if the 'mode' value at
+ *     that index should be programmed as part of the control call handling
+ *     function. This helps if Clients don't want to update the Overlap
+ *     interrupt configuration of a particular tile in this instance of the
+ *     control call invocation. If it is set to NV_TRUE, the 'mode' value
+ *     will be programmed. If NV_FALSE, 'mode' value will not be programmed.
  */
-#define NV0073_CTRL_CMD_DFP_SET_FORCE_BLACK_PIXELS (0x731179U) /* finn: Evaluated from "(FINN_NV04_DISPLAY_COMMON_DFP_INTERFACE_ID << 8) | NV0073_CTRL_DFP_SET_FORCE_BLACK_PIXELS_PARAMS_MESSAGE_ID" */
+/*
+ * NOTE: Though we have created tellTaleEvents, frozenFrameEvents and overlapEvents structs as
+ *       arrays holding interrupt 'mode' for each Head/Tile, RM currently does not support
+ *       configuring these interrupts per Head/Tile. This support is planned to be added in RM
+ *       sometime later, but having the structures per Head/Tile helps in future-proofing the
+ *       control call interface.
+ *       Expectation from the clients is to set the same 'mode' value at all the indexes (for
+ *       all Heads/Tiles). This specified 'mode' value will be globally applied for all
+         Heads/Tiles for now.
+ */
+#define NV0073_CTRL_CMD_SYSTEM_CONFIGURE_SAFETY_INTERRUPTS             (0x731178U) /* finn: Evaluated from "(FINN_NV04_DISPLAY_COMMON_DFP_INTERFACE_ID << 8) | NV0073_CTRL_CMD_SYSTEM_CONFIGURE_SAFETY_INTERRUPTS_PARAMS_MESSAGE_ID" */
 
-#define NV0073_CTRL_DFP_SET_FORCE_BLACK_PIXELS_PARAMS_MESSAGE_ID (0x79U)
+/*
+ * Interrupt configuration values for Safety events
+ */
+#define NV0073_CTRL_CMD_SYSTEM_SAFETY_INTERRUPT_MODE_DISABLE           0U
+#define NV0073_CTRL_CMD_SYSTEM_SAFETY_INTERRUPT_MODE_ENABLE_CONTINUOUS 1U
+#define NV0073_CTRL_CMD_SYSTEM_SAFETY_INTERRUPT_MODE_ENABLE_ONLY_ONCE  2U
+#define NV0073_CTRL_CMD_SYSTEM_SAFETY_INTERRUPT_MODE_RESERVED          3U
 
-typedef struct NV0073_CTRL_DFP_SET_FORCE_BLACK_PIXELS_PARAMS {
-    NvU32  subDeviceInstance;
-    NvU32  displayId;
-    NvU32  head;
-    NvBool bForceBlack;
-} NV0073_CTRL_DFP_SET_FORCE_BLACK_PIXELS_PARAMS;
+/*
+ * Head and Tile count used to specify Safety interrupt configuration for each head/tile.
+ */
+#define NV0073_CTRL_CMD_SYSTEM_MAX_SAFETY_HEAD_COUNT                   8U
+#define NV0073_CTRL_CMD_SYSTEM_MAX_SAFETY_TILE_COUNT                   8U
+
+#define NV0073_CTRL_CMD_SYSTEM_CONFIGURE_SAFETY_INTERRUPTS_PARAMS_MESSAGE_ID (0x78U)
+
+typedef struct NV0073_CTRL_CMD_SYSTEM_CONFIGURE_SAFETY_INTERRUPTS_PARAMS {
+    NvU32 subDeviceInstance;
+
+    struct {
+        NvU8   mode;
+        NvBool specified;
+    } tellTaleEvents[NV0073_CTRL_CMD_SYSTEM_MAX_SAFETY_TILE_COUNT];
+
+    struct {
+        NvU8   mode;
+        NvBool specified;
+    } frozenFrameEvents[NV0073_CTRL_CMD_SYSTEM_MAX_SAFETY_HEAD_COUNT];
+
+    struct {
+        NvU8   mode;
+        NvBool specified;
+    } overlapEvents[NV0073_CTRL_CMD_SYSTEM_MAX_SAFETY_TILE_COUNT];
+} NV0073_CTRL_CMD_SYSTEM_CONFIGURE_SAFETY_INTERRUPTS_PARAMS;
+
+/*
+ * NV0073_CTRL_CMD_DFP_GET_DISP_PHY_INFO
+ *
+ * Return a high-level DISP PHY description that is independent of raw register
+ * encodings. Tools or firmware can use the information to reason about link
+ * routing and data-rate policy, etc.
+ *
+ * Parameters
+ *   subDeviceInstance (in)
+ *       Sub-device instance within NV04_DISPLAY_COMMON.
+ *
+ *   edpClkSrc     (out)  enum NV0073_CTRL_DFP_DISP_PHY_EDP_CLK_SRC
+ *   edpPllFreq    (out)  enum NV0073_CTRL_DFP_DISP_PHY_EDP_PLL_FREQ_SEL
+ *
+ *   padLink[4]    (out)  One entry per DP Pad-Link (DP0...DP3):
+ *         sorSel           enum NV0073_CTRL_DFP_DISP_PHY_DP_SOR_SEL
+ *         mode             enum NV0073_CTRL_DFP_DISP_PHY_TYPEC_MODE
+ *         cableOrient      enum NV0073_CTRL_DFP_DISP_PHY_CABLE_ORIENT
+ *         modeStatusDone   NvBool   (Alt-mode exit / entry finished)
+ *         safeMode         enum NV0073_CTRL_DFP_DISP_PHY_TYPEC_SAFE_MODE
+ *
+ *         tpllForceVal     enum NV0073_CTRL_DFP_DISP_PHY_TPLL_FORCE_VAL
+ *         tpllForceEn      NvBool   (DA_XTP_LN_TPLL_SEL[16])
+ *         pllPwrSeqEn      NvBool   (DP_PHY_DIG_PLL_CTL_0[0])
+ *         pllPwrSeqState   enum NV0073_CTRL_DFP_DISP_PHY_PLL_PWR_STATE
+ *         bitRateSel       enum NV0073_CTRL_DFP_DISP_PHY_DP_BIT_RATE_SEL
+ *         pdCableIdA       NV0073_CTRL_DFP_DISP_PHY_PD_CABLE_ID_A_INFO
+ *                           structured view of TOP_TYPEC_IPMUX_PD_CABLE_ID_A
+ *                            (DP-rate capability, pin sets, UHBR13.5 support,
+ *                             active component type, DP-AM version, ...)
+ *
+ *         pdCableIdB       NV0073_CTRL_DFP_DISP_PHY_PD_CABLE_ID_B_INFO
+ *                           structured view of TOP_TYPEC_IPMUX_PD_CABLE_ID_B
+ *                            (VCONN source indication)
+ *
+ * Status values
+ *   NV_OK
+ *   NV_ERR_INVALID_ARGUMENT     invalid subDeviceInstance
+ *   NV_ERR_NOT_SUPPORTED        device doesn't have a display
+ */
+
+#define NV0073_CTRL_DFP_DISP_DP_PADLINK_COUNT 4U
+
+// eDP clock source selection (EDP_PHY_DIG_MISC[3:0])
+typedef enum NV0073_CTRL_DFP_DISP_PHY_EDP_CLK_SRC {
+    NV0073_CTRL_DFP_DISP_PHY_EDP_CLK_SRC_NONE = 0,
+    NV0073_CTRL_DFP_DISP_PHY_EDP_CLK_SRC_SOR0 = 1,
+    NV0073_CTRL_DFP_DISP_PHY_EDP_CLK_SRC_SOR1 = 2,
+    NV0073_CTRL_DFP_DISP_PHY_EDP_CLK_SRC_SOR2 = 4,
+    NV0073_CTRL_DFP_DISP_PHY_EDP_CLK_SRC_SOR3 = 8,
+} NV0073_CTRL_DFP_DISP_PHY_EDP_CLK_SRC;
+
+// eDP PLL frequency selector (EDP_PHY_DIG_BIT_RATE[3:0])
+typedef enum NV0073_CTRL_DFP_DISP_PHY_EDP_PLL_FREQ_SEL {
+    NV0073_CTRL_DFP_DISP_PHY_EDP_PLL_FREQ_1_62GHZ = 1,
+    NV0073_CTRL_DFP_DISP_PHY_EDP_PLL_FREQ_2_16GHZ = 2,
+    NV0073_CTRL_DFP_DISP_PHY_EDP_PLL_FREQ_2_43GHZ = 3,
+    NV0073_CTRL_DFP_DISP_PHY_EDP_PLL_FREQ_2_70GHZ = 4,
+    NV0073_CTRL_DFP_DISP_PHY_EDP_PLL_FREQ_3_24GHZ = 5,
+    NV0073_CTRL_DFP_DISP_PHY_EDP_PLL_FREQ_4_32GHZ = 6,
+    NV0073_CTRL_DFP_DISP_PHY_EDP_PLL_FREQ_5_40GHZ = 7,
+    NV0073_CTRL_DFP_DISP_PHY_EDP_PLL_FREQ_6_75GHZ = 8,
+    NV0073_CTRL_DFP_DISP_PHY_EDP_PLL_FREQ_8_10GHZ = 9,
+} NV0073_CTRL_DFP_DISP_PHY_EDP_PLL_FREQ_SEL;
+
+// DP bit-rate selector (DP_PHY_DIG_BIT_RATE[2:0])
+typedef enum NV0073_CTRL_DFP_DISP_PHY_DP_BIT_RATE_SEL {
+    NV0073_CTRL_DFP_DISP_PHY_DP_BIT_RATE_1_62GHZ = 0,
+    NV0073_CTRL_DFP_DISP_PHY_DP_BIT_RATE_2_70GHZ = 1,
+    NV0073_CTRL_DFP_DISP_PHY_DP_BIT_RATE_5_40GHZ = 2,
+    NV0073_CTRL_DFP_DISP_PHY_DP_BIT_RATE_8_10GHZ = 3,
+    NV0073_CTRL_DFP_DISP_PHY_DP_BIT_RATE_10_00GHZ = 4,
+    NV0073_CTRL_DFP_DISP_PHY_DP_BIT_RATE_13_50GHZ = 5,
+    NV0073_CTRL_DFP_DISP_PHY_DP_BIT_RATE_20_00GHZ = 6,
+} NV0073_CTRL_DFP_DISP_PHY_DP_BIT_RATE_SEL;
+
+// DP_PHY_DIG_MISC[3:0]
+typedef enum NV0073_CTRL_DFP_DISP_PHY_DP_SOR_SEL {
+    NV0073_CTRL_DFP_DISP_PHY_DP_SOR_SEL_NONE = 0,
+    NV0073_CTRL_DFP_DISP_PHY_DP_SOR_SEL_SOR0 = 1,
+    NV0073_CTRL_DFP_DISP_PHY_DP_SOR_SEL_SOR1 = 2,
+    NV0073_CTRL_DFP_DISP_PHY_DP_SOR_SEL_SOR2 = 3,
+    NV0073_CTRL_DFP_DISP_PHY_DP_SOR_SEL_SOR3 = 4,
+} NV0073_CTRL_DFP_DISP_PHY_DP_SOR_SEL;
+
+// Type-C mux operating mode (TOP_TYPEC_IPMUX_CTRL[1:0])
+typedef enum NV0073_CTRL_DFP_DISP_PHY_TYPEC_MODE {
+    NV0073_CTRL_DFP_DISP_PHY_TYPEC_MODE_USB4_2T2R = 0,
+    NV0073_CTRL_DFP_DISP_PHY_TYPEC_MODE_USB3_2T2R = 1,
+    NV0073_CTRL_DFP_DISP_PHY_TYPEC_MODE_DP_4T = 2,
+    NV0073_CTRL_DFP_DISP_PHY_TYPEC_MODE_DP_2T_USB3_1T1R = 3,
+} NV0073_CTRL_DFP_DISP_PHY_TYPEC_MODE;
+
+// Cable orientation (TOP_TYPEC_IPMUX_CTRL[2])
+typedef enum NV0073_CTRL_DFP_DISP_PHY_CABLE_ORIENT {
+    NV0073_CTRL_DFP_DISP_PHY_ORIENT_UNFLIPPED = 0,
+    NV0073_CTRL_DFP_DISP_PHY_ORIENT_FLIPPED = 1,
+} NV0073_CTRL_DFP_DISP_PHY_CABLE_ORIENT;
+
+// Safe-mode control (TOP_TYPEC_IPMUX_CTRL[3])
+typedef enum NV0073_CTRL_DFP_DISP_PHY_TYPEC_SAFE_MODE {
+    NV0073_CTRL_DFP_DISP_PHY_TYPEC_SAFE_MODE_ENABLED = 0,   // IP-MUX held in Safe-Mode
+    NV0073_CTRL_DFP_DISP_PHY_TYPEC_SAFE_MODE_ALT = 1,       // Safe-Mode disabled so Alt-Mode allowed
+} NV0073_CTRL_DFP_DISP_PHY_TYPEC_SAFE_MODE;
+
+// TPLL force-value codes (DA_XTP_LN_TPLL_SEL[15:8])
+typedef enum NV0073_CTRL_DFP_DISP_PHY_TPLL_FORCE_VAL {
+    NV0073_CTRL_DFP_DISP_PHY_TPLL_FORCE_RBR_UHBR13_5 = 57,  // RBR / UHBR13.5
+    NV0073_CTRL_DFP_DISP_PHY_TPLL_FORCE_HBR_HBR2 = 89,      // HBR / HBR2
+    NV0073_CTRL_DFP_DISP_PHY_TPLL_FORCE_HBR3 = 121,          // HBR3
+    NV0073_CTRL_DFP_DISP_PHY_TPLL_FORCE_UHBR10_UHBR20 = 26,  // UHBR10 / UHBR20
+} NV0073_CTRL_DFP_DISP_PHY_TPLL_FORCE_VAL;
+
+// PLL power-sequence state (DP_PHY_DIG_PLL_CTL_0[2:1])
+typedef enum NV0073_CTRL_DFP_DISP_PHY_PLL_PWR_STATE {
+    NV0073_CTRL_DFP_DISP_PHY_PLL_STATE_PD = 0,
+    NV0073_CTRL_DFP_DISP_PHY_PLL_STATE_BIAS_ON = 1,
+    NV0073_CTRL_DFP_DISP_PHY_PLL_STATE_PLL_ON = 2,
+    NV0073_CTRL_DFP_DISP_PHY_PLL_STATE_LANE_ON = 3,
+} NV0073_CTRL_DFP_DISP_PHY_PLL_PWR_STATE;
+
+// Supported DisplayPort data-rate capability (bits 5:2)
+typedef enum NV0073_CTRL_DFP_DISP_PHY_PD_CBL_DP_PROT {
+    NV0073_CTRL_DFP_DISP_PHY_PD_CBL_DP_PROT_NONE = 0,
+    NV0073_CTRL_DFP_DISP_PHY_PD_CBL_DP_PROT_UPTO_HBR3 = 1,
+    NV0073_CTRL_DFP_DISP_PHY_PD_CBL_DP_PROT_UHBR10_0 = 2,
+    NV0073_CTRL_DFP_DISP_PHY_PD_CBL_DP_PROT_UPTO_UHBR10_0 = 3,
+    NV0073_CTRL_DFP_DISP_PHY_PD_CBL_DP_PROT_UHBR20_0 = 4,
+    NV0073_CTRL_DFP_DISP_PHY_PD_CBL_DP_PROT_UPTO_HBR3_UHBR20_0 = 5,
+    NV0073_CTRL_DFP_DISP_PHY_PD_CBL_DP_PROT_UHBR10_0_UHBR20_0 = 6,
+    NV0073_CTRL_DFP_DISP_PHY_PD_CBL_DP_PROT_UPTO_UHBR20_0 = 7,
+} NV0073_CTRL_DFP_DISP_PHY_PD_CBL_DP_PROT;
+
+// SRC / SINK pin-sets advertised by the cable (bits 15:8 / 23:16)
+typedef enum NV0073_CTRL_DFP_DISP_PHY_PD_CBL_PIN_CAP {
+    NV0073_CTRL_DFP_DISP_PHY_PD_CBL_PIN_CD = 12,
+    NV0073_CTRL_DFP_DISP_PHY_PD_CBL_PIN_E = 16,
+} NV0073_CTRL_DFP_DISP_PHY_PD_CBL_PIN_CAP;
+
+// UHBR13.5 support is Boolean, using NvBool
+
+// Active-component type (bits 29:28)
+typedef enum NV0073_CTRL_DFP_DISP_PHY_PD_CBL_ACTIVE_COMP {
+    NV0073_CTRL_DFP_DISP_PHY_PD_CBL_ACTIVE_PASSIVE = 0,
+    NV0073_CTRL_DFP_DISP_PHY_PD_CBL_ACTIVE_RETIMER = 1,
+    NV0073_CTRL_DFP_DISP_PHY_PD_CBL_ACTIVE_REDRIVER = 2,
+    NV0073_CTRL_DFP_DISP_PHY_PD_CBL_ACTIVE_OPTICAL = 3,
+} NV0073_CTRL_DFP_DISP_PHY_PD_CBL_ACTIVE_COMP;
+
+// DP Alt-Mode version supported by the cable (bits 31:30)
+typedef enum NV0073_CTRL_DFP_DISP_PHY_PD_CBL_DPAM_VERS {
+    NV0073_CTRL_DFP_DISP_PHY_PD_CBL_DPAM_VERS_UPTO_2_0 = 0,
+    NV0073_CTRL_DFP_DISP_PHY_PD_CBL_DPAM_VERS_2_1_OR_LATER = 1,
+} NV0073_CTRL_DFP_DISP_PHY_PD_CBL_DPAM_VERS;
+
+// VCONN source indication (Cable-ID-B bit 0)
+typedef enum NV0073_CTRL_DFP_DISP_PHY_PD_CBL_VCONN_SRC {
+    NV0073_CTRL_DFP_DISP_PHY_PD_CBL_VCONN_SRC_DPTX = 0,
+    NV0073_CTRL_DFP_DISP_PHY_PD_CBL_VCONN_SRC_DPRX = 1,
+} NV0073_CTRL_DFP_DISP_PHY_PD_CBL_VCONN_SRC;
+
+// DP mode indicating which type of DP connection is active
+typedef enum NV0073_CTRL_DFP_DISP_PHY_DP_MODE {
+    NV0073_CTRL_DFP_DISP_PHY_DP_MODE_FSDP = 0,         // Full Size DP
+    NV0073_CTRL_DFP_DISP_PHY_DP_MODE_ALT_MODE = 1,     // DP Alt Mode
+    NV0073_CTRL_DFP_DISP_PHY_DP_MODE_TUNNELING = 2,     // DP Tunneling
+} NV0073_CTRL_DFP_DISP_PHY_DP_MODE;
+
+typedef struct NV0073_CTRL_DFP_DISP_PHY_PD_CABLE_ID_A_INFO {
+    NV0073_CTRL_DFP_DISP_PHY_PD_CBL_DP_PROT     dpProt;
+    NV0073_CTRL_DFP_DISP_PHY_PD_CBL_PIN_CAP     srcPinSet;
+    NV0073_CTRL_DFP_DISP_PHY_PD_CBL_PIN_CAP     sinkPinSet;
+    NvBool                                      bUhbr13_5;                          // bit 26
+    NV0073_CTRL_DFP_DISP_PHY_PD_CBL_ACTIVE_COMP activeComp;  // bits 29:28
+    NV0073_CTRL_DFP_DISP_PHY_PD_CBL_DPAM_VERS   dpamVers;    // bits 31:30
+} NV0073_CTRL_DFP_DISP_PHY_PD_CABLE_ID_A_INFO;
+
+typedef struct NV0073_CTRL_DFP_DISP_PHY_PD_CABLE_ID_B_INFO {
+    NV0073_CTRL_DFP_DISP_PHY_PD_CBL_VCONN_SRC vconnSrc;    // bit 0
+} NV0073_CTRL_DFP_DISP_PHY_PD_CABLE_ID_B_INFO;
+
+// DIA (Display Input Adapter) info for DP tunneling
+typedef struct NV0073_CTRL_DFP_DISP_PHY_DIA_INFO {
+    NV0073_CTRL_DFP_DISP_PHY_DP_SOR_SEL sorSel; // Which SOR for this DIA
+    NvBool                              bHpdActive; // HPD on the DIA (DP Tunneling Enabled)
+    NvBool                              bSorDpTunnelingEnabled; // SOR assigned to DIA (from sorSel) enabled for Tunneling
+    NvU32                               sorClkMeasuredKHz;  // Measured SOR clock rate in KHz (only valid for tunneling)
+    NvU32                               sorClkProgrammedKHz;  // Programmed SOR clock rate in KHz (only valid for tunneling)
+    NvBool                              bDownspreadEnabled; // 0.5% downspread enabled (DPCD 003h bit 0 && 107h bit 4)
+} NV0073_CTRL_DFP_DISP_PHY_DIA_INFO;
+
+typedef struct NV0073_CTRL_DFP_DISP_PHY_PADLINK_INFO {
+    // Type-C mux status
+    NV0073_CTRL_DFP_DISP_PHY_TYPEC_MODE         mode; // USB4_2T2R, etc
+    NV0073_CTRL_DFP_DISP_PHY_CABLE_ORIENT       cableOrient;
+    NvBool                                      bModeStatusDone; // Type-C IP-MUX has finished its "mode-change" power-down / power-up sequence when entering or exiting an alternate mode
+    NV0073_CTRL_DFP_DISP_PHY_TYPEC_SAFE_MODE    safeMode;
+
+    // Data-rate / PLL settings
+    NV0073_CTRL_DFP_DISP_PHY_TPLL_FORCE_VAL     tpllForceVal;
+    NvBool                                      bTpllForceEn; // 0 = let hardware pick the appropriate TPLL settings automatically, 1 = force the TPLL to use tpllForceVal.
+    NvBool                                      bPllPwrSeqEn; // 0 = normal automatic power-sequencer operation, 1 = override; the PHY obeys the explicit power state given in pllPwrSeqState.
+    NV0073_CTRL_DFP_DISP_PHY_PLL_PWR_STATE      pllPwrSeqState;
+    NV0073_CTRL_DFP_DISP_PHY_DP_BIT_RATE_SEL    bitRateSel;
+
+    // USB-PD cable identification
+    NV0073_CTRL_DFP_DISP_PHY_PD_CABLE_ID_A_INFO pdCableIdA;
+    NV0073_CTRL_DFP_DISP_PHY_PD_CABLE_ID_B_INFO pdCableIdB;
+
+    // HPD and DP mode info
+    NvBool                                      bHpdActive; // HPD status: active (high) or inactive (low)
+    NV0073_CTRL_DFP_DISP_PHY_DP_MODE            dpMode; // DP mode: FSDP, Alt Mode, or Tunneling
+    NV0073_CTRL_DFP_DISP_PHY_DP_SOR_SEL         sorSel; // SOR connected to padlink (for Alt Mode and FSDP)
+    NV0073_CTRL_DFP_DISP_PHY_DIA_INFO           diaInfo[2];
+
+    // SOR clock rate info
+    NvU32                                       sorClkMeasuredKHz; // Measured SOR clock rate in KHz (from NV_PDISP_SOR_CLK_METER)
+    NvU32                                       sorClkProgrammedKHz; // Programmed SOR clock rate in KHz (from DPCD 00100h)
+    NvBool                                      bDownspreadEnabled; // 0.5% downspread enabled (DPCD 003h bit 0 && 107h bit 4)
+} NV0073_CTRL_DFP_DISP_PHY_PADLINK_INFO;
+
+#define NV0073_CTRL_CMD_DFP_GET_DISP_PHY_INFO (0x731180U) /* finn: Evaluated from "(FINN_NV04_DISPLAY_COMMON_DFP_INTERFACE_ID << 8) | NV0073_CTRL_DFP_GET_DISP_PHY_INFO_PARAMS_MESSAGE_ID" */
+
+#define NV0073_CTRL_DFP_GET_DISP_PHY_INFO_PARAMS_MESSAGE_ID (0x80U)
+
+typedef struct NV0073_CTRL_DFP_GET_DISP_PHY_INFO_PARAMS {
+    NvU32                                     subDeviceInstance;
+
+    // eDP-wide settings
+    NV0073_CTRL_DFP_DISP_PHY_EDP_CLK_SRC      edpClkSrc;
+    NV0073_CTRL_DFP_DISP_PHY_EDP_PLL_FREQ_SEL edpPllFreq;
+
+    // Per-Pad-Link (DP0...DP3) information
+    NV0073_CTRL_DFP_DISP_PHY_PADLINK_INFO     padLink[NV0073_CTRL_DFP_DISP_DP_PADLINK_COUNT];
+} NV0073_CTRL_DFP_GET_DISP_PHY_INFO_PARAMS;
 
 /* _ctrl0073dfp_h_ */

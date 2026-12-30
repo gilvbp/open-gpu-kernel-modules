@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2022-2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2022-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -96,21 +96,30 @@ typedef struct NV00F1_CTRL_FABRIC_MEM_UNIMPORT_EVENT_DATA {
 } NV00F1_CTRL_FABRIC_MEM_UNIMPORT_EVENT_DATA;
 
 /*
- *  gpuFabricProbeHandle [IN]
+ *  gpuFabricProbeHandle
  *    Fabric probe handle of the remote GPU
  *
- *  key [IN]
+ *  key
  *    Key is used by the GFM in the MCFLA team response as an ID to allow the
  *    RM to correlate it with the MCFLA team request.
  *
- *  cliqueId [IN]
- *    Clique ID of the remote GPU being attached.
+ *  bwModeEpoch
+ *    Currently active bwModeEpoch of the remote GPU being attached.
+ *
+ *  pageSize
+ *    Client selected page size of the remote GPU being attached.
+ *
+ *  clique
+ *    Clique of the remote GPU being attached.
  *
  *  index
  *    Index of the export object to which the memory object is attached.
  *
  *  exportNodeId
  *    ID of the exporter node where memory will be imported.
+ *
+ *  bwMode
+ *    Currently active bwMode of the remote GPU being attached
  *
  *  exportUuid
  *    Universally unique identifier of the export object. This is extracted
@@ -119,22 +128,29 @@ typedef struct NV00F1_CTRL_FABRIC_MEM_UNIMPORT_EVENT_DATA {
 typedef struct NV00F1_CTRL_ATTACH_REMOTE_GPU_EVENT_DATA {
     NV_DECLARE_ALIGNED(NvU64 gpuFabricProbeHandle, 8);
     NV_DECLARE_ALIGNED(NvU64 key, 8);
-    NvU32 cliqueId;
+    NV_DECLARE_ALIGNED(NvU64 bwModeEpoch, 8);
+    NV_DECLARE_ALIGNED(NvU64 pageSize, 8);
+    NV_DECLARE_ALIGNED(NvU64 clique, 8);
     NvU16 index;
     NvU16 exportNodeId;
+    NvU16 bwMode;
     NvU8  exportUuid[NV_MEM_EXPORT_UUID_LEN];
 } NV00F1_CTRL_ATTACH_REMOTE_GPU_EVENT_DATA;
 
 /*
  *  gpuId
- *    GPU ID of the GPU whose cliqueID has changed.
+ *    GPU ID of the GPU whose clique has changed.
  *
- *  cliqueId
- *    Clique ID of the GPU.
+ *  clique
+ *    New clique of the GPU.
+ *
+ *  oldClique
+ *    Old clique of the GPU.
  */
 typedef struct NV00F1_CTRL_CLIQUE_ID_CHANGE_GPU_EVENT_DATA {
     NvU32 gpuId;
-    NvU32 cliqueId;
+    NV_DECLARE_ALIGNED(NvU64 clique, 8);
+    NV_DECLARE_ALIGNED(NvU64 oldClique, 8);
 } NV00F1_CTRL_CLIQUE_ID_CHANGE_GPU_EVENT_DATA;
 
 /*
@@ -159,7 +175,7 @@ typedef struct NV00F1_CTRL_FABRIC_EVENT {
         NV_DECLARE_ALIGNED(NV00F1_CTRL_FABRIC_MEM_IMPORT_EVENT_DATA import, 8);
         NV_DECLARE_ALIGNED(NV00F1_CTRL_FABRIC_MEM_UNIMPORT_EVENT_DATA unimport, 8);
         NV_DECLARE_ALIGNED(NV00F1_CTRL_ATTACH_REMOTE_GPU_EVENT_DATA attach, 8);
-        NV00F1_CTRL_CLIQUE_ID_CHANGE_GPU_EVENT_DATA cliqueIdChange;
+        NV_DECLARE_ALIGNED(NV00F1_CTRL_CLIQUE_ID_CHANGE_GPU_EVENT_DATA cliqueIdChange, 8);
     } data;
 } NV00F1_CTRL_FABRIC_EVENT;
 

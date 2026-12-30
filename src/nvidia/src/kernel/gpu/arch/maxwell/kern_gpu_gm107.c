@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -31,9 +31,15 @@
 #include "published/maxwell/gm107/dev_nv_xve.h"
 #include "published/maxwell/gm107/dev_nv_xve1.h"
 #include "published/maxwell/gm107/dev_fuse.h"
+#include "published/maxwell/gm107/dev_pmc.h"
 #include "published/maxwell/gm107/dev_pri_ringstation_sys.h"
 
 #include "ctrl/ctrl0080/ctrl0080gpu.h" // NV0080_CTRL_GPU_GET_SRIOV_CAPS_PARAMS
+
+#define GM107_PCI_CLASS_CODE_PROGRAMMING_INTERFACE_SHIFT 0
+#define GM107_PCI_CLASS_CODE_SUB_CLASS_SHIFT             8
+#define GM107_PCI_CLASS_CODE_BASE_CLASS_SHIFT            16
+#define GM107_PCI_CLASS_CODE_FIELD_MASK                  0xff
 
 /*!
  * @brief Returns SR-IOV capabilities
@@ -378,14 +384,45 @@ gpuHandleSanityCheckRegReadError_GM107
         FLD_TEST_DRF(_PBUS, _INTR_0, _PRI_FECSERR, _PENDING, intr) ||
         FLD_TEST_DRF(_PBUS, _INTR_0, _PRI_TIMEOUT, _PENDING, intr))
     {
-#if NV_PRINTF_STRINGS_ALLOWED
-        const char *errorString = "Unknown SYS_PRI_ERROR_CODE";
+        //
+        // Rate-limit identical prints: allow first 2 per 1-second window,
+        // suppress the rest, and emit a summary when the message changes
+        // or the window expires (Bug 6265510).
+        //
+        NvU64 nowNs = osGetMonotonicTimeNs();
+        NvBool bSame = (addr == pGpu->priReadErrLastAddr) &&
+                       (value == pGpu->priReadErrLastValue);
 
-        gpuGetSanityCheckRegReadError_HAL(pGpu, value,
-                                          &errorString);
-        NV_PRINTF(LEVEL_ERROR,
-                  "Possible bad register read: addr: 0x%x,  regvalue: 0x%x,  error code: %s\n",
-                  addr, value, errorString);
+        if (!bSame || (nowNs - pGpu->priReadErrTimeNs) >= NSEC_PER_SEC)
+        {
+            if (pGpu->priReadErrCount > 2)
+            {
+                NV_PRINTF(LEVEL_ERROR,
+                          "Possible bad register read: addr: 0x%x,  regvalue: 0x%x  suppressed %u times\n",
+                          pGpu->priReadErrLastAddr,
+                          pGpu->priReadErrLastValue,
+                          pGpu->priReadErrCount - 2);
+            }
+
+            pGpu->priReadErrTimeNs   = nowNs;
+            pGpu->priReadErrLastAddr  = addr;
+            pGpu->priReadErrLastValue = value;
+            pGpu->priReadErrCount     = 0;
+        }
+
+        if (++pGpu->priReadErrCount > 2)
+            return;
+
+#if NV_PRINTF_STRINGS_ALLOWED
+        {
+            const char *errorString = "Unknown SYS_PRI_ERROR_CODE";
+
+            gpuGetSanityCheckRegReadError_HAL(pGpu, value,
+                                              &errorString);
+            NV_PRINTF(LEVEL_ERROR,
+                      "Possible bad register read: addr: 0x%x,  regvalue: 0x%x,  error code: %s\n",
+                      addr, value, errorString);
+        }
 #else // NV_PRINTF_STRINGS_ALLOWED
         NV_PRINTF(LEVEL_ERROR,
                   "Possible bad register read: addr: 0x%x,  regvalue: 0x%x\n",
@@ -399,12 +436,24 @@ void
 gpuGetIdInfo_GM107(OBJGPU *pGpu)
 {
     NvU32 data;
+    NvU32 classCode;
 
     if (NV_OK != GPU_BUS_CFG_RD32(pGpu, NV_XVE_REV_ID, &data))
     {
         NV_PRINTF(LEVEL_ERROR, "unable to read NV_XVE_REV_ID\n");
         return;
     }
+
+    classCode = GPU_DRF_VAL(_XVE, _REV_ID, _CLASS_CODE, data);
+    pGpu->idInfo.PCIProgrammingInterface =
+        (classCode >> GM107_PCI_CLASS_CODE_PROGRAMMING_INTERFACE_SHIFT) &
+        GM107_PCI_CLASS_CODE_FIELD_MASK;
+    pGpu->idInfo.PCISubClass =
+        (classCode >> GM107_PCI_CLASS_CODE_SUB_CLASS_SHIFT) &
+        GM107_PCI_CLASS_CODE_FIELD_MASK;
+    pGpu->idInfo.PCIBaseClass =
+        (classCode >> GM107_PCI_CLASS_CODE_BASE_CLASS_SHIFT) &
+        GM107_PCI_CLASS_CODE_FIELD_MASK;
 
     // we only need the FIB and MASK values
     pGpu->idInfo.PCIRevisionID = (data & ~GPU_DRF_SHIFTMASK(NV_XVE_REV_ID_CLASS_CODE));
@@ -425,155 +474,6 @@ gpuGetIdInfo_GM107(OBJGPU *pGpu)
     pGpu->idInfo.PCIDeviceID = data;
 
 }
-
-
-// See gpuChildOrderList_GM200 for documentation
-static const GPUCHILDORDER
-gpuChildOrderList_GM107[] =
-{
-    {classId(OBJBIF),             GCO_ALL},
-    {classId(KernelBif),          GCO_ALL},
-    {classId(NvDebugDump),        GCO_ALL},
-    {classId(ClockManager),       GCO_ALL},
-    {classId(Pmgr),               GCO_ALL},
-    {classId(OBJVOLT),            GCO_ALL},
-    {classId(OBJMC),              GCO_ALL},
-    {classId(KernelMc),           GCO_ALL},
-    {classId(PrivRing),           GCO_ALL},
-    {classId(SwIntr),             GCO_ALL},
-    {classId(Intr),               GCO_ALL},
-    {classId(OBJTMR),             GCO_ALL},
-    {classId(Therm),              GCO_ALL},
-    {classId(OBJHSHUBMANAGER),    GCO_ALL},
-    {classId(Hshub),              GCO_ALL},
-    {classId(MemorySystem),       GCO_ALL},
-    {classId(KernelMemorySystem), GCO_ALL},
-    {classId(MemoryManager),      GCO_ALL},
-    {classId(OBJHDACODEC),        GCO_ALL},
-    {classId(OBJGMMU),            GCO_ALL},
-    {classId(KernelGmmu),         GCO_ALL},
-    {classId(OBJBUS),             GCO_ALL},
-    {classId(KernelBus),          GCO_ALL},
-    {classId(VirtMemAllocator),   GCO_LIST_INIT},
-
-    {classId(OBJDISP),            GCO_LIST_INIT | GCO_LIST_DESTROY},
-    {classId(KernelDisplay),      GCO_LIST_INIT | GCO_LIST_DESTROY},
-    {classId(OBJHDA),             GCO_LIST_INIT | GCO_LIST_DESTROY},
-    {classId(Fan),             GCO_LIST_INIT | GCO_LIST_DESTROY},
-    {classId(VirtMemAllocator),   GCO_LIST_DESTROY},
-    {classId(Pmu),                GCO_ALL},
-    {classId(KernelPmu),          GCO_ALL},
-    {classId(Lpwr   ),            GCO_ALL},
-    {classId(Perf),               GCO_ALL},                        // Perf is after PMU for perfmon_sampling to work
-    {classId(KernelPerf),         GCO_ALL},
-    {classId(VirtMemAllocator),   GCO_LIST_LOAD | GCO_LIST_UNLOAD},
-    {classId(GraphicsManager),    GCO_ALL},
-    {classId(MIGManager),         GCO_ALL},
-    {classId(KernelMIGManager),   GCO_ALL},
-    {classId(KernelGraphicsManager), GCO_ALL},
-    {classId(Graphics),           GCO_ALL},
-    {classId(KernelGraphics),     GCO_ALL},
-    {classId(OBJBSP),             GCO_ALL},
-    {classId(OBJCIPHER),          GCO_ALL},
-    {classId(OBJDISP),            GCO_LIST_LOAD | GCO_LIST_UNLOAD}, // Display is *after* cipher so that hdcp keys can be loaded.
-    {classId(KernelDisplay),      GCO_LIST_LOAD | GCO_LIST_UNLOAD}, // Display is *after* cipher so that hdcp keys can be loaded.
-    {classId(OBJHDA),             GCO_LIST_LOAD | GCO_LIST_UNLOAD},
-    {classId(Fan),             GCO_LIST_LOAD | GCO_LIST_UNLOAD},
-    {classId(OBJCE),              GCO_ALL},
-    {classId(KernelCE),           GCO_ALL},
-    {classId(OBJMSENC),           GCO_ALL},
-    {classId(OBJSEC2),            GCO_ALL},
-    {classId(KernelFifo),              GCO_ALL},
-    {classId(OBJFIFO),            GCO_ALL},
-    {classId(OBJDPAUX),           GCO_ALL},
-    {classId(OBJINFOROM),         GCO_ALL},
-    {classId(OBJGPULOG),          GCO_LIST_INIT | GCO_LIST_LOAD},
-    {classId(OBJGPUMON),          GCO_ALL},
-    {classId(OBJGPULOG),          GCO_LIST_UNLOAD | GCO_LIST_DESTROY},
-    {classId(KernelHwpm),         GCO_ALL},
-    {classId(OBJHWPM),            GCO_ALL},
-    {classId(OBJSWENG),           GCO_ALL},
-    {classId(OBJGRIDDISPLAYLESS), GCO_ALL},
-};
-
-
-// See gpuChildOrderList_GM200 for documentation
-const GPUCHILDORDER *
-gpuGetChildrenOrder_GM107(OBJGPU *pGpu, NvU32 *pNumEntries)
-{
-    *pNumEntries = NV_ARRAY_ELEMENTS(gpuChildOrderList_GM107);
-    return gpuChildOrderList_GM107;
-}
-
-// See gpuChildrenPresent_GM200 for documentation on GPUCHILDPRESENT
-static const GPUCHILDPRESENT gpuChildrenPresent_GM107[] =
-{
-    GPU_CHILD_PRESENT(OBJTMR, 1),
-    GPU_CHILD_PRESENT(KernelMIGManager, 1),
-    GPU_CHILD_PRESENT(KernelGraphicsManager, 1),
-    GPU_CHILD_PRESENT(KernelRc, 1),
-    GPU_CHILD_PRESENT(Intr, 1),
-    GPU_CHILD_PRESENT(NvDebugDump, 1),
-    GPU_CHILD_PRESENT(OBJSWENG, 1),
-    GPU_CHILD_PRESENT(KernelBif, 1),
-    GPU_CHILD_PRESENT(KernelBus, 1),
-    GPU_CHILD_PRESENT(KernelCE, 3),
-    GPU_CHILD_PRESENT(KernelDisplay, 1),
-    GPU_CHILD_PRESENT(VirtMemAllocator, 1),
-    GPU_CHILD_PRESENT(KernelMemorySystem, 1),
-    GPU_CHILD_PRESENT(MemoryManager, 1),
-    GPU_CHILD_PRESENT(KernelFifo, 1),
-    GPU_CHILD_PRESENT(KernelGmmu, 1),
-    GPU_CHILD_PRESENT(KernelGraphics, 1),
-    GPU_CHILD_PRESENT(KernelHwpm, 1),
-    GPU_CHILD_PRESENT(KernelMc, 1),
-    GPU_CHILD_PRESENT(SwIntr, 1),
-    GPU_CHILD_PRESENT(KernelPerf, 1),
-    GPU_CHILD_PRESENT(KernelPmu, 1),
-};
-
-const GPUCHILDPRESENT *
-gpuGetChildrenPresent_GM107(OBJGPU *pGpu, NvU32 *pNumEntries)
-{
-    *pNumEntries = NV_ARRAY_ELEMENTS(gpuChildrenPresent_GM107);
-    return gpuChildrenPresent_GM107;
-}
-
-
-
-// See gpuChildrenPresent_GM200 for documentation on GPUCHILDPRESENT
-static const GPUCHILDPRESENT gpuChildrenPresent_GM108[] =
-{
-    GPU_CHILD_PRESENT(OBJTMR, 1),
-    GPU_CHILD_PRESENT(KernelMIGManager, 1),
-    GPU_CHILD_PRESENT(KernelGraphicsManager, 1),
-    GPU_CHILD_PRESENT(KernelRc, 1),
-    GPU_CHILD_PRESENT(Intr, 1),
-    GPU_CHILD_PRESENT(NvDebugDump, 1),
-    GPU_CHILD_PRESENT(OBJSWENG, 1),
-    GPU_CHILD_PRESENT(KernelBif, 1),
-    GPU_CHILD_PRESENT(KernelBus, 1),
-    GPU_CHILD_PRESENT(KernelCE, 3),
-    GPU_CHILD_PRESENT(VirtMemAllocator, 1),
-    GPU_CHILD_PRESENT(KernelMemorySystem, 1),
-    GPU_CHILD_PRESENT(MemoryManager, 1),
-    GPU_CHILD_PRESENT(KernelFifo, 1),
-    GPU_CHILD_PRESENT(KernelGmmu, 1),
-    GPU_CHILD_PRESENT(KernelGraphics, 1),
-    GPU_CHILD_PRESENT(KernelHwpm, 1),
-    GPU_CHILD_PRESENT(KernelMc, 1),
-    GPU_CHILD_PRESENT(SwIntr, 1),
-    GPU_CHILD_PRESENT(KernelPerf, 1),
-    GPU_CHILD_PRESENT(KernelPmu, 1),
-};
-
-const GPUCHILDPRESENT *
-gpuGetChildrenPresent_GM108(OBJGPU *pGpu, NvU32 *pNumEntries)
-{
-    *pNumEntries = NV_ARRAY_ELEMENTS(gpuChildrenPresent_GM108);
-    return gpuChildrenPresent_GM108;
-}
-
 
 // GM200 used on all later GPUs
 
@@ -607,6 +507,8 @@ gpuChildOrderList_GM200[] =
 {
     {classId(OBJVBIOS),           GCO_ALL},
     {classId(ConfidentialCompute),      GCO_ALL},
+    {classId(Spdm),               GCO_ALL},
+    {classId(TdispMgr),              GCO_ALL},
     {classId(Pxuc),               GCO_ALL},
     {classId(OBJBIF),             GCO_ALL},
     {classId(KernelBif),          GCO_ALL},
@@ -641,10 +543,12 @@ gpuChildOrderList_GM200[] =
     {classId(OBJACR),             GCO_LIST_LOAD | GCO_LIST_UNLOAD | GCO_LIST_DESTROY},
     {classId(Pmu),                GCO_LIST_LOAD | GCO_LIST_UNLOAD | GCO_LIST_DESTROY},
     {classId(KernelPmu),          GCO_LIST_LOAD | GCO_LIST_UNLOAD | GCO_LIST_DESTROY},
+    {classId(KernelOob),          GCO_ALL},
     {classId(Gsp),                GCO_ALL},
     {classId(OBJFSP),             GCO_ALL},
     {classId(KernelFsp),          GCO_ALL},
     {classId(OBJFBFLCN),          GCO_ALL},
+    {classId(Lpsec),              GCO_ALL},
     {classId(Lpwr   ),            GCO_LIST_LOAD | GCO_LIST_UNLOAD | GCO_LIST_DESTROY},
     {classId(Perf),               GCO_LIST_LOAD | GCO_LIST_UNLOAD | GCO_LIST_DESTROY}, // LOAD Perf is after PMU for perfmon_sampling to work
     {classId(KernelPerf),         GCO_LIST_LOAD | GCO_LIST_UNLOAD | GCO_LIST_DESTROY},
@@ -653,6 +557,7 @@ gpuChildOrderList_GM200[] =
     {classId(OBJHDA),             GCO_LIST_DESTROY},
     {classId(Fan),             GCO_LIST_DESTROY},
     {classId(VirtMemAllocator),   GCO_ALL},
+    {classId(KernelHFRP),         GCO_ALL},
     {classId(OBJDISP),            GCO_LIST_INIT},
     {classId(KernelDisplay),      GCO_LIST_INIT},
     {classId(OBJHDA),             GCO_LIST_INIT},
@@ -706,86 +611,6 @@ gpuGetChildrenOrder_GM200(OBJGPU *pGpu, NvU32 *pNumEntries)
 {
     *pNumEntries = NV_ARRAY_ELEMENTS(gpuChildOrderList_GM200);
     return gpuChildOrderList_GM200;
-}
-
-//
-// List of GPU children that present for the chip. List entries contain
-// {CLASS-ID, # of instances} pairs, e.g.: {CE, 2} is 2 instance of OBJCE. This
-// list controls only engine presence. Order is defined by
-// gpuGetChildrenOrder_HAL.
-//
-// IMPORTANT: This function is to be deleted. Engine removal should instead be
-// handled by <eng>ConstructEngine returning NV_ERR_NOT_SUPPORTED. PLEASE DO NOT
-// FORK THIS LIST!
-//
-// List entries contain {CLASS-ID, # of instances} pairs.
-//
-static const GPUCHILDPRESENT gpuChildrenPresent_GM200[] =
-{
-    GPU_CHILD_PRESENT(OBJTMR, 1),
-    GPU_CHILD_PRESENT(KernelMIGManager, 1),
-    GPU_CHILD_PRESENT(KernelGraphicsManager, 1),
-    GPU_CHILD_PRESENT(KernelRc, 1),
-    GPU_CHILD_PRESENT(Intr, 1),
-    GPU_CHILD_PRESENT(NvDebugDump, 1),
-    GPU_CHILD_PRESENT(OBJSWENG, 1),
-    GPU_CHILD_PRESENT(KernelBif, 1),
-    GPU_CHILD_PRESENT(KernelBus, 1),
-    GPU_CHILD_PRESENT(KernelCE, 3),
-    GPU_CHILD_PRESENT(KernelDisplay, 1),
-    GPU_CHILD_PRESENT(VirtMemAllocator, 1),
-    GPU_CHILD_PRESENT(KernelMemorySystem, 1),
-    GPU_CHILD_PRESENT(MemoryManager, 1),
-    GPU_CHILD_PRESENT(KernelFifo, 1),
-    GPU_CHILD_PRESENT(KernelGmmu, 1),
-    GPU_CHILD_PRESENT(KernelGraphics, 1),
-    GPU_CHILD_PRESENT(KernelHwpm, 1),
-    GPU_CHILD_PRESENT(KernelMc, 1),
-    GPU_CHILD_PRESENT(SwIntr, 1),
-    GPU_CHILD_PRESENT(KernelPerf, 1),
-    GPU_CHILD_PRESENT(KernelPmu, 1),
-};
-
-const GPUCHILDPRESENT *
-gpuGetChildrenPresent_GM200(OBJGPU *pGpu, NvU32 *pNumEntries)
-{
-    *pNumEntries = NV_ARRAY_ELEMENTS(gpuChildrenPresent_GM200);
-    return gpuChildrenPresent_GM200;
-}
-
-
-// See gpuChildrenPresent_GM200 for documentation on GPUCHILDPRESENT
-static const GPUCHILDPRESENT gpuChildrenPresent_GM206[] =
-{
-    GPU_CHILD_PRESENT(OBJTMR, 1),
-    GPU_CHILD_PRESENT(KernelMIGManager, 1),
-    GPU_CHILD_PRESENT(KernelGraphicsManager, 1),
-    GPU_CHILD_PRESENT(KernelRc, 1),
-    GPU_CHILD_PRESENT(Intr, 1),
-    GPU_CHILD_PRESENT(NvDebugDump, 1),
-    GPU_CHILD_PRESENT(OBJSWENG, 1),
-    GPU_CHILD_PRESENT(KernelBif, 1),
-    GPU_CHILD_PRESENT(KernelBus, 1),
-    GPU_CHILD_PRESENT(KernelCE, 3),
-    GPU_CHILD_PRESENT(KernelDisplay, 1),
-    GPU_CHILD_PRESENT(VirtMemAllocator, 1),
-    GPU_CHILD_PRESENT(KernelMemorySystem, 1),
-    GPU_CHILD_PRESENT(MemoryManager, 1),
-    GPU_CHILD_PRESENT(KernelFifo, 1),
-    GPU_CHILD_PRESENT(KernelGmmu, 1),
-    GPU_CHILD_PRESENT(KernelGraphics, 1),
-    GPU_CHILD_PRESENT(KernelHwpm, 1),
-    GPU_CHILD_PRESENT(KernelMc, 1),
-    GPU_CHILD_PRESENT(SwIntr, 1),
-    GPU_CHILD_PRESENT(KernelPerf, 1),
-    GPU_CHILD_PRESENT(KernelPmu, 1),
-};
-
-const GPUCHILDPRESENT *
-gpuGetChildrenPresent_GM206(OBJGPU *pGpu, NvU32 *pNumEntries)
-{
-    *pNumEntries = NV_ARRAY_ELEMENTS(gpuChildrenPresent_GM206);
-    return gpuChildrenPresent_GM206;
 }
 
 /*!
@@ -974,4 +799,18 @@ if (DRF_VAL(_PPRIV, _SYS_PRI_ERROR, _CODE, value) == err) \
     PRI_ERROR(NV_PPRIV_SYS_PRI_ERROR_CODE_FECS_DEAD_RING);
     PRI_ERROR(NV_PPRIV_SYS_PRI_ERROR_CODE_FECS_TRAP);
     PRI_ERROR(NV_PPRIV_SYS_PRI_ERROR_CODE_FECS_PRI_CLIENT_ERR);
+}
+
+/*!
+ *  @brief Get absolute BAR0 address of PMC_BOOT_0.
+ *
+ *  Pre-Blackwell layout: PMC is anchored at BAR0 offset 0.
+ */
+NvU32
+gpuGetPmcBoot0Addr_GM107
+(
+    OBJGPU *pGpu
+)
+{
+    return NV_PMC_BOOT_0;
 }

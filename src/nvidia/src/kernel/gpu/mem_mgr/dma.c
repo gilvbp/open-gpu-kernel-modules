@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -40,6 +40,7 @@
 #include "diagnostics/profiler.h"
 #include "mem_mgr/vaspace.h"
 #include "mem_mgr/gpu_vaspace.h"
+#include "mem_mgr/fabric_vaspace.h"
 #include "mem_mgr/virtual_mem.h"
 #include "rmapi/mapping_list.h"
 #include "class/cl0000.h"
@@ -53,7 +54,6 @@
 #include "gpu/device/device.h"
 #include "gpu/subdevice/subdevice.h"
 #include "gpu/bus/kern_bus.h"
-#include "platform/sli/sli.h"
 #include "containers/eheap_old.h"
 
 /*!
@@ -85,9 +85,9 @@ dmaAllocMap_IMPL
 {
     KernelMIGManager *pKernelMIGManager = GPU_GET_KERNEL_MIG_MANAGER(pGpu);
     NV_STATUS         status = NV_OK;
-    NvU32             p2p;
     NvU64             vaddr;
     NvU32             dmaAllocMapFlag;
+    NvU32             dmaAllocMapFlag2;
     NvU64             baseVirtAddr;
     NvU64             virtSize;
     NvU32             swizzId = KMIGMGR_SWIZZID_INVALID;
@@ -96,34 +96,12 @@ dmaAllocMap_IMPL
 
     NV_ASSERT(pVirtualMemory != NULL);
 
-    p2p = DRF_VAL(OS46, _FLAGS, _P2P_ENABLE, pDmaMappingInfo->Flags);
-
-    //
-    // By default any fabric memory should be mapped as peer memory. So, don't honor
-    // any P2P flags.
-    //
-    if (
-        (memdescGetAddressSpace(pDmaMappingInfo->pMemDesc) == ADDR_FABRIC_MC) ||
-        (memdescGetAddressSpace(pDmaMappingInfo->pMemDesc) == ADDR_FABRIC_V2))
-    {
-        p2p  = 0;
-    }
-
-    if ((p2p == NVOS46_FLAGS_P2P_ENABLE_NOSLI) && IsSLIEnabled(pGpu))
-    {
-        NvU32 deviceInst  = gpuGetDeviceInstance(pGpu);
-        NvU32 subDevIdTgt = DRF_VAL(OS46, _FLAGS, _P2P_SUBDEV_ID_TGT, pDmaMappingInfo->Flags);
-
-        pGpu = gpumgrGetGpuFromSubDeviceInst(deviceInst, subDevIdTgt);
-        gpumgrSetBcEnabledStatus(pGpu, NV_FALSE);
-        pDma = GPU_GET_DMA(pGpu);
-    }
-
     //
     // Temporarily set _DMA_UNICAST_REUSE_ALLOC for NV50_MEMORY_VIRTUAL since that
     // class has already assigned VA space and allocated PTEs.
     //
     dmaAllocMapFlag = pDmaMappingInfo->Flags;
+    dmaAllocMapFlag2 = pDmaMappingInfo->Flags2;
     if (pVirtualMemory->bReserveVaOnAlloc)
         dmaAllocMapFlag = FLD_SET_DRF(OS46, _FLAGS, _DMA_UNICAST_REUSE_ALLOC, _TRUE, dmaAllocMapFlag);
 
@@ -178,19 +156,14 @@ dmaAllocMap_IMPL
                                  pVAS,
                                  pDmaMappingInfo->pMemDesc,
                                  &vaddr,
-                                 dmaAllocMapFlag,  // Use locally updated dmaAllocMapFlag
+                                 dmaAllocMapFlag,  // Use locally updated dmaAllocMapFlags
+                                 dmaAllocMapFlag2,
                                  &mapInfo,
                                  swizzId);
 
     if (status == NV_OK)
     {
         pDmaMappingInfo->DmaOffset = vaddr;
-    }
-
-    if ((p2p == NVOS46_FLAGS_P2P_ENABLE_NOSLI) && IsSLIEnabled(pGpu))
-    {
-        pGpu = gpumgrGetParentGPU(pGpu);
-        gpumgrSetBcEnabledStatus(pGpu, NV_TRUE);
     }
 
     return status;
@@ -223,19 +196,7 @@ dmaFreeMap_IMPL
 )
 {
     NV_STATUS status = NV_OK;
-    NvU32     p2p, subDevIdTgt;
-    NvU32     deviceInst = gpuGetDeviceInstance(pGpu);
     CLI_DMA_ALLOC_MAP_INFO mapInfo;
-
-    p2p =  DRF_VAL(OS46, _FLAGS, _P2P_ENABLE, pDmaMappingInfo->Flags);
-    subDevIdTgt = DRF_VAL(OS46, _FLAGS, _P2P_SUBDEV_ID_TGT, pDmaMappingInfo->Flags);
-
-    if ((p2p == NVOS46_FLAGS_P2P_ENABLE_NOSLI) && IsSLIEnabled(pGpu))
-    {
-        pGpu = gpumgrGetGpuFromSubDeviceInst(deviceInst, subDevIdTgt);
-        gpumgrSetBcEnabledStatus(pGpu, NV_FALSE);
-        pDma = GPU_GET_DMA(pGpu);
-    }
 
     mapInfo.pVirtualMemory  = pVirtualMemory;
     mapInfo.pMemory         = NULL;
@@ -244,12 +205,6 @@ dmaFreeMap_IMPL
     // free mapping in context dma
     status = dmaFreeMapping_HAL(pGpu, pDma, pVAS, pDmaMappingInfo->DmaOffset,
                                 pDmaMappingInfo->pMemDesc, flags, &mapInfo);
-
-    if ((p2p == NVOS46_FLAGS_P2P_ENABLE_NOSLI) && IsSLIEnabled(pGpu))
-    {
-        pGpu = gpumgrGetParentGPU(pGpu);
-        gpumgrSetBcEnabledStatus(pGpu, NV_TRUE);
-    }
 
     return status;
 }
@@ -275,9 +230,12 @@ deviceCtrlCmdDmaGetPteInfo_IMPL
 
     NV_ASSERT_OR_RETURN(rmapiLockIsOwner() && rmGpuLockIsOwner(), NV_ERR_INVALID_LOCK_STATE);
 
-    NV_CHECK_OK_OR_RETURN(LEVEL_WARNING,
-                          vaspaceGetByHandleOrDeviceDefault(RES_GET_CLIENT(pDevice), pRmCtrlParams->hObject,
-                                                            pParams->hVASpace, &pVAS));
+    if (pVAS == NULL)
+    {
+        NV_CHECK_OK_OR_RETURN(LEVEL_WARNING,
+            vaspaceGetByHandleOrDeviceDefault(RES_GET_CLIENT(pDevice), pRmCtrlParams->hObject,
+                                              pParams->hVASpace, &pVAS));
+    }
 
     status = vaspaceGetPteInfo(pVAS, pGpu, pParams, NULL);
     if (status != NV_OK)
@@ -303,8 +261,8 @@ deviceCtrlCmdDmaUpdatePde2_IMPL
 {
     OBJGPU      *pGpu       = GPU_RES_GET_GPU(pDevice);;
     OBJVASPACE  *pVAS       = NULL;
+    OBJGVASPACE *pGVAS      = NULL;
     NV_STATUS    status     = NV_OK;
-    NvBool       bBcState   = NV_TRUE;
     CALL_CONTEXT *pCallContext = resservGetTlsCallContext();
 
     NV_ASSERT_OR_RETURN(rmapiLockIsOwner() && rmGpuLockIsOwner(), NV_ERR_INVALID_LOCK_STATE);
@@ -324,39 +282,13 @@ deviceCtrlCmdDmaUpdatePde2_IMPL
                           vaspaceGetByHandleOrDeviceDefault(RES_GET_CLIENT(pDevice), RES_GET_HANDLE(pDevice),
                                                             pParams->hVASpace, &pVAS));
 
-    // Force to UC if client passed in sub-device handle.
-    if (0 != pParams->subDeviceId)
+    pGVAS = dynamicCast(pVAS, OBJGVASPACE);
+    if (pGVAS == NULL)
     {
-        bBcState = gpumgrGetBcEnabledStatus(pGpu);
-
-        pGpu = gpumgrGetGpuFromSubDeviceInst(gpuGetDeviceInstance(pGpu),
-                                             pParams->subDeviceId - 1);
-        gpumgrSetBcEnabledStatus(pGpu, NV_FALSE);
+        return NV_ERR_NOT_SUPPORTED;
     }
 
-    SLI_LOOP_START(SLI_LOOP_FLAGS_BC_ONLY)
-    {
-        OBJGVASPACE *pGVAS = dynamicCast(pVAS, OBJGVASPACE);
-        if (pGVAS == NULL)
-        {
-            status = NV_ERR_NOT_SUPPORTED;
-            SLI_LOOP_BREAK;
-        }
-        status = gvaspaceUpdatePde2(pGVAS, pGpu, pParams);
-        if (status != NV_OK)
-        {
-            SLI_LOOP_BREAK;
-        }
-    }
-    SLI_LOOP_END
-
-    // Restore BC if required.
-    if (0 != pParams->subDeviceId)
-    {
-        gpumgrSetBcEnabledStatus(pGpu, bBcState);
-    }
-
-    return status;
+    return gvaspaceUpdatePde2(pGVAS, pGpu, pParams);
 }
 
 //
@@ -408,8 +340,8 @@ deviceCtrlCmdDmaSetVASpaceSize_IMPL
     }
 
     OBJGVASPACE *pGVAS = dynamicCast(pVAS, OBJGVASPACE);
-    NV_ASSERT_OR_RETURN(pGVAS != NULL, NV_ERR_NOT_SUPPORTED);
-    NV_ASSERT_OK_OR_RETURN(gvaspaceResize(pGVAS, pParams));
+    NV_CHECK_OR_RETURN(LEVEL_ERROR, pGVAS != NULL, NV_ERR_NOT_SUPPORTED);
+    NV_CHECK_OK_OR_RETURN(LEVEL_ERROR, gvaspaceResize(pGVAS, pParams));
 
     return NV_OK;
 }
@@ -431,82 +363,102 @@ deviceCtrlCmdDmaSetPageDirectory_IMPL
     NvHandle        hDevice     = RES_GET_HANDLE(pDevice);
     OBJGPU         *pGpu        = GPU_RES_GET_GPU(pDevice);
     OBJVASPACE     *pVAS;
+    OBJGVASPACE    *pGVAS;
     NV_STATUS       status      = NV_OK;
-    NvBool          bBcState    = NV_FALSE;
 
     NV_ASSERT_OR_RETURN(rmapiLockIsOwner() && rmGpuLockIsOwner(), NV_ERR_INVALID_LOCK_STATE);
 
-    if (IS_VIRTUAL(pGpu) || IS_GSP_CLIENT(pGpu))
+    if (IS_VIRTUAL_WITHOUT_SRIOV(pGpu))
     {
-        NV_RM_RPC_SET_PAGE_DIRECTORY(pGpu, hClient, hDevice, pParams, status);
-        if (IS_VIRTUAL_WITHOUT_SRIOV(pGpu) || status != NV_OK)
-        {
-            return status;
-        }
+        NV_RM_RPC_CONTROL(pGpu,
+                          hClient,
+                          hDevice,
+                          NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY,
+                          pParams,
+                          sizeof(NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS),
+                          status);
+        return status;
     }
 
     NV_CHECK_OK_OR_RETURN(LEVEL_WARNING,
                           vaspaceGetByHandleOrDeviceDefault(RES_GET_CLIENT(pDevice), hDevice,
                                                             pParams->hVASpace, &pVAS));
 
-    // Force to UC if client passed in sub-device handle.
-    if (0 != pParams->subDeviceId)
+    pGVAS = dynamicCast(pVAS, OBJGVASPACE);
+    NV_CHECK_OR_RETURN(LEVEL_INFO, pGVAS != NULL, NV_ERR_NOT_SUPPORTED);
+
+    //
+    // Bug 5002005 - 0FB systems (PT in sysmem) with GSP-offload need to follow
+    // different logic: A GPA must be used on GSP-RM, which means that
+    // gvaspaceExternalRootDirCommit() must be executed on CPU first, so that
+    // the IOVA can be created. This means that the ordering must be reversed,
+    // which inexplicably is causing test failures on other systems. Currently,
+    // there are no use cases for vGPU or SLI with these systems, so those are
+    // not handled here.
+    //
+    if (pGpu->pGpuArch->bGpuArchIsZeroFb && IS_GSP_CLIENT(pGpu))
     {
-        bBcState = gpumgrGetBcEnabledStatus(pGpu);
+        NV_ASSERT_OK_OR_RETURN(gvaspaceExternalRootDirCommit(pGVAS,
+                                                             hClient,
+                                                             pGpu,
+                                                             pParams));
 
-        pGpu = gpumgrGetGpuFromSubDeviceInst(gpuGetDeviceInstance(pGpu),
-                                             pParams->subDeviceId - 1);
-        gpumgrSetBcEnabledStatus(pGpu, NV_FALSE);
-    }
+        // Sanity check
+        NV_ASSERT_OR_RETURN(memdescGetAddressSpace(vaspaceGetPageDirBase(pVAS, pGpu)) == ADDR_SYSMEM,
+                            NV_ERR_INVALID_ARGUMENT);
 
-
-    SLI_LOOP_START(SLI_LOOP_FLAGS_BC_ONLY)
-    {
-        OBJGVASPACE *pGVAS = dynamicCast(pVAS, OBJGVASPACE);
-        if (pGVAS == NULL)
-        {
-            status = NV_ERR_NOT_SUPPORTED;
-            SLI_LOOP_BREAK;
-        }
-        status = gvaspaceExternalRootDirCommit(pGVAS, hClient, pGpu, pParams);
-        if (status != NV_OK)
-        {
-            SLI_LOOP_BREAK;
-        }
-    }
-    SLI_LOOP_END
-
-    // Restore BC if required.
-    if (0 != pParams->subDeviceId)
-    {
-        gpumgrSetBcEnabledStatus(pGpu, bBcState);
-    }
-
-    if (status != NV_OK && IS_GSP_CLIENT(pGpu))
-    {
-        NV0080_CTRL_DMA_UNSET_PAGE_DIRECTORY_PARAMS params = {0};
-
-        params.hVASpace    = pParams->hVASpace;
-        params.subDeviceId = pParams->subDeviceId;
-
-        NV_RM_RPC_UNSET_PAGE_DIRECTORY(pGpu, hClient, hDevice, &params, status);
-    }
-
-    if (status != NV_OK && IS_VIRTUAL_WITH_SRIOV(pGpu))
-    {
-        NV0080_CTRL_DMA_UNSET_PAGE_DIRECTORY_PARAMS params = {0};
-
-        params.hVASpace    = pParams->hVASpace;
-        params.subDeviceId = pParams->subDeviceId;
-
+        pParams->physAddress = memdescGetPhysAddr(vaspaceGetPageDirBase(pVAS, pGpu),
+                                                  AT_GPU, 0);
         NV_RM_RPC_CONTROL(pGpu,
                           hClient,
                           hDevice,
-                          NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY,
-                          &params,
-                          sizeof(NV0080_CTRL_DMA_UNSET_PAGE_DIRECTORY_PARAMS),
+                          NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY,
+                          pParams,
+                          sizeof(NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS),
                           status);
+        return status;
+    }
 
+    if (status != NV_OK)
+        goto fail;
+
+    if (IS_VIRTUAL_WITH_SRIOV(pGpu) || IS_GSP_CLIENT(pGpu))
+    {
+        NV_RM_RPC_CONTROL(pGpu,
+                          hClient,
+                          hDevice,
+                          NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY,
+                          pParams,
+                          sizeof(NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS),
+                          status);
+        if (status != NV_OK)
+            goto fail;
+    }
+
+    status = gvaspaceExternalRootDirCommit(pGVAS, hClient, pGpu, pParams);
+    if (status != NV_OK)
+        goto fail;
+
+    return NV_OK;
+
+fail:
+    {
+        NV0080_CTRL_DMA_UNSET_PAGE_DIRECTORY_PARAMS params = {0};
+        params.hVASpace    = pParams->hVASpace;
+        params.subDeviceId = pParams->subDeviceId;
+
+        gvaspaceExternalRootDirRevoke(pGVAS, pGpu, &params);
+
+        if (IS_GSP_CLIENT(pGpu) || IS_VIRTUAL_WITH_SRIOV(pGpu))
+        {
+            NV_RM_RPC_CONTROL(pGpu,
+                              hClient,
+                              hDevice,
+                              NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY,
+                              &params,
+                              sizeof(NV0080_CTRL_DMA_UNSET_PAGE_DIRECTORY_PARAMS),
+                              status);
+        }
     }
 
     return status;
@@ -529,7 +481,6 @@ deviceCtrlCmdDmaUnsetPageDirectory_IMPL
     OBJVASPACE     *pVAS          = NULL;
     CALL_CONTEXT   *pCallContext  = resservGetTlsCallContext();
     RmCtrlParams   *pRmCtrlParams = pCallContext->pControlParams->pLegacyParams;
-    NvBool          bBcState      = NV_FALSE;
     NV_STATUS       status        = NV_OK;
 
     NV_ASSERT_OR_RETURN(rmapiLockIsOwner() && rmGpuLockIsOwner(), NV_ERR_INVALID_LOCK_STATE);
@@ -554,38 +505,6 @@ deviceCtrlCmdDmaUnsetPageDirectory_IMPL
     OBJGVASPACE *pGVAS = dynamicCast(pVAS, OBJGVASPACE);
     NV_ASSERT_OR_RETURN(pGVAS != NULL, NV_ERR_NOT_SUPPORTED);
 
-    // Force to UC if client passed in sub-device handle.
-    if (pParams->subDeviceId != 0)
-    {
-        bBcState = gpumgrGetBcEnabledStatus(pGpu);
-
-        pGpu = gpumgrGetGpuFromSubDeviceInst(gpuGetDeviceInstance(pGpu),
-                                             pParams->subDeviceId - 1);
-        gpumgrSetBcEnabledStatus(pGpu, NV_FALSE);
-    }
-
-    SLI_LOOP_START(SLI_LOOP_FLAGS_BC_ONLY)
-    {
-        status = gvaspaceExternalRootDirRevoke(pGVAS, pGpu, pParams);
-        if (status != NV_OK)
-        {
-            SLI_LOOP_BREAK;
-        }
-    }
-    SLI_LOOP_END
-
-    //
-    // Updating the instance block of all channels in the TSGs that's using
-    // the VA space
-    //
-    status = gvaspaceUnregisterAllChanGrps(pGVAS, pGpu);
-
-    // Restore BC if required.
-    if (pParams->subDeviceId != 0)
-    {
-        gpumgrSetBcEnabledStatus(pGpu, bBcState);
-    }
-
     if (IS_GSP_CLIENT(pGpu) || IS_VIRTUAL_WITH_SRIOV(pGpu))
     {
         NV_RM_RPC_CONTROL(pGpu,
@@ -597,40 +516,13 @@ deviceCtrlCmdDmaUnsetPageDirectory_IMPL
                           status);
     }
 
-    return status;
-}
+    NV_ASSERT_OK(gvaspaceExternalRootDirRevoke(pGVAS, pGpu, pParams));
 
-//
-// deviceCtrlCmdDmaSetPteInfo_IMPL
-//
-// Lock Requirements:
-//      Assert that API lock and GPUs lock held on entry
-//
-NV_STATUS
-deviceCtrlCmdDmaSetPteInfo_IMPL
-(
-    Device *pDevice,
-    NV0080_CTRL_DMA_SET_PTE_INFO_PARAMS *pParams
-)
-{
-    OBJGPU     *pGpu    = GPU_RES_GET_GPU(pDevice);
-    OBJVASPACE *pVAS    = NULL;
-    NV_STATUS   status  = NV_OK;
-
-    NV_ASSERT_OR_RETURN(rmapiLockIsOwner() && rmGpuLockIsOwner(), NV_ERR_INVALID_LOCK_STATE);
-
-    NV_CHECK_OK_OR_RETURN(LEVEL_WARNING,
-                          vaspaceGetByHandleOrDeviceDefault(RES_GET_CLIENT(pDevice), RES_GET_HANDLE(pDevice),
-                                                            pParams->hVASpace, &pVAS));
-
-    status = vaspaceSetPteInfo(pVAS, pGpu, pParams);
-    if (status != NV_OK)
-    {
-        NV_PRINTF(LEVEL_ERROR, "vaspaceGetPteInfo failed\n");
-        NV_ASSERT(0);
-    }
-
-    return status;
+    //
+    // Updating the instance block of all channels in the TSGs that's using
+    // the VA space
+    //
+    return gvaspaceUnregisterAllChanGrps(pGVAS, pGpu);
 }
 
 //
@@ -684,16 +576,12 @@ deviceCtrlCmdDmaFlush_IMPL
 
     if ((targetMem != FB_CACHE_MEM_UNDEFINED) && (cacheOp != FB_CACHE_OP_UNDEFINED))
     {
-        SLI_LOOP_START(SLI_LOOP_FLAGS_BC_ONLY)
+        status = kmemsysCacheOp_HAL(pGpu, GPU_GET_KERNEL_MEMORY_SYSTEM(pGpu), NULL,
+                                    targetMem, cacheOp);
+        if (status != NV_OK)
         {
-            KernelMemorySystem *pKernelMemorySystem = GPU_GET_KERNEL_MEMORY_SYSTEM(pGpu);
-            status = kmemsysCacheOp_HAL(pGpu, pKernelMemorySystem, NULL, targetMem, cacheOp);
-            if (status != NV_OK)
-            {
-                SLI_LOOP_RETURN(status);
-            }
+            return status;
         }
-        SLI_LOOP_END
     }
 
     if (FLD_TEST_DRF(0080, _CTRL_DMA_FLUSH_TARGET_UNIT, _FB, _ENABLE,
@@ -915,7 +803,7 @@ subdeviceCtrlCmdDmaGetInfo_IMPL
         switch (pDmaInfoParams->dmaInfoTbl[i].index)
         {
             case NV2080_CTRL_DMA_INFO_INDEX_SYSTEM_ADDRESS_SIZE:
-                data = gpuGetPhysAddrWidth_HAL(pGpu, ADDR_SYSMEM);
+                data = gpuarchGetSystemPhysAddrWidth_HAL(gpuGetArch(pGpu));
                 break;
             default:
             {
@@ -984,16 +872,11 @@ deviceCtrlCmdDmaInvalidateTLB_IMPL
                           vaspaceGetByHandleOrDeviceDefault(RES_GET_CLIENT(pDevice), RES_GET_HANDLE(pDevice),
                                                             pParams->hVASpace, &pVAS));
 
-
-    SLI_LOOP_START(SLI_LOOP_FLAGS_BC_ONLY)
-    {
-        //
-        // Although this function is used following PTE upgrades most of the time,
-        // we cannot guarantee that, nor can we easily determine the update type.
-        //
-        vaspaceInvalidateTlb(pVAS, pGpu, PTE_DOWNGRADE);
-    }
-    SLI_LOOP_END
+    //
+    // Although this function is used following PTE upgrades most of the time,
+    // we cannot guarantee that, nor can we easily determine the update type.
+    //
+    vaspaceInvalidateTlb(pVAS, pGpu, PTE_DOWNGRADE);
 
     return NV_OK;
 }
@@ -1031,9 +914,6 @@ deviceCtrlCmdDmaGetCaps_IMPL
     if (pDma->bDmaEnforce32BitPointer)
         RMCTRL_SET_CAP(pDmaCapsParams->capsTbl, NV0080_CTRL_DMA_CAPS, _32BIT_POINTER_ENFORCED);
 
-    if (pDma->bDmaShaderAccessSupported)
-        RMCTRL_SET_CAP(pDmaCapsParams->capsTbl, NV0080_CTRL_DMA_CAPS, _SHADER_ACCESS_SUPPORTED);
-
     if (pDma->bDmaIsSupportedSparseVirtual)
         RMCTRL_SET_CAP(pDmaCapsParams->capsTbl, NV0080_CTRL_DMA_CAPS, _SPARSE_VIRTUAL_SUPPORTED);
 
@@ -1042,40 +922,6 @@ deviceCtrlCmdDmaGetCaps_IMPL
         RMCTRL_SET_CAP(pDmaCapsParams->capsTbl, NV0080_CTRL_DMA_CAPS, _MULTIPLE_VA_SPACES_SUPPORTED);
 
     return status;
-}
-
-//
-// deviceCtrlCmdDmaEnablePrivilegedRange_IMPL
-//
-// Lock Requirements:
-//      Assert that both locks are held on entry
-// Enables the privileged range assuming that the vaspace
-// has not yet been created. If the vaspace has already been
-// created that means we have already made allocations in this
-// vaspace(lazy allocation). In this case this ctrl call should fail.
-//
-NV_STATUS
-deviceCtrlCmdDmaEnablePrivilegedRange_IMPL
-(
-    Device *pDevice,
-    NV0080_CTRL_DMA_ENABLE_PRIVILEGED_RANGE_PARAMS *pParams
-)
-{
-    NV_ASSERT_OR_RETURN(rmapiLockIsOwner() && rmGpuLockIsOwner(), NV_ERR_INVALID_LOCK_STATE);
-
-    if (pParams->hVASpace != NV01_NULL_OBJECT)
-    {
-        return NV_ERR_NOT_SUPPORTED;
-    }
-
-    if (pDevice->pVASpace == NULL)
-    {
-        pDevice->deviceInternalAllocFlags |=
-                                  NV_DEVICE_INTERNAL_ALLOCATION_FLAGS_ENABLE_PRIVILEGED_VASPACE;
-        return NV_OK;
-    }
-
-    return NV_ERR_NOT_SUPPORTED;
 }
 
 NV_STATUS
@@ -1161,13 +1007,15 @@ dmaPageArrayInitWithFlags
     DMA_PAGE_ARRAY *pPageArray,    //!< [out] Abstracted page array.
     void           *pPageData,     //!< [in] Opaque page array data.
     NvU32           pageCount,     //!< [in] Number of pages represented
-    NvU64           pageArrayFlags //!< [in] Flags of type DMA_PAGE_ARRARY_FLAGS
+    NvU64           pageArrayFlags,//!< [in] Flags of type DMA_PAGE_ARRARY_FLAGS
+    NvU64           localizedMask  //!< [in] Mask to add on to localized address
 )
 {
     dmaPageArrayInit(pPageArray, pPageData, pageCount);
     if ((pageArrayFlags & DMA_PAGE_ARRARY_FLAGS_LOCALIZED) != 0)
     {
        pPageArray->bLocalized = NV_TRUE;
+       pPageArray->localizedMask = localizedMask;
     }
 }
 
@@ -1175,10 +1023,11 @@ dmaPageArrayInitWithFlags
  * Initialize an abstracted page array from a memory descriptor.
  */
 void
-dmaPageArrayInitFromMemDesc
+dmaPageArrayInitFromMemDescForGpu
 (
     DMA_PAGE_ARRAY     *pPageArray,         //!< [out] Abstracted page array.
     MEMORY_DESCRIPTOR  *pMemDesc,           //!< [in] Memory descriptor.
+    OBJGPU             *pGpu,               //!< [in] GPU to get the PTE array for.
     ADDRESS_TRANSLATION addressTranslation  //!< [in] Address translation for page array.
 )
 {
@@ -1200,9 +1049,27 @@ dmaPageArrayInitFromMemDesc
     }
 
     dmaPageArrayInitWithFlags(pPageArray,
-        memdescGetPteArray(pMemDesc, addressTranslation),
+        (pGpu != NULL) ?
+            memdescGetPteArrayForGpu(pMemDesc, pGpu, addressTranslation) :
+            memdescGetPteArray(pMemDesc, addressTranslation),
         memdescGetPteArraySize(pMemDesc, addressTranslation),
-        pageArrayFlags);
+        pageArrayFlags,
+        pMemDesc->localizedMask);
+}
+
+/*!
+ * Initialize an abstracted page array from a memory descriptor.
+ */
+void
+dmaPageArrayInitFromMemDesc
+(
+    DMA_PAGE_ARRAY     *pPageArray,         //!< [out] Abstracted page array.
+    MEMORY_DESCRIPTOR  *pMemDesc,           //!< [in] Memory descriptor.
+    ADDRESS_TRANSLATION addressTranslation  //!< [in] Address translation for page array.
+)
+{
+    dmaPageArrayInitFromMemDescForGpu(pPageArray, pMemDesc, NULL,
+                                      addressTranslation);
 }
 
 /*!
@@ -1236,15 +1103,12 @@ dmaPageArrayGetPhysAddr
     else
     {
         RmPhysAddr *pPteArray = pPageArray->pData;
+        addr = pPteArray[pPageArray->startIndex + pageIndex] + pPageArray->PteAdjust;
+
         if (pPageArray->bLocalized)
         {
             // Set the bit in the address itself
-            addr = pPteArray[pPageArray->startIndex + pageIndex] |
-                   DMA_PAGE_ARRAY_LOCALIZED_OFFSET;
-        }
-        else
-        {
-            addr = pPteArray[pPageArray->startIndex + pageIndex];
+            addr |= pPageArray->localizedMask;
         }
     }
 

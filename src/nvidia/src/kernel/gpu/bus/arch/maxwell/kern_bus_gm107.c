@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2004-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2004-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -37,6 +37,7 @@
 #include "gpu/mem_sys/kern_mem_sys.h"
 #include "core/system.h"
 #include "mem_mgr/virt_mem_mgr.h"
+#include "rmapi/rmapi.h"
 #include "rmapi/rs_utils.h"
 #include "vgpu/rpc.h"
 #include "nvrm_registry.h"
@@ -58,13 +59,23 @@
 //
 static NV_STATUS _kbusInitP2P_GM107(OBJGPU *, KernelBus *);
 static NV_STATUS _kbusDestroyP2P_GM107(OBJGPU *, KernelBus *);
-static void _kbusLinkP2P_GM107(OBJGPU *, KernelBus *);
+static void _kbusLinkP2P_GM107(OBJGPU *, KernelBus *, NvU32);
+static void _kbusUnlinkPcieP2P_GM107(OBJGPU *pGpu, KernelBus *pKernelBus);
+static void _kbusUnlinkNvlinkP2P_GM107(OBJGPU *pGpu, KernelBus *pKernelBus);
+
+// Reuse Mapping callbacks
+static NV_STATUS _kbusInternalBar1Map(void *, void *, MemoryRange, NvU64,
+    void *, ReuseMappingDbAddMappingCallback);
+static void _kbusInternalBar1Unmap(void *, void *, MemoryRange);
+
+static NvU32 _kbusGetCurrentGfid(OBJGPU *pGpu, KernelBus *pKernelBus);
+
+static void _kbusDestroyMemdescBar1Cb(OBJGPU *pGpu, void *pCtx, MEMORY_DESCRIPTOR *pMemDesc);
 
 static NvU32 _kbusGetSizeOfBar2PageDir_GM107(NvU64 vaBase, NvU64 vaLimit, NvU64 vaPerEntry, NvU32 entrySize);
 
 NV_STATUS _kbusMapAperture_GM107(OBJGPU *, KernelBus *, PMEMORY_DESCRIPTOR, OBJVASPACE *, NvU64, NvU64 *,
-                                 NvU64 *, NvU32 mapFlags, Device *pDevice);
-NV_STATUS _kbusUnmapAperture_GM107(OBJGPU *, KernelBus *, OBJVASPACE *, PMEMORY_DESCRIPTOR, NvU64);
+                                 NvU64 *, NvU32 mapFlags, NvU32 swizzId);
 MEMORY_DESCRIPTOR* kbusCreateStagingMemdesc(OBJGPU *pGpu);
 
 // This is the peer number assignment for SLI with
@@ -92,7 +103,7 @@ NV_STATUS
 kbusConstructHal_GM107(OBJGPU *pGpu, KernelBus *pKernelBus)
 {
 
-    NV_PRINTF(LEVEL_INFO, "Entered \n");
+    NV_PRINTF(LEVEL_INFO, "Entered\n");
 
     pKernelBus->p2pPcie.writeMailboxBar1Addr = PCIE_P2P_INVALID_WRITE_MAILBOX_ADDR;
 
@@ -106,7 +117,7 @@ kbusConstructHal_GM107(OBJGPU *pGpu, KernelBus *pKernelBus)
     pKernelBus->virtualBar2[GPU_GFID_PF].pMapListMemory = NULL;
 
     if (pGpu->getProperty(pGpu, PDB_PROP_GPU_BROKEN_FB) ||
-        pGpu->getProperty(pGpu, PDB_PROP_GPU_ZERO_FB))
+        pGpu->pGpuArch->bGpuArchIsZeroFb)
     {
         pKernelBus->bFbFlushDisabled = NV_TRUE;
     }
@@ -130,12 +141,24 @@ kbusConstructHal_GM107(OBJGPU *pGpu, KernelBus *pKernelBus)
     pKernelBus->numPeers = P2P_MAX_NUM_PEERS;
 
     //
-    // Default apertures for BAR2 PTEs/PDEsr
+    // Default apertures for BAR2 PTEs/PDEs
     //
     pKernelBus->PTEBAR2Aperture = ADDR_FBMEM;
-    pKernelBus->PTEBAR2Attr = NV_MEMORY_WRITECOMBINED;
+    pKernelBus->PTEBAR2Attr     = NV_MEMORY_WRITECOMBINED;
     pKernelBus->PDEBAR2Aperture = ADDR_FBMEM;
-    pKernelBus->PDEBAR2Attr = NV_MEMORY_WRITECOMBINED;
+    pKernelBus->PDEBAR2Attr     = NV_MEMORY_WRITECOMBINED;
+
+    // Apply RMInstLoc overrides for BAR2 PTE/PDE aperture placement.
+    // Read directly from the registry because pGpu->instLocOverrides is not
+    // yet populated at kbus construct time (set later in gpuPostConstruct).
+    NvU32 instLoc = 0;
+    if (osReadRegistryDword(pGpu, NV_REG_STR_RM_INST_LOC, &instLoc) == NV_OK)
+    {
+        memdescOverrideInstLoc(DRF_VAL(_REG_STR_RM, _INST_LOC, _BAR_PTE, instLoc),
+                               "BAR2 PTE", &pKernelBus->PTEBAR2Aperture, &pKernelBus->PTEBAR2Attr);
+        memdescOverrideInstLoc(DRF_VAL(_REG_STR_RM, _INST_LOC, _BAR_PDE, instLoc),
+                               "BAR2 PDE", &pKernelBus->PDEBAR2Aperture, &pKernelBus->PDEBAR2Attr);
+    }
 
     return NV_OK;
 }
@@ -368,6 +391,8 @@ kbusStateInitLockedKernel_GM107
 NV_STATUS
 kbusStateInitLocked_IMPL(OBJGPU *pGpu, KernelBus *pKernelBus)
 {
+    NvBool bClearPciBarInfoCache = NV_FALSE;
+
     // Nothing to be done in guest for the paravirtualization case.
     if (IS_VIRTUAL_WITHOUT_SRIOV(pGpu))
     {
@@ -378,8 +403,8 @@ kbusStateInitLocked_IMPL(OBJGPU *pGpu, KernelBus *pKernelBus)
     // Block BAR2 whenever HCC is enabled irrespective of prod and devtools mode
     // unless user has used regkey to force BAR access on devtools mode
     //
-    if (IS_GSP_CLIENT(pGpu) && gpuIsCCFeatureEnabled(pGpu) &&
-        !pKernelBus->bForceBarAccessOnHcc)
+    if (IS_GSP_CLIENT(pGpu) && !pKernelBus->bForceBarAccessOnHcc &&
+        gpuIsCCFeatureEnabled(pGpu))
     {
         pKernelBus->bBarAccessBlocked = NV_TRUE;
         pKernelBus->bBar2TestSkipped = NV_TRUE;
@@ -388,6 +413,16 @@ kbusStateInitLocked_IMPL(OBJGPU *pGpu, KernelBus *pKernelBus)
     else
     {
         pKernelBus->bBarAccessBlocked = NV_FALSE;
+    }
+
+    if (pKernelBus->bBmsaiAllowRdma)
+    {
+        NV_PRINTF(LEVEL_WARNING, "Initializing BAR1 under BMSAI!\n");
+    }
+    else if (gpuIsBaremetalSecureAiEnabled(pGpu) && !gpuIsCCDevToolsModeEnabled(pGpu))
+    {
+        // Prevent BAR1 binding as PCIe is untrusted.
+        pKernelBus->bBar1Disabled = NV_TRUE;
     }
 
     // Verify GSP-DMA functionality before it is used for bootstrapping BAR2
@@ -399,6 +434,7 @@ kbusStateInitLocked_IMPL(OBJGPU *pGpu, KernelBus *pKernelBus)
         pKernelBus->pciBarSizes[BUS_BAR_1] = 0;
         pKernelBus->bar1[GPU_GFID_PF].physAddr = 0;
         pKernelBus->bar1[GPU_GFID_PF].apertureLength  = 0;
+        bClearPciBarInfoCache = NV_TRUE;
     }
 
     if (kbusIsCpuVisibleBar2Disabled(pKernelBus))
@@ -441,6 +477,16 @@ kbusStateInitLocked_IMPL(OBJGPU *pGpu, KernelBus *pKernelBus)
         NV_PRINTF(LEVEL_INFO, "Setting cpuVisibleLimit: 0x%llX to 0\n", pKernelBus->bar2[GPU_GFID_PF].cpuVisibleLimit);
         pKernelBus->bar2[GPU_GFID_PF].cpuVisibleLimit = 0;
         pKernelBus->bUsePhysicalBar2InitPagetable = NV_FALSE;
+        bClearPciBarInfoCache = NV_TRUE;
+    }
+
+    //
+    // NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO can be cached in kbusInitBarsSize_KERNEL
+    // Clear the cached result when the data changes.
+    //
+    if (bClearPciBarInfoCache)
+    {
+        rmapiControlCacheFreeForControl(gpuGetInstance(pGpu), NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO);
     }
 
     if (RMCFG_FEATURE_PLATFORM_GSP)
@@ -506,9 +552,8 @@ kbusStatePreLoad_GM107
             NV_ASSERT(IsTEGRA(pGpu));
         }
 
-        if (!IsMAXWELL(pGpu))
+        if (kbusIsBar2Initialized(pKernelBus))
         {
-            // Bug 4351702 WAR: restore BAR2 after FBSR on Maxwell
             NV_ASSERT_OK_OR_RETURN(kbusRestoreBar2_HAL(pKernelBus, flags));
         }
     }
@@ -549,12 +594,6 @@ kbusStateLoad_GM107
                 kbusCacheBAR1ResizeSize_WAR_BUG_3249028_HAL(pGpu, pKernelBus);
             }
         }
-    }
-
-    if ((flags & GPU_STATE_FLAGS_PRESERVING) && IsMAXWELL(pGpu))
-    {
-        // Bug 4351702 WAR: restore BAR2 after FBSR on Maxwell
-        NV_ASSERT_OK_OR_RETURN(kbusRestoreBar2_HAL(pKernelBus, flags));
     }
 
     return NV_OK;
@@ -644,14 +683,16 @@ kbusRestoreBar2_GM107
 
                 if (status == NV_OK)
                     break;
-                else if (status == NV_ERR_TIMEOUT)
+
+                if (gpuCheckTimeout(pGpu, &timeout) == NV_ERR_TIMEOUT)
                 {
-                    NV_PRINTF(LEVEL_ERROR, "kbusVerifyBar2_HAL() keeps failing.\n");
+                    NV_PRINTF(LEVEL_ERROR,
+                              "kbusVerifyBar2_HAL() keeps failing, bailout with status 0x%08x.\n",
+                              status);
                     DBG_BREAKPOINT();
                     break;
                 }
 
-                status = gpuCheckTimeout(pGpu, &timeout);
                 osSpinLoop();
             } while (1);
         }
@@ -697,19 +738,15 @@ kbusStatePostLoad_GM107
         }
     }
 
-    // Call _kbusLinkP2P_GM107 only in case of Linked SLI and Unlinked SLI. Bug 4182245
+    // Call _kbusLinkP2P_GM107 only in case of Unlinked SLI (SLI-next). Bug 4182245
     if ((pKernelBif != NULL)
-        &&
-        // RM managed P2P or restoring the HW state for OS resume
-        (!kbusIsP2pMailboxClientAllocated(pKernelBus) ||
-         (flags & GPU_STATE_FLAGS_PM_TRANSITION))
         &&
         (!pKernelBif->getProperty(pKernelBif, PDB_PROP_KBIF_P2P_READS_DISABLED) ||
          !pKernelBif->getProperty(pKernelBif, PDB_PROP_KBIF_P2P_WRITES_DISABLED))
         &&
-        (IsSLIEnabled(pGpu) || IsUnlinkedSLIEnabled(pGpu)))
+        IsUnlinkedSLIEnabled(pGpu))
     {
-        _kbusLinkP2P_GM107(pGpu, pKernelBus);
+        _kbusLinkP2P_GM107(pGpu, pKernelBus, flags);
     }
 
     // Cache BAR1 SPA for GPUDirect RDMA use-cases
@@ -804,24 +841,29 @@ kbusStateUnload_GM107
     NvU32      flags
 )
 {
-    NV_STATUS          status     = NV_OK;
-    KernelBif         *pKernelBif = GPU_GET_KERNEL_BIF(pGpu);
+    NV_STATUS  status     = NV_OK;
+    KernelBif *pKernelBif = GPU_GET_KERNEL_BIF(pGpu);
 
     if (IS_VIRTUAL(pGpu) && !(flags & GPU_STATE_FLAGS_PRESERVING))
         return NV_OK;
 
-    // Call kbusUnlinkP2P_HAL only in case of Linked SLI and Unliked SLI. Bug 4182245
+    //
+    // Call _kbusUnlinkPcieP2P_GM107 and _kbusUnlinkNvlinkP2P_GM107 only in case of
+    // Unlinked SLI (SLI-next). Bug 4182245
+    //
     if ((pKernelBif != NULL)
         &&
         (!pKernelBif->getProperty(pKernelBif, PDB_PROP_KBIF_P2P_READS_DISABLED) ||
          !pKernelBif->getProperty(pKernelBif, PDB_PROP_KBIF_P2P_WRITES_DISABLED))
-        &&
-        // RM managed P2P or unconfiguring HW P2P for OS suspend/hibernate
-        (!kbusIsP2pMailboxClientAllocated(pKernelBus) ||
-         (flags & GPU_STATE_FLAGS_PM_TRANSITION))
-        && (IsSLIEnabled(pGpu) || IsUnlinkedSLIEnabled(pGpu)))
+        && IsUnlinkedSLIEnabled(pGpu))
     {
-        kbusUnlinkP2P_HAL(pGpu, pKernelBus);
+        // RM managed P2P or unconfiguring HW P2P for OS suspend/hibernate
+        if (!kbusIsP2pMailboxClientAllocated(pKernelBus) || (flags & GPU_STATE_FLAGS_PM_TRANSITION))
+        {
+            _kbusUnlinkPcieP2P_GM107(pGpu, pKernelBus);
+        }
+
+        _kbusUnlinkNvlinkP2P_GM107(pGpu, pKernelBus);
     }
 
     if (!(flags & GPU_STATE_FLAGS_PRESERVING))
@@ -877,13 +919,11 @@ kbusInitBar1_GM107(OBJGPU *pGpu, KernelBus *pKernelBus, NvU32 gfid)
 {
     OBJEHEAP         *pVASpaceHeap              = NULL;
     NV_STATUS         rmStatus                  = NV_OK;
-    NvU64             apertureVirtAddr, apertureVirtLength;
     NvU64             vaRangeMax;
     NvU32             vaflags;
     NvU64             vaSpaceBigPageSize        = 0;
     OBJSYS           *pSys                      = SYS_GET_INSTANCE();
     OBJVMM           *pVmm                      = SYS_GET_VMM(pSys);
-    NvU32             gpuMask                   = 0;
     NvBool            bSmoothTransitionEnabled  = ((pGpu->uefiScanoutSurfaceSizeInMB != 0) &&
                                                    RMCFG_FEATURE_PLATFORM_WINDOWS);
     NvU64             consoleSize     = 0;
@@ -900,7 +940,15 @@ kbusInitBar1_GM107(OBJGPU *pGpu, KernelBus *pKernelBus, NvU32 gfid)
         return rmStatus;
     }
 
-    if (IsT234(pGpu) && pGpu->getProperty(pGpu, PDB_PROP_GPU_ZERO_FB))
+    pKernelBus->bar1[gfid].pRusdBar1Lock =
+        portSyncSpinlockCreate(portMemAllocatorGetGlobalNonPaged());
+
+    if (pKernelBus->bar1[gfid].pRusdBar1Lock == NULL)
+    {
+        return NV_ERR_NO_MEMORY;
+    }
+
+    if (IsT234(pGpu) && pGpu->pGpuArch->bGpuArchIsZeroFb)
         return NV_OK;
 
     //
@@ -922,6 +970,7 @@ kbusInitBar1_GM107(OBJGPU *pGpu, KernelBus *pKernelBus, NvU32 gfid)
     vaflags = VASPACE_FLAGS_BAR | VASPACE_FLAGS_BAR_BAR1;
     vaflags |= VASPACE_FLAGS_ALLOW_ZERO_ADDRESS; // BAR1 requires a zero VAS base.
     vaflags |= VASPACE_FLAGS_ENABLE_VMM;
+    vaflags |= VASPACE_FLAGS_SPARSIFIED;
 
 #if defined(DEVELOP) || defined(DEBUG) || RMCFG_FEATURE_MODS_FEATURES
     {
@@ -965,51 +1014,14 @@ kbusInitBar1_GM107(OBJGPU *pGpu, KernelBus *pKernelBus, NvU32 gfid)
     }
 
     //
-    // kbusIsP2pMailboxClientAllocated:
-    //     The client allocates the mailbox area
-    //     It is not safe to disable smooth transition from RM as it assumed to be enabled in KMD
+    // Bug 3208922: For notebooks with smooth transition enabled,
+    // allocate from high addresses to avoid conflict with UEFI scanout at offset 0
+    // since KMD claims addresses 0 through getCpuHostApertureMappableSize including
+    // the UEFI scanout.
     //
-    if (kbusIsP2pMailboxClientAllocated(pKernelBus))
+    if (bSmoothTransitionEnabled)
     {
-        // KMD requires smooth transition to have a reverse BAR1 VA space
-        if (bSmoothTransitionEnabled)
-            vaflags |= VASPACE_FLAGS_REVERSE;
-    }
-    else
-    {
-        //
-        // Smooth transition is enabled
-        //     Bug# 3208922: For BAR1 range > 4gig on notebooks.
-        //     For BAR1 range less than 4gig, otherwise
-        //
-        if (bSmoothTransitionEnabled && (IsMobile(pGpu) || (vaRangeMax < NV_U32_MAX)))
-        {
-            //
-            // If UEFI scanoutsurface size is configured to be non-zero,
-            // we are going to move all BAR1 vaspace requests to not
-            // conflict the UEFI scanout surface at offset 0 to the higher
-            // address range.
-            //
-            // P2P mailbox registers are 34 bit wide and hence can only address
-            // first 16 GiG of BAR1 due to the limited address width. Hence,
-            // they cannot be moved to the top of the BAR1 always.
-            //
-            // We are restricting this feature only to those SKUs which
-            // has BAR1 aperture within 4gig range, because this feature is
-            // notebook only, and the expectation is the BAR1 va range will
-            // not be that huge. Once BAR1 va range crosses 4gig (eventhough smaller?
-            // than 16 gig), we may have to revisit p2p mailbox and expand it to
-            // full fb range - as there will be new features such as dynamic BAR1.
-            //
-            // Choosing the smallest 4gig range for now.
-            //
-            vaflags |= VASPACE_FLAGS_REVERSE;
-        }
-        else
-        {
-            bSmoothTransitionEnabled = NV_FALSE;
-            pGpu->uefiScanoutSurfaceSizeInMB = 0;
-        }
+        vaflags |= VASPACE_FLAGS_REVERSE;
     }
 
     if (IS_GFID_VF(gfid))
@@ -1017,9 +1029,9 @@ kbusInitBar1_GM107(OBJGPU *pGpu, KernelBus *pKernelBus, NvU32 gfid)
         vaflags |= VASPACE_FLAGS_ALLOW_PAGES_IN_PHYS_MEM_SUBALLOCATOR;
     }
 
-    gpuMask = NVBIT(pGpu->gpuInstance);
+    pKernelBus->bar1[gfid].gfid = gfid;
 
-    rmStatus = vmmCreateVaspace(pVmm, FERMI_VASPACE_A, 0, gpuMask,
+    rmStatus = vmmCreateVaspace(pVmm, FERMI_VASPACE_A, 0, pGpu,
                                 0, vaRangeMax, 0, 0, NULL,
                                 vaflags, &pKernelBus->bar1[gfid].pVAS);
     if (NV_OK != rmStatus)
@@ -1031,6 +1043,16 @@ kbusInitBar1_GM107(OBJGPU *pGpu, KernelBus *pKernelBus, NvU32 gfid)
         return rmStatus;
     }
 
+    //
+    // Initialize reuse database. Initialization is guaranteed to succeed, and no
+    // cleanup is necessary on unwind because we do no allocations and don't touch HW
+    //
+    reusemappingdbInit(&pKernelBus->bar1[gfid].reuseDb, portMemAllocatorGetGlobalNonPaged(),
+        &pKernelBus->bar1[gfid], _kbusInternalBar1Map, _kbusInternalBar1Unmap, NULL);
+
+    // Initialize BAR1 mapping flags multimap
+    mapInit(&(pKernelBus->bar1[gfid].mappingFlagsMap), portMemAllocatorGetGlobalNonPaged());
+    mapInit(&(pKernelBus->bar1[gfid].reverseMap), portMemAllocatorGetGlobalNonPaged());
 
     // Restrict normal BAR1 alloc to be within the aperture
     pVASpaceHeap = vaspaceGetHeap(pKernelBus->bar1[gfid].pVAS);
@@ -1076,6 +1098,7 @@ kbusInitBar1_GM107(OBJGPU *pGpu, KernelBus *pKernelBus, NvU32 gfid)
         NvU64              fbPhysOffset    = 0;
         PMEMORY_DESCRIPTOR pConsoleMemDesc = NULL;
         MEMORY_DESCRIPTOR  memdesc;
+        NvU32              mapFlags = BUS_MAP_FB_FLAGS_MAP_UNICAST | BUS_MAP_FB_FLAGS_MAP_OFFSET_FIXED | BUS_MAP_FB_FLAGS_PAGE_SIZE_4K;
 
         if (bSmoothTransitionEnabled)
         {
@@ -1087,7 +1110,7 @@ kbusInitBar1_GM107(OBJGPU *pGpu, KernelBus *pKernelBus, NvU32 gfid)
             pConsoleMemDesc = &memdesc;
             memdescCreateExisting(pConsoleMemDesc, pGpu, pGpu->uefiScanoutSurfaceSizeInMB * 1024 * 1024, ADDR_FBMEM, NV_MEMORY_UNCACHED, MEMDESC_FLAGS_NONE);
             memdescDescribe(pConsoleMemDesc, ADDR_FBMEM, 0, pGpu->uefiScanoutSurfaceSizeInMB * 1024 * 1024);
-            pConsoleMemDesc->_pageSize = RM_PAGE_SIZE;
+            memdescSetPageSize(pConsoleMemDesc, AT_GPU, RM_PAGE_SIZE);
         }
         else if (kbusIsPreserveBar1ConsoleEnabled(pKernelBus))
         {
@@ -1104,7 +1127,7 @@ kbusInitBar1_GM107(OBJGPU *pGpu, KernelBus *pKernelBus, NvU32 gfid)
 
             rmStatus = kbusMapFbApertureSingle(pGpu, pKernelBus, pConsoleMemDesc, fbPhysOffset,
                                                &bar1VAOffset, &consoleSize,
-                                               BUS_MAP_FB_FLAGS_MAP_UNICAST | BUS_MAP_FB_FLAGS_MAP_OFFSET_FIXED,
+                                               mapFlags,
                                                NULL);
             if (rmStatus != NV_OK)
             {
@@ -1182,9 +1205,15 @@ kbusInitBar1_GM107(OBJGPU *pGpu, KernelBus *pKernelBus, NvU32 gfid)
 
     if (bStaticBar1Supported)
     {
+        //
+        // To support 512MB page sizes, we need to align the BAR1 offset to 512MB.
+        // This up to (but not including) 512MB of BAR1 space will still be allocatable in
+        // the dynamic region
+        //
+        NvU64 bar1Offset = NV_ALIGN_UP(consoleSize + pKernelBus->p2pPcie.writeMailboxTotalSize, RM_PAGE_SIZE_512M);
         // Enable the static BAR1 mapping for the BAR1 P2P
         NV_ASSERT_OK_OR_GOTO(rmStatus,
-                             kbusEnableStaticBar1Mapping_HAL(pGpu, pKernelBus, gfid),
+                             kbusEnableStaticBar1Mapping_HAL(pGpu, pKernelBus, gfid, bar1Offset),
                              kbusInitBar1_failed);
     }
 
@@ -1205,34 +1234,6 @@ kbusInitBar1_GM107(OBJGPU *pGpu, KernelBus *pKernelBus, NvU32 gfid)
     }
 
     kbusPatchBar1Pdb_HAL(pGpu, pKernelBus);
-
-    apertureVirtAddr   = pKernelBus->p2pPcie.writeMailboxBar1Addr;
-    apertureVirtLength = pKernelBus->p2pPcie.writeMailboxTotalSize;
-
-    //
-    // Copy the mailbox setup to other GPUs
-    //
-    // This SLI_LOOP is only necessary because _kbusLinkP2P_GM107 is called
-    // after each call to kbusInitBar1_GM107 in the function busStatePostLoad_GM107.
-    // _kbusLinkP2P_GM107 requires that the writeMailboxAddr of every GPU be set, but
-    // that can only happen after kbusInitbar1_GM107 is called on every GPU. In the
-    // future, if we can separate the function that kbusInitBar1_GM107 is called in
-    // and the function that _kbusLinkP2P_GM107 is called in. Then, all of the
-    // kbusInitBar1_GM107 calls can finish and create writeMailboxes, and we can
-    // remove this SLI_LOOP.
-    //
-    if (gpumgrIsParentGPU(pGpu) &&
-        !kbusIsP2pMailboxClientAllocated(pKernelBus))
-    {
-        SLI_LOOP_START(SLI_LOOP_FLAGS_IGNORE_REENTRANCY)
-        {
-            pKernelBus = GPU_GET_KERNEL_BUS(pGpu);
-            pKernelBus->p2pPcie.writeMailboxBar1Addr  = apertureVirtAddr;
-            pKernelBus->p2pPcie.writeMailboxTotalSize = apertureVirtLength;
-        }
-        SLI_LOOP_END
-        pKernelBus = GPU_GET_KERNEL_BUS(pGpu);
-    }
 
 kbusInitBar1_failed:
     if (rmStatus != NV_OK)
@@ -1327,8 +1328,17 @@ kbusDestroyBar1_GM107
         }
 
         vmmDestroyVaspace(pVmm, pKernelBus->bar1[gfid].pVAS);
+        reusemappingdbDestruct(&pKernelBus->bar1[gfid].reuseDb);
+        mapDestroy(&(pKernelBus->bar1[gfid].mappingFlagsMap));
+        mapDestroy(&(pKernelBus->bar1[gfid].reverseMap));
 
         pKernelBus->bar1[gfid].pVAS = NULL;
+    }
+
+    if (pKernelBus->bar1[gfid].pRusdBar1Lock != NULL)
+    {
+        portSyncSpinlockDestroy(pKernelBus->bar1[gfid].pRusdBar1Lock);
+        pKernelBus->bar1[gfid].pRusdBar1Lock = NULL;
     }
 
     if (IS_GFID_VF(gfid) && (pKernelBus->bar1[gfid].pInstBlkMemDesc != NULL))
@@ -1595,6 +1605,7 @@ kbusTeardownBar2CpuAperture_GM107
         pKernelBus->virtualBar2[gfid].pPageLevels = NULL;
     }
 
+    kfifoUnmapVfPage(pGpu, GPU_GET_KERNEL_FIFO(pGpu));
     kbusDestroyCpuPointerForBusFlush_HAL(pGpu, pKernelBus);
 
     kbusFlushVirtualBar2_HAL(pGpu, pKernelBus, NV_FALSE, gfid);
@@ -1706,9 +1717,9 @@ kbusSetupBar2GpuVaSpace_GM107
     }
 
     if (kbusIsPhysicalBar2InitPagetableEnabled(pKernelBus) &&
-        ((pGpu->getProperty(pGpu, PDB_PROP_GPU_ZERO_FB)) ||
-        ((ADDR_FBMEM == pKernelBus->PDEBAR2Aperture) &&
-        (ADDR_FBMEM == pKernelBus->PTEBAR2Aperture))))
+        ((pGpu->pGpuArch->bGpuArchIsZeroFb) ||
+         ((ADDR_FBMEM == pKernelBus->PDEBAR2Aperture) &&
+          (ADDR_FBMEM == pKernelBus->PTEBAR2Aperture))))
     {
         pKernelBus->bar2[gfid].bBootstrap = NV_TRUE;
         //
@@ -2548,7 +2559,7 @@ _kbusWalkCBMapNextEntries_RmAperture
                         pLevelFmt->entrySize);
         }
 
-        memdescUnmapOld(pMemDesc, 1, 0, pMap, pPriv);
+        memdescUnmapOld(pMemDesc, 1, pMap, pPriv);
     }
 
     *pProgress = entryIndexHi - entryIndexLo + 1;
@@ -2578,7 +2589,6 @@ kbusUpdateRmAperture_GM107
 )
 {
     KernelGmmu         *pKernelGmmu  = GPU_GET_KERNEL_GMMU(pGpu);
-    PMEMORY_DESCRIPTOR  pSubDevMemDesc;
     NV_STATUS           status      = NV_OK;
     NvBool              bInvalidate = !!(flags & UPDATE_RM_APERTURE_FLAGS_INVALIDATE);
     NvBool              bDiscard    = !!(flags & UPDATE_RM_APERTURE_FLAGS_DISCARD);
@@ -2629,7 +2639,6 @@ kbusUpdateRmAperture_GM107
 
     vaLo = NV_ALIGN_DOWN64(vaddr, pageSize);
     vaHi = NV_ALIGN_UP64(vaddr + vaSize, pageSize) - 1;
-    pSubDevMemDesc = memdescGetMemDescFromGpu(pMemDesc, pGpu);
     //
     // In case of SR-IOV heavy, host RM updates VF BAR2, so
     // if the update is for VF BAR2 (IS_GFID_PF(gfid) is false),
@@ -2637,14 +2646,14 @@ kbusUpdateRmAperture_GM107
     //
     if (IS_GFID_PF(gfid))
     {
-        addressTranslation = FORCE_VMMU_TRANSLATION(pSubDevMemDesc, AT_GPU);
+        addressTranslation = FORCE_VMMU_TRANSLATION(pMemDesc, AT_GPU);
     }
     else
     {
         addressTranslation = AT_GPU;
     }
 
-    dmaPageArrayInitFromMemDesc(&pageArray, pSubDevMemDesc, addressTranslation);
+    dmaPageArrayInitFromMemDesc(&pageArray, pMemDesc, addressTranslation);
     userCtx.pGpu = pGpu;
     userCtx.gfid = gfid;
     NV_ASSERT_OK_OR_RETURN(mmuWalkSetUserCtx(pKernelBus->bar2[gfid].pWalk, &userCtx));
@@ -2725,9 +2734,11 @@ kbusUpdateRmAperture_GM107
         //
         mapIter.pAddrField =
             gmmuFmtPtePhysAddrFld(pFmt->pPte,
+                                  mapTarget.pLevelFmt,
                                   gmmuFieldGetAperture(
                                       &pFmt->pPte->fldAperture,
-                                      mapIter.pteTemplate.v8));
+                                      mapIter.pteTemplate.v8),
+                                      GMMU_PEER_TYPE_LEGACY);
 
 
         // Write PTE kind.
@@ -2741,7 +2752,7 @@ kbusUpdateRmAperture_GM107
         //
         if ((ADDR_FBMEM == pKernelBus->PDEBAR2Aperture ||
              ADDR_FBMEM == pKernelBus->PTEBAR2Aperture ||
-             pGpu->getProperty(pGpu, PDB_PROP_GPU_ZERO_FB)) &&
+             pGpu->pGpuArch->bGpuArchIsZeroFb) &&
              !kbusIsPhysicalBar2InitPagetableEnabled(pKernelBus) &&
              pKernelBus->virtualBar2[gfid].pPageLevels == NULL && IS_GFID_PF(gfid))
         {
@@ -2779,41 +2790,205 @@ kbusUpdateRmAperture_GM107
             kbusSendSysmembar(pGpu, pKernelBus);
         }
 
-        SLI_LOOP_START(SLI_LOOP_FLAGS_BC_ONLY | SLI_LOOP_FLAGS_IGNORE_REENTRANCY)
-        pKernelGmmu = GPU_GET_KERNEL_GMMU(pGpu);
-        pKernelBus  = GPU_GET_KERNEL_BUS(pGpu);
-        kgmmuInvalidateTlb_HAL(pGpu, pKernelGmmu,
-                              pKernelBus->virtualBar2[gfid].pPDB,
-                              pKernelBus->virtualBar2[gfid].flags,
-                              PTE_DOWNGRADE, 0,
-                              NV_GMMU_INVAL_SCOPE_NON_LINK_TLBS);
-        SLI_LOOP_END
-        pKernelBus  = GPU_GET_KERNEL_BUS(pGpu);
+        {
+            NV_STATUS tlbStatus = kgmmuInvalidateTlb_HAL(pGpu, pKernelGmmu,
+                                      pKernelBus->virtualBar2[gfid].pPDB,
+                                      pKernelBus->virtualBar2[gfid].flags,
+                                      PTE_DOWNGRADE, 0,
+                                      NV_GMMU_INVAL_SCOPE_NON_LINK_TLBS,
+                                      NV_FALSE);
+            if (status == NV_OK)
+                status = tlbStatus;
+        }
     }
 
     return status;
+}
+
+// Helper function to get current GFID.
+static NvU32
+_kbusGetCurrentGfid
+(
+    OBJGPU *pGpu,
+    KernelBus *pKernelBus
+)
+{
+    NvU32             gfid;
+    NvBool            bCallingContextPlugin;
+
+    NV_ASSERT_OR_RETURN(vgpuGetCallingContextGfid(pGpu, &gfid) == NV_OK, INVALID_P2P_GFID);
+    NV_ASSERT_OR_RETURN(vgpuIsCallingContextPlugin(pGpu, &bCallingContextPlugin) == NV_OK, INVALID_P2P_GFID);
+    if (bCallingContextPlugin || !gpuIsWarBug200577889SriovHeavyEnabled(pGpu))
+    {
+        gfid = GPU_GFID_PF;
+    }
+
+    return gfid;
 }
 
 /**
  * @brief This function is used to return the BAR1 VA space.
  *        BAR1 VA space per-GPU, no longer shared
  */
-OBJVASPACE *kbusGetBar1VASpace_GM107(OBJGPU *pGpu, KernelBus *pKernelBus)
+OBJVASPACE *
+kbusGetBar1VASpace_GM107
+(
+    OBJGPU *pGpu,
+    KernelBus *pKernelBus
+)
 {
-    NvU32             gfid;
-    NvBool            bCallingContextPlugin;
-
-    NV_ASSERT_OR_RETURN(vgpuGetCallingContextGfid(pGpu, &gfid) == NV_OK, NULL);
-    NV_ASSERT_OR_RETURN(vgpuIsCallingContextPlugin(pGpu, &bCallingContextPlugin) == NV_OK, NULL);
-    if (bCallingContextPlugin || !gpuIsWarBug200577889SriovHeavyEnabled(pGpu))
-    {
-        gfid = GPU_GFID_PF;
-    }
-
-    return pKernelBus->bar1[gfid].pVAS;
+    NvU32  gfid = _kbusGetCurrentGfid(pGpu, pKernelBus);
+    return gfid == INVALID_P2P_GFID ? NULL : pKernelBus->bar1[gfid].pVAS;
 }
 
-MAKE_VECTOR(MemoryRangeVector, MemoryRange);
+// Internal callback to actually map when reuse DB requests it
+static NV_STATUS
+_kbusInternalBar1Map
+(
+    void       *pGlobalCtx,
+    void       *pAllocCtx,
+    MemoryRange physRange,
+    NvU64       cachingFlags,
+    void       *pToken,
+    ReuseMappingDbAddMappingCallback pCallback
+)
+{
+    Bar1VaInfo *pVaInfo         = (Bar1VaInfo *) pGlobalCtx;
+    Bar1VaInfo *pFirstVaInfo    = pVaInfo - pVaInfo->gfid;
+    KernelBus  *pKernelBus      = NV_CONTAINEROF(pFirstVaInfo, KernelBus, bar1);
+    OBJGPU     *pGpu            = ENG_GET_GPU(pKernelBus);
+    OBJVASPACE *pVAS            = pVaInfo->pVAS;
+    VirtMemAllocator *pDma      = GPU_GET_DMA(pGpu);
+    NvU64       curMappingSize  = physRange.size;
+    Bar1MappingType *pType      = (Bar1MappingType *) pAllocCtx;
+    NvU32        mapFlags       = pType->mappingFlags;
+    NvU32        swizzId        = pType->swizzId;
+    MemoryRange  mapRange;
+    Bar1MappingType **ppVaToType;
+    NV_STATUS    status         = NV_OK;
+    //
+    // pageSize is used to ensure that all chunks are aligned to the OS's page size.
+    // Only used in this function's algorithm, not internally by DMA code
+    //
+    NvU64 pageSize = osGetPageSize();
+
+outer_loop:
+    while (physRange.size != 0)
+    {
+        curMappingSize = NV_MIN(curMappingSize, physRange.size);
+        mapRange.size = curMappingSize;
+
+        NV_CHECK_OK_OR_ELSE(status, LEVEL_INFO,
+                            _kbusMapAperture_GM107(pGpu, pKernelBus, pType->pMemDesc, pVAS,
+                                                   physRange.start, &mapRange.start,
+                                                   &mapRange.size, mapFlags, swizzId),
+            {
+                NV_CHECK_OR_RETURN(LEVEL_INFO,  pageSize != curMappingSize, status);
+                NV_CHECK_OR_RETURN(LEVEL_INFO,
+                    !(cachingFlags & REUSE_MAPPING_DB_MAP_FLAGS_SINGLE_RANGE), status);
+
+                curMappingSize = NV_ALIGN_UP64(curMappingSize >> 1, pageSize);
+                goto outer_loop; // We can't use continue because OK_OR_ELSE is implemented by do{...}while(0)
+            });
+
+        ppVaToType = mapInsertNew(&pVaInfo->reverseMap,  mapRange.start);
+        NV_ASSERT_TRUE_OR_GOTO(status, ppVaToType != NULL, NV_ERR_NO_MEMORY, map_cleanup);
+        *ppVaToType = pType;
+
+        NV_ASSERT_OK_OR_GOTO(status, pCallback(pToken, physRange.start, mapRange.start, curMappingSize), va_cleanup);
+
+        physRange.start += curMappingSize;
+        physRange.size -= curMappingSize;
+    }
+
+    return NV_OK;
+
+    // We only need to cleanup most recently-allocated node, as others are cleaned up via callback in the library
+va_cleanup:
+    mapRemove(&pVaInfo->reverseMap,  ppVaToType);
+map_cleanup:
+    dmaFreeMapping_HAL(pGpu, pDma, pVAS, mapRange.start, pType->pMemDesc, 0, NULL);
+    return status;
+}
+
+static void
+_kbusInternalBar1Unmap
+(
+    void *pGlobalCtx,
+    void *pAllocCtx,
+    MemoryRange virtRange
+)
+{
+    Bar1VaInfo *pVaInfo         = (Bar1VaInfo *) pGlobalCtx;
+    Bar1VaInfo *pFirstVaInfo    = pVaInfo - pVaInfo->gfid;
+    KernelBus  *pKernelBus      = NV_CONTAINEROF(pFirstVaInfo, KernelBus, bar1);
+    OBJGPU     *pGpu            = ENG_GET_GPU(pKernelBus);
+    OBJVASPACE *pVAS            = pVaInfo->pVAS;
+    Bar1MappingType  *pType     = (Bar1MappingType *) pAllocCtx;
+    VirtMemAllocator *pDma      = GPU_GET_DMA(pGpu);
+    Bar1MappingType  **ppVaToType;
+
+    // TODO: remove with addition to GSP macro.
+    PORT_UNREFERENCED_VARIABLE(pKernelBus);
+
+    // Remove VA->type map
+    ppVaToType = mapFind(&pVaInfo->reverseMap, virtRange.start);
+    mapRemove(&pVaInfo->reverseMap, ppVaToType);
+
+    // TODO: investigate whether the tegra wbinvd flush is really necessary, seems only useful for SYSMEM_COH
+    memdescFlushCpuCaches(pGpu, pType->pMemDesc);
+
+    dmaFreeMapping_HAL(pGpu, pDma, pVAS, virtRange.start, pType->pMemDesc, 0, NULL);
+}
+
+static void
+_kbusDestroyMemdescBar1Cb
+(
+    OBJGPU *pGpu,
+    void *pCtx,
+    MEMORY_DESCRIPTOR *pMemDesc
+)
+{
+    Bar1VaInfo *pBar1VaInfo = (Bar1VaInfo *) pCtx;
+    Bar1MappingTypeSubmapStruct *pSubmap = mapFind(&(pBar1VaInfo->mappingFlagsMap), (NvU64) pMemDesc);
+    if (pSubmap == NULL)
+    {
+        return;
+    }
+
+    // Destroy submap (which should be empty at this point) and remove from parent map.
+    mapDestroy(&pSubmap->mappingSubmap);
+    mapRemove(&(pBar1VaInfo->mappingFlagsMap), pSubmap);
+}
+
+#define NV_BUS_MAPPING_TYPE_INTERNAL_FLAGS_BUS_FLAG 31:0
+#define NV_BUS_MAPPING_TYPE_INTERNAL_FLAGS_SWIZZ_ID 63:32
+
+// Flags affecting mapping reuse
+#define BUS_FLAGS_AFFECTING_MAPPING_MASK \
+    (BUS_MAP_FB_FLAGS_MAP_RSVD_BAR1     |\
+    BUS_MAP_FB_FLAGS_DISABLE_ENCRYPTION |\
+    BUS_MAP_FB_FLAGS_MAP_DOWNWARDS      |\
+    BUS_MAP_FB_FLAGS_READ_ONLY          |\
+    BUS_MAP_FB_FLAGS_WRITE_ONLY)
+
+//
+// Flags not affecting mapping reuse. Fixed offsets aren't tracked by the reuse structure
+// yet so that flag is in this list.
+//
+#define BUS_FLAGS_NOT_AFFECTING_MAPPING_MASK \
+    (BUS_MAP_FB_FLAGS_MAP_UNICAST           |\
+    BUS_MAP_FB_FLAGS_MAP_OFFSET_FIXED       |\
+    BUS_MAP_FB_FLAGS_PRE_INIT               |\
+    BUS_MAP_FB_FLAGS_ALLOW_DISCONTIG        |\
+    BUS_MAP_FB_FLAGS_PAGE_SIZE_4K           |\
+    BUS_MAP_FB_FLAGS_PAGE_SIZE_64K          |\
+    BUS_MAP_FB_FLAGS_PAGE_SIZE_2M           |\
+    BUS_MAP_FB_FLAGS_PAGE_SIZE_512M         |\
+    BUS_MAP_FB_FLAGS_UNMANAGED_MEM_AREA)
+
+ct_assert((BUS_FLAGS_AFFECTING_MAPPING_MASK & BUS_FLAGS_NOT_AFFECTING_MAPPING_MASK) == 0);
+ct_assert((BUS_FLAGS_NOT_AFFECTING_MAPPING_MASK | BUS_FLAGS_AFFECTING_MAPPING_MASK) == BUS_MAP_FB_FLAGS_ALL_FLAGS);
 
 //
 // Note: When static BAR1 is enabled, this function may be called without
@@ -2833,25 +3008,47 @@ kbusMapFbAperture_GM107
     Device     *pDevice
 )
 {
-    NvBool           bBcState = gpumgrGetBcEnabledStatus(pGpu);
-    OBJVASPACE      *pVAS = kbusGetBar1VASpace_HAL(pGpu, pKernelBus);
+    OBJVASPACE      *pVAS;
+    Bar1VaInfo      *pBar1VaInfo;
     NV_STATUS        rmStatus   = NV_OK;
-    MemoryRangeVector vect;
-    NvU64 totalMapped = 0;
-    NvU64 curMappingSize = mapRange.size;
-    //
-    // pageSize is used to ensure that all chunks are aligned to the OS's page size.
-    // Only used in this function's algorithm, not internally by DMA code
-    //
-    NvU64 pageSize = osGetPageSize();
+    NvU32            gfid       = _kbusGetCurrentGfid(pGpu, pKernelBus);
+    NvBool           bNewSubmap = NV_FALSE;
+    NvBool           bNewType   = NV_FALSE;
+    NvU32            swizzId    = KMIGMGR_SWIZZID_INVALID;
+    NvU64            mappingFlags = 0;
+    NvU64            submemOffset = 0;
+    NvU32            flagsAffectingMapping = BUS_FLAGS_AFFECTING_MAPPING_MASK & flags;
+    MEMORY_DESCRIPTOR           *pRootMemDesc;
+    Bar1MappingTypeSubmapStruct *pSubmap;
+    Bar1MappingType             *pMappingType;
+    // TODO: Remove NO_REUSE on discontig when we support multi-range reuse.
+    NvBool                       bDiscontig = !!(flags & BUS_MAP_FB_FLAGS_ALLOW_DISCONTIG);
+    NvBool                       bReuse = pKernelBus->bBar1ReuseEnabled && (!bDiscontig);
+    NvU64                        cachingFlags =
+        (bDiscontig ? 0 : REUSE_MAPPING_DB_MAP_FLAGS_SINGLE_RANGE) |
+        (bReuse     ? 0 : REUSE_MAPPING_DB_MAP_FLAGS_NO_REUSE);
 
     // BUS_MAP_FB_FLAGS_MAP_OFFSET_FIXED effectively implies we have a preallocated memArea.
     flags |= (flags & BUS_MAP_FB_FLAGS_MAP_OFFSET_FIXED) ? BUS_MAP_FB_FLAGS_UNMANAGED_MEM_AREA : 0;
 
     NV_ASSERT((flags & BUS_MAP_FB_FLAGS_FERMI_INVALID) == 0);
-    NV_ASSERT_OR_RETURN(pVAS != NULL, NV_ERR_INVALID_STATE);
     NV_ASSERT_OR_RETURN(!(flags & BUS_MAP_FB_FLAGS_MAP_OFFSET_FIXED) || pMemArea->numRanges == 1,
         NV_ERR_INVALID_ARGUMENT);
+    NV_ASSERT_OR_RETURN(gfid != INVALID_P2P_GFID, NV_ERR_INVALID_STATE);
+
+    pBar1VaInfo = &pKernelBus->bar1[gfid];
+    pVAS = pBar1VaInfo->pVAS;
+
+    //
+    // Use root memdesc if the PTE kind is the same. This is a temporary solution to enable reuse
+    // until the reuse structure gains support for PTE kind.
+    //
+    pRootMemDesc = memdescGetRootMemDesc(pMemDesc, &submemOffset);
+    if (memdescGetPteKind(pRootMemDesc) == memdescGetPteKind(pMemDesc))
+    {
+        pMemDesc = pRootMemDesc;
+        mapRange.start += submemOffset;
+    }
 
     //
     // Try to get a static BAR1 mapping. If static BAR1 is not enabled
@@ -2876,266 +3073,7 @@ kbusMapFbAperture_GM107
     NV_ASSERT_OR_RETURN(rmDeviceGpuLockIsOwner(gpuGetInstance(pGpu)),
                         NV_ERR_INVALID_LOCK_STATE);
 
-    rmStatus = NV_OK;
-
-    // Set BC to enabled in UC flag not passed
-    gpumgrSetBcEnabledStatus(pGpu, IsSLIEnabled(pGpu) && ((flags & BUS_MAP_FB_FLAGS_MAP_UNICAST) == 0) &&
-        ((flags & BUS_MAP_FB_FLAGS_PRE_INIT) == 0));
-
-    vectInit(&vect, portMemAllocatorGetGlobalNonPaged(), 0);
-
-    if(flags & BUS_MAP_FB_FLAGS_UNMANAGED_MEM_AREA)
-    {
-        pMemArea->numRanges = 1;
-        pMemArea->pRanges[0].size = mapRange.size;
-        rmStatus = _kbusMapAperture_GM107(pGpu, pKernelBus, pMemDesc, pVAS, mapRange.start,
-            &pMemArea->pRanges[0].start, &pMemArea->pRanges[0].size, flags, pDevice);
-        goto cleanup;
-    }
-
-    while (totalMapped < mapRange.size)
-    {
-        MemoryRange memRange;
-        NvU64 cap = vectCapacity(&vect);
-
-        // Round out the ends with potentially non-aligned size
-        curMappingSize = NV_MIN(curMappingSize, mapRange.size - totalMapped);
-        memRange = mrangeMake(0, curMappingSize);
-
-        if (cap == vectCount(&vect))
-        {
-            // Preallocate capacity to get rid of complicated error paths
-            NvU64 nextCap = (cap == 0) ? 8 : (cap * 2);
-            NV_ASSERT_OK_OR_GOTO(rmStatus, vectReserve(&vect, nextCap), err);
-        }
-
-        rmStatus = _kbusMapAperture_GM107(pGpu, pKernelBus, pMemDesc, pVAS, mapRange.start + totalMapped,
-            &memRange.start, &memRange.size, flags, pDevice);
-
-        if (rmStatus != NV_OK)
-        {
-            NV_CHECK_OR_GOTO(LEVEL_INFO, curMappingSize > pageSize, err);
-            NV_CHECK_OR_GOTO(LEVEL_INFO, (flags & BUS_MAP_FB_FLAGS_ALLOW_DISCONTIG) &&
-                pKernelBus->bBar1DiscontigEnabled, err);
-            curMappingSize = NV_ALIGN_UP64(curMappingSize >> 1, pageSize);
-            continue;
-        }
-
-        totalMapped += curMappingSize;
-        vectAppend(&vect,  &memRange); // Guaranteed to succeed
-    }
-
-    pMemArea->numRanges = vectCount(&vect);
-    pMemArea->pRanges = portMemAllocNonPaged(sizeof(MemoryRange) * pMemArea->numRanges);
-    NV_ASSERT_TRUE_OR_GOTO(rmStatus, pMemArea->pRanges != NULL, NV_ERR_NO_MEMORY, err);
-    portMemCopy(pMemArea->pRanges, sizeof(MemoryRange) * pMemArea->numRanges,
-        vectAt(&vect, 0), sizeof(MemoryRange) * pMemArea->numRanges);
-
-    goto cleanup;
-
-err:
-    while (!vectIsEmpty(&vect))
-    {
-        NvU64 idx = vectCount(&vect) - 1llu;
-        _kbusUnmapAperture_GM107(pGpu, pKernelBus, pVAS, pMemDesc,
-            vectAt(&vect, idx)->start);
-        vectRemove(&vect, idx);
-    }
-
-cleanup:
-    vectDestroy(&vect);
-    gpumgrSetBcEnabledStatus(pGpu, bBcState);
-    kbusUpdateRusdStatistics(pGpu);
-    return rmStatus;
-}
-
-NV_STATUS
-kbusUnmapFbAperture_GM107
-(
-    OBJGPU     *pGpu,
-    KernelBus  *pKernelBus,
-    MEMORY_DESCRIPTOR *pMemDesc,
-    MemoryArea memArea,
-    NvU32       flags
-)
-{
-    NV_STATUS       rmStatus    = NV_OK;
-    NvBool          bBcState    = gpumgrGetBcEnabledStatus(pGpu);
-    OBJVASPACE     *pVAS        = kbusGetBar1VASpace_HAL(pGpu, pKernelBus);;
-    NvU64           idx;
-
-    NV_ASSERT_OR_RETURN(pVAS != NULL, NV_ERR_INVALID_STATE);
-
-    rmStatus = kbusDecreaseStaticBar1Refcount_HAL(pGpu, pKernelBus, pMemDesc, &memArea);
-
-    //
-    // If ok, then static BAR1 code has successfully decreased ref count
-    // If not, then it's a dynamic mapping we need to continue unmapping
-    //
-    if (rmStatus == NV_OK)
-    {
-        goto done;
-    }
-    else if (rmStatus != NV_ERR_NOT_SUPPORTED)
-    {
-        NV_PRINTF(LEVEL_ERROR, "static BAR1 reported error\n");
-        goto done;
-    }
-
-    // Set BC to enabled if UC flag not passed
-    gpumgrSetBcEnabledStatus(pGpu, IsSLIEnabled(pGpu) && ((flags & BUS_MAP_FB_FLAGS_MAP_UNICAST) == 0) &&
-        ((flags & BUS_MAP_FB_FLAGS_PRE_INIT) == 0));
-
-    // TODO: investigate whether the tegra wbinvd flush is really necessary, seems only useful for SYSMEM_COH
-    memdescFlushCpuCaches(pGpu, pMemDesc);
-
-    rmStatus = NV_OK;
-
-
-    for (idx = 0; idx < memArea.numRanges; idx++)
-    {
-        NV_STATUS curStatus = _kbusUnmapAperture_GM107(pGpu, pKernelBus, pVAS, pMemDesc, memArea.pRanges[idx].start & (~RM_PAGE_MASK));
-        if (rmStatus == NV_OK)
-        {
-            rmStatus = curStatus;
-        }
-    }
-
-    gpumgrSetBcEnabledStatus(pGpu, bBcState);
-
-done:
-    kbusUpdateRusdStatistics(pGpu);
-
-    if (!(flags & BUS_MAP_FB_FLAGS_UNMANAGED_MEM_AREA))
-    {
-        portMemFree(memArea.pRanges);
-    }
-
-    return rmStatus;
-}
-
-/*!
- * @brief Lower level FB flush to push pending writes to FB/sysmem
- *
- * NOTE: Must be called inside a SLI loop
- *
- * @param[in]   pGpu
- * @param[in]   KernelBus
- * @param[in]   flags   Flags to indicate aperture and other behaviors
- * @return      NV_OK on success
- *
- */
-NV_STATUS
-kbusFlushSingle_GM107
-(
-    OBJGPU      *pGpu,
-    KernelBus   *pKernelBus,
-    NvU32        flags
-)
-{
-    if (flags & BUS_FLUSH_SYSTEM_MEMORY)
-    {
-        portAtomicMemoryFenceFull();
-    }
-
-    if (API_GPU_IN_RESET_SANITY_CHECK(pGpu) || API_GPU_IN_RECOVERY_SANITY_CHECK(pGpu) ||
-        !API_GPU_ATTACHED_SANITY_CHECK(pGpu))
-    {
-        //
-        // When the GPU is in full chip reset or lost
-        // We cannot expect to flush successfully so early return here
-        //
-        return NV_OK;
-    }
-
-    if ((flags & BUS_FLUSH_VIDEO_MEMORY) && !kbusIsFbFlushDisabled(pKernelBus))
-    {
-        //
-        // Note: sysmembar should be flushing PCIE as one of its steps,
-        // but this behavior may change on later chips.
-        // It's also overkill here because it also flushes GPU's egress traffic.
-        //
-        return kbusSendSysmembarSingle_HAL(pGpu, pKernelBus);
-    }
-
-    if (flags & BUS_FLUSH_VIDEO_MEMORY_VIA_PRAMIN_WINDOW)
-    {
-        //
-        // Read the PRAMIN pseudo-bar0-register window to flush writes in it to FB.
-        // Note that despite being "register" writes, these transactions are snooped
-        // at GPU before hitting BAR0 master, and get redirected to BAR1.
-        //
-        // This flush option REQUIRES a valid window to be mapped for PRAMIN prior
-        // to the call! Note that it doesn't have to be the same window that contains
-        // prior writes you might want to flush.
-        //
-        (void)GPU_REG_RD32(pGpu, DRF_BASE(NV_PRAMIN));
-    }
-
-    return NV_OK;
-}
-
-/*!
- * @brief Properly flush written PDEs, PTEs, or other
- * instance memory data or context buffers. See bug 152868
- *
- * NOTE: Must call kbusFlush BEFORE any calls to busInvalidate
- *
- * @param[in] pGpu
- * @param[in] pKernelBus
- * @param[in] flags     NvU32 flags to indicate flush behavior
- *
- */
-NV_STATUS
-kbusFlush_GM107(OBJGPU *pGpu, KernelBus *pKernelBus, NvU32 flags)
-{
-    NV_STATUS           status  = NV_OK;
-
-    // Nothing to be done in guest in the paravirtualization case.
-    if (IS_VIRTUAL_WITHOUT_SRIOV(pGpu))
-    {
-        return NV_OK;
-    }
-
-    // Wait for the flush to flow through
-    SLI_LOOP_START(SLI_LOOP_FLAGS_BC_ONLY | SLI_LOOP_FLAGS_IGNORE_REENTRANCY);
-        pKernelBus = GPU_GET_KERNEL_BUS(pGpu);
-        if (kbusFlushSingle_HAL(pGpu, pKernelBus, flags) == NV_ERR_TIMEOUT)
-        {
-            status = NV_ERR_TIMEOUT;
-        }
-    SLI_LOOP_END;
-    pKernelBus = GPU_GET_KERNEL_BUS(pGpu);
-
-    return status;
-}
-
-//
-// _kbusMapAperture_GM107
-// Helper function: Given offset and range, alloc VA address space and update it.
-//
-NV_STATUS
-_kbusMapAperture_GM107
-(
-    OBJGPU            *pGpu,
-    KernelBus         *pKernelBus,
-    MEMORY_DESCRIPTOR *pMemDesc,
-    OBJVASPACE        *pVAS,
-    NvU64              offset,
-    NvU64             *pAperOffset,
-    NvU64             *pLength,
-    NvU32              mapFlags,
-    Device            *pDevice
-)
-{
-    NV_STATUS           rmStatus = NV_ERR_GENERIC;
-    VirtMemAllocator   *pDma;
-    NvU32               dmaFlags = kbusConvertBusMapFlagsToDmaFlags(pKernelBus, pMemDesc, mapFlags);
-    MEMORY_DESCRIPTOR  *pTempMemDesc;
-    NvU32               swizzId = KMIGMGR_SWIZZID_INVALID;
-
-    pDma  = GPU_GET_DMA(pGpu);
-
+    // Get swizzId for use as a key into the mapping struct.
     if (IS_MIG_IN_USE(pGpu))
     {
         if (pDevice != NULL)
@@ -3169,35 +3107,252 @@ _kbusMapAperture_GM107
         }
     }
 
-    rmStatus = memdescCreateSubMem(&pTempMemDesc, pMemDesc, pGpu, offset, *pLength);
-    if (NV_OK == rmStatus)
+    mappingFlags = DRF_NUM64(_BUS, _MAPPING_TYPE_INTERNAL_FLAGS, _BUS_FLAG, flagsAffectingMapping);
+    mappingFlags = FLD_SET_DRF_NUM64(_BUS, _MAPPING_TYPE_INTERNAL_FLAGS, _SWIZZ_ID, swizzId, mappingFlags);
+
+    rmStatus = NV_OK;
+
+    // TODO: work this into reuse.
+    if(flags & BUS_MAP_FB_FLAGS_UNMANAGED_MEM_AREA)
     {
-        rmStatus = dmaAllocMapping_HAL(pGpu, pDma, pVAS, pTempMemDesc, pAperOffset, dmaFlags, NULL, swizzId);
-        memdescFree(pTempMemDesc);
-        memdescDestroy(pTempMemDesc);
+        pMemArea->numRanges = 1;
+        pMemArea->pRanges[0].size = mapRange.size;
+        rmStatus = _kbusMapAperture_GM107(pGpu, pKernelBus, pMemDesc, pVAS, mapRange.start,
+            &pMemArea->pRanges[0].start, &pMemArea->pRanges[0].size, flags, swizzId);
+        goto cleanup;
+    }
+
+    // Find/create the submap corresponding to this memdesc
+    pSubmap = mapFind(&(pBar1VaInfo->mappingFlagsMap), (NvU64) pMemDesc);
+    if (pSubmap == NULL)
+    {
+        pSubmap = mapInsertNew(&(pBar1VaInfo->mappingFlagsMap), (NvU64) pMemDesc);
+        NV_ASSERT_OR_RETURN(pSubmap != NULL, NV_ERR_NO_MEMORY);
+
+        mapInit(&pSubmap->mappingSubmap, portMemAllocatorGetGlobalNonPaged());
+        pSubmap->callback.destroyCallback = _kbusDestroyMemdescBar1Cb;
+        pSubmap->callback.pObject = pBar1VaInfo;
+        memdescAddDestroyCallback(pMemDesc, &pSubmap->callback);
+        bNewSubmap = NV_TRUE;
+    }
+
+    // Find/create the mapping type struct for this set of flags/swizzId.
+    pMappingType = mapFind(&pSubmap->mappingSubmap, (NvU64) mappingFlags);
+    if (pMappingType == NULL)
+    {
+        pMappingType = mapInsertNew(&pSubmap->mappingSubmap, (NvU64) mappingFlags);
+        NV_ASSERT_TRUE_OR_GOTO(rmStatus, pMappingType != NULL, NV_ERR_NO_MEMORY, err_submap);
+        pMappingType->pMemDesc     = pMemDesc;
+        pMappingType->mappingFlags = flagsAffectingMapping;
+        pMappingType->swizzId      = swizzId;
+        pMappingType->refCount     = 0;
+        bNewType = NV_TRUE;
+    }
+
+    if (flags & BUS_MAP_FB_FLAGS_ALLOW_DISCONTIG)
+    {
+        //
+        // Try with single range first, fall through to discontig if cannot get
+        // TODO: remove when multi-range reuse added.
+        //
+        rmStatus = reusemappingdbMap(&pBar1VaInfo->reuseDb, pMappingType,
+            mapRange, pMemArea, REUSE_MAPPING_DB_MAP_FLAGS_SINGLE_RANGE);
+
+        if (rmStatus == NV_OK)
+        {
+            pMappingType->refCount++;
+            goto cleanup;
+        }
+    }
+
+    NV_ASSERT_OK_OR_GOTO(rmStatus, reusemappingdbMap(&pBar1VaInfo->reuseDb, pMappingType,
+            mapRange, pMemArea, cachingFlags), err_mapping);
+
+    pMappingType->refCount++;
+    goto cleanup;
+
+err_mapping:
+    // Cleanup newly created type
+    if (bNewType)
+    {
+        mapRemove(&pSubmap->mappingSubmap, pMappingType);
+    }
+err_submap:
+    // Cleanup newly created submap
+    if (bNewSubmap)
+    {
+        memdescRemoveDestroyCallback(pMemDesc, &pSubmap->callback);
+        mapDestroy(&pSubmap->mappingSubmap);
+        mapRemove(&(pBar1VaInfo->mappingFlagsMap), pSubmap);
+    }
+
+cleanup:
+    kbusUpdateRusdStatistics(pGpu);
+    return rmStatus;
+}
+
+NV_STATUS
+kbusUnmapFbAperture_GM107
+(
+    OBJGPU     *pGpu,
+    KernelBus  *pKernelBus,
+    MEMORY_DESCRIPTOR *pMemDesc,
+    MemoryArea memArea,
+    NvU32       flags
+)
+{
+    NV_STATUS        rmStatus    = NV_OK;
+    Bar1VaInfo      *pBar1VaInfo;
+    NvU64            idx;
+    NvU32            gfid = _kbusGetCurrentGfid(pGpu, pKernelBus);
+    MEMORY_DESCRIPTOR           *pRootMemDesc;
+    Bar1MappingTypeSubmapStruct *pSubmap;
+    Bar1MappingType             *pMappingType;
+    Bar1MappingType            **ppMappingType;
+
+    NV_ASSERT_OR_RETURN(gfid != INVALID_P2P_GFID, NV_ERR_INVALID_STATE);
+
+    pBar1VaInfo = &pKernelBus->bar1[gfid];
+
+    // Use root memdesc if the PTE kind is the same
+    pRootMemDesc = memdescGetRootMemDesc(pMemDesc, NULL);
+    if (memdescGetPteKind(pRootMemDesc) == memdescGetPteKind(pMemDesc))
+    {
+        pMemDesc = pRootMemDesc;
+    }
+
+    rmStatus = kbusDecreaseStaticBar1Refcount_HAL(pGpu, pKernelBus, pMemDesc, &memArea);
+
+    //
+    // If ok, then static BAR1 code has successfully decreased ref count
+    // If not, then it's a dynamic mapping we need to continue unmapping
+    //
+    if (rmStatus == NV_OK)
+    {
+        goto done;
+    }
+    else if (rmStatus != NV_ERR_NOT_SUPPORTED)
+    {
+        NV_PRINTF(LEVEL_ERROR, "static BAR1 reported error\n");
+        goto done;
+    }
+
+    // TODO: work this into reuse.
+    rmStatus = NV_OK;
+    if (flags & BUS_MAP_FB_FLAGS_UNMANAGED_MEM_AREA)
+    {
+        VirtMemAllocator *pDma = GPU_GET_DMA(pGpu);
+        OBJVASPACE       *pVAS = pBar1VaInfo->pVAS;
+
+        // TODO: investigate whether the tegra wbinvd flush is really necessary, seems only useful for SYSMEM_COH
+        memdescFlushCpuCaches(pGpu, pMemDesc);
+        dmaFreeMapping_HAL(pGpu, pDma, pVAS, memArea.pRanges[0].start, pMemDesc, 0, NULL);
+
+        goto done;
+    }
+
+    // All ranges in this area must have the same type, and VA->type must be created on map
+    ppMappingType = mapFind(&pBar1VaInfo->reverseMap, memArea.pRanges[0].start);
+    NV_ASSERT_TRUE_OR_GOTO(rmStatus, ppMappingType != NULL, NV_ERR_INVALID_STATE, done);
+    pMappingType = *ppMappingType;
+
+    // Find submap that has the submap<->type map
+    pSubmap = mapFind(&(pBar1VaInfo->mappingFlagsMap), (NvU64) pMemDesc);
+    NV_ASSERT_TRUE_OR_GOTO(rmStatus, pSubmap != NULL, NV_ERR_INVALID_STATE, done);
+
+    // Unmap each range individually. Non-reused ranges are automatically taken care of.
+    for (idx = 0; idx < memArea.numRanges; idx++)
+    {
+        reusemappingdbUnmap(&pBar1VaInfo->reuseDb, pMappingType, memArea.pRanges[idx]);
+    }
+
+    // Delete map and supermap if we reduce refcount to 0.
+    pMappingType->refCount--;
+    if (pMappingType->refCount == 0)
+    {
+        mapRemove(&pSubmap->mappingSubmap, pMappingType);
+    }
+
+    if (mapCount(&pSubmap->mappingSubmap) == 0)
+    {
+        memdescRemoveDestroyCallback(pMemDesc, &pSubmap->callback);
+        mapDestroy(&pSubmap->mappingSubmap);
+        mapRemove(&(pBar1VaInfo->mappingFlagsMap), pSubmap);
+    }
+done:
+    kbusUpdateRusdStatistics(pGpu);
+
+    if (!(flags & BUS_MAP_FB_FLAGS_UNMANAGED_MEM_AREA))
+    {
+        portMemFree(memArea.pRanges);
     }
 
     return rmStatus;
 }
 
+/*!
+ * @brief Properly flush written PDEs, PTEs, or other
+ * instance memory data or context buffers. See bug 152868
+ *
+ * NOTE: Must call kbusFlush BEFORE any calls to busInvalidate
+ *
+ * @param[in] pGpu
+ * @param[in] pKernelBus
+ * @param[in] flags     NvU32 flags to indicate flush behavior
+ *
+ */
+NV_STATUS
+kbusFlush_GM107(OBJGPU *pGpu, KernelBus *pKernelBus, NvU32 flags)
+{
+    NV_STATUS           status  = NV_OK;
+
+    // Nothing to be done in guest in the paravirtualization case.
+    if (IS_VIRTUAL_WITHOUT_SRIOV(pGpu))
+    {
+        return NV_OK;
+    }
+
+    // Wait for the flush to flow through
+    if (kbusFlushSingle_HAL(pGpu, pKernelBus, flags) == NV_ERR_TIMEOUT)
+    {
+        status = NV_ERR_TIMEOUT;
+    }
+
+    return status;
+}
+
 //
-// _kbusUnmapAperture_GM107
-// Helper function: Given offset and range, free VA address space.
+// _kbusMapAperture_GM107
+// Helper function: Given offset and range, alloc VA address space and update it.
 //
 NV_STATUS
-_kbusUnmapAperture_GM107
+_kbusMapAperture_GM107
 (
     OBJGPU            *pGpu,
     KernelBus         *pKernelBus,
-    OBJVASPACE        *pVAS,
     MEMORY_DESCRIPTOR *pMemDesc,
-    NvU64              aperOffset
+    OBJVASPACE        *pVAS,
+    NvU64              offset,
+    NvU64             *pAperOffset,
+    NvU64             *pLength,
+    NvU32              mapFlags,
+    NvU32              swizzId
 )
 {
-    NV_STATUS           rmStatus = NV_OK;
-    VirtMemAllocator   *pDma = GPU_GET_DMA(pGpu);
+    NV_STATUS           rmStatus = NV_ERR_GENERIC;
+    VirtMemAllocator   *pDma;
+    NvU32               dmaFlags = kbusConvertBusMapFlagsToDmaFlags(pKernelBus, pMemDesc, mapFlags);
+    MEMORY_DESCRIPTOR  *pTempMemDesc;
 
-    rmStatus = dmaFreeMapping_HAL(pGpu, pDma, pVAS, aperOffset, pMemDesc, 0, NULL);
+    pDma  = GPU_GET_DMA(pGpu);
+
+    rmStatus = memdescCreateSubMem(&pTempMemDesc, pMemDesc, pGpu, offset, *pLength);
+    if (NV_OK == rmStatus)
+    {
+        rmStatus = dmaAllocMapping_HAL(pGpu, pDma, pVAS, pTempMemDesc, pAperOffset, dmaFlags, 0, NULL, swizzId);
+        memdescFree(pTempMemDesc);
+        memdescDestroy(pTempMemDesc);
+    }
 
     return rmStatus;
 }
@@ -3292,32 +3447,29 @@ _kbusDestroyP2P_GM107
     KernelBus *pKernelBus
 )
 {
-    NV_STATUS status = NV_OK;
-
-    OBJGPU *pRemoteGpu;
+    NV_STATUS  status = NV_OK;
+    OBJGPU    *pRemoteGpu;
     KernelBus *pRemoteKernelBus;
-    NvU32 i;
-
+    NvU32      i;
 
     // Clear all peer numbers.
     for (i = 0; i < NV_MAX_DEVICES; i++)
     {
-        if (pKernelBus->p2pPcie.peerNumberMask[i] != 0)
+        if (kbusIsP2pInitialized(pKernelBus) && pKernelBus->p2pPcie.peerNumberMask[i] != 0)
         {
             NvU32 locPeerId, remPeerId, gpuInst;
 
             pRemoteGpu = gpumgrGetGpu(i);
             NV_ASSERT_OR_RETURN(pRemoteGpu != NULL, NV_ERR_INVALID_STATE);
             pRemoteKernelBus = GPU_GET_KERNEL_BUS(pRemoteGpu);
+
             locPeerId = kbusGetPeerId_HAL(pGpu, pKernelBus, pRemoteGpu);
             remPeerId = kbusGetPeerId_HAL(pRemoteGpu, pRemoteKernelBus, pGpu);
 
-            NV_ASSERT_OR_RETURN(locPeerId < P2P_MAX_NUM_PEERS,
-                              NV_ERR_INVALID_STATE);
-            NV_ASSERT_OR_RETURN(remPeerId < P2P_MAX_NUM_PEERS,
-                              NV_ERR_INVALID_STATE);
+            NV_ASSERT_OR_RETURN(locPeerId < P2P_MAX_NUM_PEERS, NV_ERR_INVALID_STATE);
+            NV_ASSERT_OR_RETURN(remPeerId < P2P_MAX_NUM_PEERS, NV_ERR_INVALID_STATE);
             NV_ASSERT_OR_RETURN(pRemoteKernelBus->p2pPcie.busPeer[remPeerId].remotePeerId == locPeerId,
-                              NV_ERR_INVALID_STATE);
+                                NV_ERR_INVALID_STATE);
 
             pKernelBus->p2pPcie.busPeer[locPeerId].refCount--;
             pRemoteKernelBus->p2pPcie.busPeer[remPeerId].refCount--;
@@ -3339,19 +3491,20 @@ _kbusDestroyP2P_GM107
             pRemoteGpu = gpumgrGetGpu(i);
             NV_ASSERT_OR_RETURN(pRemoteGpu != NULL, NV_ERR_INVALID_STATE);
             pRemoteKernelBus = GPU_GET_KERNEL_BUS(pRemoteGpu);
+
             locPeerId = kbusGetPeerId_HAL(pGpu, pKernelBus, pRemoteGpu);
             remPeerId = kbusGetPeerId_HAL(pRemoteGpu, pRemoteKernelBus, pGpu);
-            gpuInst = gpuGetInstance(pGpu);
+            gpuInst   = gpuGetInstance(pGpu);
 
-            NV_ASSERT_OR_RETURN(locPeerId < P2P_MAX_NUM_PEERS,
-                              NV_ERR_INVALID_STATE);
-            NV_ASSERT_OR_RETURN(remPeerId < P2P_MAX_NUM_PEERS,
-                              NV_ERR_INVALID_STATE);
+            NV_ASSERT_OR_RETURN(locPeerId < P2P_MAX_NUM_PEERS, NV_ERR_INVALID_STATE);
+            NV_ASSERT_OR_RETURN(remPeerId < P2P_MAX_NUM_PEERS, NV_ERR_INVALID_STATE);
 
             pKernelBus->p2p.busNvlinkMappingRefcountPerGpu[i]--;
             pRemoteKernelBus->p2p.busNvlinkMappingRefcountPerGpu[gpuInst]--;
+
             pKernelBus->p2p.busNvlinkPeerNumberMask[i] &= ~NVBIT(locPeerId);
             pRemoteKernelBus->p2p.busNvlinkPeerNumberMask[gpuInst] &= ~NVBIT(remPeerId);
+
             pKernelBus->p2p.busNvlinkMappingRefcountPerPeerId[locPeerId]--;
             pRemoteKernelBus->p2p.busNvlinkMappingRefcountPerPeerId[remPeerId]--;
         }
@@ -3381,80 +3534,88 @@ void
 _kbusLinkP2P_GM107
 (
     OBJGPU    *pGpu,
-    KernelBus *pKernelBus
+    KernelBus *pKernelBus,
+    NvU32      flags
 )
 {
-    OBJGPU     *pRemoteGpu;
-    NV_STATUS   status;
-    NvU32       i;
+    NV_STATUS status = NV_OK;
+    NvU32     i;
 
-    for ( i = 0; i < NV_MAX_DEVICES; ++i)
+    for (i = 0; i < NV_MAX_DEVICES; ++i)
     {
-        if ((pKernelBus->p2pPcie.peerNumberMask[i] != 0) ||
-            (kbusGetNvlinkPeerNumberMask_HAL(pGpu, pKernelBus, i) != 0))
+        OBJGPU *pRemoteGpu = gpumgrGetGpu(i);
+        if (pRemoteGpu != NULL)
         {
-            pRemoteGpu = gpumgrGetGpu(i);
-            NV_ASSERT(pRemoteGpu != NULL);
+            KernelBus *pRemoteKernelBus = GPU_GET_KERNEL_BUS(pRemoteGpu);
 
             //
             // If there is a loopback mapping pRemoteGpu will return !fullPower
             // since we are currently in the process of resuming it.
             // Therefore, we special case it and restore the mapping anyways.
             //
-            if (gpuIsGpuFullPower(pRemoteGpu) ||
-                    pRemoteGpu == pGpu)
+            if (gpuIsGpuFullPower(pRemoteGpu) || pRemoteGpu == pGpu)
             {
-                KernelNvlink *pKernelNvlink = GPU_GET_KERNEL_NVLINK(pGpu);
+                KernelNvlink *pKernelNvlink       = GPU_GET_KERNEL_NVLINK(pGpu);
                 KernelNvlink *pRemoteKernelNvlink = GPU_GET_KERNEL_NVLINK(pRemoteGpu);
-                NvU32 locPeerId = kbusGetPeerId_HAL(pGpu, pKernelBus, pRemoteGpu);
-                NvU32 remPeerId = kbusGetPeerId_HAL(pRemoteGpu, GPU_GET_KERNEL_BUS(pRemoteGpu), pGpu);
 
-                NV_ASSERT(locPeerId < P2P_MAX_NUM_PEERS);
-                NV_ASSERT(remPeerId < P2P_MAX_NUM_PEERS);
-                NV_ASSERT(pKernelBus->p2pPcie.busPeer[locPeerId].remotePeerId == remPeerId);
-
+                // Trigger Nvlink Topology detection
                 if ((pKernelNvlink != NULL) && (pRemoteKernelNvlink != NULL) &&
                     (knvlinkGetP2pConnectionStatus(pGpu, pKernelNvlink, pRemoteGpu) == NV_OK))
                 {
-                    //
-                    // These variables should only be updated for RM Managed P2P.
-                    // And only once during RmInit, not during resume as while
-                    // going to S3/S4, these variables are not cleared.
-                    //
-                    if (!kbusIsP2pMailboxClientAllocated(pKernelBus) &&
-                        !pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_PM_CODEPATH))
-                    {
-                        KernelBus *pRemoteKernelBus = GPU_GET_KERNEL_BUS(pRemoteGpu);
-
-                        pKernelBus->p2p.busNvlinkPeerNumberMask[pRemoteGpu->gpuInstance] |=
-                            NVBIT(locPeerId);
-                        pRemoteKernelBus->p2p.busNvlinkPeerNumberMask[pGpu->gpuInstance] |=
-                            NVBIT(remPeerId);
-                        pKernelBus->p2p.busNvlinkMappingRefcountPerGpu[pRemoteGpu->gpuInstance]++;
-                        pRemoteKernelBus->p2p.busNvlinkMappingRefcountPerGpu[pGpu->gpuInstance]++;
-                        pKernelBus->p2p.busNvlinkMappingRefcountPerPeerId[locPeerId]++;
-                        pRemoteKernelBus->p2p.busNvlinkMappingRefcountPerPeerId[remPeerId]++;
-                    }
-
                     // Train the links to ACTIVE
                     if ((knvlinkTrainP2pLinksToActive(pGpu, pRemoteGpu, pKernelNvlink)) != NV_OK)
                     {
+                        NV_PRINTF(LEVEL_ERROR, "Failed to train Nvlink p2p links to active!\n");
                         NV_ASSERT(0);
+                        return;
                     }
 
-                    // Use NVLINK if available
-                    knvlinkSetupPeerMapping_HAL(pGpu, pKernelNvlink, pRemoteGpu, locPeerId);
-                    knvlinkSetupPeerMapping_HAL(pRemoteGpu, pRemoteKernelNvlink, pGpu, remPeerId);
+                    // Check if a peer ID has been reserved for P2P from pGpu to pRemoteGpu
+                    if (kbusGetNvlinkPeerNumberMask_HAL(pGpu, pKernelBus, i) != 0)
+                    {
+                        NvU32 locPeerId = kbusGetPeerId_HAL(pGpu, pKernelBus, pRemoteGpu);
+                        NvU32 remPeerId = kbusGetPeerId_HAL(pRemoteGpu, pRemoteKernelBus, pGpu);
+
+                        if (!((locPeerId < P2P_MAX_NUM_PEERS) && (remPeerId < P2P_MAX_NUM_PEERS)))
+                        {
+                            NV_PRINTF(LEVEL_ERROR, "Incorrect Nvlink peer ID allocated!\n");
+                            NV_ASSERT(0);
+                            return;
+                        }
+
+                        if (!pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_PM_CODEPATH))
+                        {
+                            pKernelBus->p2p.busNvlinkPeerNumberMask[pRemoteGpu->gpuInstance] |= NVBIT(locPeerId);
+                            pRemoteKernelBus->p2p.busNvlinkPeerNumberMask[pGpu->gpuInstance] |= NVBIT(remPeerId);
+
+                            pKernelBus->p2p.busNvlinkMappingRefcountPerGpu[pRemoteGpu->gpuInstance]++;
+                            pRemoteKernelBus->p2p.busNvlinkMappingRefcountPerGpu[pGpu->gpuInstance]++;
+
+                            pKernelBus->p2p.busNvlinkMappingRefcountPerPeerId[locPeerId]++;
+                            pRemoteKernelBus->p2p.busNvlinkMappingRefcountPerPeerId[remPeerId]++;
+                        }
+
+                        // Use NVLINK if available
+                        knvlinkSetupPeerMapping_HAL(pGpu, pKernelNvlink, pRemoteGpu, locPeerId);
+                        knvlinkSetupPeerMapping_HAL(pRemoteGpu, pRemoteKernelNvlink, pGpu, remPeerId);
+                    }
                 }
-                else
+                else if ((!kbusIsP2pMailboxClientAllocated(pKernelBus) || (flags & GPU_STATE_FLAGS_PM_TRANSITION)) &&
+                         (pKernelBus->p2pPcie.peerNumberMask[i] != 0))
                 {
+                    //
+                    // This is a PCIe peer; fall back to mailbox-based P2P.
+                    // We only expect one PCIE peer ID per remote GPU for SLI.
+                    //
                     RM_API *pRmApi;
                     NV2080_CTRL_INTERNAL_HSHUB_PEER_CONN_CONFIG_PARAMS params;
 
-                    //
-                    // Fall back to PCIe otherwise
-                    // We only expect one PCIE peer ID per remote GPU for SLI
-                    //
+                    NvU32 locPeerId = kbusGetPeerId_HAL(pGpu, pKernelBus, pRemoteGpu);
+                    NvU32 remPeerId = kbusGetPeerId_HAL(pRemoteGpu, pRemoteKernelBus, pGpu);
+
+                    NV_ASSERT(locPeerId < P2P_MAX_NUM_PEERS);
+                    NV_ASSERT(remPeerId < P2P_MAX_NUM_PEERS);
+                    NV_ASSERT(pKernelBus->p2pPcie.busPeer[locPeerId].remotePeerId == remPeerId);
                     NV_ASSERT(nvPopCount32(pKernelBus->p2pPcie.peerNumberMask[i]) == 1);
 
                     kbusSetupMailboxes_HAL(pGpu, pKernelBus,
@@ -3463,6 +3624,7 @@ _kbusLinkP2P_GM107
                     kbusSetupMailboxes_HAL(pRemoteGpu, GPU_GET_KERNEL_BUS(pRemoteGpu),
                                            pGpu, pKernelBus,
                                            remPeerId, locPeerId);
+
                     // Program the registers
                     pRmApi = GPU_GET_PHYSICAL_RMAPI(pGpu);
                     portMemSet(&params, 0, sizeof(params));
@@ -3477,6 +3639,7 @@ _kbusLinkP2P_GM107
                     {
                         NV_PRINTF(LEVEL_ERROR, "Error in programming the local PEER_CONNECTION_CFG registers\n");
                     }
+
                     pRmApi = GPU_GET_PHYSICAL_RMAPI(pRemoteGpu);
                     portMemSet(&params, 0, sizeof(params));
                     params.programPciePeerMask = NVBIT32(remPeerId);
@@ -3513,23 +3676,22 @@ kbusSendMemsysDisableNvlinkPeers
 }
 
 //
-// Unlink P2P for all GPUs
+// Unlink PCIe P2P for all GPUs
 //
 void
-kbusUnlinkP2P_GM107
+_kbusUnlinkPcieP2P_GM107
 (
     OBJGPU    *pGpu,
     KernelBus *pKernelBus
 )
 {
     KernelBus *pRemoteKernelBus;
-    OBJGPU *pRemoteGpu;
-    NvU32 i;
+    OBJGPU    *pRemoteGpu;
+    NvU32      i;
 
-    for ( i = 0; i < NV_MAX_DEVICES; ++i)
+    for (i = 0; i < NV_MAX_DEVICES; ++i)
     {
-        if ((pKernelBus->p2pPcie.peerNumberMask[i] != 0) ||
-            (kbusGetNvlinkPeerNumberMask_HAL(pGpu, pKernelBus, i) != 0))
+        if (pKernelBus->p2pPcie.peerNumberMask[i] != 0)
         {
             pRemoteGpu = gpumgrGetGpu(i);
             if (pRemoteGpu == NULL)
@@ -3544,8 +3706,7 @@ kbusUnlinkP2P_GM107
 
             pRemoteKernelBus = GPU_GET_KERNEL_BUS(pRemoteGpu);
 
-            if (gpuIsGpuFullPower(pRemoteGpu) &&
-                kbusIsP2pInitialized(pRemoteKernelBus))
+            if (gpuIsGpuFullPower(pRemoteGpu) && kbusIsP2pInitialized(pRemoteKernelBus))
             {
                 //
                 // NVLINK mappings are static and cannot be torn down, but make
@@ -3566,8 +3727,43 @@ kbusUnlinkP2P_GM107
                     kbusDestroyMailbox(pGpu, pKernelBus, pRemoteGpu, locPeerId);
                     kbusDestroyMailbox(pRemoteGpu, pRemoteKernelBus, pGpu, remPeerId);
                 }
+            }
+        }
+    }
+}
 
+//
+// Unlink Nvlink P2P for all GPUs
+//
+void
+_kbusUnlinkNvlinkP2P_GM107
+(
+    OBJGPU    *pGpu,
+    KernelBus *pKernelBus
+)
+{
+    OBJGPU *pRemoteGpu;
+    NvU32   i;
+
+    for (i = 0; i < NV_MAX_DEVICES; ++i)
+    {
+        if (kbusGetNvlinkPeerNumberMask_HAL(pGpu, pKernelBus, i) != 0)
+        {
+            pRemoteGpu = gpumgrGetGpu(i);
+            if (pRemoteGpu == NULL)
+            {
                 //
+                // There is a P2P mapping involving an unloaded GPU
+                // Has NV50_P2P been properly freed ?
+                //
+                NV_PRINTF(LEVEL_ERROR, "There is a P2P mapping involving an unloaded GPU\n");
+                continue;
+            }
+
+            if (gpuIsGpuFullPower(pRemoteGpu))
+            {
+                //
+                // NVLINK mappings are static and cannot be torn down.
                 // Instead just disable the NVLINK peers
                 //
                 NV_ASSERT_OK(kbusSendMemsysDisableNvlinkPeers(pGpu));
@@ -3691,9 +3887,14 @@ kbusStateDestroy_GM107
 
     NV_PRINTF(LEVEL_INFO, "FLA Supported: %x \n", kbusIsFlaSupported(pKernelBus));
 
-    // clean up FLA here
-    // if FLA supported & enabled FLA VAS
-    if (IS_VIRTUAL(pGpu) && kbusIsFlaSupported(pKernelBus))
+    //
+    // In a guest, FLA is set up by kbusStateInitLockedKernel_GM107() and this is its matching
+    // teardown. On bare metal and host RM, FLA is instead set up by knvlinkStateLoad() and torn
+    // down by knvlinkStateUnload(). StateUnload can be skipped if RmInit fails, so always attempt
+    // clean up here.
+    // Bug 38736658
+    //
+    if (kbusIsFlaSupported(pKernelBus))
     {
         NV_PRINTF(LEVEL_INFO, "Trying to destroy FLA VAS\n");
         kbusDestroyFla_HAL(pGpu, pKernelBus);
@@ -3703,16 +3904,15 @@ kbusStateDestroy_GM107
     //
 
 
-    // Call _kbusDestroyP2P_GM107 only in case of Linked SLI and Unlinked SLI. Bug 4182245
+    // Call _kbusDestroyP2P_GM107 only in case of Unlinked SLI (SLI-next). Bug 4182245
     if ((pKernelBif != NULL) && ((!pKernelBif->getProperty(pKernelBif, PDB_PROP_KBIF_P2P_READS_DISABLED) ||
-                                  !pKernelBif->getProperty(pKernelBif, PDB_PROP_KBIF_P2P_WRITES_DISABLED)) &&
-                                 (kbusIsP2pInitialized(pKernelBus))) &&
-                                 (IsSLIEnabled(pGpu) || IsUnlinkedSLIEnabled(pGpu)))
+                                  !pKernelBif->getProperty(pKernelBif, PDB_PROP_KBIF_P2P_WRITES_DISABLED))) &&
+                                 IsUnlinkedSLIEnabled(pGpu))
     {
         (void)_kbusDestroyP2P_GM107(pGpu, pKernelBus);
     }
 
-    if (pKernelGmmu->pFakeSparseBuffer != NULL)
+    if ((pKernelGmmu != NULL) && (pKernelGmmu->pFakeSparseBuffer != NULL))
     {
         memdescFree(pKernelGmmu->pFakeSparseBuffer);
         memdescDestroy(pKernelGmmu->pFakeSparseBuffer);
@@ -3750,7 +3950,7 @@ kbusVerifyBar2_GM107
     NvU32             temp             = 0;
     NV_ADDRESS_SPACE  testAddrSpace    = ADDR_FBMEM;
     NV_ADDRESS_SPACE  oldAddrSpace     = ADDR_FBMEM;
-    NvBool            bIsStandaloneTest;
+    NvBool            bIsStandaloneTest = NV_FALSE;
     const NvU32       SAMPLEDATA       = 0xabcdabcd;
     const NvU32       FBSIZETESTED     = 0x10;
     NvU64             bar0TestAddr     = 0;
@@ -3794,7 +3994,6 @@ kbusVerifyBar2_GM107
             DBG_BREAKPOINT();
             return NV_ERR_INVALID_ARGUMENT;
         }
-        bIsStandaloneTest = NV_FALSE;
         pOffset = pCpuPtrIn;
         pMemDesc = pMemDescIn;
     }
@@ -3811,6 +4010,9 @@ kbusVerifyBar2_GM107
         {
             memdescCreateExisting(&memDesc, pGpu, size, ADDR_FBMEM, NV_MEMORY_UNCACHED, MEMDESC_FLAGS_NONE);
         }
+        bIsStandaloneTest = NV_TRUE;
+        pMemDesc = &memDesc;
+
         memdescTagAlloc(status, NV_FB_ALLOC_RM_INTERNAL_OWNER_UNNAMED_TAG_65,
                         (&memDesc));
         if (status != NV_OK)
@@ -3818,17 +4020,15 @@ kbusVerifyBar2_GM107
             NV_PRINTF(LEVEL_ERROR,
                       "Could not allocate vidmem to test bar2 with\n");
             DBG_BREAKPOINT();
-            return NV_ERR_INSUFFICIENT_RESOURCES;
+            goto kbusVerifyBar2_failed;
         }
 
-        bIsStandaloneTest = NV_TRUE;
         pOffset = kbusMapRmAperture_HAL(pGpu, &memDesc);
         if (pOffset == NULL)
         {
             status = NV_ERR_INSUFFICIENT_RESOURCES;
             goto kbusVerifyBar2_failed;
         }
-        pMemDesc = &memDesc;
     }
     testMemoryOffset = memdescGetPhysAddr(pMemDesc, AT_GPU, 0) + offset;
     testMemorySize   = NvU64_LO32(size);
@@ -4090,26 +4290,8 @@ NV_STATUS kbusSetBarsApertureSize_GM107
     }
     else
     {
-        //
-        // For simulation mods we limit BAR2 size to decrease PTE init time.
-        // Backdoor fmodel/RTL could use the standard settings, but want to
-        // keep the code path the same for emulation.  With a 8MB BAR2 we do
-        // not expect instance memory to evict a cached mapping.
-        //
-        if ((IS_SIM_MODS(GPU_GET_OS(pGpu)) && IS_SILICON(pGpu) == 0) || (!RMCFG_FEATURE_MODS_FEATURES && IS_SIMULATION(pGpu)))
-        {
-            // Temporarily increasing the RM aperture size to 16MB - Bug 3317956
-            if (gpuIsCCFeatureEnabled(pGpu))
-                pKernelBus->bar2[gfid].rmApertureLimit = (BUS_BAR2_RM_APERTURE_MB << 20) - 1;  // 16MB
-            else
-                pKernelBus->bar2[gfid].rmApertureLimit = ((BUS_BAR2_RM_APERTURE_MB >> 1) << 20) - 1;  // 8MB
-            pKernelBus->bar2[gfid].cpuVisibleLimit = pKernelBus->bar2[gfid].rmApertureLimit;        // No VESA space
-        }
-        else
-        {
-            pKernelBus->bar2[gfid].cpuVisibleLimit = (BUS_BAR2_APERTURE_MB << 20) - 1;
-            pKernelBus->bar2[gfid].rmApertureLimit = (maxRmAddressibleBar2SizeMb << 20) - 1;
-        }
+        pKernelBus->bar2[gfid].cpuVisibleLimit = (BUS_BAR2_APERTURE_MB << 20) - 1;
+        pKernelBus->bar2[gfid].rmApertureLimit = (maxRmAddressibleBar2SizeMb << 20) - 1;
     }
 
     return NV_OK;
@@ -4693,6 +4875,7 @@ kbusIsDirectMappingAllowed_GM107
     }
 
     *bDirectSysMappingAllowed =
+         (memdescGetCustomHeap(pMemDesc) == MEMDESC_CUSTOM_HEAP_SCANOUT_CARVEOUT) ||
          (!(bAllowReflectedMapping) &&
          (!memdescGetFlag(pMemDesc, MEMDESC_FLAGS_ENCRYPTED))  &&
          (memdescGetGpuCacheAttrib(pMemDesc) != NV_MEMORY_CACHED) &&
@@ -4760,7 +4943,7 @@ kbusUseDirectSysmemMap_GM107
       memdescGetFlag(pMemDesc, MEMDESC_FLAGS_PEER_IO_MEM)) &&
      ((memdescGetGpuCacheAttrib(pMemDesc) == NV_MEMORY_UNCACHED) || IsTEGRA(pGpu)))
     {
-         *pbAllowDirectMap =  NV_TRUE;
+         *pbAllowDirectMap =  (!memdescGetFlag(pMemDesc, MEMDESC_FLAGS_MAP_SYSCOH_OVER_BAR1));
     }
 
     return NV_OK;
@@ -4830,7 +5013,7 @@ kbusBar1InstBlkVasUpdate_GM107
 
     // Initialize the instance block VAS state.
     NV_ASSERT_OK_OR_RETURN(
-        kgmmuInstBlkInit(pKernelGmmu, pKernelBus->bar1[gfid].pInstBlkMemDesc, pBar1VAS,
+        kgmmuInstBlkInit(pKernelGmmu, pKernelBus->bar1[gfid].pInstBlkMemDesc, pBar1VAS, NULL,
                         FIFO_PDB_IDX_BASE, &params));
 
     //
@@ -4843,229 +5026,6 @@ kbusBar1InstBlkVasUpdate_GM107
     NV_ASSERT_OK_OR_RETURN(kbusBar1InstBlkBind_HAL(pGpu, pKernelBus));
 
     return NV_OK;
-}
-
-/*!
- * Previous bind sequence would just do a sysmembar after a flush.
- * Now the flushes don't guarantee anything for the BIND itself.
- * Just that previous reads/writes are complete.
- * We need to use the BIND_STATUS register now.
- * New procedure:
- * - Write NV_PBUS_BLOCK_(BAR1|BAR2)
- * - Poll NV_PBUS_BIND_STATUS to make sure the BIND completed.
- */
-NV_STATUS
-kbusBindBar2_GM107
-(
-    OBJGPU    *pGpu,
-    KernelBus *pKernelBus,
-    BAR2_MODE  bar2Mode
-)
-{
-    RMTIMEOUT         timeout;
-    NvU32             temp;
-    NvU32             value;
-    NvU32             instBlkAperture = 0;
-    NvU64             instBlkAddr     = 0;
-    NV_STATUS         status          = NV_OK;
-    NvBool            bIsModePhysical;
-    MEMORY_DESCRIPTOR *pMemDesc;
-
-    if (pKernelBus->bar2[GPU_GFID_PF].bBootstrap &&
-        (NULL != pKernelBus->bar2[GPU_GFID_PF].pInstBlkMemDescForBootstrap) &&
-        kbusIsPhysicalBar2InitPagetableEnabled(pKernelBus))
-    {
-        pMemDesc = pKernelBus->bar2[GPU_GFID_PF].pInstBlkMemDescForBootstrap;
-    }
-    else
-    {
-        pMemDesc = pKernelBus->bar2[GPU_GFID_PF].pInstBlkMemDesc;
-    }
-
-    //
-    // Bind BAR2 to virtual. Carefully.  We have not initialized PTEs yet. We will first
-    // map the BAR2 PTEs into BAR2. This allows us to use the BAR2 interface to invalidate
-    // the rest of the BAR2 PTEs.  WC memory writes are faster than single BAR0 writes
-    // and this matters for RTL sim and emulation. DEBUG_CYA = OFF keeps the VBIOS
-    // aperture in physical addressing.
-    //
-    bIsModePhysical = (BAR2_MODE_PHYSICAL == bar2Mode);
-
-    if (!bIsModePhysical)
-    {
-        instBlkAperture = kgmmuGetHwPteApertureFromMemdesc(GPU_GET_KERNEL_GMMU(pGpu), pMemDesc);
-        instBlkAddr     = memdescGetPhysAddr(pMemDesc, AT_GPU, 0);
-    }
-
-    value = ((bIsModePhysical ? DRF_DEF(_PBUS, _BAR2_BLOCK, _TARGET, _VID_MEM) :
-                                DRF_NUM(_PBUS, _BAR2_BLOCK, _TARGET, instBlkAperture)) |
-             (bIsModePhysical ? DRF_DEF(_PBUS, _BAR2_BLOCK, _MODE, _PHYSICAL) :
-                                DRF_DEF(_PBUS, _BAR2_BLOCK, _MODE, _VIRTUAL)) |
-             (bIsModePhysical ? DRF_NUM(_PBUS, _BAR2_BLOCK, _PTR, 0x0) :
-                                DRF_NUM(_PBUS, _BAR2_BLOCK, _PTR,
-                                        NvU64_LO32(instBlkAddr >> GF100_BUS_INSTANCEBLOCK_SHIFT))) |
-             DRF_DEF(_PBUS, _BAR2_BLOCK, _DEBUG_CYA, _OFF));
-
-    GPU_REG_WR32(pGpu, NV_PBUS_BAR2_BLOCK, value);
-
-    osFlushCpuWriteCombineBuffer();
-
-    // Skip the wait if we are in the reset path (GPU most likely in a bad state)
-    if (API_GPU_IN_RESET_SANITY_CHECK(pGpu))
-    {
-        return status;
-    }
-
-    gpuSetTimeout(pGpu, GPU_TIMEOUT_DEFAULT, &timeout, 0);
-    do
-    {
-        //
-        // To avoid deadlocks and non-deterministic virtual address
-        // translation behavior, after writing BAR2_BLOCK to bind BAR2 to a
-        // virtual address space, SW must ensure that the bind has completed
-        // prior to issuing any further BAR2 requests by polling for both
-        // NV_PBUS_BIND_STATUS_BAR2_PENDING to return to EMPTY and
-        // NV_PBUS_BIND_STATUS_BAR2_OUTSTANDING to return to FALSE.
-        //
-        // BAR2_PENDING indicates a Bar2 bind is waiting to be sent.
-        // BAR2_OUTSTANDING indicates a Bar2 bind is outstanding to FB.
-        //
-        temp = GPU_REG_RD32(pGpu, NV_PBUS_BIND_STATUS);
-        if (FLD_TEST_DRF(_PBUS, _BIND_STATUS, _BAR2_PENDING, _EMPTY, temp) &&
-            FLD_TEST_DRF(_PBUS, _BIND_STATUS, _BAR2_OUTSTANDING, _FALSE, temp))
-        {
-            status = NV_OK;
-            break;
-        }
-
-        if (NV_ERR_TIMEOUT == status)
-        {
-            NV_PRINTF(LEVEL_ERROR,
-                      "timed out waiting for bar2 binding to complete\n");
-            DBG_BREAKPOINT();
-            break;
-        }
-
-        status = gpuCheckTimeout(pGpu, &timeout);
-        osSpinLoop();
-    } while (1);
-
-    return status;
-}
-
-/*!
- * @brief This sets up the instance block for BAR1 and BAR2
- *
- * @param[in] pGpu            OBJGPU pointer
- * @param[in] pKernelBus      KernelBus pointer
- * @param[in] pEngCommon      Engine whose instance mem is being written (Bar1 or Bar2)
- * @param[in] pInstBlkMemDesc NULL if BAR2 aperture not set up yet: BAR2 instance block using BAR0 window
- * @param[in] pPDB            PDB pointer for the instance blocks PDB
- * @param[in] vaLimit         VALimit to set for this instance
- * @param[in] bigPageSize     VASPACE Big page size (relevant for maxwell+)
- *
- * @returns NV_STATUS
-*/
-NV_STATUS
-kbusInitInstBlk_GM107
-(
-    OBJGPU            *pGpu,
-    KernelBus         *pKernelBus,
-    PMEMORY_DESCRIPTOR pInstBlkMemDesc,
-    PMEMORY_DESCRIPTOR pPDB,
-    NvU64              vaLimit,
-    NvU64              bigPageSize,
-    OBJVASPACE        *pVAS
-)
-{
-    NvU32              windowOffset = 0;
-    NvU8              *pMap;
-
-    if (pInstBlkMemDesc == NULL)
-    {
-        if (kbusIsPhysicalBar2InitPagetableEnabled(pKernelBus))
-        {
-            return kbusSetupBar2InstBlkAtBottomOfFb_HAL(pGpu, pKernelBus, pPDB, vaLimit, bigPageSize, GPU_GFID_PF);
-        }
-        // find the offset of the bar ctx block into the BAR0 window
-        NvU64 origVidOffset = kbusGetBAR0WindowVidOffset_HAL(pGpu, pKernelBus);
-        NV_ASSERT_OK_OR_RETURN(kbusSetBAR0WindowVidOffset_HAL(pGpu, pKernelBus, pKernelBus->bar2[GPU_GFID_PF].instBlockBase & ~0xffffULL));
-        // find the offset of the BAR2 instance block into the BAR0 window
-        windowOffset = NvU64_LO32(pKernelBus->bar2[GPU_GFID_PF].instBlockBase - kbusGetBAR0WindowVidOffset_HAL(pGpu, pKernelBus));
-        GPU_REG_WR32(pGpu, windowOffset + NV_PRAMIN_DATA008(0) + SF_OFFSET(NV_RAMIN_ADR_LIMIT_LO),
-                     NvU64_LO32(vaLimit) | 0xfff);
-        GPU_REG_WR32(pGpu, windowOffset + NV_PRAMIN_DATA008(0) + SF_OFFSET(NV_RAMIN_ADR_LIMIT_HI),
-                     SF_NUM(_RAMIN_ADR_LIMIT, _HI, NvU64_HI32(vaLimit)));
-        GPU_REG_WR32(pGpu, windowOffset + NV_PRAMIN_DATA008(0) + SF_OFFSET(NV_RAMIN_PAGE_DIR_BASE_HI),
-                     SF_NUM(_RAMIN_PAGE_DIR_BASE, _HI, NvU64_HI32(memdescGetPhysAddr(pPDB, AT_GPU, 0))));
-        GPU_REG_WR32(pGpu, windowOffset + NV_PRAMIN_DATA008(0) + SF_OFFSET(NV_RAMIN_PAGE_DIR_BASE_TARGET),
-                     SF_NUM(_RAMIN_PAGE_DIR_BASE, _TARGET, kgmmuGetHwPteApertureFromMemdesc(GPU_GET_KERNEL_GMMU(pGpu), pPDB)) |
-                     SF_NUM(_RAMIN_PAGE_DIR_BASE, _VOL, memdescGetVolatility(pPDB)) |
-                     SF_NUM(_RAMIN_PAGE_DIR_BASE, _LO, NvU64_LO32(memdescGetPhysAddr(pPDB, AT_GPU, 0) >> PDB_SHIFT_FERMI)));
-        NV_ASSERT_OK_OR_RETURN(kbusSetBAR0WindowVidOffset_HAL(pGpu, pKernelBus, origVidOffset));
-    }
-    else
-    {
-        SLI_LOOP_START(SLI_LOOP_FLAGS_BC_ONLY)
-        pKernelBus = GPU_GET_KERNEL_BUS(pGpu);
-        pMap = kbusMapRmAperture_HAL(pGpu, pInstBlkMemDesc);
-        if (pMap == NULL)
-        {
-            SLI_LOOP_RETURN(NV_ERR_INSUFFICIENT_RESOURCES);
-        }
-        kbusBar2InstBlkWrite_HAL(pGpu, pKernelBus, pMap, pPDB, vaLimit, bigPageSize);
-        kbusUnmapRmAperture_HAL(pGpu, pInstBlkMemDesc, &pMap, NV_TRUE);
-        if (pKernelBus->bar2[GPU_GFID_PF].bMigrating)
-        {
-            //
-            // Remove memdesc from cached mappings as the page tables backing
-            // this mapping will be discarded and the old VA to PA translation
-            // won't be valid.
-            //
-            kbusReleaseRmAperture_HAL(pGpu, pKernelBus, pInstBlkMemDesc);
-        }
-        SLI_LOOP_END
-        pKernelBus = GPU_GET_KERNEL_BUS(pGpu);
-    }
-    return NV_OK;
-}
-
-/*!
- * @brief This sets up the instance block for BAR1 and BAR2
- *
- * @param[in] pGpu          OBJGPU pointer
- * @param[in] pKernelBus    KernelBus pointer
- * @param[in] pMap          Opaque pointer in CPU/GPU VASPACE
- * @param[in] pPDB          PDB pointer for BAR2 VAS.
- * @param[in] vaLimit       VALimit to set for this instance
- * @param[in] bigPageSize   VASPACE Big page size (relevant for maxwell+)
- *
- * @returns NV_STATUS
-*/
-void
-kbusBar2InstBlkWrite_GM107
-(
-    OBJGPU            *pGpu,
-    KernelBus         *pKernelBus,
-    NvU8              *pMap,
-    PMEMORY_DESCRIPTOR pPDB,
-    NvU64              vaLimit,
-    NvU64              bigPageSize
-)
-{
-    NV_ASSERT_OR_RETURN_VOID(NULL != pMap);
-
-    MEM_WR32(pMap + SF_OFFSET(NV_RAMIN_ADR_LIMIT_LO), NvU64_LO32(vaLimit) | 0xfff);
-    MEM_WR32(pMap + SF_OFFSET(NV_RAMIN_ADR_LIMIT_HI), SF_NUM(_RAMIN_ADR_LIMIT, _HI,
-                              NvU64_HI32(vaLimit)));
-    MEM_WR32(pMap + SF_OFFSET(NV_RAMIN_PAGE_DIR_BASE_HI),
-                    SF_NUM(_RAMIN_PAGE_DIR_BASE, _HI,
-                           NvU64_HI32(memdescGetPhysAddr(pPDB, AT_GPU, 0))));
-    MEM_WR32(pMap + SF_OFFSET(NV_RAMIN_PAGE_DIR_BASE_TARGET),
-                    SF_NUM(_RAMIN_PAGE_DIR_BASE, _TARGET, kgmmuGetHwPteApertureFromMemdesc(GPU_GET_KERNEL_GMMU(pGpu), pPDB)) |
-                    SF_NUM(_RAMIN_PAGE_DIR_BASE, _VOL, memdescGetVolatility(pPDB)) |
-                    SF_NUM(_RAMIN_PAGE_DIR_BASE, _LO,
-                           NvU64_LO32(memdescGetPhysAddr(pPDB, AT_GPU, 0) >> PDB_SHIFT_FERMI)));
 }
 
 /*!
@@ -5579,10 +5539,14 @@ kbusCommitBar2_GM107
             // Kick out any entries associated w/ old PDB.
             osFlushCpuWriteCombineBuffer();
             kbusFlush_HAL(pGpu, pKernelBus, BUS_FLUSH_VIDEO_MEMORY);
-            kgmmuInvalidateTlb_HAL(pGpu, pKernelGmmu,
-                                   pKernelBus->virtualBar2[gfid].pPDB,
-                                   pKernelBus->virtualBar2[gfid].flags,
-                                   PTE_DOWNGRADE, 0, NV_GMMU_INVAL_SCOPE_NON_LINK_TLBS);
+            {
+                NV_STATUS tlbStatus = kgmmuInvalidateTlb_HAL(pGpu, pKernelGmmu,
+                                       pKernelBus->virtualBar2[gfid].pPDB,
+                                       pKernelBus->virtualBar2[gfid].flags,
+                                       PTE_DOWNGRADE, 0, NV_GMMU_INVAL_SCOPE_NON_LINK_TLBS, NV_FALSE);
+                if (tlbStatus != NV_OK)
+                    return tlbStatus;
+            }
             // Update the PDB pointer just before binding w/ the new page tables.
             pKernelBus->virtualBar2[gfid].pPDB = pKernelBus->bar2[gfid].pPDEMemDesc;
         }
@@ -5598,6 +5562,7 @@ kbusCommitBar2_GM107
         // we will initialize bar2 to the default big page size of the system
         NV_ASSERT_OK_OR_RETURN(kbusInitVirtualBar2_HAL(pGpu, pKernelBus));
         NV_ASSERT_OK_OR_RETURN(kbusSetupCpuPointerForBusFlush_HAL(pGpu, pKernelBus));
+        NV_ASSERT_OK_OR_RETURN(kfifoMapVfPage(pGpu, GPU_GET_KERNEL_FIFO(pGpu)));
     }
 
     return NV_OK;
@@ -5697,22 +5662,6 @@ kbusBar1InstBlkBind_GM107
 }
 
 /*!
- * @brief Returns BAR1 VA Size that needs to be reserved for BSOD Surface
- *
- *
- * @returns BAR1 VA Size that needs to be reserved
- */
-NvU64
-kbusGetBar1ResvdVA_GM107
-(
-    KernelBus *pKernelBus
-)
-{
-    // Using the old BAR1 reserved VA Size 0f 64MB
-    return NVBIT64(26); //64MB
-}
-
-/*!
  * Performs a physically addressed memory copy between system memory and video
  * memory via BAR0 window
  *
@@ -5780,7 +5729,7 @@ kbusMemoryCopy_GM107
         if (status != NV_OK)
         {
             if (pSrcMem != NULL)
-                memdescUnmapOld(pSrcMemDesc, 1 /* kernel */, 0, pSrcMem, pSrcPriv);
+                memdescUnmapOld(pSrcMemDesc, 1 /* kernel */, pSrcMem, pSrcPriv);
             DBG_BREAKPOINT();
             return status;
         }
@@ -5911,9 +5860,9 @@ kbusMemoryCopy_GM107
     }
 
     if (pSrcMem != NULL)
-        memdescUnmapOld(pSrcMemDesc, 1 /* kernel */, 0, pSrcMem, pSrcPriv);
+        memdescUnmapOld(pSrcMemDesc, 1 /* kernel */, pSrcMem, pSrcPriv);
     if (pDstMem != NULL)
-        memdescUnmapOld(pDstMemDesc, 1 /* kernel */, 0, pDstMem, pDstPriv);
+        memdescUnmapOld(pDstMemDesc, 1 /* kernel */, pDstMem, pDstPriv);
 
     return NV_OK;
 }
@@ -5970,7 +5919,7 @@ kbusMemoryCopyFromPtr_GM107
 
         portMemCopy(pDstMem, size, pSrcMem, size);
 
-        memdescUnmapOld(pDstMemDesc, 1 /* kernel */, 0, pDstMem, pDstPriv);
+        memdescUnmapOld(pDstMemDesc, 1 /* kernel */, pDstMem, pDstPriv);
     }
     else
     {
@@ -6069,7 +6018,7 @@ kbusMemoryCopyToPtr_GM107
 
         portMemCopy(pDstMem, size, pSrcMem, size);
 
-        memdescUnmapOld(pSrcMemDesc, 1 /* kernel */, 0, pSrcMem, pSrcPriv);
+        memdescUnmapOld(pSrcMemDesc, 1 /* kernel */, pSrcMem, pSrcPriv);
     }
     else
     {
@@ -6126,12 +6075,15 @@ kbusPrepareForXVEReset_GM107
     NV_STATUS  status     = NV_OK;
     KernelBif *pKernelBif = GPU_GET_KERNEL_BIF(pGpu);
 
-    if ((!pKernelBif->getProperty(pKernelBif, PDB_PROP_KBIF_P2P_READS_DISABLED) ||
+    if (!pKernelBif->getProperty(pKernelBif, PDB_PROP_KBIF_P2P_READS_DISABLED) ||
          !pKernelBif->getProperty(pKernelBif, PDB_PROP_KBIF_P2P_WRITES_DISABLED))
-        &&
-        !kbusIsP2pMailboxClientAllocated(pKernelBus))
     {
-        kbusUnlinkP2P_HAL(pGpu, pKernelBus);
+        if (!kbusIsP2pMailboxClientAllocated(pKernelBus))
+        {
+            _kbusUnlinkPcieP2P_GM107(pGpu, pKernelBus);
+        }
+
+        _kbusUnlinkNvlinkP2P_GM107(pGpu, pKernelBus);
     }
 
     return status;
@@ -6190,3 +6142,4 @@ NV_STATUS kbusGetEffectiveAddressSpace_GM107(OBJGPU *pGpu,
 
     return NV_OK;
 }
+

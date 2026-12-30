@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2013-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2013-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -103,6 +103,7 @@
 #include <gpu/device/device.h>
 #include <gpu/gpu.h>
 #include <gpu/mem_mgr/heap.h>
+#include <gpu/mem_mgr/phys_mem_allocator/phys_mem_allocator.h>
 #include <gpu/mem_mgr/mem_mgr.h>
 #include <gpu/mem_mgr/virt_mem_allocator.h>
 #include <gpu/mem_sys/kern_mem_sys.h>
@@ -117,13 +118,14 @@
 #include <kernel/gpu/mig_mgr/gpu_instance_subscription.h>
 #include <kernel/gpu/mig_mgr/kernel_mig_manager.h>
 #include <kernel/gpu/nvlink/kernel_nvlink.h>
+#include <kernel/gpu/nvlink/common_nvlink.h>
 #include <kernel/rmapi/mapping_list.h>
 #include <mem_mgr/fabric_vaspace.h>
-#include <mem_mgr/fla_mem.h>
 #include <mem_mgr/gpu_vaspace.h>
 #include <mem_mgr/vaspace.h>
 #include <mmu/gmmu_fmt.h>
 #include <nv_uvm_types.h>
+#include <nv_uvm_user_types.h>
 #include <gpu/rpc/objrpc.h>
 #include <gpu/uvm/uvm.h>
 #include <os/os.h>
@@ -142,11 +144,11 @@
 #include <kernel/gpu/conf_compute/ccsl.h>
 
 #include "gpu/gpu_fabric_probe.h"
+#include <kernel/gpu/mmu/vidmem_access_bit_buffer.h>
+#include <class/clc763.h>
 
 #define NV_GPU_OPS_NUM_GPFIFO_ENTRIES_DEFAULT 1024
 #define NV_GPU_SMALL_PAGESIZE (4 * 1024)
-
-#define PAGE_SIZE_DEFAULT UVM_PAGE_SIZE_DEFAULT
 
 typedef struct
 {
@@ -183,6 +185,7 @@ typedef struct
     NvU32 subDeviceCount;
     NvU32 arch;
     NvU32 implementation;
+    NvU32 gpuId;
 } deviceDesc;
 
 typedef struct
@@ -225,7 +228,7 @@ typedef struct
     volatile void      *clientRegionMapping;
 
     NvHandle       hP2pObject;
-    volatile NvU64 p2pObjectRef;
+    PORT_ATOMIC NvU64 p2pObjectRef;
 } subDeviceDesc;
 
 struct gpuSession
@@ -243,7 +246,7 @@ struct gpuPeerInfo
     NvBool peerSupported;
     NvU32  peerId;
     NvBool isLinkDegraded;
-    NvBool isNvLinkSupported;
+    NvBool isBar1Supported;
 };
 
 struct gpuP2pInfo
@@ -278,8 +281,10 @@ struct gpuDevice
     NvU32              computeClass;
     NvU32              faultBufferClass;
     NvU32              accessCounterBufferClass;
+    NvU32              accessBitsBufferClass;
     NvBool             isTccMode;
     NvBool             isWddmMode;
+    NvBool             isMigDevice;
     struct gpuSession  *session;
     gpuFbInfo          fbInfo;
     gpuInfo            info;
@@ -353,8 +358,8 @@ struct gpuChannel
     NvU64                        clientRegionGpuAddr;
 };
 
-// Add 3 to include local ctx buffer, patch context buffer and PM ctxsw buffer
-ct_assert(UVM_GPU_CHANNEL_MAX_RESOURCES >= (GR_GLOBALCTX_BUFFER_COUNT + 3));
+// Add 4 to include local ctx buffer, patch context buffer, PM ctxsw buffer, and GTA work queue
+ct_assert(UVM_GPU_CHANNEL_MAX_RESOURCES >= (GR_BUFFER_COUNT));
 
 // A retained channel is a user client's channel which has been registered with
 // the UVM driver.
@@ -411,12 +416,15 @@ struct systemP2PCaps
 
     NvU32 atomicSupported : 1;
 
+    // true if the two GPUs are BAR1P2P peers
+    NvU32 bar1Supported : 1;
+
     // optimalNvlinkWriteCEs[i] contains the index of the optimal CE to use when
     // writing from gpu[i] to gpu[1 - i]
     NvU32 optimalNvlinkWriteCEs[2];
 };
 
-static NV_STATUS findUvmAddressSpace(NvHandle hClient, NvU32 gpuInstance, NvHandle *pHandle, OBJVASPACE **ppVaspace);
+static NV_STATUS findUvmAddressSpace(NvHandle hClient, OBJGPU *pGpu, NvHandle *pHandle, OBJVASPACE **ppVaspace);
 static NV_STATUS nvGpuOpsGpuMalloc(struct gpuAddressSpace *vaSpace,
                                    NvBool isSystemMemory,
                                    NvLength length,
@@ -439,6 +447,7 @@ static NV_STATUS findDeviceClasses(NvHandle hRoot,
                                    NvU32 *computeClass,
                                    NvU32 *faultBufferClass,
                                    NvU32 *accessCounterBufferClass,
+                                   NvU32 *accessBitsBufferClass,
                                    NvU32 *sec2Class);
 static NV_STATUS queryCopyEngines(struct gpuDevice *gpu, gpuCesCaps *cesCaps);
 static void nvGpuOpsFreeVirtual(struct gpuAddressSpace *vaSpace,
@@ -500,6 +509,7 @@ typedef struct nvGpuOpsLockSet
     NvBool isRmSemaAcquired;
     GPU_MASK gpuMask;
     CLIENT_ENTRY *pClientEntryLocked;
+    CLIENT_ENTRY *pSecondClientEntryLocked;
     NvU32 clientLockFlags;
 } nvGpuOpsLockSet;
 
@@ -516,9 +526,22 @@ static void _nvGpuOpsLocksRelease(nvGpuOpsLockSet *acquiredLocks)
 
     if (acquiredLocks->pClientEntryLocked != NULL)
     {
-        serverReleaseClient(&g_resServ, acquiredLocks->clientLockFlags,
-            acquiredLocks->pClientEntryLocked);
-        acquiredLocks->pClientEntryLocked = NULL;
+        if (acquiredLocks->pSecondClientEntryLocked == NULL)
+        {
+            serverReleaseClient(&g_resServ, acquiredLocks->clientLockFlags,
+                acquiredLocks->pClientEntryLocked);
+            acquiredLocks->pClientEntryLocked = NULL;
+        }
+        else
+        {
+            serverReleaseClient(&g_resServ, acquiredLocks->clientLockFlags, acquiredLocks->pSecondClientEntryLocked);
+
+            if (acquiredLocks->pClientEntryLocked->pClient->hClient != acquiredLocks->pSecondClientEntryLocked->pClient->hClient)
+                serverReleaseClient(&g_resServ, acquiredLocks->clientLockFlags, acquiredLocks->pClientEntryLocked);
+
+            acquiredLocks->pClientEntryLocked = NULL;
+            acquiredLocks->pSecondClientEntryLocked = NULL;
+        }
     }
 
     if (acquiredLocks->isRmLockAcquired == NV_TRUE)
@@ -537,7 +560,9 @@ static void _nvGpuOpsLocksRelease(nvGpuOpsLockSet *acquiredLocks)
 static NV_STATUS _nvGpuOpsLocksAcquireWithClientLockFlags(NvU32 rmApiLockFlags,
                                                           NvU32 clientLockFlags,
                                                           NvHandle hClient,
+                                                          NvHandle hSecondClient,
                                                           RsClient **ppClient,
+                                                          RsClient **ppSecondClient,
                                                           NvU32 numLocksNeeded,
                                                           NvU32 deviceInstance1,
                                                           NvU32 deviceInstance2,
@@ -552,6 +577,7 @@ static NV_STATUS _nvGpuOpsLocksAcquireWithClientLockFlags(NvU32 rmApiLockFlags,
     acquiredLocks->isRmLockAcquired = NV_FALSE;
     acquiredLocks->gpuMask = 0;
     acquiredLocks->pClientEntryLocked = NULL;
+    acquiredLocks->pSecondClientEntryLocked = NULL;
 
     pSys = SYS_GET_INSTANCE();
     if (pSys == NULL)
@@ -576,17 +602,78 @@ static NV_STATUS _nvGpuOpsLocksAcquireWithClientLockFlags(NvU32 rmApiLockFlags,
 
     if (hClient != NV01_NULL_OBJECT)
     {
-        status = serverAcquireClient(&g_resServ, hClient, clientLockFlags, &acquiredLocks->pClientEntryLocked);
-
-        if (status != NV_OK)
+        if (hSecondClient == NV01_NULL_OBJECT)
         {
-            _nvGpuOpsLocksRelease(acquiredLocks);
-            return status;
-        }
-        acquiredLocks->clientLockFlags = clientLockFlags;
+            status = serverAcquireClient(&g_resServ, hClient, clientLockFlags, &acquiredLocks->pClientEntryLocked);
 
-        if (ppClient != NULL)
-            *ppClient = acquiredLocks->pClientEntryLocked->pClient;
+            if (status != NV_OK)
+            {
+                _nvGpuOpsLocksRelease(acquiredLocks);
+                return status;
+            }
+            acquiredLocks->clientLockFlags = clientLockFlags;
+
+            if (ppClient != NULL)
+                *ppClient = acquiredLocks->pClientEntryLocked->pClient;
+        }
+        else
+        {
+            NvHandle       hClient1st;
+            NvHandle       hClient2nd;
+
+            if (hClient <= hSecondClient)
+            {
+                hClient1st = hClient;
+                hClient2nd = hSecondClient;
+            }
+            else
+            {
+                hClient1st = hSecondClient;
+                hClient2nd = hClient;
+            }
+
+            status = serverAcquireClient(&g_resServ, hClient1st, clientLockFlags, &acquiredLocks->pClientEntryLocked);
+
+            if (status != NV_OK)
+            {
+                _nvGpuOpsLocksRelease(acquiredLocks);
+                return status;
+            }
+
+            acquiredLocks->clientLockFlags = clientLockFlags;
+
+            if (hClient1st != hClient2nd)
+            {
+                status = serverAcquireClient(&g_resServ, hClient2nd, clientLockFlags, &acquiredLocks->pSecondClientEntryLocked);
+
+                if (status != NV_OK)
+                {
+                    _nvGpuOpsLocksRelease(acquiredLocks);
+                    return status;
+                }
+            }
+            else
+            {
+                acquiredLocks->pSecondClientEntryLocked = acquiredLocks->pClientEntryLocked;
+            }
+
+            if (ppClient != NULL)
+            {
+                *ppClient = (hClient <= hSecondClient ? acquiredLocks->pClientEntryLocked->pClient :
+                                                        acquiredLocks->pSecondClientEntryLocked->pClient);
+            }
+
+            if (ppSecondClient != NULL)
+            {
+                *ppSecondClient = (hSecondClient <= hClient ? acquiredLocks->pClientEntryLocked->pClient :
+                                                              acquiredLocks->pSecondClientEntryLocked->pClient);
+            }
+        }
+    }
+    else
+    {
+        // Make sure second client is also NULL since if there is only one client to lock, it must be the first client handle.
+        NV_ASSERT_OR_ELSE(hSecondClient == NV01_NULL_OBJECT, _nvGpuOpsLocksRelease(acquiredLocks); return NV_ERR_INVALID_ARGUMENT);
     }
 
     //
@@ -664,7 +751,8 @@ static NV_STATUS _nvGpuOpsLocksAcquire(NvU32 rmApiLockFlags,
                                        NvU32 deviceInstance2,
                                        nvGpuOpsLockSet *acquiredLocks)
 {
-    return _nvGpuOpsLocksAcquireWithClientLockFlags(rmApiLockFlags, LOCK_ACCESS_WRITE, hClient, ppClient, numLocksNeeded, deviceInstance1, deviceInstance2, acquiredLocks);
+    return _nvGpuOpsLocksAcquireWithClientLockFlags(rmApiLockFlags, LOCK_ACCESS_WRITE, hClient, NV01_NULL_OBJECT,
+            ppClient, NULL, numLocksNeeded, deviceInstance1, deviceInstance2, acquiredLocks);
 }
 
 static NV_STATUS _nvGpuOpsLocksAcquireAll(NvU32 rmApiLockFlags,
@@ -674,12 +762,22 @@ static NV_STATUS _nvGpuOpsLocksAcquireAll(NvU32 rmApiLockFlags,
     return _nvGpuOpsLocksAcquire(rmApiLockFlags, hClient, ppClient, 3, 0, 0, acquiredLocks);
 }
 
+static NV_STATUS _nvGpuOpsLocksAcquireAllDualClient(NvU32 rmApiLockFlags,
+                                                    NvHandle hClient, NvHandle hSecondClient,
+                                                    RsClient **ppClient, RsClient **ppSecondClient,
+                                                    nvGpuOpsLockSet *acquiredLocks)
+{
+    return _nvGpuOpsLocksAcquireWithClientLockFlags(rmApiLockFlags, LOCK_ACCESS_WRITE, hClient, hSecondClient,
+            ppClient, ppSecondClient, 3, 0, 0, acquiredLocks);
+}
+
 static NV_STATUS _nvGpuOpsLocksAcquireAllWithClientLockFlags(NvU32 rmApiLockFlags,
                                                              NvU32 clientLockFlags,
                                                              NvHandle hClient, RsClient **ppClient,
                                                              nvGpuOpsLockSet *acquiredLocks)
 {
-    return _nvGpuOpsLocksAcquireWithClientLockFlags(rmApiLockFlags, clientLockFlags, hClient, ppClient, 3, 0, 0, acquiredLocks);
+    return _nvGpuOpsLocksAcquireWithClientLockFlags(rmApiLockFlags, clientLockFlags, hClient, NV01_NULL_OBJECT,
+            ppClient, NULL, 3, 0, 0, acquiredLocks);
 }
 
 static NV_STATUS _nvGpuOpsGetGpuFromDevice(struct gpuDevice *device, OBJGPU **ppGpu)
@@ -793,6 +891,40 @@ NV_STATUS nvGpuOpsCreateSession(struct gpuSession **session)
     return status;
 }
 
+NV_STATUS nvGpuOpsIsTdispEnabled(NvBool *pTdispEnabled)
+{
+    NV_STATUS status;
+    nvGpuOpsLockSet acquiredLocks;
+    THREAD_STATE_NODE threadState;
+
+    NV_ASSERT_OR_RETURN(pTdispEnabled != NULL, NV_ERR_INVALID_ARGUMENT);
+
+    *pTdispEnabled = NV_FALSE;
+
+    threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
+    status = _nvGpuOpsLocksAcquireAll(RMAPI_LOCK_FLAGS_READ,
+                                      NV01_NULL_OBJECT,
+                                      NULL,
+                                      &acquiredLocks);
+    if (status != NV_OK)
+        goto done;
+
+    {
+        OBJGPUMGR *pGpuMgr = SYS_GET_GPUMGR(SYS_GET_INSTANCE());
+
+        NV_ASSERT_OR_RETURN(pGpuMgr != NULL, NV_ERR_INVALID_STATE);
+
+        *pTdispEnabled = pGpuMgr->ccCaps.bTdispFeatureCapable &&
+                         pGpuMgr->ccCaps.bTdispFeatureEnabled;
+    }
+
+    _nvGpuOpsLocksRelease(&acquiredLocks);
+
+done:
+    threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
+    return status;
+}
+
 NV_STATUS nvGpuOpsDestroySession(struct gpuSession *session)
 {
     RM_API *pRmApi = rmapiGetInterface(RMAPI_EXTERNAL_KERNEL);
@@ -884,7 +1016,7 @@ static NV_STATUS nvGpuOpsVaSpaceRetainDummyAlloc(struct gpuAddressSpace *vaSpace
                                   vaSpace->dummyGpuAlloc.gpuAddr,
                                   NV_GPU_SMALL_PAGESIZE,
                                   (void **)&vaSpace->dummyGpuAlloc.cpuAddr,
-                                  PAGE_SIZE_DEFAULT);
+                                  UVM_PAGE_SIZE_DEFAULT);
     if (status != NV_OK)
         nvGpuOpsMemoryFree(vaSpace, vaSpace->dummyGpuAlloc.gpuAddr);
 
@@ -1040,7 +1172,7 @@ static NvU64 makeDeviceDescriptorKey(const struct gpuDevice *device)
     NvU64 key = device->deviceInstance;
     NvU64 swizzid = device->info.smcSwizzId;
 
-    if (device->info.smcEnabled)
+    if (device->isMigDevice)
         key |= (swizzid << 32);
 
     return key;
@@ -1109,6 +1241,7 @@ static NV_STATUS nvGpuOpsRmDeviceCreate(struct gpuDevice *device)
     if (status != NV_OK)
         goto cleanup_device;
 
+    rmDevice->gpuId = device->gpuId;
     rmDevice->arch = gpuGetChipArch(pGpu);
     rmDevice->implementation = gpuGetChipImpl(pGpu);
     rmDevice->btreeLock = portSyncRwLockCreate(pAlloc);
@@ -1136,10 +1269,11 @@ static void nvGpuOpsRmDeviceDestroy(struct gpuDevice *device)
 
         portSyncRwLockAcquireWrite(session->devicesLock);
         deleteDescriptor(&session->devices, deviceKey, (void**)&rmDevice);
+        portSyncRwLockReleaseWrite(session->devicesLock);
+
         pRmApi->Free(pRmApi, session->handle, rmDevice->deviceHandle);
         portSyncRwLockDestroy(rmDevice->btreeLock);
         portMemFree(rmDevice);
-        portSyncRwLockReleaseWrite(session->devicesLock);
     }
 }
 
@@ -1833,7 +1967,10 @@ static NV_STATUS nvGpuOpsRmSubDeviceCreate(struct gpuDevice *device)
 
     rmSubDevice = portMemAllocNonPaged(sizeof(*rmSubDevice));
     if (rmSubDevice == NULL)
-       return NV_ERR_INSUFFICIENT_RESOURCES;
+    {
+        status = NV_ERR_INSUFFICIENT_RESOURCES;
+        goto cleanup_locks;
+    }
 
     portMemSet(rmSubDevice, 0, sizeof(*rmSubDevice));
 
@@ -1866,6 +2003,7 @@ cleanup_subdevice:
     pRmApi->Free(pRmApi, session->handle, device->subhandle);
 cleanup_subdevice_desc:
     portMemFree(rmSubDevice);
+cleanup_locks:
     portSyncRwLockReleaseWrite(rmDevice->btreeLock);
     portSyncRwLockReleaseRead(session->devicesLock);
     return status;
@@ -1902,6 +2040,12 @@ static NvBool isDeviceHopperPlus(const struct gpuDevice *device)
     return (device->rmDevice->arch >= GPU_ARCHITECTURE_HOPPER) && (device->rmDevice->arch != GPU_ARCHITECTURE_ADA);
 }
 
+static NvBool isDeviceBlackwellPlus(const struct gpuDevice *device)
+{
+    NV_ASSERT(device->rmDevice);
+    return device->rmDevice->arch >= GPU_ARCHITECTURE_BLACKWELL_GB1XX;
+}
+
 static UVM_LINK_TYPE rmControlToUvmNvlinkVersion(NvU32 nvlinkVersion)
 {
     if (nvlinkVersion == NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_INVALID)
@@ -1918,6 +2062,8 @@ static UVM_LINK_TYPE rmControlToUvmNvlinkVersion(NvU32 nvlinkVersion)
         return UVM_LINK_TYPE_NVLINK_4;
     else if (nvlinkVersion == NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_5_0)
         return UVM_LINK_TYPE_NVLINK_5;
+    else if (nvlinkVersion == NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_6_0)
+        return UVM_LINK_TYPE_NVLINK_6;
     NV_ASSERT(0);
     return (NvU32)-1;
 }
@@ -1937,7 +2083,7 @@ static NV_STATUS queryFbInfo(struct gpuDevice *device)
     NV_ASSERT_OR_RETURN((nvStatus == NV_OK) && (pGpu != NULL), NV_ERR_INVALID_ARGUMENT);
 
     // If this is ZERO_FB device, then skip gathering FB info and return OK
-    if (pGpu->getProperty(pGpu, PDB_PROP_GPU_ZERO_FB))
+    if (pGpu->pGpuArch->bGpuArchIsZeroFb)
     {
         portMemSet(&device->fbInfo, 0, sizeof(device->fbInfo));
         return NV_OK;
@@ -2011,6 +2157,7 @@ static NV_STATUS queryFbInfo(struct gpuDevice *device)
         goto out;
 
     device->fbInfo.bStaticBar1Enabled    = fbStaticBar1Params.bStaticBar1Enabled;
+    device->fbInfo.bStaticBar1WriteCombined    = fbStaticBar1Params.bStaticBar1WriteCombined;
     device->fbInfo.staticBar1StartOffset = fbStaticBar1Params.staticBar1StartOffset;
     device->fbInfo.staticBar1Size        = fbStaticBar1Params.staticBar1Size;
 
@@ -2114,6 +2261,33 @@ static NV_STATUS getPCIELinkRateMBps(NvHandle hClient, NvHandle hSubDevice, NvU3
     return status;
 }
 
+static NV_STATUS _nvGpuOpsGetDeviceArchByGpuId(struct gpuSession *session,
+                                               NvU32 gpuId,
+                                               NvU32 *arch)
+{
+    PNODE     btreeNode = NULL;
+    NV_STATUS status    = NV_ERR_OBJECT_NOT_FOUND;
+
+    portSyncRwLockAcquireRead(session->devicesLock);
+    btreeEnumStart(0, &btreeNode, session->devices);
+
+    while (btreeNode != NULL)
+    {
+        deviceDesc *device = btreeNode->Data;
+
+        if (device->gpuId == gpuId)
+        {
+            *arch = device->arch;
+            status = NV_OK;
+            break;
+        }
+        btreeEnumNext(&btreeNode, session->devices);
+    }
+
+    portSyncRwLockReleaseRead(session->devicesLock);
+    return status;
+}
+
 NV_STATUS nvGpuOpsDeviceCreate(struct gpuSession *session,
                                const gpuInfo *pGpuInfo,
                                const NvProcessorUuid *gpuUuid,
@@ -2147,6 +2321,7 @@ NV_STATUS nvGpuOpsDeviceCreate(struct gpuSession *session,
     device->deviceInstance = gpuIdInfoParams.deviceInstance;
     device->subdeviceInstance = gpuIdInfoParams.subdeviceInstance;
     device->gpuId = gpuIdInfoParams.gpuId;
+    device->isMigDevice = bCreateSmcPartition;
 
     portMemCopy(&device->info, sizeof(device->info), pGpuInfo, sizeof(*pGpuInfo));
 
@@ -2205,6 +2380,7 @@ NV_STATUS nvGpuOpsDeviceCreate(struct gpuSession *session,
                                &device->computeClass,
                                &device->faultBufferClass,
                                &device->accessCounterBufferClass,
+                               &device->accessBitsBufferClass,
                                &device->sec2Class);
     if (status != NV_OK)
         goto cleanup_nvlink;
@@ -2505,8 +2681,11 @@ NV_STATUS nvGpuOpsAddressSpaceCreate(struct gpuDevice *device,
     vaParams.flags  = gpuVaSpace->vaSize ?
                       NV_VASPACE_ALLOCATION_FLAGS_SHARED_MANAGEMENT :
                       NV_VASPACE_ALLOCATION_FLAGS_NONE;
-    if (enableAts) {
-        NV_ASSERT_OR_RETURN(vaParams.flags != NV_VASPACE_ALLOCATION_FLAGS_NONE, NV_ERR_INVALID_ARGUMENT);
+    if (enableAts)
+    {
+        NV_ASSERT_TRUE_OR_GOTO(status,
+            vaParams.flags != NV_VASPACE_ALLOCATION_FLAGS_NONE,
+            NV_ERR_INVALID_ARGUMENT, cleanup_struct);
         vaParams.flags |= NV_VASPACE_ALLOCATION_FLAGS_ENABLE_NVLINK_ATS;
     }
 
@@ -2529,7 +2708,7 @@ NV_STATUS nvGpuOpsAddressSpaceCreate(struct gpuDevice *device,
                             sizeof(vaParams));
     if (status != NV_OK)
     {
-        goto cleanup_struct;
+        goto cleanup_vaspace;
     }
 
     // If base & Size were not provided before, they would have been filled now
@@ -2578,33 +2757,65 @@ NV_STATUS nvGpuOpsDupAddressSpace(struct gpuDevice *device,
     portMemSet(vaSpaceInfo, 0, sizeof(*vaSpaceInfo));
 
     // TODO - Move this check to RMDupObject later.
-    // TODO: Acquired because serverutilGetResourceRef expects RMAPI lock. Necessary?
     // Find the device associated with the hUserVASpace and verify that the UUID belongs to it.
-    status = rmapiLockAcquire(RMAPI_LOCK_FLAGS_READ, RM_LOCK_MODULES_GPU_OPS);
-    if (status != NV_OK)
-        return status;
-    status = serverutilGetResourceRef(hUserClient, hUserVASpace, &pVaSpaceRef);
-    rmapiLockRelease();
-    if (status != NV_OK)
-        return status;
+    {
+        NvU32        deviceInst = 0;
+        CLIENT_ENTRY *pClientEntry = NULL;
 
-    if (!dynamicCast(pVaSpaceRef->pResource, VaSpaceApi))
-        return NV_ERR_INVALID_OBJECT;
+        //
+        // Hold the RM API lock and the per-client lock across the lookup and
+        // all subsequent dereferences of the returned RsResourceRef pointer.
+        // Copy out the values needed before releasing both locks.
+        //
+        status = rmapiLockAcquire(RMAPI_LOCK_FLAGS_READ, RM_LOCK_MODULES_GPU_OPS);
+        if (status != NV_OK)
+            return status;
 
-    // The parent must be valid and a device if this is a VA space handle
-    // TODO: Acquired because serverutilGetResourceRef expects RMAPI lock. Necessary?
-    status = rmapiLockAcquire(RMAPI_LOCK_FLAGS_READ, RM_LOCK_MODULES_GPU_OPS);
-    if (status != NV_OK)
-        return status;
-    status = serverutilGetResourceRef(hUserClient, pVaSpaceRef->pParentRef->hResource, &pDeviceRef);
-    rmapiLockRelease();
-    NV_ASSERT(status == NV_OK);
+        status = serverAcquireClient(&g_resServ, hUserClient, LOCK_ACCESS_WRITE, &pClientEntry);
+        if (status != NV_OK)
+        {
+            // serverAcquireClient returns NV_ERR_INVALID_OBJECT_HANDLE for an
+            // unknown client handle; normalize to NV_ERR_INVALID_CLIENT so
+            // callers see a consistent error for a bad hUserClient.
+            status = NV_ERR_INVALID_CLIENT;
+            goto done_release_api_lock;
+        }
 
-    pDevice = dynamicCast(pDeviceRef->pResource, Device);
-    NV_ASSERT(pDevice != NULL);
+        status = serverutilGetResourceRef(hUserClient, hUserVASpace, &pVaSpaceRef);
+        if (status != NV_OK)
+            goto done_release_locks;
 
-    if (pDevice->deviceInst != device->deviceInstance)
-        return NV_ERR_OTHER_DEVICE_FOUND;
+        if (!dynamicCast(pVaSpaceRef->pResource, VaSpaceApi))
+        {
+            status = NV_ERR_INVALID_OBJECT;
+            goto done_release_locks;
+        }
+
+        // The parent must be valid and a device if this is a VA space handle
+        status = serverutilGetResourceRef(hUserClient, pVaSpaceRef->pParentRef->hResource, &pDeviceRef);
+        if (status != NV_OK)
+            goto done_release_locks;
+
+        pDevice = dynamicCast(pDeviceRef->pResource, Device);
+        if (pDevice == NULL)
+        {
+            status = NV_ERR_INVALID_OBJECT;
+            goto done_release_locks;
+        }
+
+        deviceInst = pDevice->deviceInst;
+
+done_release_locks:
+        serverReleaseClient(&g_resServ, LOCK_ACCESS_WRITE, pClientEntry);
+done_release_api_lock:
+        rmapiLockRelease();
+
+        if (status != NV_OK)
+            return status;
+
+        if (deviceInst != device->deviceInstance)
+            return NV_ERR_OTHER_DEVICE_FOUND;
+    }
 
     gpuVaSpace = portMemAllocNonPaged(sizeof(*gpuVaSpace));
     if (gpuVaSpace == NULL)
@@ -2723,16 +2934,27 @@ static NvU32 getNvlinkConnectionToGpu(const NV2080_CTRL_CMD_NVLINK_GET_NVLINK_ST
                                       NvU32 *linkBandwidthMBps)
 {
     NvU32 i;
+    NV_STATUS status;
 
     NvU32 version  = NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_INVALID;
     NvU32 domain   = gpuGetDomain(pGpu);
     NvU16 bus      = gpuGetBus(pGpu);
     NvU16 device   = gpuGetDevice(pGpu);
     NvU32 bwMBps   = 0;
+    NVLINK_BIT_VECTOR localLinkMask;
+
+    status = convertLinkMasksToBitVector(&nvlinkStatus->enabledLinkMask,
+                                         sizeof(nvlinkStatus->enabledLinkMask),
+                                         &nvlinkStatus->enabledLinks,
+                                         &localLinkMask);
+    if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR, "Failed to convert enabled linkmask into bit vector! 0x%x\n", status);
+    }
 
     for (i = 0; i < NV2080_CTRL_NVLINK_MAX_LINKS; ++i)
     {
-        if (((1 << i) & nvlinkStatus->enabledLinkMask) == 0)
+        if (bitVectorTest(&localLinkMask, i) == 0)
             continue;
 
         if (!nvlinkStatus->linkInfo[i].connected)
@@ -2813,14 +3035,25 @@ static NvU32 getNvlinkConnectionToNpu(const NV2080_CTRL_CMD_NVLINK_GET_NVLINK_ST
                                       NvU32 *linkBandwidthMBps)
 {
     NvU32 i;
+    NV_STATUS status;
     NvU32 bwMBps   = 0;
     NvU32 version  = NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_INVALID;
+    NVLINK_BIT_VECTOR localLinkMask;
+
+    status = convertLinkMasksToBitVector(&nvlinkStatus->enabledLinkMask,
+                                    sizeof(nvlinkStatus->enabledLinkMask),
+                                    &nvlinkStatus->enabledLinks,
+                                    &localLinkMask);
+    if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR, "Failed to convert enabled linkmask into bit vector! 0x%x\n", status);
+    }
 
     *atomicSupported = NV_FALSE;
 
     for (i = 0; i < NV2080_CTRL_NVLINK_MAX_LINKS; ++i)
     {
-        if (((1 << i) & nvlinkStatus->enabledLinkMask) == 0)
+        if (bitVectorTest(&localLinkMask, i) == 0)
             continue;
 
         if (!nvlinkStatus->linkInfo[i].connected)
@@ -2861,12 +3094,23 @@ static NvU32 getNvlinkConnectionToSwitch(const NV2080_CTRL_CMD_NVLINK_GET_NVLINK
                                          NvU32 *linkBandwidthMBps)
 {
     NvU32 i;
+    NV_STATUS status;
     NvU32 bwMBps   = 0;
     NvU32 version  = NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_INVALID;
+    NVLINK_BIT_VECTOR localLinkMask;
+
+    status = convertLinkMasksToBitVector(&nvlinkStatus->enabledLinkMask,
+                                         sizeof(nvlinkStatus->enabledLinkMask),
+                                         &nvlinkStatus->enabledLinks,
+                                         &localLinkMask);
+    if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR, "Failed to convert enabled linkmask into bit vector! 0x%x\n", status);
+    }
 
     for (i = 0; i < NV2080_CTRL_NVLINK_MAX_LINKS; ++i)
     {
-        if (((1 << i) & nvlinkStatus->enabledLinkMask) == 0)
+        if (bitVectorTest(&localLinkMask, i) == 0)
             continue;
 
         if (!nvlinkStatus->linkInfo[i].connected)
@@ -2948,6 +3192,7 @@ static NV_STATUS getSystemP2PCaps(struct gpuDevice *device1,
     p2pCaps->egmPeerIds[1] = p2pCapsParams->busEgmPeerIds[1 * 2 + 0];
     p2pCaps->nvlinkSupported = !!REF_VAL(NV0000_CTRL_SYSTEM_GET_P2P_CAPS_NVLINK_SUPPORTED, p2pCapsParams->p2pCaps);
     p2pCaps->atomicSupported = !!REF_VAL(NV0000_CTRL_SYSTEM_GET_P2P_CAPS_ATOMICS_SUPPORTED, p2pCapsParams->p2pCaps);
+    p2pCaps->bar1Supported = !!REF_VAL(NV0000_CTRL_SYSTEM_GET_P2P_CAPS_PCI_BAR1_SUPPORTED, p2pCapsParams->p2pCaps);
 
     // TODO: Bug 1768805: Check both reads and writes since RM seems to be
     //       currently incorrectly reporting just the P2P write cap on some
@@ -2974,10 +3219,11 @@ static NV_STATUS getSystemP2PCaps(struct gpuDevice *device1,
                                 (~p2pCapsParams->p2pOptimalWriteCEs + 1);
         }
 
-        NV_ASSERT(nvPopCount32(p2pCapsParams->p2pOptimalWriteCEs) == 1);
-
+        // TODO: Bug 3864813: [UVM][GH180] Figure out LCE selection and
+        //                    splitting across LCEs if needed
+        // Update UVM interface to accept multiple CEs
         // Query the write mask only; UVM has no use for the read mask
-        p2pCaps->optimalNvlinkWriteCEs[0] = BIT_IDX_32(p2pCapsParams->p2pOptimalWriteCEs);
+        p2pCaps->optimalNvlinkWriteCEs[0] = BIT_IDX_32(LOWESTBIT(p2pCapsParams->p2pOptimalWriteCEs));
 
         // Query the P2P capabilities of device2->device1, which may be
         // different from those of device1->device2
@@ -2991,9 +3237,11 @@ static NV_STATUS getSystemP2PCaps(struct gpuDevice *device1,
                                 (~p2pCapsParams->p2pOptimalWriteCEs + 1);
         }
 
-        NV_ASSERT(nvPopCount32(p2pCapsParams->p2pOptimalWriteCEs) == 1);
-
-        p2pCaps->optimalNvlinkWriteCEs[1] = BIT_IDX_32(p2pCapsParams->p2pOptimalWriteCEs);
+        // TODO: Bug 3864813: [UVM][GH180] Figure out LCE selection and
+        //                    splitting across LCEs if needed
+        // Update UVM interface to accept multiple CEs
+        // Query the write mask only; UVM has no use for the read mask
+        p2pCaps->optimalNvlinkWriteCEs[1] = BIT_IDX_32(LOWESTBIT(p2pCapsParams->p2pOptimalWriteCEs));
     }
 
 done:
@@ -3049,14 +3297,17 @@ static NV_STATUS getNvlinkP2PCaps(struct gpuDevice *device1,
     }
 
     // NVLink1 devices cannot be mixed with other versions. NVLink3 supports
-    // mixing NVLink2 and NVLink3 devices. NVLink4 and NVLink5 devices cannot
-    // be mixed with prior NVLink versions or with each other.
+    // mixing NVLink2 and NVLink3 devices. NVLink4, NVLink5, and NVLink6 devices
+    // cannot be mixed with prior NVLink versions or with each other.
     if (nvlinkVersion1 == NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_1_0 ||
         nvlinkVersion2 == NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_1_0 ||
         nvlinkVersion1 == NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_4_0 ||
         nvlinkVersion2 == NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_4_0 ||
         nvlinkVersion1 == NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_5_0 ||
-        nvlinkVersion2 == NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_5_0)
+        nvlinkVersion2 == NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_5_0
+        || nvlinkVersion1 == NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_6_0 ||
+        nvlinkVersion2 == NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_6_0
+       )
     {
         NV_ASSERT(nvlinkVersion1 == nvlinkVersion2);
         NV_ASSERT(linkBandwidthMBps1 == linkBandwidthMBps2);
@@ -3066,6 +3317,18 @@ static NV_STATUS getNvlinkP2PCaps(struct gpuDevice *device1,
     *linkBandwidthMBps = NV_MIN(linkBandwidthMBps1, linkBandwidthMBps2);
 
     return NV_OK;
+}
+
+// TODO: Bug 3264814: [HOPPER][RM] Support Bar1 P2P PCIE Atomics
+// The logic here should consider bus topology and routing between
+// the two GPUs.
+NvBool _nvGpuOpsIsBar1P2pAtomicEnabled(struct gpuSession *session, OBJGPU *pMappingGpu, OBJGPU *pOwningGpu)
+{
+    NvU32 arch;
+    NV_STATUS status = _nvGpuOpsGetDeviceArchByGpuId(session, pOwningGpu->gpuId, &arch);
+
+    NV_ASSERT_OR_RETURN(status == NV_OK, 0);
+    return arch >= GPU_ARCHITECTURE_BLACKWELL_GB1XX;
 }
 
 NV_STATUS nvGpuOpsGetP2PCaps(struct gpuDevice *device1,
@@ -3103,6 +3366,12 @@ NV_STATUS nvGpuOpsGetP2PCaps(struct gpuDevice *device1,
     p2pCapsParams->peerIds[1]      = (NvU32)-1;
     p2pCapsParams->egmPeerIds[0]      = (NvU32)-1;
     p2pCapsParams->egmPeerIds[1]      = (NvU32)-1;
+    p2pCapsParams->bar1DmaAddress[0]  = (NvU64)-1;
+    p2pCapsParams->bar1DmaAddress[1]  = (NvU64)-1;
+    p2pCapsParams->bar1DmaSize[0]     = (NvU64)0;
+    p2pCapsParams->bar1DmaSize[1]     = (NvU64)0;
+    p2pCapsParams->bar1PcieAtomics[0] = NV_FALSE;
+    p2pCapsParams->bar1PcieAtomics[1] = NV_FALSE;
     p2pCapsParams->p2pLink         = UVM_LINK_TYPE_NONE;
 
     status = getSystemP2PCaps(device1, device2, &p2pCaps,
@@ -3158,7 +3427,41 @@ NV_STATUS nvGpuOpsGetP2PCaps(struct gpuDevice *device1,
             if (status != NV_OK)
                 goto cleanup;
 
-            p2pCapsParams->p2pLink               = UVM_LINK_TYPE_PCIE;
+            if (p2pCaps.bar1Supported)
+            {
+                OBJGPU *pLocalGpu    = gpumgrGetGpuFromId(device1->gpuId);
+                OBJGPU *pRemoteGpu   = gpumgrGetGpuFromId(device2->gpuId);
+
+                // Get BAR1 P2P DMA info using from local to peer
+                NV_CHECK_OK_OR_GOTO(status, LEVEL_ERROR,
+                    kbusGetBar1P2PDmaInfo_HAL(pLocalGpu,
+                                              pRemoteGpu,
+                                              GPU_GET_KERNEL_BUS(pRemoteGpu),
+                                              &p2pCapsParams->bar1DmaAddress[0],
+                                              &p2pCapsParams->bar1DmaSize[0]),
+                    cleanup);
+                p2pCapsParams->bar1PcieAtomics[0] = _nvGpuOpsIsBar1P2pAtomicEnabled(device1->session,
+                                                                                    pLocalGpu,
+                                                                                    pRemoteGpu);
+
+                // Get BAR1 P2P DMA info using from peer to local
+                NV_CHECK_OK_OR_GOTO(status, LEVEL_ERROR,
+                    kbusGetBar1P2PDmaInfo_HAL(pRemoteGpu,
+                                              pLocalGpu,
+                                              GPU_GET_KERNEL_BUS(pLocalGpu),
+                                              &p2pCapsParams->bar1DmaAddress[1],
+                                              &p2pCapsParams->bar1DmaSize[1]),
+                    cleanup);
+                p2pCapsParams->bar1PcieAtomics[1] = _nvGpuOpsIsBar1P2pAtomicEnabled(device2->session,
+                                                                                    pRemoteGpu,
+                                                                                    pLocalGpu);
+                p2pCapsParams->p2pLink = UVM_LINK_TYPE_PCIE_BAR1;
+            }
+            else
+            {
+                p2pCapsParams->p2pLink = UVM_LINK_TYPE_PCIE;
+            }
+
             p2pCapsParams->totalLinkLineRateMBps = NV_MIN(linkBandwidthMBps1, linkBandwidthMBps2);
         }
     }
@@ -3221,40 +3524,35 @@ static NV_STATUS nvGpuOpsDestroyP2pInfoByP2pObjectHandle(struct gpuSession *sess
 
     status = serverGetClientUnderLock(&g_resServ, session->handle, &pClient);
     if (status != NV_OK)
-    {
-        rmapiLockRelease();
-        return status;
-    }
+        goto done;
 
     status = clientGetResourceRef(pClient, hP2pObject, &pResourceRef);
     if (status != NV_OK)
-    {
-        rmapiLockRelease();
-        return status;
-    }
+        goto done;
 
     pP2pApi = dynamicCast(pResourceRef->pResource, P2PApi);
     if (pP2pApi == NULL)
-    {
-        rmapiLockRelease();
-        return NV_ERR_INVALID_OBJECT_HANDLE;
-    }
+        goto done;
 
     gpuId1 = pP2pApi->peer1->gpuId;
     gpuId2 = pP2pApi->peer2->gpuId;
 
+done:
     if (!bApiLockAcquired)
         rmapiLockRelease();
 
-    // Destroy info for link in both directions
-    nvGpuOpsDestroyPeerInfo(session, gpuId1, gpuId2);
-    nvGpuOpsDestroyPeerInfo(session, gpuId2, gpuId1);
+    if (status == NV_OK)
+    {
+        // Destroy info for link in both directions
+        nvGpuOpsDestroyPeerInfo(session, gpuId1, gpuId2);
+        nvGpuOpsDestroyPeerInfo(session, gpuId2, gpuId1);
+    }
 
     return status;
 }
 
 static NV_STATUS nvGpuOpsAddP2pInfo(struct gpuSession *session, NvU32 memOwnerGpuId, NvU32 peerGpuId,
-                                    NvBool isPeerSupported, NvU32 peerId, NvBool isLinkDegraded)
+                                    NvBool isPeerSupported, NvBool isBar1Supported, NvU32 peerId, NvBool isLinkDegraded)
 {
     NV_STATUS           status    = NV_OK;
     PNODE               btreeNode = NULL;
@@ -3277,6 +3575,7 @@ static NV_STATUS nvGpuOpsAddP2pInfo(struct gpuSession *session, NvU32 memOwnerGp
         {
             peerInfo = btreeNode->Data;
             peerInfo->peerSupported = isPeerSupported;
+            peerInfo->isBar1Supported = isBar1Supported;
             peerInfo->peerId = peerId;
             peerInfo->isLinkDegraded = isLinkDegraded;
 
@@ -3317,6 +3616,7 @@ static NV_STATUS nvGpuOpsAddP2pInfo(struct gpuSession *session, NvU32 memOwnerGp
     peerInfo->btreeNode.Data = (void *)peerInfo;
 
     peerInfo->peerSupported = isPeerSupported;
+    peerInfo->isBar1Supported = isBar1Supported;
     peerInfo->peerId = peerId;
     peerInfo->isLinkDegraded = isLinkDegraded;
 
@@ -3332,6 +3632,7 @@ static NV_STATUS nvGpuOpsGetExternalAllocP2pInfo(struct gpuSession *session,
                                                  OBJGPU *pMemOwnerGpu,
                                                  OBJGPU *pGpu,
                                                  NvBool *isPeerSupported,
+                                                 NvBool *isBar1Supported,
                                                  NvU32 *peerId)
 {
     NV_STATUS status = NV_OK;
@@ -3358,6 +3659,7 @@ static NV_STATUS nvGpuOpsGetExternalAllocP2pInfo(struct gpuSession *session,
         {
             peerInfo = btreeNode->Data;
             *isPeerSupported = peerInfo->peerSupported;
+            *isBar1Supported = peerInfo->isBar1Supported;
             *peerId = peerInfo->peerId;
         }
         portSyncRwLockReleaseRead(p2pInfo->btreeLock);
@@ -3428,21 +3730,27 @@ static NV_STATUS nvGpuOpsGetExternalAllocP2pInfo(struct gpuSession *session,
 
     *isPeerSupported =
             (REF_VAL(NV0000_CTRL_SYSTEM_GET_P2P_CAPS_WRITES_SUPPORTED, p2pCapsParams->p2pCaps) &&
-             REF_VAL(NV0000_CTRL_SYSTEM_GET_P2P_CAPS_READS_SUPPORTED, p2pCapsParams->p2pCaps));
+                        REF_VAL(NV0000_CTRL_SYSTEM_GET_P2P_CAPS_READS_SUPPORTED, p2pCapsParams->p2pCaps));
+
+    *isBar1Supported = REF_VAL(NV0000_CTRL_SYSTEM_GET_P2P_CAPS_PCI_BAR1_SUPPORTED, p2pCapsParams->p2pCaps);
 
     *peerId = p2pCapsParams->busPeerIds[0 * 2 + 1];
 
     status = nvGpuOpsAddP2pInfo(session, pMemOwnerGpu->gpuId, pGpu->gpuId,
-                                *isPeerSupported, *peerId, isMemOwnerGpuDegraded || isPeerGpuDegraded);
+                                *isPeerSupported, *isBar1Supported, *peerId,
+                                isMemOwnerGpuDegraded || isPeerGpuDegraded);
 
 done:
     portMemFree(p2pCapsParams);
     return status;
 }
 
-static GMMU_APERTURE nvGpuOpsGetExternalAllocAperture(PMEMORY_DESCRIPTOR pMemDesc,
+static GMMU_APERTURE nvGpuOpsGetExternalAllocAperture(struct gpuSession *session,
+                                                      PMEMORY_DESCRIPTOR pMemDesc,
                                                       NvBool isIndirectPeerSupported,
-                                                      NvBool isPeerSupported)
+                                                      NvBool isPeerSupported,
+                                                      NvBool isBar1P2PSupported,
+                                                      UvmGpuCachingType cachingType)
 {
     // Don't support both direct and indirect peers
     NV_ASSERT(!(isIndirectPeerSupported && isPeerSupported));
@@ -3452,6 +3760,22 @@ static GMMU_APERTURE nvGpuOpsGetExternalAllocAperture(PMEMORY_DESCRIPTOR pMemDes
     {
         if (isIndirectPeerSupported)
             return GMMU_APERTURE_SYS_COH;
+
+        if (isBar1P2PSupported)
+        {
+            if (_nvGpuOpsIsBar1P2pAtomicEnabled(session, NULL, pMemDesc->pGpu))
+            {
+                return GMMU_APERTURE_SYS_COH;
+            }
+            else
+            {
+                //
+                // Pre-Blackwell devices do not support coherent peer mapping due to
+                // the lack of inbound atomics support. See bug 3264814.
+                //
+                return GMMU_APERTURE_SYS_NONCOH;
+            }
+        }
 
         if (isPeerSupported)
             return GMMU_APERTURE_PEER;
@@ -3470,6 +3794,34 @@ static GMMU_APERTURE nvGpuOpsGetExternalAllocAperture(PMEMORY_DESCRIPTOR pMemDes
         {
             return GMMU_APERTURE_PEER;
         }
+
+        // On platforms that support full coherence, the SYS_COH and SYS_NONCOH
+        // apertures are repurposed to determine if the GPU cache should be
+        // snoopable.
+        if (GPU_GET_MEMORY_MANAGER(pMemDesc->pGpu)->bPlatformFullyCoherent)
+        {
+            // By default the GPU cache is not snoopable.
+            NvBool isGpuSnoopEnabled = memdescGetGpuCacheSnoop(pMemDesc) == MEMDESC_CACHE_SNOOP_ENABLE;
+            NvBool isGpuCacheEnabled = memdescGetGpuCacheAttrib(pMemDesc) == NV_MEMORY_CACHED;
+
+            if (isGpuSnoopEnabled) {
+                return GMMU_APERTURE_SYS_COH;
+            }
+
+            // SYS_COH is used for mappings that are not cached on the GPU. This
+            // is because platform atomics are not supported through SYS_NONCOH.
+
+            if (cachingType == UvmGpuCachingTypeForceUncached) {
+                return GMMU_APERTURE_SYS_COH;
+            }
+
+            if (cachingType == UvmGpuCachingTypeDefault && !isGpuCacheEnabled) {
+                return GMMU_APERTURE_SYS_COH;
+            }
+
+            return GMMU_APERTURE_SYS_NONCOH;
+        }
+
         return GMMU_APERTURE_SYS_COH;
     }
 }
@@ -3477,16 +3829,17 @@ static GMMU_APERTURE nvGpuOpsGetExternalAllocAperture(PMEMORY_DESCRIPTOR pMemDes
 static NvBool nvGpuOpsGetExternalAllocVolatility(PMEMORY_DESCRIPTOR pMemDesc,
                                                  GMMU_APERTURE aperture,
                                                  NvBool isIndirectPeerSupported,
-                                                 UvmRmGpuCachingType cachingType)
+                                                 NvBool isBar1P2PSupported,
+                                                 UvmGpuCachingType cachingType)
 {
-    if (cachingType == UvmRmGpuCachingTypeDefault)
+    if (cachingType == UvmGpuCachingTypeDefault)
     {
-        if (aperture == GMMU_APERTURE_PEER || isIndirectPeerSupported)
+        if ((aperture == GMMU_APERTURE_PEER) || isIndirectPeerSupported || isBar1P2PSupported)
             return (memdescGetGpuP2PCacheAttrib(pMemDesc) == NV_MEMORY_UNCACHED) ? NV_TRUE : NV_FALSE;
         else
             return (memdescGetGpuCacheAttrib(pMemDesc) == NV_MEMORY_UNCACHED) ? NV_TRUE : NV_FALSE;
     }
-    else if (cachingType == UvmRmGpuCachingTypeForceUncached)
+    else if (cachingType == UvmGpuCachingTypeForceUncached)
     {
         return NV_TRUE;
     }
@@ -3496,7 +3849,7 @@ static NvBool nvGpuOpsGetExternalAllocVolatility(PMEMORY_DESCRIPTOR pMemDesc,
     }
 }
 
-static NV_STATUS nvGpuOpsGetExternalAllocMappingAttribute(UvmRmGpuMappingType mappingType,
+static NV_STATUS nvGpuOpsGetExternalAllocMappingAttribute(UvmGpuMappingType mappingType,
                                                           PMEMORY_DESCRIPTOR pMemDesc,
                                                           NvBool *readOnly,
                                                           NvBool *atomic)
@@ -3506,8 +3859,8 @@ static NV_STATUS nvGpuOpsGetExternalAllocMappingAttribute(UvmRmGpuMappingType ma
 
     if (memdescGetFlag(pMemDesc, MEMDESC_FLAGS_DEVICE_READ_ONLY))
     {
-        if (mappingType != UvmRmGpuMappingTypeDefault &&
-            mappingType != UvmRmGpuMappingTypeReadOnly)
+        if (mappingType != UvmGpuMappingTypeDefault &&
+            mappingType != UvmGpuMappingTypeReadOnly)
             return NV_ERR_INVALID_ACCESS_TYPE;
 
         *readOnly = NV_TRUE;
@@ -3515,9 +3868,9 @@ static NV_STATUS nvGpuOpsGetExternalAllocMappingAttribute(UvmRmGpuMappingType ma
     }
     else
     {
-        *readOnly = (mappingType == UvmRmGpuMappingTypeReadOnly);
-        *atomic = (mappingType == UvmRmGpuMappingTypeDefault ||
-                   mappingType == UvmRmGpuMappingTypeReadWriteAtomic);
+        *readOnly = (mappingType == UvmGpuMappingTypeReadOnly);
+        *atomic = (mappingType == UvmGpuMappingTypeDefault ||
+                   mappingType == UvmGpuMappingTypeReadWriteAtomic);
     }
 
     return NV_OK;
@@ -3534,7 +3887,7 @@ static NV_STATUS nvGpuOpsGetPteKind(OBJGPU *pMappingGpu,
     FB_ALLOC_PAGE_FORMAT    fbAllocPageFormat   = {0};
     NvU32                   ctagId;
 
-    if (pGpuExternalMappingInfo->compressionType == UvmRmGpuCompressionTypeEnabledNoPlc)
+    if (pGpuExternalMappingInfo->compressionType == UvmGpuCompressionTypeEnabledNoPlc)
     {
         if (memmgrIsKind_HAL(pMemoryManager, FB_IS_KIND_COMPRESSIBLE, *newKind))
         {
@@ -3553,9 +3906,9 @@ static NV_STATUS nvGpuOpsGetPteKind(OBJGPU *pMappingGpu,
             return status;
     }
 
-    if (pGpuExternalMappingInfo->formatType != UvmRmGpuFormatTypeDefault)
+    if (pGpuExternalMappingInfo->formatType != UvmGpuFormatTypeDefault)
     {
-        NV_ASSERT(pGpuExternalMappingInfo->elementBits != UvmRmGpuFormatElementBitsDefault);
+        NV_ASSERT(pGpuExternalMappingInfo->elementBits != UvmGpuFormatElementBitsDefault);
 
         fbAllocPageFormat.attr = pMemory->Attr;
         fbAllocPageFormat.attr2 = pMemory->Attr2;
@@ -3564,7 +3917,7 @@ static NV_STATUS nvGpuOpsGetPteKind(OBJGPU *pMappingGpu,
 
         switch (pGpuExternalMappingInfo->formatType)
         {
-            case UvmRmGpuFormatTypeBlockLinear:
+            case UvmGpuFormatTypeBlockLinear:
                 fbAllocPageFormat.attr = FLD_SET_DRF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR, fbAllocPageFormat.attr);
                 break;
             default:
@@ -3573,20 +3926,20 @@ static NV_STATUS nvGpuOpsGetPteKind(OBJGPU *pMappingGpu,
 
         switch (pGpuExternalMappingInfo->elementBits)
         {
-            case UvmRmGpuFormatElementBits8:
+            case UvmGpuFormatElementBits8:
                 fbAllocPageFormat.attr = FLD_SET_DRF(OS32, _ATTR, _DEPTH, _8, fbAllocPageFormat.attr);
                 break;
-            case UvmRmGpuFormatElementBits16:
+            case UvmGpuFormatElementBits16:
                 fbAllocPageFormat.attr = FLD_SET_DRF(OS32, _ATTR, _DEPTH, _16, fbAllocPageFormat.attr);
                 break;
             // CUDA does not support 24-bit width
-            case UvmRmGpuFormatElementBits32:
+            case UvmGpuFormatElementBits32:
                 fbAllocPageFormat.attr = FLD_SET_DRF(OS32, _ATTR, _DEPTH, _32, fbAllocPageFormat.attr);
                 break;
-            case UvmRmGpuFormatElementBits64:
+            case UvmGpuFormatElementBits64:
                 fbAllocPageFormat.attr = FLD_SET_DRF(OS32, _ATTR, _DEPTH, _64, fbAllocPageFormat.attr);
                 break;
-            case UvmRmGpuFormatElementBits128:
+            case UvmGpuFormatElementBits128:
                 fbAllocPageFormat.attr = FLD_SET_DRF(OS32, _ATTR, _DEPTH, _128, fbAllocPageFormat.attr);
                 break;
             default:
@@ -3616,8 +3969,8 @@ static NV_STATUS nvGpuOpsGetPteKind(OBJGPU *pMappingGpu,
     }
     else
     {
-        NV_ASSERT((pGpuExternalMappingInfo->elementBits == UvmRmGpuFormatElementBitsDefault) ||
-                  (pGpuExternalMappingInfo->elementBits == UvmRmGpuFormatElementBits8));
+        NV_ASSERT((pGpuExternalMappingInfo->elementBits == UvmGpuFormatElementBitsDefault) ||
+                  (pGpuExternalMappingInfo->elementBits == UvmGpuFormatElementBits8));
     }
 
     return NV_OK;
@@ -3656,31 +4009,58 @@ nvGpuOpsMemGetPageSize
     return NV_OK;
 }
 
+/*!
+ * @brief: Encodes BAR1P2P addresses.
+ *
+ * This function prepends the dmaBaseAddress to a physical address in order
+ * to generate an IOVA address from the IOVA address space.
+ *
+ * @param[in] pAddresses        : Array of physical addresses to be encoded.
+ * @param[in] dmaBaseAddress    : IOVA base address.
+ * @param[in] count             : Count of physical addresses.
+ */
+static void
+_nvGpuOpsEncodeBar1P2PAddrs
+(
+    NvU64 *pAddresses,
+    NvU64  dmaBaseAddress,
+    NvU64  count
+)
+{
+    NvU32 i;
+
+    for (i = 0; i < count; i++)
+    {
+        pAddresses[i] = dmaBaseAddress + pAddresses[i];
+    }
+}
+
 static
 NV_STATUS
 nvGpuOpsBuildExternalAllocPtes
 (
     OBJVASPACE *pVAS,
+    struct gpuSession *session,
     OBJGPU     *pMappingGpu,
     MEMORY_DESCRIPTOR *pMemDesc,
-    Memory     *pMemory,
-    NvU64       offset,
-    NvU64       size,
-    NvBool      isIndirectPeerSupported,
-    NvBool      isPeerSupported,
-    NvU32       peerId,
+    Memory        *pMemory,
+    NvU64          offset,
+    NvU64          size,
+    NvBool         isIndirectPeerSupported,
+    NvBool         isPeerSupported,
+    NvBool         isBar1P2PSupported,
+    NvU32          peerId,
     gpuExternalMappingInfo *pGpuExternalMappingInfo
 )
 {
     NV_STATUS               status              = NV_OK;
-    OBJGVASPACE            *pGVAS               = NULL;
     const GMMU_FMT         *pFmt                = NULL;
     const GMMU_FMT_PTE     *pPteFmt             = NULL;
     const MMU_FMT_LEVEL    *pLevelFmt           = NULL;
     GMMU_APERTURE           aperture;
     COMPR_INFO              comprInfo;
     GMMU_ENTRY_VALUE        pte                 = {{0}};
-
+    GMMU_PEER_TYPE          peerType = GMMU_PEER_TYPE_LEGACY;
     NvU64         fabricBaseAddress   = NVLINK_INVALID_FABRIC_ADDR;
     NvU32         kind;
     NvU64         pageSize;
@@ -3689,6 +4069,7 @@ nvGpuOpsBuildExternalAllocPtes
     NvBool        encrypted, privileged;
     NvU64         iter, physAddr, mappingSize, pteCount;
     MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pMappingGpu);
+    KernelMemorySystem *pKernelMemorySystem = GPU_GET_KERNEL_MEMORY_SYSTEM(pMappingGpu);
     KernelGmmu    *pKernelGmmu = GPU_GET_KERNEL_GMMU(pMappingGpu);
     NvU64          allocSize;
     NvBool         isCompressedKind;
@@ -3741,10 +4122,8 @@ nvGpuOpsBuildExternalAllocPtes
     if ((offset & (mappingPageSize - 1)) != 0)
         return NV_ERR_INVALID_ARGUMENT;
 
-    pGVAS = dynamicCast(pVAS, OBJGVASPACE);
-
     // Get the GMMU format
-    pFmt = gvaspaceGetGmmuFmt(pGVAS, pMappingGpu);
+    pFmt = vaspaceGetGmmuFmt(pVAS, pMappingGpu);
     pPteFmt = (GMMU_FMT_PTE*)pFmt->pPte;
     pLevelFmt = mmuFmtFindLevelWithPageShift(pFmt->pRoot, BIT_IDX_64(mappingPageSize));
 
@@ -3777,9 +4156,14 @@ nvGpuOpsBuildExternalAllocPtes
     if (kindChanged)
         memdescSetPteKindForGpu(pMemDesc, pMappingGpu, oldKind);
 
-    aperture = nvGpuOpsGetExternalAllocAperture(pMemDesc, isIndirectPeerSupported, isPeerSupported);
+    aperture = nvGpuOpsGetExternalAllocAperture(session,
+                                                pMemDesc,
+                                                isIndirectPeerSupported,
+                                                isPeerSupported,
+                                                isBar1P2PSupported,
+                                                pGpuExternalMappingInfo->cachingType);
 
-    vol = nvGpuOpsGetExternalAllocVolatility(pMemDesc, aperture, isIndirectPeerSupported,
+    vol = nvGpuOpsGetExternalAllocVolatility(pMemDesc, aperture, isIndirectPeerSupported, isBar1P2PSupported,
                                              pGpuExternalMappingInfo->cachingType);
 
     status = nvGpuOpsGetExternalAllocMappingAttribute(pGpuExternalMappingInfo->mappingType,
@@ -3877,7 +4261,6 @@ nvGpuOpsBuildExternalAllocPtes
 
     if (aperture == GMMU_APERTURE_PEER)
     {
-        FlaMemory* pFlaMemory = dynamicCast(pMemory, FlaMemory);
         nvFieldSet32(&pPteFmt->fldPeerIndex, peerId, pte.v8);
 
         //
@@ -3890,7 +4273,6 @@ nvGpuOpsBuildExternalAllocPtes
         if (
             (memdescGetAddressSpace(pMemDesc) == ADDR_FABRIC_MC) ||
             (memdescGetAddressSpace(pMemDesc) == ADDR_FABRIC_V2) ||
-            (pFlaMemory != NULL) ||
             (memdescIsEgm(pMemDesc) && (pMappingGpu == pMemDesc->pGpu)))
         {
             fabricBaseAddress = NVLINK_INVALID_FABRIC_ADDR;
@@ -3904,16 +4286,40 @@ nvGpuOpsBuildExternalAllocPtes
             }
             else
             {
-                if (memdescIsEgm(pMemDesc))
+                if (!GPU_IS_NVSWITCH_DETECTED(pMemDesc->pGpu) &&
+                    gpuIsSelfHosted(pMemDesc->pGpu))
                 {
-                    fabricBaseAddress = knvlinkGetUniqueFabricEgmBaseAddress(pMemDesc->pGpu, pKernelNvlink);
+                    // NVLink direct-connect
+                    if (memdescIsEgm(pMemDesc))
+                    {
+                        fabricBaseAddress = NVLINK_INVALID_FABRIC_ADDR;
+                    }
+                    else
+                    {
+                        fabricBaseAddress =
+                                knvlinkGetDirectConnectBaseAddress(pMemDesc->pGpu,
+                                                                       pKernelNvlink);
+                    }
                 }
                 else
                 {
-                    fabricBaseAddress = knvlinkGetUniqueFabricBaseAddress(pMemDesc->pGpu, pKernelNvlink);
+                    // NvSwitch connected
+                    if (memdescIsEgm(pMemDesc))
+                    {
+                        fabricBaseAddress =
+                                knvlinkGetUniqueFabricEgmBaseAddress(pMemDesc->pGpu,
+                                                                     pKernelNvlink);
+                    }
+                    else
+                    {
+                        fabricBaseAddress =
+                                knvlinkGetUniqueFabricBaseAddress(pMemDesc->pGpu,
+                                                                  pKernelNvlink);
+                    }
                 }
             }
         }
+
     }
 
     //
@@ -3937,7 +4343,38 @@ nvGpuOpsBuildExternalAllocPtes
     memdescGetPtePhysAddrsForGpu(pMemDesc, pMappingGpu, AT_GPU, offset, mappingPageSize,
                                  pteCount, physicalAddresses);
 
-    kgmmuEncodePhysAddrs(pKernelGmmu, aperture, physicalAddresses, fabricBaseAddress, pteCount);
+    if (isBar1P2PSupported)
+    {
+        OBJGPU *pRemoteGpu = pMemDesc->pGpu;
+        NvU64 dmaBaseAddress = 0;
+        NvU64 dmaSize = 0;
+
+        NV_CHECK_OK_OR_GOTO(status, LEVEL_ERROR,
+                            kbusGetBar1P2PDmaInfo_HAL(pMappingGpu, pRemoteGpu,
+                                                      GPU_GET_KERNEL_BUS(pRemoteGpu),
+                                                      &dmaBaseAddress,
+                                                      &dmaSize),
+                            done);
+
+        if (dmaBaseAddress == NV_U64_MAX)
+        {
+            NV_PRINTF(LEVEL_ERROR, "DMA base address is not set for BAR1P2P mapping\n");
+            status = NV_ERR_INVALID_STATE;
+            goto done;
+        }
+
+        if (dmaSize == 0)
+        {
+            NV_PRINTF(LEVEL_ERROR, "DMA size is not set for BAR1P2P mapping\n");
+            status = NV_ERR_INVALID_STATE;
+            goto done;
+        }
+        _nvGpuOpsEncodeBar1P2PAddrs(physicalAddresses, dmaBaseAddress, pteCount);
+    }
+    else
+    {
+        kgmmuEncodePhysAddrs(pKernelGmmu, aperture, physicalAddresses, fabricBaseAddress, pteCount);
+    }
 
     //
     // Get information whether given physical address needs PLCable kind
@@ -3982,7 +4419,7 @@ nvGpuOpsBuildExternalAllocPtes
     {
         physAddr = physicalAddresses[iter];
 
-        gmmuFieldSetAddress(gmmuFmtPtePhysAddrFld(pPteFmt, aperture),
+        gmmuFieldSetAddress(gmmuFmtPtePhysAddrFld(pPteFmt, pLevelFmt, aperture, peerType),
                             physAddr,
                             pte.v8);
 
@@ -3994,8 +4431,6 @@ nvGpuOpsBuildExternalAllocPtes
             {
                 NvBool bIsWarApplied = NV_FALSE;
                 NvU32  savedKind = comprInfo.kind;
-                MemoryManager  *pMemoryManager = GPU_GET_MEMORY_MANAGER(pMappingGpu);
-                KernelMemorySystem *pKernelMemorySystem = GPU_GET_KERNEL_MEMORY_SYSTEM(pMappingGpu);
                 const MEMORY_SYSTEM_STATIC_CONFIG *pMemorySystemConfig =
                     kmemsysGetStaticConfig(pMappingGpu, pKernelMemorySystem);
 
@@ -4043,6 +4478,15 @@ nvGpuOpsBuildExternalAllocPtes
         offset += mappingPageSize;
     }
 
+    if (kmemsysNeedInvalidateGpuCacheOnMap_HAL(pMappingGpu, pKernelMemorySystem, vol, aperture))
+    {
+        kmemsysCacheOp_HAL(pMappingGpu, pKernelMemorySystem, NULL,
+                           (aperture == GMMU_APERTURE_PEER) ? FB_CACHE_PEER_MEMORY : FB_CACHE_SYSTEM_MEMORY,
+                           FB_CACHE_EVICT);
+    }
+
+    pGpuExternalMappingInfo->bNeedL2InvalidateAtUnmap =
+        kmemsysNeedInvalidateGpuCacheOnUnmap(pMappingGpu, pKernelMemorySystem, vol, aperture);
     pGpuExternalMappingInfo->numWrittenPtes = pteCount;
     pGpuExternalMappingInfo->numRemainingPtes = (mappingSize / mappingPageSize) - pteCount;
     pGpuExternalMappingInfo->pteSize = pLevelFmt->entrySize;
@@ -4064,6 +4508,7 @@ NV_STATUS
 nvGpuOpsBuildExternalAllocPhysAddrs
 (
     OBJVASPACE *pVAS,
+    struct gpuSession *session,
     OBJGPU     *pMappingGpu,
     MEMORY_DESCRIPTOR *pMemDesc,
     Memory     *pMemory,
@@ -4071,6 +4516,7 @@ nvGpuOpsBuildExternalAllocPhysAddrs
     NvU64       size,
     NvBool      isIndirectPeerSupported,
     NvBool      isPeerSupported,
+    NvBool      isBar1P2PSupported,
     NvU32       peerId,
     UvmGpuExternalPhysAddrInfo *pGpuExternalPhysAddrInfo
 )
@@ -4128,7 +4574,12 @@ nvGpuOpsBuildExternalAllocPhysAddrs
     if ((offset & (mappingPageSize - 1)) != 0)
         return NV_ERR_INVALID_ARGUMENT;
 
-    aperture = nvGpuOpsGetExternalAllocAperture(pMemDesc, isIndirectPeerSupported, isPeerSupported);
+    aperture = nvGpuOpsGetExternalAllocAperture(session,
+                                                pMemDesc,
+                                                isIndirectPeerSupported,
+                                                isPeerSupported,
+                                                isBar1P2PSupported,
+                                                UvmGpuCachingTypeDefault);
 
     status = nvGpuOpsGetExternalAllocMappingAttribute(pGpuExternalPhysAddrInfo->mappingType,
                                                       pMemDesc,
@@ -4147,8 +4598,6 @@ nvGpuOpsBuildExternalAllocPhysAddrs
 
     if (aperture == GMMU_APERTURE_PEER)
     {
-        FlaMemory* pFlaMemory = dynamicCast(pMemory, FlaMemory);
-
         //
         // Any fabric memory descriptors are pre-encoded with the fabric base address
         // use NVLINK_INVALID_FABRIC_ADDR to avoid encoding twice
@@ -4159,7 +4608,6 @@ nvGpuOpsBuildExternalAllocPhysAddrs
         if (
             (memdescGetAddressSpace(pMemDesc) == ADDR_FABRIC_MC) ||
             (memdescGetAddressSpace(pMemDesc) == ADDR_FABRIC_V2) ||
-            (pFlaMemory != NULL) ||
             (memdescIsEgm(pMemDesc) && (pMappingGpu == pMemDesc->pGpu)))
         {
             fabricBaseAddress = NVLINK_INVALID_FABRIC_ADDR;
@@ -4173,13 +4621,36 @@ nvGpuOpsBuildExternalAllocPhysAddrs
             }
             else
             {
-                if (memdescIsEgm(pMemDesc))
+                if (!GPU_IS_NVSWITCH_DETECTED(pMemDesc->pGpu) &&
+                    gpuIsSelfHosted(pMemDesc->pGpu))
                 {
-                    fabricBaseAddress = knvlinkGetUniqueFabricEgmBaseAddress(pMemDesc->pGpu, pKernelNvlink);
+                    // NVLink direct-connect
+                    if (memdescIsEgm(pMemDesc))
+                    {
+                        fabricBaseAddress = NVLINK_INVALID_FABRIC_ADDR;
+                    }
+                    else
+                    {
+                        fabricBaseAddress =
+                                knvlinkGetDirectConnectBaseAddress(pMemDesc->pGpu,
+                                                                       pKernelNvlink);
+                    }
                 }
                 else
                 {
-                    fabricBaseAddress = knvlinkGetUniqueFabricBaseAddress(pMemDesc->pGpu, pKernelNvlink);
+                    // NvSwitch connected
+                    if (memdescIsEgm(pMemDesc))
+                    {
+                        fabricBaseAddress =
+                                knvlinkGetUniqueFabricEgmBaseAddress(pMemDesc->pGpu,
+                                                                     pKernelNvlink);
+                    }
+                    else
+                    {
+                        fabricBaseAddress =
+                                knvlinkGetUniqueFabricBaseAddress(pMemDesc->pGpu,
+                                                                  pKernelNvlink);
+                    }
                 }
             }
         }
@@ -4206,7 +4677,38 @@ nvGpuOpsBuildExternalAllocPhysAddrs
     memdescGetPhysAddrsForGpu(pMemDesc, pMappingGpu, AT_GPU, offset, mappingPageSize,
                               physAddrCount, physicalAddresses);
 
-    kgmmuEncodePhysAddrs(pKernelGmmu, aperture, physicalAddresses, fabricBaseAddress, physAddrCount);
+    if (isBar1P2PSupported)
+    {
+        OBJGPU *pRemoteGpu = pMemDesc->pGpu;
+        NvU64 dmaBaseAddress = 0;
+        NvU64 dmaSize = 0;
+
+        NV_CHECK_OK_OR_GOTO(status, LEVEL_ERROR,
+                            kbusGetBar1P2PDmaInfo_HAL(pMappingGpu, pRemoteGpu,
+                                                      GPU_GET_KERNEL_BUS(pRemoteGpu),
+                                                      &dmaBaseAddress,
+                                                      &dmaSize),
+                            done);
+
+        if (dmaBaseAddress == NV_U64_MAX)
+        {
+            NV_PRINTF(LEVEL_ERROR, "DMA base address is not set for BAR1P2P mapping\n");
+            status = NV_ERR_INVALID_STATE;
+            goto done;
+        }
+
+        if (dmaSize == 0)
+        {
+            NV_PRINTF(LEVEL_ERROR, "DMA size is not set for BAR1P2P mapping\n");
+            status = NV_ERR_INVALID_STATE;
+            goto done;
+        }
+        _nvGpuOpsEncodeBar1P2PAddrs(physicalAddresses, dmaBaseAddress, physAddrCount);
+    }
+    else
+    {
+        kgmmuEncodePhysAddrs(pKernelGmmu, aperture, physicalAddresses, fabricBaseAddress, physAddrCount);
+    }
 
 
     for (iter = 0; iter < physAddrCount; iter++)
@@ -4217,6 +4719,7 @@ nvGpuOpsBuildExternalAllocPhysAddrs
     pGpuExternalPhysAddrInfo->numWrittenPhysAddrs = physAddrCount;
     pGpuExternalPhysAddrInfo->numRemainingPhysAddrs = (mappingSize / mappingPageSize) - physAddrCount;
 
+done:
     portMemFree(physicalAddresses);
 
     return status;
@@ -4239,9 +4742,9 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
     NvBool isSliSupported = NV_FALSE;
     NvBool isPeerSupported = NV_FALSE;
     NvBool isIndirectPeerSupported = NV_FALSE;
+    NvBool isBar1P2PSupported = NV_FALSE;
+    RMRES_MEM_INTER_MAP_PARAMS memInterMapParams = {0};
     OBJVASPACE *pVAS = NULL;
-    FlaMemory *pFlaMemory = NULL;
-    OBJGPU    *pSrcGpu = NULL;
     OBJGPU    *pPeerGpu = NULL;
     RsClient  *pClient;
     MEMORY_DESCRIPTOR *pAdjustedMemDesc = NULL;
@@ -4280,32 +4783,30 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
     if (status != NV_OK)
         goto done;
 
-    // RM client allocations can't have multiple subDevice memdescs.
-    pMemDesc = pMemory->pMemDesc;
-    NV_ASSERT(!memdescHasSubDeviceMemDescs(pMemDesc));
-
-    // Do not support mapping on anything other than sysmem/vidmem/fabric!
-    if ((memdescGetAddressSpace(pMemDesc) != ADDR_SYSMEM) &&
-        (memdescGetAddressSpace(pMemDesc) != ADDR_FBMEM)  &&
-        (memdescGetAddressSpace(pMemDesc) != ADDR_FABRIC_MC) &&
-        (memdescGetAddressSpace(pMemDesc) != ADDR_FABRIC_V2))
-    {
-        status = NV_ERR_NOT_SUPPORTED;
-        goto done;
-    }
-
     status = CliSetGpuContext(vaSpace->device->session->handle,
                               vaSpace->device->handle,
                               &pMappingGpu,
                               NULL);
+
     if (status != NV_OK)
         goto done;
+
+    // Call interMapParams to get actual backing memdesc
+    memInterMapParams.pGpu = pMappingGpu;
+    memInterMapParams.pMemoryRef = RES_GET_REF(pMemory);
+    memInterMapParams.bSubdeviceHandleProvided = NV_FALSE;
+    NV_ASSERT_OK_OR_GOTO(status, rmresGetMemInterMapParams(dynamicCast(pMemory, RmResource), &memInterMapParams), done);
+
+    status = NV_ERR_INVALID_STATE;
+    pMemDesc = memInterMapParams.pSrcMemDesc;
+    NV_ASSERT_OR_GOTO(pMemDesc != NULL, done);
+    status = NV_OK;
 
     pAdjustedMemDesc = pMemDesc;
     pFabricVAS       = dynamicCast(pMappingGpu->pFabricVAS, FABRIC_VASPACE);
     if (pFabricVAS != NULL)
     {
-        status = fabricvaspaceGetGpaMemdesc(pFabricVAS, pMemDesc, pMappingGpu, &pAdjustedMemDesc);
+        status = fabricvaspaceGetGpaMemdesc(pFabricVAS, pMemDesc, pMappingGpu, NV_FALSE, &pAdjustedMemDesc);
         if (status != NV_OK)
             goto done;
     }
@@ -4359,8 +4860,7 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
         }
     }
     else if (memdescGetAddressSpace(pAdjustedMemDesc) == ADDR_FBMEM &&
-             (pAdjustedMemDesc->pGpu->gpuId != pMappingGpu->gpuId ||
-              dynamicCast(pMemory, FlaMemory)))
+             (pAdjustedMemDesc->pGpu->gpuId != pMappingGpu->gpuId))
     {
         if (gpumgrCheckIndirectPeer(pAdjustedMemDesc->pGpu, pMappingGpu))
         {
@@ -4368,21 +4868,11 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
         }
         else
         {
-            pFlaMemory = dynamicCast(pMemory, FlaMemory);
-            if (pFlaMemory != NULL)
-            {
-                pSrcGpu = gpumgrGetGpu(pFlaMemory->peerGpuInst);
-                if (!pSrcGpu)
-                {
-                    status = NV_ERR_INVALID_ARGUMENT;
-                    goto freeGpaMemdesc;
-                }
-            }
-
             status = nvGpuOpsGetExternalAllocP2pInfo(vaSpace->device->session,
-                                                       (pFlaMemory) ? (pSrcGpu) :(pAdjustedMemDesc->pGpu),
+                                                       pAdjustedMemDesc->pGpu,
                                                        pMappingGpu,
                                                        &isPeerSupported,
+                                                       &isBar1P2PSupported,
                                                        &peerId);
             if (status != NV_OK)
                 goto freeGpaMemdesc;
@@ -4395,7 +4885,7 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
         // Note: This check could be avoided if we could know that pMemDesc->pGpu is always the SLI master i.e. same
         // as the pGPU returned by CliSetGpuContext.
         //
-        if (!pFlaMemory && pAdjustedMemDesc->pGpu->deviceInstance == pMappingGpu->deviceInstance)
+        if (pAdjustedMemDesc->pGpu->deviceInstance == pMappingGpu->deviceInstance)
         {
             isPeerSupported = NV_FALSE;
             isSliSupported = NV_TRUE;
@@ -4463,16 +4953,25 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
 
     if (pGpuExternalMappingInfo != NULL)
     {
-        status = nvGpuOpsBuildExternalAllocPtes(pVAS, pMappingGpu, pAdjustedMemDesc, pMemory, offset, size,
-                                                isIndirectPeerSupported, isPeerSupported, peerId,
+        status = nvGpuOpsBuildExternalAllocPtes(pVAS,
+                                                vaSpace->device->session,
+                                                pMappingGpu,
+                                                pAdjustedMemDesc,
+                                                pMemory,
+                                                offset,
+                                                size,
+                                                isIndirectPeerSupported,
+                                                isPeerSupported,
+                                                isBar1P2PSupported,
+                                                peerId,
                                                 pGpuExternalMappingInfo);
     }
 
     if (pGpuExternalPhysAddrInfo != NULL)
     {
-        status = nvGpuOpsBuildExternalAllocPhysAddrs(pVAS, pMappingGpu, pAdjustedMemDesc, pMemory, offset, size,
-                                                     isIndirectPeerSupported, isPeerSupported, peerId,
-                                                     pGpuExternalPhysAddrInfo);
+        status = nvGpuOpsBuildExternalAllocPhysAddrs(pVAS, vaSpace->device->session, pMappingGpu, pAdjustedMemDesc,
+                                                     pMemory, offset, size, isIndirectPeerSupported, isPeerSupported,
+                                                     isBar1P2PSupported, peerId, pGpuExternalPhysAddrInfo);
     }
 
 freeGpaMemdesc:
@@ -4694,8 +5193,7 @@ static NV_STATUS nvGpuOpsAllocVirtual(struct gpuAddressSpace *vaSpace,
     memAllocParams.type = NVOS32_TYPE_IMAGE;
     memAllocParams.alignment = allocInfo->alignment ? allocInfo->alignment : NV_GPU_SMALL_PAGESIZE;
     memAllocParams.flags = NVOS32_ALLOC_FLAGS_VIRTUAL |
-                                       NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE |
-                                       NVOS32_ALLOC_FLAGS_ALLOCATE_KERNEL_PRIVILEGED;
+                                       NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE;
 
     // Set pageSize for VA-allocation. RM default is Big page size
     switch (allocInfo->pageSize)
@@ -4769,10 +5267,10 @@ static NV_STATUS nvGpuOpsMapGpuMemory(struct gpuAddressSpace *vaSpace,
 {
     gpuMemDesc *memDescVa = NULL;
     NV_STATUS status;
-    NvU64 mappedVa = 0;
     NvU32 mapFlags = 0;
     NvU64 mapPageSize = 0;
     RM_API *pRmApi = rmapiGetInterface(RMAPI_EXTERNAL_KERNEL);
+    NVOS46_PARAMETERS mapDmaParams = {0};
 
     if (!vaSpace || !gpuOffset)
         return NV_ERR_INVALID_ARGUMENT;
@@ -4810,20 +5308,18 @@ static NV_STATUS nvGpuOpsMapGpuMemory(struct gpuAddressSpace *vaSpace,
     // it's ignored for vidmem.
     mapFlags |= DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE);
 
-    // map the 2 surfaces
-    status = pRmApi->Map(pRmApi,
-                         vaSpace->device->session->handle,
-                         vaSpace->device->handle,
-                         memDescVa->handle,
-                         memDescVa->childHandle,
-                         0,
-                         length,
-                         mapFlags,
-                         &mappedVa);
+    mapDmaParams.hClient   = vaSpace->device->session->handle;
+    mapDmaParams.hDevice   = vaSpace->device->handle;
+    mapDmaParams.hDma      = memDescVa->handle;
+    mapDmaParams.hMemory   = memDescVa->childHandle;
+    mapDmaParams.length    = length;
+    mapDmaParams.flags     = mapFlags;
+
+    status = pRmApi->Map(pRmApi, &mapDmaParams);
     if (status != NV_OK)
         return status;
 
-    NV_ASSERT(memDescVa->address == mappedVa);
+    NV_ASSERT(memDescVa->address == mapDmaParams.dmaOffset);
 
     *gpuOffset = memDescVa->address;
 
@@ -4889,6 +5385,7 @@ static void nvGpuOpsUnmapGpuMemory(struct gpuAddressSpace *vaSpace,
 {
     gpuMemDesc *memDescVa = NULL;
     RM_API *pRmApi = rmapiGetInterface(RMAPI_EXTERNAL_KERNEL);
+    NVOS47_PARAMETERS unmapDmaParams = {0};
 
     NV_ASSERT(vaSpace != NULL);
 
@@ -4901,15 +5398,12 @@ static void nvGpuOpsUnmapGpuMemory(struct gpuAddressSpace *vaSpace,
     NV_ASSERT(memDescVa->childHandle != 0);
     NV_ASSERT(memDescVa->address == gpuOffset);
 
-    NV_ASSERT_OK(pRmApi->Unmap(pRmApi,
-                               vaSpace->device->session->handle,
-                               vaSpace->device->handle,
-                               memDescVa->handle,
-                               NV04_MAP_MEMORY_FLAGS_NONE,
-                               gpuOffset,
-                               0));
+    unmapDmaParams.hClient   = vaSpace->device->session->handle;
+    unmapDmaParams.hDevice   = vaSpace->device->handle;
+    unmapDmaParams.hDma      = memDescVa->handle;
+    unmapDmaParams.dmaOffset = gpuOffset;
 
-    return;
+    NV_ASSERT_OK(pRmApi->Unmap(pRmApi, &unmapDmaParams));
 }
 
 static void nvGpuOpsFreeVirtual(struct gpuAddressSpace *vaSpace, NvU64 vaOffset)
@@ -4989,9 +5483,9 @@ NV_STATUS nvGpuOpsMemoryReopen(struct gpuAddressSpace *vaSpace,
     NvU64 vaOffset;
     NvHandle hVirtual = 0;
     RsResourceRef *pResourceRef;
-    NvU64 addressOffset = 0;
     NvHandle hParent;
     RM_API *pRmApi = rmapiGetInterface(RMAPI_EXTERNAL_KERNEL);
+    NVOS46_PARAMETERS mapDmaParams = {0};
 
     // find device type
     // TODO: Acquired because serverutilGetResourceRef expects RMAPI lock. Necessary?
@@ -5044,20 +5538,18 @@ NV_STATUS nvGpuOpsMemoryReopen(struct gpuAddressSpace *vaSpace,
     if (status != NV_OK)
         goto cleanup_virt_allocation;
 
+    mapDmaParams.hClient   = vaSpace->device->session->handle;
+    mapDmaParams.hDevice   = vaSpace->device->handle;
+    mapDmaParams.hDma      = hVirtual;
+    mapDmaParams.hMemory   = hAllocation;
+    mapDmaParams.length    = length;
+
     // map the memory
-    status = pRmApi->Map(pRmApi,
-                         vaSpace->device->session->handle,
-                         vaSpace->device->handle,
-                         hVirtual,
-                         hAllocation,
-                         0,
-                         length,
-                         0,
-                         &addressOffset);
+    status = pRmApi->Map(pRmApi, &mapDmaParams);
     if (status != NV_OK)
         goto cleanup_virt_allocation;
 
-    NV_ASSERT((vaOffset == addressOffset) && "nvGpuOpsMemoryReopen: VA offset Mistmatch!");
+    NV_ASSERT((vaOffset == mapDmaParams.dmaOffset) && "nvGpuOpsMemoryReopen: VA offset Mismatch!");
 
     // return the mapped GPU pointer
     *gpuOffset = vaOffset;
@@ -5227,6 +5719,7 @@ static NV_STATUS gpuDeviceMapUsermodeRegion(struct gpuDevice *device)
     NvU32 usermodeClass = VOLTA_USERMODE_A;
     void *pParams = NULL;
     NvU32 paramsSize = 0;
+
     NV_HOPPER_USERMODE_A_PARAMS hopperParams =
     {
         .bBar1Mapping = NV_TRUE,
@@ -5432,7 +5925,6 @@ static NV_STATUS channelAllocate(const gpuTsgHandle tsg,
     OBJGPU *pGpu = NULL;
     KernelFifo *pKernelFifo = NULL;
     NvU32 pid = osGetCurrentProcess();
-    NvU32 subdeviceInstance;
     UVM_BUFFER_LOCATION gpFifoLoc;
     UVM_BUFFER_LOCATION gpPutLoc;
     NvLength gpFifoSize, errorNotifierSize;
@@ -5491,8 +5983,6 @@ static NV_STATUS channelAllocate(const gpuTsgHandle tsg,
 
     portMemSet(pAllocInfo, 0, sizeof(*pAllocInfo));
 
-    subdeviceInstance = gpumgrGetSubDeviceInstanceFromGpu(pGpu);
-
     channel = portMemAllocNonPaged(sizeof(*channel));
     if (channel == NULL)
     {
@@ -5512,13 +6002,12 @@ static NV_STATUS channelAllocate(const gpuTsgHandle tsg,
     // If the allocation is vidmem ask RM to allocate persistent vidmem
     pAllocInfo->gpuAllocInfo.bPersistentVidmem = NV_TRUE;
 
-    if (gpuIsCCorApmFeatureEnabled(pGpu))
+    if (gpuIsCCFeatureEnabled(pGpu))
     {
         // Gpfifo can be placed in one of the following locations
-        // 1. Unprotected sysmem in case of both APM and HCC
-        // 2. Unprotected vidmem in case of APM
-        // 3. Protected vidmem in case of HCC
-        if ((gpFifoLoc == UVM_BUFFER_LOCATION_SYS) || gpuIsApmFeatureEnabled(pGpu))
+        // 1. Unprotected sysmem in case of HCC
+        // 2. Protected vidmem in case of HCC
+        if (gpFifoLoc == UVM_BUFFER_LOCATION_SYS)
         {
             pAllocInfo->gpuAllocInfo.bUnprotected = NV_TRUE;
         }
@@ -5549,7 +6038,7 @@ static NV_STATUS channelAllocate(const gpuTsgHandle tsg,
                                       channel->gpFifo,
                                       gpFifoSize,
                                       &cpuMap,
-                                      PAGE_SIZE_DEFAULT);
+                                      UVM_PAGE_SIZE_DEFAULT);
         if (status != NV_OK)
             goto cleanup_free_gpfifo_entries;
     }
@@ -5561,7 +6050,7 @@ static NV_STATUS channelAllocate(const gpuTsgHandle tsg,
     // sufficiently large to also accommodate any other channel
     // notifiers, and request a kernel VA and CPU caching.
     //
-    if (gpuIsCCorApmFeatureEnabled(pGpu))
+    if (gpuIsCCFeatureEnabled(pGpu))
     {
         // Put notifier in unprotected sysmem
         pAllocInfo->gpuAllocInfo.bUnprotected = NV_TRUE;
@@ -5600,7 +6089,6 @@ static NV_STATUS channelAllocate(const gpuTsgHandle tsg,
                               device->handle,
                               hErrorNotifier,
                               channel->errorNotifierOffset,
-                              gpumgrGetDeviceGpuMask(device->deviceInstance),
                               &pDmaMappingInfo))
     {
         _nvGpuOpsLocksRelease(&acquiredLocks);
@@ -5614,7 +6102,7 @@ static NV_STATUS channelAllocate(const gpuTsgHandle tsg,
     // RM uses the parent subdevice index to fill the notifier on SYSMEM. So use the same.
     // NOTE: the same assumption does not hold for VIDMEM allocations.
     //
-    channel->errorNotifier = (NvNotification*)pDmaMappingInfo->KernelVAddr[subdeviceInstance];
+    channel->errorNotifier = (NvNotification*)pDmaMappingInfo->KernelVAddr;
     if (!channel->errorNotifier)
     {
         status = NV_ERR_GENERIC;
@@ -5635,7 +6123,7 @@ static NV_STATUS channelAllocate(const gpuTsgHandle tsg,
 
     if (isDeviceVoltaPlus(device))
     {
-        if (gpuIsCCorApmFeatureEnabled(pGpu))
+        if (gpuIsCCFeatureEnabled(pGpu))
         {
             // All channels are allocated as secure when the Confidential
             // Computing feature is enabled.
@@ -5643,10 +6131,9 @@ static NV_STATUS channelAllocate(const gpuTsgHandle tsg,
                                                               pAllocInfo->gpFifoAllocParams.flags);
 
             // USERD can be placed in one of the following locations
-            // 1. Unprotected sysmem in case of both APM and HCC
-            // 2. Unprotected vidmem in case of APM
-            // 3. Protected vidmem in case of HCC
-            if ((gpPutLoc == UVM_BUFFER_LOCATION_SYS) || gpuIsApmFeatureEnabled(pGpu))
+            // 1. Unprotected sysmem in case of  HCC
+            // 2. Protected vidmem in case of HCC
+            if (gpPutLoc == UVM_BUFFER_LOCATION_SYS)
             {
                 pAllocInfo->gpuAllocInfo.bUnprotected = NV_TRUE;
             }
@@ -5668,10 +6155,8 @@ static NV_STATUS channelAllocate(const gpuTsgHandle tsg,
 
         channel->hUserdPhysHandle = pAllocInfo->gpuAllocInfo.hPhysHandle;
 
-        SLI_LOOP_START(SLI_LOOP_FLAGS_BC_ONLY)
         pAllocInfo->gpFifoAllocParams.hUserdMemory[gpumgrGetSubDeviceInstanceFromGpu(pGpu)] = channel->hUserdPhysHandle;
         pAllocInfo->gpFifoAllocParams.userdOffset[gpumgrGetSubDeviceInstanceFromGpu(pGpu)] = 0;
-        SLI_LOOP_END
 
         // Skip this whenever HCC is enabled and USERD is in vidmem. CPU access
         // to vidmem is blocked in that scenario.
@@ -5681,7 +6166,7 @@ static NV_STATUS channelAllocate(const gpuTsgHandle tsg,
                                           channel->userdGpuAddr,
                                           sizeof(KeplerAControlGPFifo),
                                           &gpfifoCtrl,
-                                          PAGE_SIZE_DEFAULT);
+                                          UVM_PAGE_SIZE_DEFAULT);
             if (status != NV_OK)
                 goto cleanup_free_virtual;
         }
@@ -6439,10 +6924,10 @@ static NV_STATUS _convertSystemFabricStateToErrorCode
 
 static NV_STATUS _convertGpuFabricProbeStateToErrorCode
 (
-    NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS fabricProbeParams
+    NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS *pFabricProbeParams
 )
 {
-    switch (fabricProbeParams.state)
+    switch (pFabricProbeParams->state)
     {
         case NV2080_CTRL_GPU_FABRIC_PROBE_STATE_UNSUPPORTED:
         case NV2080_CTRL_GPU_FABRIC_PROBE_STATE_COMPLETE:
@@ -6481,7 +6966,7 @@ static NV_STATUS _gpuGetFabricStatus
                                                &fabricProbeParams,
                                                sizeof(fabricProbeParams)));
 
-        return _convertGpuFabricProbeStateToErrorCode(fabricProbeParams);
+        return _convertGpuFabricProbeStateToErrorCode(&fabricProbeParams);
     }
     else
     {
@@ -6503,8 +6988,7 @@ NV_STATUS nvGpuOpsQueryCaps(struct gpuDevice *device, gpuCaps *caps)
     NV_STATUS status;
     nvGpuOpsLockSet acquiredLocks;
     THREAD_STATE_NODE threadState;
-    NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS infoParams = {0};
-    struct gpuSession *session = device->session;
+    NV2080_CTRL_FB_GET_INFO_V2_PARAMS fbInfoParams = {0};
     RM_API *pRmApi = rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL);
 
     threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
@@ -6515,20 +6999,22 @@ NV_STATUS nvGpuOpsQueryCaps(struct gpuDevice *device, gpuCaps *caps)
         return status;
     }
 
-    infoParams.gpuId = device->gpuId;
+    fbInfoParams.fbInfoList[0].index = NV2080_CTRL_FB_INFO_INDEX_NUMA_NODE_ID;
+    fbInfoParams.fbInfoListSize = 1;
+
     status = pRmApi->Control(pRmApi,
-                             session->handle,
-                             session->handle,
-                             NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2,
-                             &infoParams,
-                             sizeof(infoParams));
+                             device->session->handle,
+                             device->subhandle,
+                             NV2080_CTRL_CMD_FB_GET_INFO_V2,
+                             &fbInfoParams,
+                             sizeof(fbInfoParams));
     if (status != NV_OK)
         goto cleanup;
 
-    if (infoParams.numaId != NV0000_CTRL_NO_NUMA_NODE)
+    if (fbInfoParams.fbInfoList[0].data != (NvU32) NV0000_CTRL_NO_NUMA_NODE)
     {
         caps->numaEnabled = NV_TRUE;
-        caps->numaNodeId = infoParams.numaId;
+        caps->numaNodeId = fbInfoParams.fbInfoList[0].data;
     }
 
     status = _gpuGetFabricStatus(device, pRmApi);
@@ -6598,8 +7084,7 @@ static NV_STATUS findVaspaceFromPid(unsigned pid, unsigned gpuId,
                     // that vaspace property is introduced.
                     // No need to check FaultCapable.
                     //
-                    if ((vaspaceIsMirrored(pVAS)) ||
-                        (vaspaceIsFaultCapable(pVAS)))
+                    if (vaspaceIsFaultCapable(pVAS))
                     {
                         //
                         // This means that this client is
@@ -6616,7 +7101,7 @@ static NV_STATUS findVaspaceFromPid(unsigned pid, unsigned gpuId,
                 // this client for this device to find the first
                 // vaspace that is tagged as UVM.
                 //
-                if (findUvmAddressSpace(*hClient, pGpu->gpuInstance, hVaSpace, &pVAS) == NV_OK)
+                if (findUvmAddressSpace(*hClient, pGpu, hVaSpace, &pVAS) == NV_OK)
                 {
                     return NV_OK;
                 }
@@ -6630,11 +7115,10 @@ static NV_STATUS findVaspaceFromPid(unsigned pid, unsigned gpuId,
 // This function will look through all the vaspaces under a client for a device and return
 // the one that is tagged as UVM, or NULL if there is no UVM vaspace.
 //
-static NV_STATUS findUvmAddressSpace(NvHandle hClient, NvU32 gpuInstance, NvHandle *phVaSpace, OBJVASPACE **ppVASpace)
+static NV_STATUS findUvmAddressSpace(NvHandle hClient, OBJGPU *pGpu, NvHandle *phVaSpace, OBJVASPACE **ppVASpace)
 {
     RsResourceRef *pResourceRef;
     RS_ITERATOR    iter;
-    NvU32          gpuMask = NVBIT(gpuInstance);
 
     iter = serverutilRefIter(hClient, NV01_NULL_OBJECT, classId(VaSpaceApi), RS_ITERATE_DESCENDANTS, NV_TRUE);
 
@@ -6645,8 +7129,8 @@ static NV_STATUS findUvmAddressSpace(NvHandle hClient, NvU32 gpuInstance, NvHand
         *ppVASpace = dynamicCast(pResourceRef->pResource, VaSpaceApi)->pVASpace;
         *phVaSpace = pResourceRef->hResource;
 
-        if ((vaspaceIsMirrored(*ppVASpace) || vaspaceIsExternallyOwned(*ppVASpace)) &&
-            (((*ppVASpace)->gpuMask & gpuMask) == gpuMask))
+        if (vaspaceIsExternallyOwned(*ppVASpace) &&
+            ((*ppVASpace)->pGpu == pGpu))
         {
             return NV_OK;
         }
@@ -6788,17 +7272,16 @@ nvGpuOpsQueryGpuConfidentialComputeCaps(NvHandle hClient,
 
     pGpuConfComputeCaps->bConfComputingEnabled = NV_FALSE;
 
-    if (confComputeParams.ccFeature == NV_CONF_COMPUTE_SYSTEM_FEATURE_APM_ENABLED)
-    {
-        NV_ASSERT_OK_OR_GOTO(status, NV_ERR_NOT_SUPPORTED, cleanup);
-    }
+    pGpuConfComputeCaps->bmsaiEnabled =
+        (confComputeParams.ccFeature == NV_CONF_COMPUTE_SYSTEM_FEATURE_BMSAI_ENABLED);
+
     // Although protected pcie uses the same HW features as HCC, we don't advertise
     // PPCIe as a multi-gpu extension of HCC. This is because PPCIe does not meet
     // the security bar of a full blown HCC solution. For PPCIe, we have traded off
     // security for higher performance. Hence, RM does not report both HCC and PPCIe
     // ON at the same time. Internally however we use the same code paths for HCC and
     // PPCIe.
-    else if (confComputeParams.ccFeature == NV_CONF_COMPUTE_SYSTEM_FEATURE_HCC_ENABLED ||
+    if (confComputeParams.ccFeature == NV_CONF_COMPUTE_SYSTEM_FEATURE_HCC_ENABLED ||
              confComputeParams.multiGpuMode == NV_CONF_COMPUTE_SYSTEM_MULTI_GPU_MODE_PROTECTED_PCIE)
     {
         NV_CONF_COMPUTE_CTRL_CMD_GPU_GET_KEY_ROTATION_STATE_PARAMS keyRotationParams = {0};
@@ -6956,6 +7439,79 @@ static NV_STATUS getAtsInfo(OBJGPU *pGpu,
     return NV_OK;
 }
 
+static NV_STATUS getPerGpuCdmmInfo(OBJGPU *pGpu,
+                                   NvHandle hClient,
+                                   NvHandle hSubDevice,
+                                   gpuInfo *pGpuInfo)
+{
+    NvU32 coherentModeInfo;
+    NV2080_CTRL_GPU_GET_INFO_V2_PARAMS *gpuInfoParams;
+    RM_API *pRmApi = rmapiGetInterface(RMAPI_EXTERNAL_KERNEL);
+    NV_STATUS status;
+
+    gpuInfoParams = portMemAllocNonPaged(sizeof(*gpuInfoParams));
+    if (gpuInfoParams == NULL)
+        return NV_ERR_INSUFFICIENT_RESOURCES;
+
+    portMemSet(gpuInfoParams, 0, sizeof(*gpuInfoParams));
+    gpuInfoParams->gpuInfoListSize = 1;
+    gpuInfoParams->gpuInfoList[0].index =
+        NV2080_CTRL_GPU_INFO_INDEX_COHERENT_GPU_MEMORY_MODE;
+    status = pRmApi->Control(pRmApi,
+                             hClient,
+                             hSubDevice,
+                             NV2080_CTRL_CMD_GPU_GET_INFO_V2,
+                             gpuInfoParams,
+                             sizeof(*gpuInfoParams));
+    coherentModeInfo = gpuInfoParams->gpuInfoList[0].data;
+    portMemFree(gpuInfoParams);
+
+    if (status != NV_OK)
+        return status;
+
+    pGpuInfo->cdmmEnabled = (coherentModeInfo == NV2080_CTRL_GPU_INFO_INDEX_COHERENT_GPU_MEMORY_MODE_DRIVER);
+    NV_PRINTF(LEVEL_INFO, "CDMM Enabled: %d\n", pGpuInfo->cdmmEnabled);
+
+    return NV_OK;
+}
+
+
+static NV_STATUS getNonPasidAtsInfo(OBJGPU *pGpu,
+                                  NvHandle hClient,
+                                  NvHandle hSubDevice,
+                                  gpuInfo *pGpuInfo)
+{
+    NvU32 nonPasidAtsInfo;
+    NV2080_CTRL_GPU_GET_INFO_V2_PARAMS *gpuInfoParams;
+    RM_API *pRmApi = rmapiGetInterface(RMAPI_EXTERNAL_KERNEL);
+    NV_STATUS status;
+
+    gpuInfoParams = portMemAllocNonPaged(sizeof(*gpuInfoParams));
+    if (gpuInfoParams == NULL)
+        return NV_ERR_INSUFFICIENT_RESOURCES;
+
+    portMemSet(gpuInfoParams, 0, sizeof(*gpuInfoParams));
+    gpuInfoParams->gpuInfoListSize = 1;
+    gpuInfoParams->gpuInfoList[0].index =
+        NV2080_CTRL_GPU_INFO_INDEX_GPU_NON_PASID_ATS_CAPABILITY;
+
+    status = pRmApi->Control(pRmApi,
+                             hClient,
+                             hSubDevice,
+                             NV2080_CTRL_CMD_GPU_GET_INFO_V2,
+                             gpuInfoParams,
+                             sizeof(*gpuInfoParams));
+    nonPasidAtsInfo = gpuInfoParams->gpuInfoList[0].data;
+    portMemFree(gpuInfoParams);
+
+    if (status != NV_OK)
+        return status;
+
+    pGpuInfo->nonPasidAtsSupport = (nonPasidAtsInfo == NV2080_CTRL_GPU_INFO_INDEX_GPU_NON_PASID_ATS_CAPABILITY_YES);
+    NV_PRINTF(LEVEL_INFO, "Non-PASID ATS supported: %d\n", pGpuInfo->nonPasidAtsSupport);
+
+    return NV_OK;
+}
 
 static NV_STATUS getEgmInfo(OBJGPU *pGpu,
                             NvHandle hClient,
@@ -7022,6 +7578,38 @@ static NV_STATUS getSystemMemoryWindow(OBJGPU *pGpu, gpuInfo *pGpuInfo)
     return NV_OK;
 }
 
+static NV_STATUS getSysmemFlaInfo(OBJGPU *pGpu, gpuInfo *pGpuInfo)
+{
+    MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
+
+    portMemSet(&pGpuInfo->flaWindowForCpuMemNode, 0,
+               sizeof(pGpuInfo->flaWindowForCpuMemNode));
+
+    if (pMemoryManager == NULL)
+        return NV_OK;
+
+    if (!pMemoryManager->sysmemFlaWindow.bSupported)
+        return NV_OK;
+
+    //
+    // We return UVM the dmaBase and flaBase where the actual sysmem starts.
+    // dmaOffset is the offset within the 256G aligned-down DMA window where
+    // the actual sysmem starts.
+    // Thus, dmaOffset is added to the 256G-aligned flaBase to indicate
+    // start of sysmem.
+    // Similarly, dmaSize is returned as the flaSize since that represents
+    // true sysmem mapping size.
+    //
+    pGpuInfo->flaWindowForCpuMemNode.bSupported      = NV_TRUE;
+    pGpuInfo->flaWindowForCpuMemNode.flaStart        = pMemoryManager->sysmemFlaWindow.flaBase +
+                                                            pMemoryManager->sysmemFlaWindow.dmaOffset;
+    pGpuInfo->flaWindowForCpuMemNode.flaSize         = pMemoryManager->sysmemFlaWindow.dmaSize;
+    pGpuInfo->flaWindowForCpuMemNode.dmaAddrBase     = pMemoryManager->sysmemFlaWindow.dmaBase;
+    pGpuInfo->flaWindowForCpuMemNode.bIdentityDmaMap = pMemoryManager->sysmemFlaWindow.bDmaIdentity;
+
+    return NV_OK;
+}
+
 static NV_STATUS getNvswitchInfo(OBJGPU *pGpu,
                                  NvHandle hClient,
                                  NvHandle hSubDevice,
@@ -7064,6 +7652,89 @@ static NV_STATUS getNvswitchInfo(OBJGPU *pGpu,
     return NV_OK;
 }
 
+static NV_STATUS getNvlinkDirectConnectInfo(OBJGPU *pGpu,
+                                      NvHandle hClient,
+                                      NvHandle hSubDevice,
+                                      gpuInfo *pGpuInfo)
+{
+    NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS *nvlinkStatus;
+    NVLINK_BIT_VECTOR localLinkMask;
+    NvU32 version  = NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_INVALID;
+    NV_STATUS status;
+    NvU32 i;
+
+    pGpuInfo->nvlDirectConnect = NV_FALSE;
+    pGpuInfo->nvlDirectConnectMemoryWindowStart = NVLINK_INVALID_FABRIC_ADDR;
+
+    status = allocNvlinkStatus(hClient, hSubDevice, &nvlinkStatus);
+    if (status != NV_OK)
+    {
+        return status;
+    }
+
+    status = convertLinkMasksToBitVector(&nvlinkStatus->enabledLinkMask,
+                                         sizeof(nvlinkStatus->enabledLinkMask),
+                                         &nvlinkStatus->enabledLinks,
+                                         &localLinkMask);
+    if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR, "Failed to convert enabled linkmask into bit vector! 0x%x\n", status);
+    }
+
+    for (i = 0; i < NV2080_CTRL_NVLINK_MAX_LINKS; ++i)
+    {
+        if (bitVectorTest(&localLinkMask, i) == 0)
+            continue;
+
+        if (!nvlinkStatus->linkInfo[i].connected)
+            continue;
+
+        // Skip loopback/loopout connections
+        if (nvlinkStatus->linkInfo[i].loopProperty != NV2080_CTRL_NVLINK_STATUS_LOOP_PROPERTY_NONE)
+            continue;
+
+        if (nvlinkStatus->linkInfo[i].remoteDeviceInfo.deviceType ==
+                                NV2080_CTRL_NVLINK_DEVICE_INFO_DEVICE_TYPE_GPU)
+        {
+            if (version == NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_INVALID)
+            {
+                version = nvlinkStatus->linkInfo[i].nvlinkVersion;
+            }
+            else if (version != nvlinkStatus->linkInfo[i].nvlinkVersion)
+            {
+                // All nvlinks must have the same version
+                version = NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_INVALID;
+                break;
+            }
+        }
+    }
+
+    if (rmControlToUvmNvlinkVersion(version) != UVM_LINK_TYPE_NONE)
+    {
+        KernelNvlink *pKernelNvlink = GPU_GET_KERNEL_NVLINK(pGpu);
+
+        NV_ASSERT(rmControlToUvmNvlinkVersion(version) != UVM_LINK_TYPE_NVLINK_1);
+
+        if (pKernelNvlink == NULL)
+        {
+            pGpuInfo->nvlDirectConnectMemoryWindowStart = NVLINK_INVALID_FABRIC_ADDR;
+        }
+        else
+        {
+            pGpuInfo->nvlDirectConnectMemoryWindowStart =
+                    knvlinkGetDirectConnectBaseAddress(pGpu, pKernelNvlink);
+            if (pGpuInfo->nvlDirectConnectMemoryWindowStart != NVLINK_INVALID_FABRIC_ADDR)
+            {
+                pGpuInfo->nvlDirectConnect = NV_TRUE;
+            }
+        }
+    }
+
+    portMemFree(nvlinkStatus);
+
+    return NV_OK;
+}
+
 NV_STATUS nvGpuOpsGetGpuInfo(const NvProcessorUuid *pUuid,
                              const gpuClientInfo *pGpuClientInfo,
                              gpuInfo *pGpuInfo)
@@ -7074,6 +7745,7 @@ NV_STATUS nvGpuOpsGetGpuInfo(const NvProcessorUuid *pUuid,
     NV0000_CTRL_GPU_GET_UUID_INFO_PARAMS gpuIdInfoParams = {{0}};
     NV2080_CTRL_MC_GET_ARCH_INFO_PARAMS  archInfoParams = {0};
     NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS gpuNameParams = {0};
+    NV2080_CTRL_FB_GET_INFO_V2_PARAMS    fbInfoParams = {0};
     NvHandle                             clientHandle           = 0;
     NvHandle                             deviceHandle           = 1;
     NvHandle                             subDeviceHandle        = 2;
@@ -7083,7 +7755,6 @@ NV_STATUS nvGpuOpsGetGpuInfo(const NvProcessorUuid *pUuid,
     NV0080_CTRL_GPU_GET_NUM_SUBDEVICES_PARAMS subDevParams = { 0 };
     NV2080_CTRL_GPU_GET_SIMULATION_INFO_PARAMS simulationInfoParams = {0};
     OBJGPU                              *pGpu = NULL;
-    OBJUVM                              *pUvm = NULL;
     RM_API                              *pRmApi = rmapiGetInterface(RMAPI_EXTERNAL_KERNEL);
     NvU32                                dummy;
 
@@ -7189,6 +7860,7 @@ NV_STATUS nvGpuOpsGetGpuInfo(const NvProcessorUuid *pUuid,
                                &pGpuInfo->computeClass,
                                &dummy,
                                &dummy,
+                               &dummy,
                                &dummy);
     if (status != NV_OK)
         goto cleanup;
@@ -7206,12 +7878,18 @@ NV_STATUS nvGpuOpsGetGpuInfo(const NvProcessorUuid *pUuid,
 
     getGpcTpcInfo(pGpu, pGpuInfo);
 
-    // TODO: Bug 4698194: [GB100] Implement RM control call to query the number
-    //                    of access counter buffers.
-    // Temporary WAR, the following logic can be removed when the RM control
-    // call is available.
-    pUvm = GPU_GET_UVM(pGpu);
-    pGpuInfo->accessCntrBufferCount = pUvm != NULL ? pUvm->accessCounterBufferCount : 0;
+    fbInfoParams.fbInfoList[0].index = NV2080_CTRL_FB_INFO_INDEX_ACCESS_COUNTER_BUFFER_COUNT;
+    fbInfoParams.fbInfoListSize = 1;
+    status = pRmApi->Control(pRmApi,
+                             clientHandle,
+                             subDeviceHandle,
+                             NV2080_CTRL_CMD_FB_GET_INFO_V2,
+                             &fbInfoParams,
+                             sizeof(fbInfoParams));
+    if (status != NV_OK)
+        goto cleanup;
+
+    pGpuInfo->accessCntrBufferCount = fbInfoParams.fbInfoList[0].data;
 
     if (IS_MIG_IN_USE(pGpu))
     {
@@ -7258,6 +7936,9 @@ NV_STATUS nvGpuOpsGetGpuInfo(const NvProcessorUuid *pUuid,
 
     pGpuInfo->isSimulated = (simulationInfoParams.type != NV2080_CTRL_GPU_GET_SIMULATION_INFO_TYPE_NONE);
 
+    // Compute GPU has no vidmem, used to detect iGPUs.
+    pGpuInfo->gpuArchIsZeroFb = pGpu->pGpuArch->bGpuArchIsZeroFb;
+
     portMemSet(&pGpuInfo->gpuConfComputeCaps, 0, sizeof(pGpuInfo->gpuConfComputeCaps));
 
     status = nvGpuOpsQueryGpuConfidentialComputeCaps(clientHandle, subDeviceHandle, &pGpuInfo->gpuConfComputeCaps);
@@ -7276,11 +7957,27 @@ NV_STATUS nvGpuOpsGetGpuInfo(const NvProcessorUuid *pUuid,
     if (status != NV_OK)
         goto cleanup;
 
+    status = getNvlinkDirectConnectInfo(pGpu, clientHandle, subDeviceHandle, pGpuInfo);
+    if (status != NV_OK)
+        goto cleanup;
+
     status = getEgmInfo(pGpu, clientHandle, subDeviceHandle, pGpuInfo);
     if (status != NV_OK)
         goto cleanup;
 
     status = getAtsInfo(pGpu, clientHandle, subDeviceHandle, pGpuInfo);
+    if (status != NV_OK)
+        goto cleanup;
+
+    status = getNonPasidAtsInfo(pGpu, clientHandle, subDeviceHandle, pGpuInfo);
+    if (status != NV_OK)
+        goto cleanup;
+
+    status = getSysmemFlaInfo(pGpu, pGpuInfo);
+    if (status != NV_OK)
+        goto cleanup;
+
+    status = getPerGpuCdmmInfo(pGpu, clientHandle, subDeviceHandle, pGpuInfo);
     if (status != NV_OK)
         goto cleanup;
 
@@ -7382,13 +8079,22 @@ NV_STATUS nvGpuOpsCheckEccErrorSlowpath(struct gpuChannel *channel,
     NV_STATUS status = NV_OK;
     nvGpuOpsLockSet acquiredLocks;
     THREAD_STATE_NODE threadState;
-    NV2080_CTRL_GPU_QUERY_ECC_STATUS_PARAMS eccStatus;
+    NV2080_CTRL_GPU_QUERY_ECC_STATUS_PARAMS *pEccStatus =
+        (NV2080_CTRL_GPU_QUERY_ECC_STATUS_PARAMS *)
+        portMemAllocStackOrHeap(sizeof(NV2080_CTRL_GPU_QUERY_ECC_STATUS_PARAMS));
     NvU32 i = 0;
     RM_API *pRmApi = rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL);
 
-    if (!channel || !bEccDbeSet)
+    if ((channel == NULL) || (bEccDbeSet == NULL))
     {
-        return NV_ERR_INVALID_ARGUMENT;
+        status = NV_ERR_INVALID_ARGUMENT;
+        goto exit;
+    }
+
+    if (pEccStatus == NULL)
+    {
+        status = NV_ERR_NO_MEMORY;
+        goto exit;
     }
 
     threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
@@ -7398,8 +8104,7 @@ NV_STATUS nvGpuOpsCheckEccErrorSlowpath(struct gpuChannel *channel,
                                       &acquiredLocks);
     if (status != NV_OK)
     {
-        threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
-        return status;
+        goto exit_thread;
     }
 
     *bEccDbeSet = NV_FALSE;
@@ -7407,32 +8112,39 @@ NV_STATUS nvGpuOpsCheckEccErrorSlowpath(struct gpuChannel *channel,
     // Do anything only if ECC is enabled on this device
     if (channel->tsg->vaSpace->device->rmSubDevice->bEccEnabled)
     {
-        portMemSet(&eccStatus, 0, sizeof(eccStatus));
+        portMemSet(pEccStatus, 0, sizeof(NV2080_CTRL_GPU_QUERY_ECC_STATUS_PARAMS));
 
         status = pRmApi->Control(pRmApi,
                                  channel->tsg->vaSpace->device->session->handle,
                                  channel->tsg->vaSpace->device->subhandle,
                                  NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS,
-                                 &eccStatus,
-                                 sizeof(eccStatus));
+                                 pEccStatus,
+                                 sizeof(NV2080_CTRL_GPU_QUERY_ECC_STATUS_PARAMS));
         if (status != NV_OK)
         {
-            _nvGpuOpsLocksRelease(&acquiredLocks);
-            threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
-            return NV_ERR_GENERIC;
+            status = NV_ERR_GENERIC;
+            goto exit_lock;
         }
 
         for (i = 0; i < NV2080_CTRL_GPU_ECC_UNIT_COUNT; i++)
         {
-            if (eccStatus.units[i].dbe.count != 0)
+            if (pEccStatus->units[i].dbe.count != 0)
             {
                 *bEccDbeSet = NV_TRUE;
             }
         }
     }
 
+exit_lock:
     _nvGpuOpsLocksRelease(&acquiredLocks);
+exit_thread:
     threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
+exit:
+    if (pEccStatus != NULL)
+    {
+        portMemFreeStackOrHeap(pEccStatus);
+    }
+
     return status;
 }
 
@@ -7479,10 +8191,15 @@ static NV_STATUS nvGpuOpsFillGpuMemoryInfo(PMEMORY_DESCRIPTOR pMemDesc,
 
     if (pGpuMemoryInfo->contig)
     {
-        GMMU_APERTURE aperture = nvGpuOpsGetExternalAllocAperture(pMemDesc, NV_FALSE, NV_FALSE);
+        GMMU_APERTURE aperture = nvGpuOpsGetExternalAllocAperture(NULL,
+                                                                  pMemDesc,
+                                                                  NV_FALSE,
+                                                                  NV_FALSE,
+                                                                  NV_FALSE,
+                                                                  UvmGpuCachingTypeDefault);
         NvU64 physAddr;
 
-        memdescGetPhysAddrsForGpu(pMemDesc, pMappingGpu, AT_GPU, 0, 0, 1, &physAddr);
+        memdescGetPtePhysAddrsForGpu(pMemDesc, pMappingGpu, AT_GPU, 0, 0, 1, &physAddr);
 
         pGpuMemoryInfo->physAddr =
             kgmmuEncodePhysAddr(GPU_GET_KERNEL_GMMU(pGpu), aperture, physAddr, NVLINK_INVALID_FABRIC_ADDR);
@@ -7491,6 +8208,9 @@ static NV_STATUS nvGpuOpsFillGpuMemoryInfo(PMEMORY_DESCRIPTOR pMemDesc,
     pGpuMemoryInfo->kind = memdescGetPteKindForGpu(pMemDesc, pMappingGpu);
 
     pGpuMemoryInfo->sysmem = (memdescGetAddressSpace(pMemDesc) == ADDR_SYSMEM);
+
+    pGpuMemoryInfo->fabricmem = ((memdescGetAddressSpace(pMemDesc) == ADDR_FABRIC_V2) ||
+                                 (memdescGetAddressSpace(pMemDesc) == ADDR_FABRIC_MC));
 
     pGpuMemoryInfo->deviceDescendant = pRootMemDesc->pGpu != NULL;
 
@@ -7516,6 +8236,81 @@ static NV_STATUS nvGpuOpsFillGpuMemoryInfo(PMEMORY_DESCRIPTOR pMemDesc,
 
     return NV_OK;
 }
+
+NV_STATUS nvGpuOpsAccessBitsBufAlloc(struct gpuDevice *device, gpuAccessBitsBufferAlloc *pAccessBitsInfo)
+{
+    NV_STATUS status = NV_OK;
+    // All parameters are [OUT], so just provide empty structure
+    NV_VIDMEM_ACCESS_BIT_ALLOCATION_PARAMS params = {0};
+    struct gpuSession *session = device->session;
+    RM_API *pRmApi = rmapiGetInterface(RMAPI_EXTERNAL_KERNEL);
+
+    NV_ASSERT_OR_RETURN(sizeof(pAccessBitsInfo->enabledMask) == sizeof(params.accessBitMask), NV_ERR_NOT_SUPPORTED);
+
+    pAccessBitsInfo->accessBitsBufferHandle = NV01_NULL_OBJECT;
+    status = pRmApi->Alloc(pRmApi,
+                           session->handle,
+                           device->subhandle,
+                           &pAccessBitsInfo->accessBitsBufferHandle,
+                           device->accessBitsBufferClass,
+                           (NvU32*)&params,
+                           sizeof(params));
+    if (status == NV_OK) {
+        pAccessBitsInfo->bDirtyBits = params.bDirtyTracking;
+        pAccessBitsInfo->granularity = params.granularity;
+        portMemCopy(pAccessBitsInfo->enabledMask, sizeof(pAccessBitsInfo->enabledMask),
+                    params.accessBitMask, sizeof(params.accessBitMask));
+    }
+
+    return status;
+}
+
+NV_STATUS nvGpuOpsAccessBitsBufFree(struct gpuDevice *device, gpuAccessBitsBufferAlloc *pAccessBitsInfo)
+{
+    NV_STATUS status = NV_OK;
+    RM_API *pRmApi = rmapiGetInterface(RMAPI_EXTERNAL_KERNEL);
+
+    status = pRmApi->Free(pRmApi, device->session->handle, pAccessBitsInfo->accessBitsBufferHandle);
+    if (status == NV_OK)
+        pAccessBitsInfo->accessBitsBufferHandle = NV01_NULL_OBJECT;
+
+    return status;
+}
+
+NV_STATUS nvGpuOpsAccessBitsDump(struct gpuDevice *device,
+                                 gpuAccessBitsBufferAlloc *pAccessBitsInfo,
+                                 UVM_ACCESS_BITS_DUMP_MODE mode)
+{
+    NV_STATUS status = NV_OK;
+    NVC763_CTRL_VIDMEM_ACCESS_BIT_BUFFER_DUMP_PARAMS dumpParams = {0};
+
+    switch (mode) {
+        case UVM_ACCESS_BITS_DUMP_MODE_AGGREGATE:
+            dumpParams.op_enum = NVC763_CTRL_VIDMEM_ACCESS_BIT_BUFFER_OP_AGGREGATE;
+            break;
+        case UVM_ACCESS_BITS_DUMP_MODE_DIFF:
+            dumpParams.op_enum = NVC763_CTRL_VIDMEM_ACCESS_BIT_BUFFER_OP_DIFF;
+            break;
+        case UVM_ACCESS_BITS_DUMP_MODE_CURRENT:
+            dumpParams.op_enum = NVC763_CTRL_VIDMEM_ACCESS_BIT_BUFFER_OP_CURRENT;
+            break;
+        default:
+            return NV_ERR_INVALID_ARGUMENT;
+    }
+
+    RM_API *pRmApi = rmapiGetInterface(RMAPI_EXTERNAL_KERNEL);
+    status = pRmApi->Control(pRmApi,
+                             device->session->handle,
+                             pAccessBitsInfo->accessBitsBufferHandle,
+                             NVC763_CTRL_CMD_VIDMEM_ACCESS_BIT_DUMP,
+                             &dumpParams,
+                             sizeof(dumpParams));
+    if (status == NV_OK)
+        portMemCopy(pAccessBitsInfo->currentBits, sizeof(pAccessBitsInfo->currentBits),
+                    dumpParams.accessBits, sizeof(dumpParams.accessBits));
+
+    return status;
+ }
 
 static NvBool memdescRequiresIommuMapping(PMEMORY_DESCRIPTOR pMemDesc)
 {
@@ -7617,7 +8412,7 @@ static NV_STATUS dupMemory(struct gpuDevice *device,
 {
     NV_STATUS status = NV_OK;
     nvGpuOpsLockSet acquiredLocks;
-    THREAD_STATE_NODE threadState;
+    THREAD_STATE_NODE *pThreadState;
     NvHandle  dupedMemHandle;
     Memory *pMemory =  NULL;
     PMEMORY_DESCRIPTOR pMemDesc = NULL;
@@ -7638,14 +8433,15 @@ static NV_STATUS dupMemory(struct gpuDevice *device,
 
     NV_ASSERT((flags == NV04_DUP_HANDLE_FLAGS_REJECT_KERNEL_DUP_PRIVILEGE) || (flags == NV04_DUP_HANDLE_FLAGS_NONE));
 
-    threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
+    pThreadState = threadStateAlloc(THREAD_STATE_FLAGS_NONE);
+    if (!pThreadState)
+        return NV_ERR_NO_MEMORY;
 
-    // RS-TODO use dual client locking
-    status = _nvGpuOpsLocksAcquireAll(RMAPI_LOCK_FLAGS_NONE, device->session->handle,
-        &pSessionClient, &acquiredLocks);
+    status = _nvGpuOpsLocksAcquireAllDualClient(RMAPI_LOCK_FLAGS_NONE, device->session->handle, hClient,
+        &pSessionClient, NULL, &acquiredLocks);
     if (status != NV_OK)
     {
-        threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
+        threadStateFree(pThreadState, THREAD_STATE_FLAGS_NONE);
         return status;
     }
 
@@ -7672,30 +8468,29 @@ static NV_STATUS dupMemory(struct gpuDevice *device,
     pFabricVAS       = dynamicCast(pMappingGpu->pFabricVAS, FABRIC_VASPACE);
     if (pFabricVAS != NULL)
     {
-        status = fabricvaspaceGetGpaMemdesc(pFabricVAS, pMemDesc, pMappingGpu, &pAdjustedMemDesc);
+        status = fabricvaspaceGetGpaMemdesc(pFabricVAS, pMemDesc, pMappingGpu, NV_FALSE, &pAdjustedMemDesc);
         if (status != NV_OK)
             goto done;
     }
 
-    if (memdescGetAddressSpace(pAdjustedMemDesc) != ADDR_FBMEM &&
-        memdescGetAddressSpace(pAdjustedMemDesc) != ADDR_SYSMEM &&
-        memdescGetAddressSpace(pAdjustedMemDesc) != ADDR_FABRIC_MC &&
-        memdescGetAddressSpace(pAdjustedMemDesc) != ADDR_FABRIC_V2)
-    {
-        status = NV_ERR_NOT_SUPPORTED;
-        goto freeGpaMemdesc;
-    }
-
     // For SYSMEM or indirect peer mappings
-    bIsIndirectPeer = gpumgrCheckIndirectPeer(pMappingGpu, pAdjustedMemDesc->pGpu);
+    // Deviceless memory (NV01_MEMORY_DEVICELESS) can have a NULL pGpu. Perform targeted
+    // null checks before IOMMU operations that require valid GPU contexts.
+    bIsIndirectPeer = (pAdjustedMemDesc->pGpu != NULL) ?
+                       gpumgrCheckIndirectPeer(pMappingGpu, pAdjustedMemDesc->pGpu) : NV_FALSE;
     if (bIsIndirectPeer ||
         memdescRequiresIommuMapping(pAdjustedMemDesc))
     {
+        if (NV_UNLIKELY(pAdjustedMemDesc->pGpu == NULL))
+        {
+            status = NV_ERR_INVALID_STATE;
+            goto freeGpaMemdesc;
+        }
         // For sysmem allocations, the dup done below is very shallow and in
         // particular doesn't create IOMMU mappings required for the mapped GPU
         // to access the memory. That's a problem if the mapped GPU is different
         // from the GPU that the allocation was created under. Add them
-        // explicitly here and remove them when the memory is freed in n
+        // explicitly here and remove them when the memory is freed in
         // nvGpuOpsFreeDupedHandle(). Notably memdescMapIommu() refcounts the
         // mappings so it's ok to call it if the mappings are already there.
         //
@@ -7761,11 +8556,14 @@ static NV_STATUS dupMemory(struct gpuDevice *device,
     // can be vidmem memdesc if fabric memory is being mapped on the
     // owner GPU. Otherwise, it will break refcounting in
     // nvGpuOpsFreeDupedHandle(), which always uses the original
-    // memdesc.
+    // memdesc. Skip this for MMIO dups.
     //
-    status = _enablePeerAccess(device, memdescGetAddressSpace(pMemDesc));
-    if (status != NV_OK)
-        goto freeDupedMem;
+    if (!memdescGetFlag(pMemDesc, MEMDESC_FLAGS_MAP_SYSCOH_OVER_BAR1))
+    {
+        status = _enablePeerAccess(device, memdescGetAddressSpace(pMemDesc));
+        if (status != NV_OK)
+            goto freeDupedMem;
+    }
 
     *hDupMemory = dupedMemHandle;
 
@@ -7779,7 +8577,7 @@ freeGpaMemdesc:
 
 done:
     _nvGpuOpsLocksRelease(&acquiredLocks);
-    threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
+    threadStateFree(pThreadState, THREAD_STATE_FLAGS_NONE);
     return status;
 }
 
@@ -7789,6 +8587,7 @@ NV_STATUS nvGpuOpsDupMemory(struct gpuDevice *device,
                             NvHandle *hDupMemory,
                             gpuMemoryInfo *pGpuMemoryInfo)
 {
+
     return dupMemory(device,
                      hClient,
                      hPhysMemory,
@@ -7940,6 +8739,7 @@ static void setCeCaps(const NvU8 *rmCeCaps, gpuCeCaps *ceCaps)
     ceCaps->sysmem      = !!NV2080_CTRL_CE_GET_CAP(rmCeCaps, NV2080_CTRL_CE_CAPS_CE_SYSMEM);
     ceCaps->p2p         = !!NV2080_CTRL_CE_GET_CAP(rmCeCaps, NV2080_CTRL_CE_CAPS_CE_P2P);
     ceCaps->secure      = !!NV2080_CTRL_CE_GET_CAP(rmCeCaps, NV2080_CTRL_CE_CAPS_CE_CC_SECURE);
+    ceCaps->scrub       = !!NV2080_CTRL_CE_GET_CAP(rmCeCaps, NV2080_CTRL_CE_CAPS_CE_SCRUB);
 }
 
 static NV_STATUS queryCopyEngines(struct gpuDevice *gpu, gpuCesCaps *cesCaps)
@@ -8123,6 +8923,18 @@ static NvBool isClassAccessCounterBuffer(NvU32 class)
     }
 }
 
+static NvBool isClassAccessBitsBuffer(NvU32 class)
+{
+    switch (class) {
+        case MMU_VIDMEM_ACCESS_BIT_BUFFER:
+        case HOPPER_MMU_VIDMEM_ACCESS_BIT_BUFFER:
+            return NV_TRUE;
+
+        default:
+            return NV_FALSE;
+    }
+}
+
 static NV_STATUS findDeviceClasses(NvHandle hRoot,
                                    NvHandle hDevice,
                                    NvHandle hSubdevice,
@@ -8131,6 +8943,7 @@ static NV_STATUS findDeviceClasses(NvHandle hRoot,
                                    NvU32 *computeClass,
                                    NvU32 *faultBufferClass,
                                    NvU32 *accessCounterBufferClass,
+                                   NvU32 *accessBitsBufferClass,
                                    NvU32 *sec2Class)
 {
     NvU32 *classList;
@@ -8144,6 +8957,7 @@ static NV_STATUS findDeviceClasses(NvHandle hRoot,
     *computeClass             = 0;
     *faultBufferClass         = 0;
     *accessCounterBufferClass = 0;
+    *accessBitsBufferClass    = 0;
 
     status = pRmApi->Control(pRmApi,
                              hRoot,
@@ -8190,6 +9004,8 @@ static NV_STATUS findDeviceClasses(NvHandle hRoot,
             NV_ASSERT(accessCounterBufferClass);
             *accessCounterBufferClass = NV_MAX(*accessCounterBufferClass, classList[i]);
         }
+        else if (isClassAccessBitsBuffer(classList[i]))
+            *accessBitsBufferClass = NV_MAX(*accessBitsBufferClass, classList[i]);
         else if (isClassSec2(classList[i]))
             *sec2Class = NV_MAX(*sec2Class, classList[i]);
     }
@@ -8373,7 +9189,10 @@ NV_STATUS nvGpuOpsSetPageDirectory(struct gpuAddressSpace *vaSpace,
     // RM clients must not unmap this address, and instead rely on RM to unmap
     // it when nvGpuOpsUnsetPageDirectory() is called.
     //
-    *dmaAddress = memdescGetPhysAddr(vaspaceGetPageDirBase(pVAS, pGpu), AT_GPU, 0);
+    if (status == NV_OK)
+    {
+        *dmaAddress = memdescGetPhysAddr(vaspaceGetPageDirBase(pVAS, pGpu), AT_GPU, 0);
+    }
 
     if (vaspaceIsExternallyOwned(pVAS))
     {
@@ -8681,13 +9500,27 @@ NV_STATUS nvGpuOpsInitFaultInfo(struct gpuDevice *device,
     NvHandle  hDevice = device->handle;
     UvmFaultMetadataPacket *bufferMetadata = NULL;
 
-    status = serverGetClientUnderLock(&g_resServ, hClient, &pClient);
+    status = rmapiLockAcquire(RMAPI_LOCK_FLAGS_READ, RM_LOCK_MODULES_GPU_OPS);
     if (status != NV_OK)
         return status;
 
+    status = serverGetClientUnderLock(&g_resServ, hClient, &pClient);
+    if (status != NV_OK)
+    {
+        rmapiLockRelease();
+        return status;
+    }
+
     status = deviceGetByHandle(pClient, hDevice, &pDevice);
     if (status != NV_OK)
+    {
+        rmapiLockRelease();
         return status;
+    }
+
+    pGpu = GPU_RES_GET_GPU(pDevice);
+
+    rmapiLockRelease();
 
     pFaultInfo->pDevice = pDevice;
 
@@ -8701,8 +9534,6 @@ NV_STATUS nvGpuOpsInitFaultInfo(struct gpuDevice *device,
                            sizeof(faultBufferAllocParams));
     if (status != NV_OK)
         goto cleanup;
-
-    pGpu = GPU_RES_GET_GPU(pDevice);
 
     // When Hopper CC is enabled, UVM won't have direct access to the replayable
     // HW fault buffer. Instead, it will be using a shadow fault buffer in
@@ -9362,11 +10193,6 @@ static NV_STATUS nvGpuOpsGetChannelEngineType(OBJGPU *pGpu,
 
 static void _memdescRetain(MEMORY_DESCRIPTOR *pMemDesc)
 {
-    if (pMemDesc->Allocated > 0)
-    {
-        pMemDesc->Allocated++;
-    }
-
     memdescAddRef(pMemDesc);
 }
 
@@ -9395,8 +10221,6 @@ static NV_STATUS nvGpuOpsGetChannelInstanceMemInfo(gpuRetainedChannel *retainedC
                                                    &pMemDesc);
     if (status != NV_OK)
         return status;
-
-    pMemDesc = memdescGetMemDescFromGpu(pMemDesc, retainedChannel->pGpu);
 
     kfifoFillMemInfo(pKernelFifo, pMemDesc, &instanceMemInfo);
 
@@ -9638,18 +10462,21 @@ NV_STATUS nvGpuOpsRetainChannel(struct gpuAddressSpace *vaSpace,
     if (!vaSpace || !channelInstanceInfo)
         return NV_ERR_INVALID_ARGUMENT;
 
+    device = vaSpace->device;
+
     threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
-    status = _nvGpuOpsLocksAcquireAll(RMAPI_LOCK_FLAGS_READ,
-                                      hClient,
-                                      &pClient,
-                                      &acquiredLocks);
+    status = _nvGpuOpsLocksAcquireAllDualClient(RMAPI_LOCK_FLAGS_READ,
+                                                hClient,
+                                                device->session->handle,
+                                                &pClient,
+                                                NULL,
+                                                &acquiredLocks);
     if (status != NV_OK)
     {
         threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
         return status;
     }
 
-    device = vaSpace->device;
     rmSubDevice = device->rmSubDevice;
 
     status = nvGpuOpsVerifyChannel(vaSpace, pClient, hKernelChannel, &pGpu,
@@ -9742,6 +10569,45 @@ NV_STATUS nvGpuOpsRetainChannel(struct gpuAddressSpace *vaSpace,
         goto error;
     }
 
+    channelInstanceInfo->workSubmissionToken = params.workSubmitToken;
+
+    if (!isDeviceHopperPlus(device) || isDeviceBlackwellPlus(device))
+    {
+        channelInstanceInfo->pWorkSubmissionToken = NULL;
+    }
+    else
+    {
+        MEMORY_DESCRIPTOR *pNotifierMemDesc = pKernelChannel->pErrContextMemDesc;
+        NvNotification *pNotifier = NULL;
+        NvU32 wsTokenIndex = pKernelChannel->notifyIndex[NV_CHANNELGPFIFO_NOTIFICATION_TYPE_WORK_SUBMIT_TOKEN];
+        if (pNotifierMemDesc != NULL)
+            pNotifier = (NvNotification *)memdescGetKernelMapping(pNotifierMemDesc);
+        //
+        // Mirror the guards in kchannelUpdateNotifierMem_IMPL: if the client's
+        // notifier allocation is too small to cover wsTokenIndex, RM never
+        // writes that slot. Handing out a pointer to it here would let UVM read
+        // stale/uninitialized memory as a live token. The CPU pointer is also
+        // only safe to dereference if the notifier is in sysmem, or in vidmem
+        // with BAR access permitted. In either failure case fall back to NULL
+        // so UVM keeps using the cached token.
+        //
+        if ((pNotifier != NULL) &&
+            (memdescGetSize(pNotifierMemDesc) >= ((NvU64)wsTokenIndex + 1) * sizeof(NvNotification)) &&
+            ((memdescGetAddressSpace(pNotifierMemDesc) == ADDR_SYSMEM) ||
+             !kbusIsBarAccessBlocked(GPU_GET_KERNEL_BUS(pGpu))))
+        {
+            channelInstanceInfo->pWorkSubmissionToken =
+                (NvU32 *)((NvU8 *)pNotifier +
+                    (wsTokenIndex * sizeof(NvNotification)) +
+                    NV_OFFSETOF(NvNotification, info32));
+        }
+        else
+        {
+            channelInstanceInfo->pWorkSubmissionToken = NULL;
+        }
+    }
+
+
     // In Turing+ gpus, the CLEAR_FAULTED method requires a RM-provided handle
     // to identify the channel.
     //
@@ -9755,7 +10621,6 @@ NV_STATUS nvGpuOpsRetainChannel(struct gpuAddressSpace *vaSpace,
     {
         void *bar0Mapping = gpuBar0BaseAddress(pGpu);
         NvU32 chramPri;
-        NvU32 runlistPri;
 
         NV_ASSERT_OK_OR_GOTO(status, kfifoEngineInfoXlate_HAL(pGpu,
                                                               GPU_GET_KERNEL_FIFO(pGpu),
@@ -9768,14 +10633,31 @@ NV_STATUS nvGpuOpsRetainChannel(struct gpuAddressSpace *vaSpace,
 
         channelInstanceInfo->pChramChannelRegister = (NvU32 *)((NvU8*)bar0Mapping + chramPri);
 
-        NV_ASSERT_OK_OR_GOTO(status, kfifoEngineInfoXlate_HAL(pGpu,
-                                                              GPU_GET_KERNEL_FIFO(pGpu),
-                                                              ENGINE_INFO_TYPE_RUNLIST,
-                                                              kchannelGetRunlistId(pKernelChannel),
-                                                              ENGINE_INFO_TYPE_RUNLIST_PRI_BASE,
-                                                              &runlistPri), error);
+        if (isDeviceHopperPlus(device))
+        {
+            channelInstanceInfo->workSubmissionOffset = (NvU32 *)((NvU8*)bar0Mapping +
+                    GPU_GET_VREG_OFFSET(pGpu, NV_VIRTUAL_FUNCTION_DOORBELL));
+        }
+        else
+        {
+            NvU32 runlistPri;
+            NvU32 val = 0;
 
-        channelInstanceInfo->pRunlistPRIBaseRegister = (NvU32 *)((NvU8*)bar0Mapping + runlistPri);
+            NV_ASSERT_OK_OR_GOTO(status, kfifoEngineInfoXlate_HAL(pGpu,
+                                                                  GPU_GET_KERNEL_FIFO(pGpu),
+                                                                  ENGINE_INFO_TYPE_RUNLIST,
+                                                                  kchannelGetRunlistId(pKernelChannel),
+                                                                  ENGINE_INFO_TYPE_RUNLIST_PRI_BASE,
+                                                                  &runlistPri), error);
+
+            channelInstanceInfo->workSubmissionOffset = (NvU32 *)((NvU8*)bar0Mapping +
+                    runlistPri + NV_RUNLIST_INTERNAL_DOORBELL);
+
+            // GFID is not required since UVM clears a faulted channel with a SW
+            // method on SRIOV. On baremetal, GFID is always zero.
+            val = FLD_SET_DRF_NUM(_RUNLIST, _INTERNAL_DOORBELL, _CHID, channel->chId, val);
+            channelInstanceInfo->workSubmissionToken = val;
+        }
     }
 
     status = _nvGpuOpsRetainChannelResources(device,
@@ -10003,7 +10885,9 @@ _shadowMemdescCreate(gpuRetainedChannel *retainedChannel,
             goto done;
         }
 
-        NV_ASSERT(j + pParams->numPages <= numBufferPages);
+        NV_ASSERT_OR_ELSE(pParams->numPages <= numBufferPages - j,
+                          status = NV_ERR_INVALID_DATA;
+                          goto done;);
 
         if (pCtxBufferInfo->bIsContigous)
         {
@@ -10168,7 +11052,9 @@ static NV_STATUS _nvGpuOpsRetainChannelResources(struct gpuDevice *device,
     if (status != NV_OK)
         goto done;
 
-    NV_ASSERT(pParams->bufferCount <= NV_ARRAY_ELEMENTS(channelInstanceInfo->resourceInfo));
+    NV_ASSERT_OR_ELSE(pParams->bufferCount <= NV_ARRAY_ELEMENTS(channelInstanceInfo->resourceInfo),
+                      status = NV_ERR_INVALID_DATA;
+                      goto done;);
 
     for (i = 0; i < pParams->bufferCount; i++)
     {
@@ -10289,7 +11175,8 @@ NV_STATUS nvGpuOpsGetChannelResourcePtes(struct gpuAddressSpace *vaSpace,
 
     // Do not support mapping on anything other than sysmem/vidmem!
     if ((memdescGetAddressSpace(pMemDesc) != ADDR_SYSMEM) &&
-        (memdescGetAddressSpace(pMemDesc) != ADDR_FBMEM))
+        (memdescGetAddressSpace(pMemDesc) != ADDR_FBMEM) &&
+        (memdescGetAddressSpace(pMemDesc) != ADDR_REGMEM))
     {
         _nvGpuOpsLocksRelease(&acquiredLocks);
         threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
@@ -10307,9 +11194,9 @@ NV_STATUS nvGpuOpsGetChannelResourcePtes(struct gpuAddressSpace *vaSpace,
         return status;
     }
 
-    status = nvGpuOpsBuildExternalAllocPtes(pVAS, pMappingGpu, pMemDesc, NULL,
+    status = nvGpuOpsBuildExternalAllocPtes(pVAS, vaSpace->device->session, pMappingGpu, pMemDesc, NULL,
                                             offset, size, NV_FALSE, NV_FALSE,
-                                            0, pGpuExternalMappingInfo);
+                                            NV_FALSE, 0, pGpuExternalMappingInfo);
 
     _nvGpuOpsLocksRelease(&acquiredLocks);
     threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
@@ -10486,6 +11373,7 @@ void nvGpuOpsStopChannel(gpuRetainedChannel *retainedChannel,
 // Make sure the UVM and PMA structs are in sync
 // The following location(s) need to be synced as well:
 // - uvm8_pmm_gpu.c:uvm8_test_pmm_query_pma_stats
+ct_assert(UVM_PMA_MAX_LOCALIZED_REGION_COUNT == PMA_MAX_LOCALIZED_REGION_COUNT);
 ct_assert(sizeof(UvmPmaStatistics) == sizeof(PMA_STATS));
 ct_assert(NV_OFFSETOF(UvmPmaStatistics, numPages2m) == NV_OFFSETOF(PMA_STATS, num2mbPages));
 ct_assert(NV_OFFSETOF(UvmPmaStatistics, numFreePages64k) == NV_OFFSETOF(PMA_STATS, numFreeFrames));
@@ -10493,6 +11381,9 @@ ct_assert(NV_OFFSETOF(UvmPmaStatistics, numFreePages2m) == NV_OFFSETOF(PMA_STATS
 ct_assert(NV_OFFSETOF(UvmPmaStatistics, numPages2mProtected) == NV_OFFSETOF(PMA_STATS, num2mbPagesProtected));
 ct_assert(NV_OFFSETOF(UvmPmaStatistics, numFreePages64kProtected) == NV_OFFSETOF(PMA_STATS, numFreeFramesProtected));
 ct_assert(NV_OFFSETOF(UvmPmaStatistics, numFreePages2mProtected) == NV_OFFSETOF(PMA_STATS, numFree2mbPagesProtected));
+ct_assert(NV_OFFSETOF(UvmPmaStatistics, numPages2mLocalizable) == NV_OFFSETOF(PMA_STATS, num2mbPagesLocalizable));
+ct_assert(NV_OFFSETOF(UvmPmaStatistics, numFreePages64kLocalizable) == NV_OFFSETOF(PMA_STATS, numFreeFramesLocalizable));
+ct_assert(NV_OFFSETOF(UvmPmaStatistics, numFreePages2mLocalizable) == NV_OFFSETOF(PMA_STATS, numFree2mbPagesLocalizable));
 
 /*!
  *  Retrieve the PMA (Physical Memory Allocator) object initialized by RM
@@ -10569,8 +11460,8 @@ NV_STATUS nvGpuOpsGetPmaObject(struct gpuDevice *device,
         memmgrIsPmaInitialized(pMemoryManager),
         status = NV_ERR_OBJECT_NOT_FOUND; goto done; );
 
-    *pPmaObject = (void *)&pHeap->pmaObject;
-    *pPmaStats = (const UvmPmaStatistics *)&pHeap->pmaObject.pmaStats;
+    *pPmaObject = (void *)pHeap->pPmaObject;
+    *pPmaStats = (const UvmPmaStatistics *)pmaGetStats(pHeap->pPmaObject);
 
 done:
     _nvGpuOpsLocksRelease(&acquiredLocks);
@@ -11041,7 +11932,7 @@ void nvGpuOpsReportFatalError(NV_STATUS error)
               "uvm encountered global fatal error 0x%x, requiring os reboot to recover.\n",
               error);
 
-    sysSetRecoveryRebootRequired(pSys, NV_TRUE);
+    sysSetRecoveryOsRebootRequired(pSys, NV_TRUE);
 }
 
 // Ensure that's UVM's enum values match RM's.

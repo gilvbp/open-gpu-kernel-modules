@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -40,7 +40,6 @@
 #include "nvkms-vrr.h"
 #include "nvkms-sync.h"
 #include <class/clc37dcrcnotif.h> // NVC37D_NOTIFIER_CRC
-#include <ctrl/ctrlc372/ctrlc372chnc.h>
 #include <ctrl/ctrl0041.h> // NV0041_CTRL_GET_SURFACE_PHYS_ATTR_PARAMS
 #include <nvmisc.h>
 #include <class/clc973.h> // NVC973_DISP_CAPABILITIES
@@ -49,8 +48,6 @@
 #include "class/clc97e.h" // NVC97E_WINDOW_CHANNEL_DMA
 #include "class/clca73.h" // NVCA7D_DISP_CAPABILITIES
 #include "class/clca7d.h" // NVCA7D_CORE_CHANNEL_DMA
-
-#include "displayport/displayport.h"
 
 /*
  * XXX temporary WAR: See Bug 4146656
@@ -63,6 +60,8 @@
 #if defined(NV_EVO4_PB_ALLOC_WAR)
 #include "nvkms-ctxdma.h"
 #endif
+
+#include "hdmi_spec.h"
 
 static NvU8 GetSurfaceAddressTarget(const NVDevEvoRec *pDevEvo,
                                     const NVSurfaceDescriptor *pSurfaceDesc)
@@ -129,7 +128,7 @@ static void InitTaps5ScalerCoefficientsC9(NVDevEvoPtr pDevEvo,
 
     if (isPrecomp) {
         const NVEvoWindowCaps *pWinCaps =
-            &pDevEvo->gpus[0].capabilities.window[pChannel->instance];
+            &pDevEvo->capabilities.window[pChannel->instance];
         const NVEvoScalerCaps *pScalerCaps = &pWinCaps->scalerCaps;
 
         if (!pScalerCaps->present) {
@@ -205,13 +204,10 @@ static void EvoSetRasterParams9(NVDevEvoPtr pDevEvo, int head,
     NvU32 hdmiStereoCtrl;
     NvU16 minFrameIdleLeadingRasterLines, minFrameIdleTrailingRasterLines;
     NvBool ret;
-    const NvU64 pixelClockHz = KHzToHz(pTimings->pixelClock);
+    const NvU64 pixelClockHz = pTimings->pixelClockHz;
     const NvU32 pixelClockLo = (pixelClockHz & DRF_MASK(NVC97D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_HERTZ));
     const NvU32 pixelClockHi = (pixelClockHz >> DRF_SIZE(NVC97D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_HERTZ)) &
         DRF_MASK(NVC97D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI_HERTZ);
-
-    /* These methods should only apply to a single pDpy */
-    nvAssert(pDevEvo->subDevMaskStackDepth > 0);
 
     nvUpdateUpdateState(pDevEvo, updateState, pChannel);
 
@@ -309,6 +305,52 @@ static void EvoSetRasterParams9(NVDevEvoPtr pDevEvo, int head,
     nvDmaSetEvoMethodData(pChannel, hdmiStereoCtrl);
 }
 
+static void EvoSetRasterParamsC9(NVDevEvoPtr pDevEvo, int head,
+                                 const NVHwModeTimingsEvo *pTimings,
+                                 const NvU8 tilePosition,
+                                 const NVDscInfoEvoRec *pDscInfo,
+                                 const NVEvoColorRec *pOverscanColor,
+                                 NVEvoUpdateState *updateState)
+{
+    NVEvoChannelPtr pChannel = pDevEvo->core;
+    const NvU32 rasterHBlankDelay =
+        nvEvoGetRasterParamsHBlankDelayC6(pTimings, pDscInfo);
+
+    nvAssert(tilePosition == 0);
+    EvoSetRasterParams9(pDevEvo, head, pTimings, pOverscanColor, updateState);
+
+    nvDmaSetStartEvoMethod(pChannel, NVC97D_HEAD_SET_RASTER_HBLANK_DELAY(head), 1);
+    nvDmaSetEvoMethodData(pChannel, rasterHBlankDelay);
+}
+
+static void EvoSetVTotalAndFractionC9(NVDevEvoPtr pDevEvo,
+                                      NvU32 head,
+                                      const NVHwModeTimingsEvo *pTimings,
+                                      NvU64 targetVTotal,
+                                      NvU32 targetFraction,
+                                      NVEvoUpdateState *updateState)
+{
+    
+    NVEvoChannelPtr pChannel = pDevEvo->core;   
+    NvU32 maxRasterSize = DRF_MASK(NVC97D_HEAD_SET_RASTER_SIZE_HEIGHT);
+
+    nvUpdateUpdateState(pDevEvo, updateState, pChannel);
+
+    if (targetVTotal >= maxRasterSize) {
+        targetVTotal = maxRasterSize;
+        targetFraction = 0;
+    }
+
+    nvDmaSetStartEvoMethod(pChannel, NVC97D_HEAD_SET_RASTER_SIZE(head), 1);
+    nvDmaSetEvoMethodData(pChannel,
+        DRF_NUM(C97D, _HEAD_SET_RASTER_SIZE, _WIDTH, pTimings->rasterSize.x) |
+        DRF_NUM(C97D, _HEAD_SET_RASTER_SIZE, _HEIGHT, targetVTotal));
+
+    nvDmaSetStartEvoMethod(pChannel, NVC97D_HEAD_SET_RASTER_SIZE_FRACTION(head), 1);
+    nvDmaSetEvoMethodData(pChannel,
+        DRF_NUM(C97D, _HEAD_SET_RASTER_SIZE_FRACTION, _HEIGHT, targetFraction));
+}
+
 static void EvoSetOCsc1C9(NVDispEvoPtr pDispEvo, const NvU32 head)
 {
     NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
@@ -384,9 +426,6 @@ static void EvoSetProcAmpC9(NVDispEvoPtr pDispEvo, const NvU32 head,
     NVT_COLORIMETRY nvtColorimetry = pHeadState->procAmp.colorimetry;
     NVT_COLOR_RANGE nvtColorRange = pHeadState->procAmp.colorRange;
 
-    /* These methods should only apply to a single pDpyEvo */
-    nvAssert(pDevEvo->subDevMaskStackDepth > 0);
-
     nvUpdateUpdateState(pDevEvo, updateState, pChannel);
 
     switch (nvtColorimetry) {
@@ -446,9 +485,6 @@ static void EvoSetHeadControlC9(NVDevEvoPtr pDevEvo, int sd, int head,
     NvU32 data = 0, pin;
     NvU32 serverLockMode, clientLockMode;
 
-    /* These methods should only apply to a single subdevice */
-    nvAssert(pDevEvo->subDevMaskStackDepth > 0);
-
     nvUpdateUpdateState(pDevEvo, updateState, pChannel);
 
     switch (pHC->serverLock) {
@@ -483,7 +519,6 @@ static void EvoSetHeadControlC9(NVDevEvoPtr pDevEvo, int sd, int head,
     }
 
     // Convert head control state to EVO method values.
-    nvAssert(!pHC->interlaced);
     data |= DRF_DEF(C97D, _HEAD_SET_CONTROL, _STRUCTURE, _PROGRESSIVE);
 
     nvAssert(pHC->serverLockPin != NV_EVO_LOCK_PIN_ERROR);
@@ -605,9 +640,6 @@ static void EvoHeadSetDisplayIdC9(NVDevEvoPtr pDevEvo,
 {
     NVEvoChannelPtr pChannel = pDevEvo->core;
 
-    /* These methods should only apply to a single pDpy */
-    nvAssert(pDevEvo->subDevMaskStackDepth > 0);
-
     nvUpdateUpdateState(pDevEvo, updateState, pChannel);
 
     nvDmaSetStartEvoMethod(pChannel, NVC97D_HEAD_SET_DISPLAY_ID(head, 0), 1);
@@ -725,9 +757,6 @@ static void EvoSetViewportPointInC9(NVDevEvoPtr pDevEvo, const int head,
 {
     NVEvoChannelPtr pChannel = pDevEvo->core;
 
-    /* These methods should only apply to a single pDpy */
-    nvAssert(pDevEvo->subDevMaskStackDepth > 0);
-
     nvUpdateUpdateState(pDevEvo, updateState, pChannel);
 
     /* Set the input viewport point */
@@ -738,16 +767,12 @@ static void EvoSetViewportPointInC9(NVDevEvoPtr pDevEvo, const int head,
 }
 
 static void EvoSetOutputScalerC9(const NVDispEvoRec *pDispEvo, const NvU32 head,
-                                 const NvU32 imageSharpeningValue,
                                  NVEvoUpdateState *updateState)
 {
     NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
     NVEvoChannelPtr pChannel = pDevEvo->core;
     const NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
     const NVHwModeViewPortEvo *pViewPort = &pHeadState->timings.viewPort;
-
-    /* These methods should only apply to a single pDpyEvo */
-    nvAssert(pDevEvo->subDevMaskStackDepth > 0);
 
     nvUpdateUpdateState(pDevEvo, updateState, pChannel);
 
@@ -764,20 +789,63 @@ static void EvoSetOutputScalerC9(const NVDispEvoRec *pDispEvo, const NvU32 head,
         DRF_NUM(C97D, _HEAD_SET_CONTROL_OUTPUT_SCALER, _HORIZONTAL_TAPS, hTaps));
 }
 
+/*
+ * The Blackwell postcomp scaler consumes fixed-point samples
+ * between the RGB2ITP and ITP2RGB blocks, so their paired FVLUTs must be
+ * enabled whenever postcomp scaling is active; left bypassed, the scaler
+ * misinterprets FP16 bit patterns as fixed point and corrupts scaled
+ * content.
+ */
+static void EvoSetOutputScalerCA(const NVDispEvoRec *pDispEvo, const NvU32 head,
+                                 NVEvoUpdateState *updateState)
+{
+    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
+    NVEvoChannelPtr pChannel = pDevEvo->core;
+    const NVHwModeViewPortEvo *pViewPort =
+        &pDispEvo->headState[head].timings.viewPort;
+    const NvBool scaling =
+        (pViewPort->in.width != pViewPort->out.width) ||
+        (pViewPort->in.height != pViewPort->out.height);
+    NvU32 rgb2ItpControl = 0;
+    NvU32 itp2RgbControl = 0;
+
+    nvUpdateUpdateState(pDevEvo, updateState, pChannel);
+
+    EvoSetOutputScalerC9(pDispEvo, head, updateState);
+
+    if (scaling) {
+        // Enable the paired FVLUTs with PQ defaults.
+        rgb2ItpControl =
+            DRF_DEF(CA7D, _HEAD_SET_RGB2ITP_CONTROL,
+                    _ENABLE_FVLUT, _ENABLE) |
+            DRF_DEF(CA7D, _HEAD_SET_RGB2ITP_CONTROL,
+                    _FVLUT_INTERPOLATE, _ENABLE);
+
+        itp2RgbControl =
+            DRF_DEF(CA7D, _HEAD_SET_ITP2RGB_CONTROL,
+                    _ENABLE_FVLUT, _ENABLE) |
+            DRF_DEF(CA7D, _HEAD_SET_ITP2RGB_CONTROL,
+                    _FVLUT_INTERPOLATE, _ENABLE);
+    }
+
+    nvDmaSetStartEvoMethod(
+        pChannel, NVCA7D_HEAD_SET_RGB2ITP_CONTROL(head), 1);
+    nvDmaSetEvoMethodData(pChannel, rgb2ItpControl);
+
+    nvDmaSetStartEvoMethod(
+        pChannel, NVCA7D_HEAD_SET_ITP2RGB_CONTROL(head), 1);
+    nvDmaSetEvoMethodData(pChannel, itp2RgbControl);
+}
+
 static NvBool EvoSetViewportInOut9(NVDevEvoPtr pDevEvo, const int head,
                                    const NVHwModeViewPortEvo *pViewPortMin,
                                    const NVHwModeViewPortEvo *pViewPort,
                                    const NVHwModeViewPortEvo *pViewPortMax,
-                                   NVEvoUpdateState *updateState,
-                                   NvU32 setWindowUsageBounds)
+                                   NVEvoUpdateState *updateState)
 {
-    const NVEvoCapabilitiesPtr pEvoCaps = &pDevEvo->gpus[0].capabilities;
+    const NVEvoCapabilitiesPtr pEvoCaps = &pDevEvo->capabilities;
     NVEvoChannelPtr pChannel = pDevEvo->core;
     struct NvKmsScalingUsageBounds scalingUsageBounds = { };
-    NvU32 win;
-
-    /* These methods should only apply to a single pDpy */
-    nvAssert(pDevEvo->subDevMaskStackDepth > 0);
 
     nvUpdateUpdateState(pDevEvo, updateState, pChannel);
 
@@ -820,6 +888,20 @@ static NvBool EvoSetViewportInOut9(NVDevEvoPtr pDevEvo, const int head,
         DRF_NUM(C97D, _HEAD_SET_MAX_OUTPUT_SCALE_FACTOR, _VERTICAL,
                 scalingUsageBounds.maxVDownscaleFactor));
 
+    return scalingUsageBounds.vUpscalingAllowed;
+}
+
+static void EvoSetViewportInOutC9(NVDevEvoPtr pDevEvo, const int head,
+                                  const NVHwModeViewPortEvo *pViewPortMin,
+                                  const NVHwModeViewPortEvo *pViewPort,
+                                  const NVHwModeViewPortEvo *pViewPortMax,
+                                  NVEvoUpdateState *updateState)
+{
+    NVEvoChannelPtr pChannel = pDevEvo->core;
+    NvU32 verticalUpscalingAllowed =
+        EvoSetViewportInOut9(pDevEvo, head, pViewPortMin, pViewPort,
+                             pViewPortMax, updateState);
+
     /*
      * Program MAX_PIXELS_FETCHED_PER_LINE window usage bounds
      * for each window that is attached to the head.
@@ -835,37 +917,20 @@ static NvBool EvoSetViewportInOut9(NVDevEvoPtr pDevEvo, const int head,
      * head. For Turing+, SetScalingUsageBoundsOneWindow5() will take care of
      * programming window usage bounds only for the layers/windows in use.
      */
-    setWindowUsageBounds |=
-        DRF_NUM(C97D, _WINDOW_SET_WINDOW_USAGE_BOUNDS, _MAX_PIXELS_FETCHED_PER_LINE,
-                nvGetMaxPixelsFetchedPerLine(pViewPort->in.width,
-                NV_EVO_SCALE_FACTOR_1X));
-
-    for (win = 0; win < pDevEvo->numWindows; win++) {
+    for (NvU32 win = 0; win < pDevEvo->numWindows; win++) {
         if (head != pDevEvo->headForWindow[win]) {
             continue;
         }
-
+        NvU32 setWindowUsageBounds =
+            (DRF_DEF(C97D, _WINDOW_SET_WINDOW_USAGE_BOUNDS, _INPUT_SCALER_TAPS, _TAPS_2) |
+             DRF_DEF(C97D, _WINDOW_SET_WINDOW_USAGE_BOUNDS, _UPSCALING_ALLOWED, _FALSE) |
+             DRF_NUM(C97D, _WINDOW_SET_WINDOW_USAGE_BOUNDS, _MAX_PIXELS_FETCHED_PER_LINE,
+                     nvGetMaxPixelsFetchedPerLine(pViewPort->in.width,
+                                                  NV_EVO_SCALE_FACTOR_1X)) |
+             nvEvoGetDefaultWindowUsageBoundsC5(pDevEvo, win));
         nvDmaSetStartEvoMethod(pChannel, NVC97D_WINDOW_SET_WINDOW_USAGE_BOUNDS(win), 1);
         nvDmaSetEvoMethodData(pChannel, setWindowUsageBounds);
     }
-
-    return scalingUsageBounds.vUpscalingAllowed;
-}
-
-static void EvoSetViewportInOutC9(NVDevEvoPtr pDevEvo, const int head,
-                                  const NVHwModeViewPortEvo *pViewPortMin,
-                                  const NVHwModeViewPortEvo *pViewPort,
-                                  const NVHwModeViewPortEvo *pViewPortMax,
-                                  NVEvoUpdateState *updateState)
-{
-    NVEvoChannelPtr pChannel = pDevEvo->core;
-    NvU32 setWindowUsageBounds =
-        (NV_EVO3_DEFAULT_WINDOW_USAGE_BOUNDS_C5 |
-         DRF_DEF(C97D, _WINDOW_SET_WINDOW_USAGE_BOUNDS, _INPUT_SCALER_TAPS, _TAPS_2) |
-         DRF_DEF(C97D, _WINDOW_SET_WINDOW_USAGE_BOUNDS, _UPSCALING_ALLOWED, _FALSE));
-    NvU32 verticalUpscalingAllowed =
-        EvoSetViewportInOut9(pDevEvo, head, pViewPortMin, pViewPort,
-                             pViewPortMax, updateState, setWindowUsageBounds);
 
     nvDmaSetStartEvoMethod(pChannel,
         NVC97D_HEAD_SET_HEAD_USAGE_BOUNDS(head), 1);
@@ -929,8 +994,6 @@ static void EvoSetCursorImageC9(NVDevEvoPtr pDevEvo, const int head,
                 NVKMS_COMPOSITION_COLOR_KEY_SELECT_DISABLE);
     nvAssert(NVBIT(pCursorCompParams->blendingMode[1]) &
                 NV_EVO3_SUPPORTED_CURSOR_COMP_BLEND_MODES);
-    /* These methods should only apply to a single pDpy */
-    nvAssert(pDevEvo->subDevMaskStackDepth > 0);
 
     ret = nvEvoGetHeadSetControlCursorValueC3(pDevEvo, pSurfaceEvo,
                                             &headSetControlCursorValue);
@@ -1032,7 +1095,10 @@ static void EvoSetDitherC9(NVDispEvoPtr pDispEvo, const int head,
             ditherControl |=
                 DRF_DEF(C97D, _HEAD_SET_DITHER_CONTROL, _BITS, _TO_8_BITS);
             break;
-        /* XXXnvdisplay: Support DITHER_TO_{10,12}_BITS (see also bug 1729668). */
+        case NV0073_CTRL_SPECIFIC_OR_DITHER_TYPE_10_BITS:
+            ditherControl |=
+                DRF_DEF(C97D, _HEAD_SET_DITHER_CONTROL, _BITS, _TO_10_BITS);
+            break;
         default:
             nvAssert(!"Unknown ditherType");
             // Fall through
@@ -1180,15 +1246,11 @@ static void EvoStartHeadCRC32CaptureC9(NVDevEvoPtr pDevEvo,
                                        const enum nvKmsTimingsProtocol protocol,
                                        const NvU32 orIndex,
                                        NvU32 head,
-                                       NvU32 sd,
                                        NVEvoUpdateState *updateState)
 {
     const NvU32 winChannel = head << 1;
     NVEvoChannelPtr pChannel = pDevEvo->core;
     NvU32 orOutput = 0;
-
-    /* These method should only apply to a single pDpy */
-    nvAssert(pDevEvo->subDevMaskStackDepth > 0);
 
     /* The window channel should fit in
      * NVC97D_HEAD_SET_CRC_CONTROL_CONTROLLING_CHANNEL */
@@ -1226,7 +1288,7 @@ static void EvoStartHeadCRC32CaptureC9(NVDevEvoPtr pDevEvo,
         DRF_DEF(C97D, _HEAD_SET_CRC_CONTROL, _CRC_DURING_SNOOZE, _DISABLE));
 
     /* Reset the CRC notifier */
-    nvEvoResetCRC32Notifier(pDma->subDeviceAddress[sd],
+    nvEvoResetCRC32Notifier(pDma->cpuAddress,
                             NVC37D_NOTIFIER_CRC_STATUS_0,
                             DRF_BASE(NVC37D_NOTIFIER_CRC_STATUS_0_DONE),
                             NVC37D_NOTIFIER_CRC_STATUS_0_DONE_FALSE);
@@ -1237,9 +1299,6 @@ static void EvoStopHeadCRC32CaptureC9(NVDevEvoPtr pDevEvo,
                                       NVEvoUpdateState *updateState)
 {
     NVEvoChannelPtr pChannel = pDevEvo->core;
-
-    /* These method should only apply to a single pDpy */
-    nvAssert(pDevEvo->subDevMaskStackDepth > 0);
 
     nvUpdateUpdateState(pDevEvo, updateState, pChannel);
 
@@ -1398,10 +1457,10 @@ static void EvoSetDpDscParamsC9(const NVDispEvoRec *pDispEvo,
 
     nvAssert(pDscInfo->type == NV_DSC_INFO_EVO_TYPE_DP);
 
-    // XXX: I'm pretty sure that this is wrong.
-    // BitsPerPixelx16 is something like (24 * 16) = 384, and 2 << (384 - 8) is
-    // an insanely large number.
-    flatnessDetThresh = (2 << (pDscInfo->dp.bitsPerPixelX16 - 8)); /* ??? */
+    const NvU32 bpc =
+        DRF_VAL(C57D, _HEAD_SET_DSC_PPS_DATA0, _BITS_PER_COMPONENT, pDscInfo->dp.pps[0]);
+
+    flatnessDetThresh = (2 << (NV_MAX(bpc, 8) - 8));
 
     nvAssert((pDscInfo->dp.dscMode == NV_DSC_EVO_MODE_DUAL) ||
                 (pDscInfo->dp.dscMode == NV_DSC_EVO_MODE_SINGLE));
@@ -1473,10 +1532,64 @@ static void EvoSetDscParamsC9(const NVDispEvoRec *pDispEvo,
     }
 }
 
+
+
+static void EvoSendHdmiVrrVtemC9(NVDevEvoRec *pDevEvo,
+                                 const NvU32 head,
+                                 NVT_EXTENDED_METADATA_PACKET_INFOFRAME_CTRL *empCtrl,
+                                 NVEvoUpdateState *updateState)
+{
+    #define SET_INFOFRAME_DATA(idx) \
+    { \
+        nvDmaSetStartEvoMethod(pChannel, NVC97D_HEAD_SET_INFOFRAME_DATA ## idx(head), 1); \
+        nvDmaSetEvoMethodData(pChannel, methodData[idx]); \
+    }
+
+    NVEvoChannelPtr pChannel = pDevEvo->core;
+    NVT_EXTENDED_METADATA_PACKET_INFOFRAME empInfoFrame = { };
+    NvU8 *pPayload;
+    NvU32 methodData[8] = { 0 };
+
+    nvAssert(empCtrl != NULL);
+    NvTiming_ConstructExtendedMetadataPacketInfoframe(empCtrl,
+                                                      &empInfoFrame);
+
+    nvUpdateUpdateState(pDevEvo, updateState, pChannel);
+
+    /* XXX TODO: Handle QMS */
+    nvDmaSetStartEvoMethod(pChannel, NVC97D_HEAD_SET_INFOFRAME_CTRL(head), 1);
+    nvDmaSetEvoMethodData(pChannel,
+        DRF_DEF(C97D, _HEAD_SET_INFOFRAME_CTRL, _MODE, _EMP_OTHERS)             |
+        ((empCtrl->EnableVRR) ?
+            DRF_DEF(C97D, _HEAD_SET_INFOFRAME_CTRL, _FREQUENCY, _EVERY_FRAME) :
+            DRF_DEF(C97D, _HEAD_SET_INFOFRAME_CTRL, _FREQUENCY, _ONCE))         |
+        DRF_DEF(C97D, _HEAD_SET_INFOFRAME_CTRL, _LOCATION, _VSYNC)              |
+        DRF_DEF(C97D, _HEAD_SET_INFOFRAME_CTRL, _MTD_STATE_CTRL, _ACTIVE));
+        
+    nvDmaSetStartEvoMethod(pChannel, NVC97D_HEAD_SET_INFOFRAME_HEADER(head), 1);
+    nvDmaSetEvoMethodData(pChannel,
+        DRF_NUM(C97D, _HEAD_SET_INFOFRAME_HEADER, _HB0, hdmi_pktType_ExtendedMetadata) |
+        DRF_NUM(C97D, _HEAD_SET_INFOFRAME_HEADER, _HB1, empInfoFrame.Header.firstLast));
+    
+    pPayload = (NvU8 *) &empInfoFrame.Data; 
+
+    nvkms_memcpy(methodData, pPayload, 3 * sizeof(NvU32));
+
+    SET_INFOFRAME_DATA(0);
+    SET_INFOFRAME_DATA(1);
+    SET_INFOFRAME_DATA(2);
+    SET_INFOFRAME_DATA(3);
+    SET_INFOFRAME_DATA(4);
+    SET_INFOFRAME_DATA(5);
+    SET_INFOFRAME_DATA(6);
+    SET_INFOFRAME_DATA(7); 
+}
+
 static NvU32 EvoAllocSurfaceDescriptorC9(
     NVDevEvoPtr pDevEvo, NVSurfaceDescriptor *pSurfaceDesc,
     NvU32 memoryHandle, NvU32 localCtxDmaFlags,
-    NvU64 limit)
+    NvU64 limit,
+    NvBool mapToDisplayRm)
 {
     NV0041_CTRL_GET_SURFACE_PHYS_ATTR_PARAMS params = { };
     NvU32 ret;
@@ -1494,9 +1607,7 @@ static NvU32 EvoAllocSurfaceDescriptorC9(
     if (ret != NVOS_STATUS_SUCCESS) {
         return ret;
     }
-    pSurfaceDesc->bValid = TRUE;
 
-    pSurfaceDesc->memOffset = params.memOffset;
     pSurfaceDesc->memAperture = params.memAperture;
 
 #if defined(NV_EVO4_PB_ALLOC_WAR)
@@ -1504,6 +1615,38 @@ static NvU32 EvoAllocSurfaceDescriptorC9(
                         memoryHandle,
                         localCtxDmaFlags, limit);
 #endif
+
+    if (ret != NVOS_STATUS_SUCCESS) {
+        nvEvoLog(EVO_LOG_ERROR, "nvCtxDmaAlloc failed\n");
+        return ret;
+    }
+
+    if (mapToDisplayRm) {
+        NV0041_CTRL_MAP_MEMORY_FOR_GPU_ACCESS_PARAMS mapParams = { };
+
+        mapParams.hSubdevice = pDevEvo->pSubDevices[0]->handle;
+        ret = nvRmApiControl(nvEvoGlobal.clientHandle,
+                             memoryHandle,
+                             NV0041_CTRL_CMD_MAP_MEMORY_FOR_GPU_ACCESS,
+                             &mapParams, sizeof(mapParams));
+
+        if (ret != NVOS_STATUS_SUCCESS) {
+            nvEvoLog(EVO_LOG_ERROR, "NV0041_CTRL_CMD_MAP_MEMORY_FOR_GPU_ACCESS failed\n");
+#if defined(NV_EVO4_PB_ALLOC_WAR)
+            nvCtxDmaFree(pDevEvo, pDevEvo->deviceHandle, &pSurfaceDesc->ctxDmaHandle);
+#endif
+            return ret;
+        }
+
+        pSurfaceDesc->memOffset = mapParams.address;
+        pSurfaceDesc->memoryHandle = memoryHandle;
+        pSurfaceDesc->isMemoryMappedForDisplayAccess = TRUE;
+    } else {
+        pSurfaceDesc->memOffset = params.memOffset;
+        pSurfaceDesc->isMemoryMappedForDisplayAccess = FALSE;
+    }
+
+    pSurfaceDesc->bValid = TRUE;
 
     return ret;
 }
@@ -1513,9 +1656,27 @@ static void EvoFreeSurfaceDescriptorC9(
     NvU32 deviceHandle,
     NVSurfaceDescriptor *pSurfaceDesc)
 {
+    NvU32 ret;
+
     if (!pSurfaceDesc->bValid) {
         return;
     }
+
+    if (pSurfaceDesc->isMemoryMappedForDisplayAccess) {
+        NV0041_CTRL_UNMAP_MEMORY_FOR_GPU_ACCESS_PARAMS params = { };
+
+        params.hSubdevice = pDevEvo->pSubDevices[0]->handle;
+        ret = nvRmApiControl(nvEvoGlobal.clientHandle,
+                             pSurfaceDesc->memoryHandle,
+                             NV0041_CTRL_CMD_UNMAP_MEMORY_FOR_GPU_ACCESS,
+                             &params, sizeof(params));
+
+        if (ret != NVOS_STATUS_SUCCESS) {
+            nvEvoLog(EVO_LOG_ERROR, "NV0041_CTRL_CMD_UNMAP_MEMORY_FOR_GPU_ACCESS failed\n");
+        }
+        pSurfaceDesc->isMemoryMappedForDisplayAccess = FALSE;
+    }
+
 #if defined(NV_EVO4_PB_ALLOC_WAR)
    nvCtxDmaFree(pDevEvo, deviceHandle, &pSurfaceDesc->ctxDmaHandle);
 #endif
@@ -1536,6 +1697,11 @@ static void EvoSetTmoLutSurfaceAddressC9(
     const NVSurfaceDescriptor *pSurfaceDesc,
     NvU32 offset)
 {
+#if defined(DEBUG)
+    const NvU32 win = NV_EVO_CHANNEL_MASK_WINDOW_NUMBER(pChannel->channelMask);
+    nvAssert(pDevEvo->capabilities.window[win].tmoPresent);
+#endif
+
     NvU32 addrHi, addrLo;
     NvBool enable;
     NvU8 target;
@@ -1633,8 +1799,7 @@ static void EvoSetCoreNotifierSurfaceAddressAndControlC9(
     NvU32 value = 0;
 
     // The unit of the notifierOffset is size of the notifier. Convert it to bytes.
-    notifierOffset *=
-        nvKmsSizeOfNotifier(NVKMS_NISO_FORMAT_FOUR_WORD_NVDISPLAY,  FALSE /* overlay */);
+    notifierOffset *= nvKmsSizeOfNotifier();
     GetSurfaceAddress(pDevEvo, pSurfaceDesc, notifierOffset, &addrHi, &addrLo,
                       &enable, &target);
 
@@ -1667,8 +1832,7 @@ static void EvoSetWinNotifierSurfaceAddressAndControlC9(
     NvU8 target;
     NvU32 value = 0;
 
-    notifierOffset *=
-        nvKmsSizeOfNotifier(NVKMS_NISO_FORMAT_FOUR_WORD_NVDISPLAY,  FALSE /* overlay */);
+    notifierOffset *= nvKmsSizeOfNotifier();
     GetSurfaceAddress(pDevEvo, pSurfaceDesc, notifierOffset, &addrHi, &addrLo,
                       &enable, &target);
 
@@ -1702,8 +1866,7 @@ static void EvoSetSemaphoreSurfaceAddressAndControlC9(
     NvU32 value = 0;
 
     // The unit of the semaphoreOffset is size of the semaphore. Convert it to bytes.
-    semaphoreOffset *=
-        nvKmsSizeOfSemaphore(NVKMS_NISO_FORMAT_FOUR_WORD_NVDISPLAY);
+    semaphoreOffset *= nvKmsSizeOfSemaphore();
     GetSurfaceAddress(pDevEvo, pSurfaceDesc, semaphoreOffset, &addrHi, &addrLo,
                       &enable, &target);
 
@@ -1737,8 +1900,7 @@ static void EvoSetAcqSemaphoreSurfaceAddressAndControlC9(
     NvU32 value = 0;
 
     // The unit of the semaphoreOffset is size of the semaphore. Convert it to bytes.
-    semaphoreOffset *=
-        nvKmsSizeOfSemaphore(NVKMS_NISO_FORMAT_FOUR_WORD_NVDISPLAY);
+    semaphoreOffset *= nvKmsSizeOfSemaphore();
     GetSurfaceAddress(pDevEvo, pSurfaceDesc, semaphoreOffset, &addrHi, &addrLo,
                       &enable, &target);
 
@@ -1757,6 +1919,51 @@ static void EvoSetAcqSemaphoreSurfaceAddressAndControlC9(
 
     nvDmaSetStartEvoMethod(pChannel, NVC97E_SET_ACQ_SEMAPHORE_CONTROL, 1);
     nvDmaSetEvoMethodData(pChannel, ctrlVal);
+}
+
+static void EvoSetupVBlankRgSemaphoreInterruptC9 (
+    NVDispEvoPtr pDispEvo,
+    NvU32 head,
+    NvU16 rasterLine,
+    NVSurfaceDescriptor *pSurfaceDesc,
+    NVEvoUpdateState *pUpdateState)
+{
+    NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
+    NVEvoChannelPtr pChannel = pDevEvo->core;
+    NvU32 addrHi, addrLo;
+    NvBool enable;
+    NvU8 target;
+    NvU32 value = 0;
+
+    nvUpdateUpdateState(pDevEvo, pUpdateState, pChannel);
+
+    GetSurfaceAddress(pDevEvo, pSurfaceDesc, 0, &addrHi, &addrLo, &enable, &target);
+
+    nvDmaSetStartEvoMethod(pChannel,
+        NVC97D_HEAD_SET_SURFACE_ADDRESS_HI_RG_REL_SEMAPHORE(head, NVKMS_VBLANK_INTR_SEMAPHORE_INDEX), 1);
+    nvDmaSetEvoMethodData(pChannel,
+        DRF_NUM(C97D, _HEAD_SET_SURFACE_ADDRESS_HI_RG_REL_SEMAPHORE, _ADDRESS_HI, addrHi));
+
+    value = FLD_SET_DRF_NUM(C97D, _HEAD_SET_SURFACE_ADDRESS_LO_RG_REL_SEMAPHORE,
+                            _ADDRESS_LO, addrLo, value);
+    value = FLD_SET_DRF_NUM(C97D, _HEAD_SET_SURFACE_ADDRESS_LO_RG_REL_SEMAPHORE,
+                            _TARGET, target, value);
+    value = FLD_SET_DRF_NUM(C97D, _HEAD_SET_SURFACE_ADDRESS_LO_RG_REL_SEMAPHORE,
+                            _ENABLE, enable, value);
+    nvDmaSetStartEvoMethod(pChannel,
+            NVC97D_HEAD_SET_SURFACE_ADDRESS_LO_RG_REL_SEMAPHORE(head, NVKMS_VBLANK_INTR_SEMAPHORE_INDEX), 1);
+    nvDmaSetEvoMethodData(pChannel, value);
+
+    if (enable) {
+        nvDmaSetStartEvoMethod(pChannel,
+                               NVC97D_HEAD_SET_RG_REL_SEMAPHORE_CONTROL(head, NVKMS_VBLANK_INTR_SEMAPHORE_INDEX),
+                               1);
+        nvDmaSetEvoMethodData(pChannel,
+                DRF_DEF(C97D, _HEAD_SET_RG_REL_SEMAPHORE_CONTROL, _PAYLOAD_SIZE, _PAYLOAD_32BIT) |
+                DRF_DEF(C97D, _HEAD_SET_RG_REL_SEMAPHORE_CONTROL, _REL_MODE, _WRITE_AWAKEN) |
+                DRF_DEF(C97D, _HEAD_SET_RG_REL_SEMAPHORE_CONTROL, _RUN_MODE, _CONTINUOUS) |
+                DRF_NUM(C97D, _HEAD_SET_RG_REL_SEMAPHORE_CONTROL, _RASTER_LINE, rasterLine));
+    }
 }
 
 static NVEvoHwTileType EvoGetHwTileType(const NvU32 capA)
@@ -1778,15 +1985,14 @@ static NVEvoHwTileType EvoGetHwTileType(const NvU32 capA)
     return type;
 }
 static void EvoParseCapabilityNotifierCA(NVDevEvoPtr pDevEvo,
-                                         NVEvoSubDevPtr pEvoSubDev,
                                          volatile const NvU32 *pCaps)
 {
-    NVEvoCapabilitiesPtr pEvoCaps = &pEvoSubDev->capabilities;
+    NVEvoCapabilitiesPtr pEvoCaps = &pDevEvo->capabilities;
     const NvU32 sysCapC = nvEvoReadCapReg3(pCaps, NVCA73_SYS_CAPC);
     const NvU32 ihubCommomCapF = nvEvoReadCapReg3(pCaps,
                                                   NVCA73_IHUB_COMMON_CAPF);
 
-    nvEvoParseCapabilityNotifier6(pDevEvo, pEvoSubDev, pCaps);
+    nvEvoParseCapabilityNotifier6(pDevEvo, pCaps);
 
     ct_assert(ARRAY_LEN(pEvoCaps->hwTile) >=
                 NVCA73_SYS_CAPC_TILE_EXISTS__SIZE_1);
@@ -1838,10 +2044,6 @@ static NvU32 UsableHwTilesCount(const NVEvoCapabilities *pEvoCaps)
 
 static NvBool EvoGetCapabilitiesCA(NVDevEvoPtr pDevEvo)
 {
-    NvU32 sd;
-    const NVDispEvoRec *pDispEvo;
-    NvBool first = TRUE;
-
     if (!nvEvoGetCapabilities3(pDevEvo,
                                EvoParseCapabilityNotifierCA,
                                nvHwFormatFromKmsFormatC6,
@@ -1850,33 +2052,16 @@ static NvBool EvoGetCapabilitiesCA(NVDevEvoPtr pDevEvo)
         return FALSE;
     }
 
-    FOR_ALL_EVO_DISPLAYS(pDispEvo, sd, pDevEvo) {
-        NVEvoSubDevPtr pEvoSubDev = &pDevEvo->gpus[sd];
-
-        if (first) {
-            pDevEvo->numHwTiles =
-                UsableHwTilesCount(&pEvoSubDev->capabilities);
-            /*
-             * When multiple tiles are used, multiple precomp pipelines are
-             * used to render a single window. PHYWIN (Physical Window) is a
-             * precomp pipe that process some (or all) of a window pixels.
-             *
-             * In GB20X, the number of physical windows is same as the number
-             * of windows.
-             */
-            pDevEvo->numHwPhywins = pDevEvo->numWindows;
-            first = FALSE;
-        } else {
-            /*
-             * Assert that each subdevice has the same number of
-             * tiles and phywins.
-             */
-            nvAssert(pDevEvo->numHwTiles ==
-                         UsableHwTilesCount(&pEvoSubDev->capabilities));
-            nvAssert(pDevEvo->numHwPhywins == pDevEvo->numWindows);
-        }
-
-    }
+    pDevEvo->numHwTiles = UsableHwTilesCount(&pDevEvo->capabilities);
+    /*
+     * When multiple tiles are used, multiple precomp pipelines are
+     * used to render a single window. PHYWIN (Physical Window) is a
+     * precomp pipe that process some (or all) of a window pixels.
+     *
+     * In GB20X, the number of physical windows is same as the number
+     * of windows.
+     */
+    pDevEvo->numHwPhywins = pDevEvo->numWindows;
 
     return TRUE;
 }
@@ -1953,8 +2138,7 @@ static void UnassignExtraOrIncompatibleTiles(
     const NvU32 numRequiredTiles)
 {
     const NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
-    const NVEvoCapabilities *pEvoCaps =
-        &pDevEvo->gpus[pDispEvo->displayOwner].capabilities;
+    const NVEvoCapabilities *pEvoCaps = &pDevEvo->capabilities;
     NvU32 tile;
     NvU32 numReusedTiles = 0;
     const NVEvoHwTileType requiredTileType = GetRequiredTileType(pTimings);
@@ -2003,8 +2187,7 @@ static NvU32 GetFreeTiles(const NVDispEvoRec *pDispEvo,
 {
     NvU32 tile;
     const NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
-    const NVEvoCapabilities *pEvoCaps =
-        &pDevEvo->gpus[pDispEvo->displayOwner].capabilities;
+    const NVEvoCapabilities *pEvoCaps = &pDevEvo->capabilities;
     NvU32 outFreeTilesMask = *pFreeTilesMask;
     NvU32 tilesMask = 0;
 
@@ -2135,8 +2318,7 @@ static void ReclaimTilesOneType(const NVDispEvoRec *pDispEvo,
                                 NvU32 *pFreePhywinsMask)
 {
     const NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
-    const NVEvoCapabilities *pEvoCaps =
-        &pDevEvo->gpus[pDispEvo->displayOwner].capabilities;
+    const NVEvoCapabilities *pEvoCaps = &pDevEvo->capabilities;
     NvU32 toBeUnassignedTilesMask = 0x0;
     NvU32 tile;
 
@@ -2405,8 +2587,15 @@ static void EvoSetRasterParamsCA(NVDevEvoPtr pDevEvo, int head,
                                  const NVEvoColorRec *pOverscanColor,
                                  NVEvoUpdateState *updateState)
 {
+    NVEvoChannelPtr pChannel = pDevEvo->core;
+    const NvU32 rasterHBlankDelay =
+        nvEvoGetRasterParamsHBlankDelayC6(pTimings, pDscInfo);
+
     nvAssert(tilePosition == 0);
     EvoSetRasterParams9(pDevEvo, head, pTimings, pOverscanColor, updateState);
+
+    nvDmaSetStartEvoMethod(pChannel, NVC97D_HEAD_SET_RASTER_HBLANK_DELAY(head), 1);
+    nvDmaSetEvoMethodData(pChannel, rasterHBlankDelay);
 }
 
 static void EvoInitWindowMappingCA(const NVDispEvoRec *pDispEvo,
@@ -2416,26 +2605,40 @@ static void EvoInitWindowMappingCA(const NVDispEvoRec *pDispEvo,
     NVEvoUpdateState *updateState = &pModesetUpdateState->updateState;
     NVEvoChannelPtr pChannel = pDevEvo->core;
 
-    nvPushEvoSubDevMaskDisp(pDispEvo);
-
     nvUpdateUpdateState(pDevEvo, updateState, pChannel);
 
     nvEvoInitWindowMappingC5(pDispEvo,
                              pModesetUpdateState);
 
     /*
-     * clear the default tile/phywin assigments of all inactive heads.
+     * Clear the default tile assignments of all inactive heads.
      *
-     * By default, the hardware assigns tile-n to head-n and phywin-n to win-n.
-     * These assignments should be cleared during the first modeset after the
-     * core channel allocation.
+     * By default, the hardware assigns tile-n to head-n, but NVKMS may change
+     * the tile assignment at modeset time.
      *
-     * If the default tile/phywin assignments are left as-is, subsequent
-     * modesets may end up assigning the same tile/phywin to more than one
-     * head/win, which is not allowed and causes XID 56 or display engine hang.
+     * If the default tile assignments are left as-is, subsequent modesets may
+     * end up assigning the same tile to more than one head, which is not
+     * allowed and causes XID 56 or display engine hang.
      *
-     * If required, the default tile/phywin assigments of active heads gets
-     * clear as part of modeset.
+     * If required, the default tile assigments of active heads gets cleared as
+     * part of modeset.
+     *
+     * Note that some chips have more than pDevEvo->numHeads, and the tile
+     * assignment needs to be cleared on all of them. Infer the number of
+     * possible heads from the class.
+     */
+    for (NvU32 head = 0; head < NVCA73_SYS_CAP_HEAD_EXISTS__SIZE_1; head++) {
+        if (!nvHeadIsActive(pDispEvo, head)) {
+            nvDmaSetStartEvoMethod(pChannel, NVCA7D_HEAD_SET_TILE_MASK(head), 1);
+            nvDmaSetEvoMethodData(pChannel, 0x0);
+        }
+    }
+
+    /*
+     * Clear the default phywin assigments of all inactive heads.
+     *
+     * Similar to the loop above, make sure the same phywin isn't assigned to
+     * two window channels simultaneously.
      */
     for (NvU32 head = 0; head < pDevEvo->numHeads; head++) {
         const NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
@@ -2444,8 +2647,6 @@ static void EvoInitWindowMappingCA(const NVDispEvoRec *pDispEvo,
             continue;
         }
 
-        nvDmaSetStartEvoMethod(pChannel, NVCA7D_HEAD_SET_TILE_MASK(head), 1);
-        nvDmaSetEvoMethodData(pChannel, 0x0);
         for (NvU32 layer = 0;
                 layer < pDevEvo->head[head].numLayers; layer++) {
             const NVEvoChannel *pWinChannel = pDevEvo->head[head].layer[layer];
@@ -2465,258 +2666,6 @@ static void EvoInitWindowMappingCA(const NVDispEvoRec *pDispEvo,
             nvDmaSetEvoMethodData(pChannel, 0x0);
         }
     }
-
-    nvPopEvoSubDevMask(pDevEvo);
-}
-
-/*
- * The 'type' the timing library writes into the NVT_INFOFRAME_HEADER
- * structure is not the type that the HDMI library expects to see in its
- * NvHdmiPkt_SetupAdvancedInfoframe call; those are NVHDMIPKT_TYPE_*.
- * Map the timing library infoframe type to the
- * NVHDMIPKT_TYPE_SHARED_GENERIC*.
- */
-static NvBool NvtToHdmiLibGenericInfoFramePktType(const NvU32 srcType,
-                                                  NVHDMIPKT_TYPE *pDstType)
-{
-    NVHDMIPKT_TYPE hdmiLibType;
-
-    switch (srcType) {
-        default:
-            return FALSE;
-        case NVT_INFOFRAME_TYPE_EXTENDED_METADATA_PACKET:
-            hdmiLibType = NVHDMIPKT_TYPE_SHARED_GENERIC1;
-            break;
-        case NVT_INFOFRAME_TYPE_VENDOR_SPECIFIC:
-            hdmiLibType = NVHDMIPKT_TYPE_SHARED_GENERIC2;
-            break;
-        case NVT_INFOFRAME_TYPE_DYNAMIC_RANGE_MASTERING:
-            hdmiLibType = NVHDMIPKT_TYPE_SHARED_GENERIC3;
-            break;
-    }
-
-    *pDstType = hdmiLibType;
-
-    return TRUE;
-}
-
-static NvBool ConstructAdvancedInfoFramePacket(
-    const NVT_INFOFRAME_HEADER *pInfoFrameHeader,
-    const NvU32 infoframeSize,
-    const NvBool needChecksum,
-    const NvBool swChecksum,
-    NvU8 *pPacket,
-    const NvU32 packetLen)
-{
-    NvU8 hdmiPacketType;
-    const NvU8 *pPayload;
-    NvU32 payloadLen;
-
-    if (!nvEvo1NvtToHdmiInfoFramePacketType(pInfoFrameHeader->type,
-                                            &hdmiPacketType)) {
-        return FALSE;
-    }
-
-    /*
-     * XXX If required, add support for the large infoframe with
-     * multiple infoframes grouped together.
-     */
-    nvAssert((infoframeSize + 1 /* + HB3 */ + (needChecksum ? 1 : 0)) <=
-             packetLen);
-
-    pPacket[0] = hdmiPacketType; /* HB0 */
-
-    /*
-     * The fields and size of NVT_EXTENDED_METADATA_PACKET_INFOFRAME_HEADER
-     * match with those of NVT_INFOFRAME_HEADER at the time of writing, but
-     * nvtiming.h declares them separately. To be safe, special case
-     * NVT_INFOFRAME_TYPE_EXTENDED_METADATA_PACKET.
-     */
-    if (pInfoFrameHeader->type == NVT_INFOFRAME_TYPE_EXTENDED_METADATA_PACKET) {
-        const NVT_EXTENDED_METADATA_PACKET_INFOFRAME_HEADER *pExtMetadataHeader =
-            (const NVT_EXTENDED_METADATA_PACKET_INFOFRAME_HEADER *)
-            pInfoFrameHeader;
-
-        pPacket[1] = pExtMetadataHeader->firstLast;      /* HB1 */
-        pPacket[2] = pExtMetadataHeader->sequenceIndex;  /* HB2 */
-
-        pPayload = (const NvU8 *)(pExtMetadataHeader + 1);
-        payloadLen = infoframeSize -
-            sizeof(NVT_EXTENDED_METADATA_PACKET_INFOFRAME_HEADER);
-    } else {
-        pPacket[1] = pInfoFrameHeader->version; /* HB1 */
-        pPacket[2] = pInfoFrameHeader->length;  /* HB2 */
-
-        pPayload = (const NvU8 *)(pInfoFrameHeader + 1);
-        payloadLen = infoframeSize - sizeof(NVT_INFOFRAME_HEADER);
-    }
-    pPacket[3] = 0; /* HB3, reserved */
-
-    if (needChecksum) {
-        pPacket[4] = 0; /* PB0: checksum */
-
-        nvkms_memcpy(&pPacket[5], pPayload, payloadLen); /* PB1~ */
-
-        if (swChecksum) {
-            NvU8 checksum = 0;
-
-            for (NvU32 i = 0; i < packetLen; i++) {
-                checksum += pPacket[i];
-            }
-            pPacket[4] = ~checksum + 1;
-        }
-    } else {
-        nvAssert(!swChecksum);
-        nvkms_memcpy(&pPacket[4], pPayload, payloadLen); /* PB0~ */
-    }
-
-    return TRUE;
-}
-
-static void SendHdmiInfoFrameCA(const NVDispEvoRec *pDispEvo,
-                                const NvU32 head,
-                                const NvEvoInfoFrameTransmitControl transmitCtrl,
-                                const NVT_INFOFRAME_HEADER *pInfoFrameHeader,
-                                const NvU32 infoFrameSize,
-                                NvBool needChecksum)
-{
-    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
-    NVHDMIPKT_TYPE hdmiLibType;
-    NVHDMIPKT_RESULT ret;
-    ADVANCED_INFOFRAME advancedInfoFrame = { };
-    NvBool swChecksum;
-    /*
-     * These structures are weird. The NVT_VIDEO_INFOFRAME,
-     * NVT_VENDOR_SPECIFIC_INFOFRAME,
-     * NVT_EXTENDED_METADATA_PACKET_INFOFRAME, etc structures are *kind
-     * of* what we want to send to the hdmipkt library, except the type
-     * in the header is different, and a single checksum byte may need
-     * to be inserted *between* the header and the payload (requiring us
-     * to allocate a buffer one byte larger).
-     */
-    NvU8 packet[36] = { };
-
-    if (!NvtToHdmiLibGenericInfoFramePktType(pInfoFrameHeader->type,
-                                             &hdmiLibType)) {
-        nvEvo1SendHdmiInfoFrame(pDispEvo, head, transmitCtrl, pInfoFrameHeader,
-                                infoFrameSize, needChecksum);
-        return;
-    }
-
-    switch (transmitCtrl) {
-        case NV_EVO_INFOFRAME_TRANSMIT_CONTROL_EVERY_FRAME:
-            advancedInfoFrame.runMode = INFOFRAME_CTRL_RUN_MODE_ALWAYS;
-            break;
-        case NV_EVO_INFOFRAME_TRANSMIT_CONTROL_SINGLE_FRAME:
-            advancedInfoFrame.runMode = INFOFRAME_CTRL_RUN_MODE_ONCE;
-            break;
-    }
-    advancedInfoFrame.location = INFOFRAME_CTRL_LOC_VBLANK;
-    advancedInfoFrame.hwChecksum = needChecksum;
-
-    // Large infoframes are incompatible with hwChecksum
-    nvAssert(!(advancedInfoFrame.isLargeInfoframe &&
-               advancedInfoFrame.hwChecksum));
-
-    // XXX WAR bug 5124145 by always computing checksum in software if needed.
-    swChecksum = needChecksum;
-
-    // If we need a checksum: hwChecksum, swChecksum, or both must be enabled.
-    nvAssert(!needChecksum ||
-             (advancedInfoFrame.hwChecksum || swChecksum));
-
-    if (!ConstructAdvancedInfoFramePacket(pInfoFrameHeader,
-                                          infoFrameSize,
-                                          needChecksum,
-                                          swChecksum,
-                                          packet,
-                                          sizeof(packet))) {
-        return;
-    }
-
-    advancedInfoFrame.packetLen = sizeof(packet);
-    advancedInfoFrame.pPacket = packet;
-
-    ret = NvHdmiPkt_SetupAdvancedInfoframe(pDevEvo->hdmiLib.handle,
-                                           pDispEvo->displayOwner,
-                                           head,
-                                           hdmiLibType,
-                                           &advancedInfoFrame);
-    if (ret != NVHDMIPKT_SUCCESS) {
-        nvAssert(ret == NVHDMIPKT_SUCCESS);
-    }
-}
-
-static void DisableHdmiInfoFrameCA(
-    const NVDispEvoRec *pDispEvo,
-    const NvU32 head,
-    const NvU8 nvtInfoFrameType)
-{
-    const NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
-    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
-    NVHDMIPKT_TYPE hdmiLibType;
-    NVHDMIPKT_RESULT ret;
-
-    if (!NvtToHdmiLibGenericInfoFramePktType(nvtInfoFrameType,
-                                             &hdmiLibType)) {
-        return;
-    }
-
-    ret = NvHdmiPkt_PacketCtrl(pDevEvo->hdmiLib.handle,
-                               pDispEvo->displayOwner,
-                               pHeadState->activeRmId,
-                               head,
-                               hdmiLibType,
-                               NVHDMIPKT_TRANSMIT_CONTROL_DISABLE);
-    if (ret != NVHDMIPKT_SUCCESS) {
-        nvAssert(!"Failed to disable vendor specific infoframe");
-    }
-}
-
-static void SendDpInfoFrameSdpCA(const NVDispEvoRec *pDispEvo,
-                                 const NvU32 head,
-                                 const NvEvoInfoFrameTransmitControl transmitCtrl,
-                                 const DPSDP_DESCRIPTOR *sdp)
-{
-    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
-    NVHDMIPKT_RESULT ret;
-    ADVANCED_INFOFRAME advanceInfoFrame = { };
-    NvU8 packet[36] = { };
-
-    /*
-     * XXX Using NVHDMIPKT_TYPE_SHARED_GENERIC1 for DP HDR SDP, add
-     * support for other infoframe as needed.
-     */
-    if (sdp->hb.hb1 != dp_pktType_DynamicRangeMasteringInfoFrame) {
-        nvAssert(!"Unsupported infoframe");
-        return;
-    }
-
-    nvAssert((sizeof(sdp->hb) + sdp->dataSize) <= sizeof(packet));
-
-    nvkms_memcpy(packet, &sdp->hb,
-        NV_MIN((sizeof(sdp->hb) + sdp->dataSize), sizeof(packet)));
-
-    switch (transmitCtrl) {
-        case NV_EVO_INFOFRAME_TRANSMIT_CONTROL_EVERY_FRAME:
-            advanceInfoFrame.runMode = INFOFRAME_CTRL_RUN_MODE_ALWAYS;
-            break;
-        case NV_EVO_INFOFRAME_TRANSMIT_CONTROL_SINGLE_FRAME:
-            advanceInfoFrame.runMode = INFOFRAME_CTRL_RUN_MODE_ONCE;
-            break;
-    }
-    advanceInfoFrame.location = INFOFRAME_CTRL_LOC_VBLANK;
-    advanceInfoFrame.packetLen = sizeof(packet);
-    advanceInfoFrame.pPacket = packet;
-
-    ret = NvHdmiPkt_SetupAdvancedInfoframe(pDevEvo->hdmiLib.handle,
-                                           pDispEvo->displayOwner,
-                                           head,
-                                           NVHDMIPKT_TYPE_SHARED_GENERIC1,
-                                           &advanceInfoFrame);
-    if (ret != NVHDMIPKT_SUCCESS) {
-        nvAssert(ret == NVHDMIPKT_SUCCESS);
-    }
 }
 
 static void EvoSetDpVscSdpCA(const NVDispEvoRec *pDispEvo,
@@ -2729,15 +2678,13 @@ static void EvoSetDpVscSdpCA(const NVDispEvoRec *pDispEvo,
     NVEvoChannelPtr pChannel = pDevEvo->core;
     const DPSDP_DESCRIPTOR *pSdp = (const DPSDP_DESCRIPTOR*)pVscSdp;
 
-    nvPushEvoSubDevMaskDisp(pDispEvo);
-
     nvUpdateUpdateState(pDevEvo, pUpdateState, pChannel);
 
     if (pSdp == NULL) {
         nvDmaSetStartEvoMethod(pChannel, NVCA7D_HEAD_SET_VSC_SDP_CTRL(head), 1);
         nvDmaSetEvoMethodData(pChannel,
             DRF_DEF(CA7D, _HEAD_SET_VSC_SDP_CTRL, _ENABLE, _DISABLE));
-        goto done;
+        return;
     }
 
     nvDmaSetStartEvoMethod(pChannel, NVCA7D_HEAD_SET_VSC_SDP_CTRL(head), 1);
@@ -2762,46 +2709,33 @@ static void EvoSetDpVscSdpCA(const NVDispEvoRec *pDispEvo,
         nvDmaSetEvoMethodData(pChannel,
             nvPackNvU32(data[3], data[2], data[1], data[0]));
     }
-
-done:
-    nvPopEvoSubDevMask(pDevEvo);
 }
 
 static void EvoSetHeadRefClkCA(NVDevEvoPtr pDevEvo, int head, NvBool external,
                                NVEvoUpdateState *updateState)
 {
     NVEvoChannelPtr pChannel = pDevEvo->core;
-    NvU32 sd;
-
-    /* These methods should only apply to a single subdevice */
-    nvAssert(pDevEvo->subDevMaskStackDepth > 0);
 
     nvUpdateUpdateState(pDevEvo, updateState, pChannel);
 
-    for (sd = 0; sd < pDevEvo->numSubDevices; sd++) {
-        if (nvPeekEvoSubDevMask(pDevEvo) & (1 << sd)) {
-            if (external) {
-                pDevEvo->gpus[sd].setSwSpareA[head] =
-                    FLD_SET_DRF(C97D,
-                                _HEAD_SET_SW_SPARE_A_CODE,
-                                _VPLL_REF,
-                                _QSYNC,
-                                pDevEvo->gpus[sd].setSwSpareA[head]);
-            } else {
-                pDevEvo->gpus[sd].setSwSpareA[head] =
-                    FLD_SET_DRF(C97D,
-                                _HEAD_SET_SW_SPARE_A_CODE,
-                                _VPLL_REF,
-                                _NO_PREF,
-                                pDevEvo->gpus[sd].setSwSpareA[head]);
-            }
-
-            nvPushEvoSubDevMask(pDevEvo, NVBIT(sd));
-            nvDmaSetStartEvoMethod(pChannel, NVCA7D_HEAD_SET_SW_SPARE_A(head), 1);
-            nvDmaSetEvoMethodData(pChannel, pDevEvo->gpus[sd].setSwSpareA[head]);
-            nvPopEvoSubDevMask(pDevEvo);
-        }
+    if (external) {
+        pDevEvo->setSwSpareA[head] =
+            FLD_SET_DRF(C97D,
+                        _HEAD_SET_SW_SPARE_A_CODE,
+                        _VPLL_REF,
+                        _QSYNC,
+                        pDevEvo->setSwSpareA[head]);
+    } else {
+        pDevEvo->setSwSpareA[head] =
+            FLD_SET_DRF(C97D,
+                        _HEAD_SET_SW_SPARE_A_CODE,
+                        _VPLL_REF,
+                        _NO_PREF,
+                        pDevEvo->setSwSpareA[head]);
     }
+
+    nvDmaSetStartEvoMethod(pChannel, NVCA7D_HEAD_SET_SW_SPARE_A(head), 1);
+    nvDmaSetEvoMethodData(pChannel, pDevEvo->setSwSpareA[head]);
 }
 
 /*
@@ -2948,8 +2882,6 @@ static void EvoSetMultiTileConfigCA(const NVDispEvoRec *pDispEvo,
     NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
     NVEvoChannel *pCoreChannel = pDevEvo->core;
 
-    nvPushEvoSubDevMaskDisp(pDispEvo);
-
     nvUpdateUpdateState(pDevEvo, pUpdateState, pCoreChannel);
 
     nvDmaSetStartEvoMethod(pCoreChannel, NVCA7D_HEAD_SET_TILE_MASK(head), 1);
@@ -2971,9 +2903,94 @@ static void EvoSetMultiTileConfigCA(const NVDispEvoRec *pDispEvo,
     if (pTimings != NULL) {
         SetTileSize(pCoreChannel, pTimings, pDscInfo, pConfig);
     }
-
-    nvPopEvoSubDevMask(pDevEvo);
 }
+
+NVEvoHAL nvEvoC9 = {
+    EvoSetRasterParamsC9,                         /* SetRasterParams */
+    EvoSetProcAmpC9,                              /* SetProcAmp */
+    EvoSetHeadControlC9,                          /* SetHeadControl */
+    NULL,                                         /* SetHeadRefClk */
+    EvoHeadSetControlORC9,                        /* HeadSetControlOR */
+    nvEvoORSetControlC3,                          /* ORSetControl */
+    EvoHeadSetDisplayIdC9,                        /* HeadSetDisplayId */
+    nvEvoSetUsageBoundsC5,                        /* SetUsageBounds */
+    nvEvoUpdateC3,                                /* Update */
+    nvEvoIsModePossibleC3,                        /* IsModePossible */
+    nvEvoSetNotifierC3,                           /* SetNotifier */
+    nvEvoGetCapabilitiesC6,                       /* GetCapabilities */
+    nvEvoFlipC6,                                  /* Flip */
+    nvEvoFlipTransitionWARC6,                     /* FlipTransitionWAR */
+    nvEvoFillLUTSurfaceC5,                        /* FillLUTSurface */
+    EvoSetOutputLutC9,                            /* SetOutputLut */
+    EvoSetOutputScalerC9,                         /* SetOutputScaler */
+    EvoSetViewportPointInC9,                      /* SetViewportPointIn */
+    EvoSetViewportInOutC9,                        /* SetViewportInOut */
+    EvoSetCursorImageC9,                          /* SetCursorImage */
+    nvEvoValidateCursorSurfaceC3,                 /* ValidateCursorSurface */
+    nvEvoValidateWindowFormatC6,                  /* ValidateWindowFormat */
+    nvEvoInitCompNotifierC3,                      /* InitCompNotifier */
+    nvEvoIsCompNotifierCompleteC3,                /* IsCompNotifierComplete */
+    nvEvoWaitForCompNotifierC3,                   /* WaitForCompNotifier */
+    EvoSetDitherC9,                               /* SetDither */
+    EvoSetStallLockC9,                            /* SetStallLock */
+    EvoSetDisplayRateC9,                          /* SetDisplayRate */
+    EvoInitChannelC9,                             /* InitChannel */
+    nvEvoInitDefaultLutC5,                        /* InitDefaultLut */
+    nvEvoInitWindowMappingC5,                     /* InitWindowMapping */
+    nvEvoIsChannelIdleC3,                         /* IsChannelIdle */
+    nvEvoIsChannelMethodPendingC3,                /* IsChannelMethodPending */
+    nvEvoForceIdleSatelliteChannelC3,             /* ForceIdleSatelliteChannel */
+    nvEvoForceIdleSatelliteChannelIgnoreLockC3,   /* ForceIdleSatelliteChannelIgnoreLock */
+    nvEvoAccelerateChannelC3,                     /* AccelerateChannel */
+    nvEvoResetChannelAcceleratorsC3,              /* ResetChannelAccelerators */
+    nvEvoAllocRmCtrlObjectC3,                     /* AllocRmCtrlObject */
+    nvEvoFreeRmCtrlObjectC3,                      /* FreeRmCtrlObject */
+    nvEvoSetImmPointOutC3,                        /* SetImmPointOut */
+    EvoStartHeadCRC32CaptureC9,                   /* StartCRC32Capture */
+    EvoStopHeadCRC32CaptureC9,                    /* StopCRC32Capture */
+    nvEvoQueryHeadCRC32_C3,                       /* QueryCRC32 */
+    nvEvoGetScanLineC3,                           /* GetScanLine */
+    EvoConfigureVblankSyncObjectC9,               /* ConfigureVblankSyncObject */
+    EvoSetDscParamsC9,                            /* SetDscParams */
+    NULL,                                         /* EnableMidFrameAndDWCFWatermark */
+    nvEvoGetActiveViewportOffsetC3,               /* GetActiveViewportOffset */
+    nvEvoComputeWindowScalingTapsC5,              /* ComputeWindowScalingTaps */
+    nvEvoGetWindowScalingCapsC3,                  /* GetWindowScalingCaps */
+    NULL,                                         /* SetMergeMode */
+    EvoSendHdmiVrrVtemC9,                         /* SendHdmiVrrVtem */ 
+    nvEvoSendHdmiInfoFrameC8,                     /* SendHdmiInfoFrame */
+    nvEvoDisableHdmiInfoFrameC8,                  /* DisableHdmiInfoFrame */
+    nvEvoSendDpInfoFrameSdpC8,                    /* SendDpInfoFrameSdp */
+    nvEvoDisableAdaptiveSyncSdpC8,                /* DisableAdaptiveSyncSdp */
+    NULL,                                         /* SetDpVscSdp */
+    NULL,                                         /* InitHwHeadMultiTileConfig */
+    NULL,                                         /* SetMultiTileConfig */
+    EvoAllocSurfaceDescriptorC9,                  /* AllocSurfaceDescriptor */
+    EvoFreeSurfaceDescriptorC9,                   /* FreeSurfaceDescriptor */
+    EvoBindSurfaceDescriptorC9,                   /* BindSurfaceDescriptor */
+    EvoSetTmoLutSurfaceAddressC9,                 /* SetTmoLutSurfaceAddress */
+    EvoSetILUTSurfaceAddressC9,                   /* SetILUTSurfaceAddress */
+    EvoSetISOSurfaceAddressC9,                    /* SetISOSurfaceAddress */
+    EvoSetCoreNotifierSurfaceAddressAndControlC9, /* SetCoreNotifierSurfaceAddressAndControl */
+    EvoSetWinNotifierSurfaceAddressAndControlC9,  /* SetWinNotifierSurfaceAddressAndControl */
+    EvoSetSemaphoreSurfaceAddressAndControlC9,    /* SetSemaphoreSurfaceAddressAndControl */
+    EvoSetAcqSemaphoreSurfaceAddressAndControlC9, /* SetAcqSemaphoreSurfaceAddressAndControl */
+    NULL,                                         /* SetCoreFid */
+    EvoSetupVBlankRgSemaphoreInterruptC9,         /* SetupVBlankRgSemaphoreInterrupt */
+    EvoSetVTotalAndFractionC9,                    /* SetVTotalAndFraction */ 
+    {                                             /* caps */
+        TRUE,                                     /* supportsHDMIFRL */
+        FALSE,                                    /* supportsSetStorageMemoryLayout */
+        TRUE,                                     /* supportsIndependentAcqRelSemaphore */
+        TRUE,                                     /* supportsVblankSyncObjects */
+        FALSE,                                    /* supportsMergeMode */
+        TRUE,                                     /* supportsHDMI10BPC */
+        TRUE,                                     /* supportsDPAudio192KHz */
+        TRUE,                                     /* supportsYCbCr422OverHDMIFRL */
+        FALSE,                                    /* supportsColorPassthrough */
+        NV_EVO3_X_EMULATED_SURFACE_MEMORY_FORMATS_C6, /* xEmulatedSurfaceMemoryFormats */
+    },
+};
 
 NVEvoHAL nvEvoCA = {
     EvoSetRasterParamsCA,                         /* SetRasterParams */
@@ -2986,14 +3003,13 @@ NVEvoHAL nvEvoCA = {
     nvEvoSetUsageBoundsC5,                        /* SetUsageBounds */
     nvEvoUpdateC3,                                /* Update */
     EvoIsModePossibleCA,                          /* IsModePossible */
-    nvEvoPrePostIMPC3,                            /* PrePostIMP */
     nvEvoSetNotifierC3,                           /* SetNotifier */
     EvoGetCapabilitiesCA,                         /* GetCapabilities */
     nvEvoFlipC6,                                  /* Flip */
     nvEvoFlipTransitionWARC6,                     /* FlipTransitionWAR */
     nvEvoFillLUTSurfaceC5,                        /* FillLUTSurface */
     EvoSetOutputLutC9,                            /* SetOutputLut */
-    EvoSetOutputScalerC9,                         /* SetOutputScaler */
+    EvoSetOutputScalerCA,                         /* SetOutputScaler */
     EvoSetViewportPointInC9,                      /* SetViewportPointIn */
     EvoSetViewportInOutC9,                        /* SetViewportInOut */
     EvoSetCursorImageC9,                          /* SetCursorImage */
@@ -3025,13 +3041,14 @@ NVEvoHAL nvEvoCA = {
     EvoSetDscParamsC9,                            /* SetDscParams */
     NULL,                                         /* EnableMidFrameAndDWCFWatermark */
     nvEvoGetActiveViewportOffsetC3,               /* GetActiveViewportOffset */
-    NULL,                                         /* ClearSurfaceUsage */
     nvEvoComputeWindowScalingTapsC5,              /* ComputeWindowScalingTaps */
     nvEvoGetWindowScalingCapsC3,                  /* GetWindowScalingCaps */
     NULL,                                         /* SetMergeMode */
-    SendHdmiInfoFrameCA,                          /* SendHdmiInfoFrame */
-    DisableHdmiInfoFrameCA,                       /* DisableHdmiInfoFrame */
-    SendDpInfoFrameSdpCA,                         /* SendDpInfoFrameSdp */
+    EvoSendHdmiVrrVtemC9,                         /* SendHdmiVrrVtem */ 
+    nvEvoSendHdmiInfoFrameC8,                     /* SendHdmiInfoFrame */
+    nvEvoDisableHdmiInfoFrameC8,                  /* DisableHdmiInfoFrame */
+    nvEvoSendDpInfoFrameSdpC8,                    /* SendDpInfoFrameSdp */
+    nvEvoDisableAdaptiveSyncSdpC8,                /* DisableAdaptiveSyncSdp */
     EvoSetDpVscSdpCA,                             /* SetDpVscSdp */
     EvoInitHwHeadMultiTileConfigCA,               /* InitHwHeadMultiTileConfig */
     EvoSetMultiTileConfigCA,                      /* SetMultiTileConfig */
@@ -3045,30 +3062,19 @@ NVEvoHAL nvEvoCA = {
     EvoSetWinNotifierSurfaceAddressAndControlC9,  /* SetWinNotifierSurfaceAddressAndControl */
     EvoSetSemaphoreSurfaceAddressAndControlC9,    /* SetSemaphoreSurfaceAddressAndControl */
     EvoSetAcqSemaphoreSurfaceAddressAndControlC9, /* SetAcqSemaphoreSurfaceAddressAndControl */
+    NULL,                                         /* SetCoreFid */
+    EvoSetupVBlankRgSemaphoreInterruptC9,         /* SetupVBlankRgSemaphoreInterrupt */
+    EvoSetVTotalAndFractionC9,                    /* SetVTotalAndFraction */ 
     {                                             /* caps */
-        TRUE,                                     /* supportsNonInterlockedUsageBoundsUpdate */
-        TRUE,                                     /* supportsDisplayRate */
-        FALSE,                                    /* supportsFlipLockRGStatus */
-        TRUE,                                     /* needDefaultLutSurface */
-        TRUE,                                     /* hasUnorm10OLUT */
-        FALSE,                                    /* supportsImageSharpening */
-        TRUE,                                     /* supportsHDMIVRR */
-        FALSE,                                    /* supportsCoreChannelSurface */
         TRUE,                                     /* supportsHDMIFRL */
         FALSE,                                    /* supportsSetStorageMemoryLayout */
         TRUE,                                     /* supportsIndependentAcqRelSemaphore */
-        FALSE,                                    /* supportsCoreLut */
-        TRUE,                                     /* supportsSynchronizedOverlayPositionUpdate */
         TRUE,                                     /* supportsVblankSyncObjects */
-        FALSE,                                    /* requiresScalingTapsInBothDimensions */
         FALSE,                                    /* supportsMergeMode */
         TRUE,                                     /* supportsHDMI10BPC */
         TRUE,                                     /* supportsDPAudio192KHz */
-        TRUE,                                     /* supportsInputColorSpace */
-        TRUE,                                     /* supportsInputColorRange */
-        NV_EVO3_SUPPORTED_DITHERING_MODES,        /* supportedDitheringModes */
-        sizeof(NVC372_CTRL_IS_MODE_POSSIBLE_PARAMS), /* impStructSize */
-        NV_EVO_SCALER_2TAPS,                      /* minScalerTaps */
+        TRUE,                                     /* supportsYCbCr422OverHDMIFRL */
+        FALSE,                                    /* supportsColorPassthrough */
         NV_EVO3_X_EMULATED_SURFACE_MEMORY_FORMATS_C6, /* xEmulatedSurfaceMemoryFormats */
     },
 };

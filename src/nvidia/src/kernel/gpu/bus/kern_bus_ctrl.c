@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2002-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2002-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -25,7 +25,6 @@
 #include "gpu/gpu.h"
 #include "nv_ref.h"
 #include "platform/chipset/chipset.h"
-#include "os/os.h"
 #include "core/system.h"
 #include "core/locks.h"
 #include "gpu/bif/kernel_bif.h"
@@ -37,7 +36,6 @@
 #include "gpu/device/device.h"
 #include "gpu/subdevice/subdevice.h"
 #include "gpu/subdevice/subdevice_diag.h"
-#include "platform/sli/sli.h"
 
 #include "ctrl/ctrl0080/ctrl0080host.h"
 #include "ctrl/ctrl2080/ctrl2080bus.h"
@@ -52,7 +50,7 @@ kbusControlGetCaps
     NvU32 caps = 0;
 
     // if the Chip is integrated.
-    if ( IsTEGRA(pGpu) || pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_SOC_SDM ))
+    if (IsTEGRA(pGpu) || pGpu->pGpuArch->bGpuArchIsZeroFb)
     {
         caps |= NV2080_CTRL_BUS_INFO_CAPS_CHIP_INTEGRATED;
     }
@@ -63,68 +61,16 @@ kbusControlGetCaps
 static NV_STATUS
 _kbusGetHostCaps(OBJGPU *pGpu, NvU8 *pHostCaps)
 {
-    NV_STATUS  status           = NV_OK;
-    NvBool     bCapsInitialized = NV_FALSE;
+    KernelBus *pKernelBus = GPU_GET_KERNEL_BUS(pGpu);
 
-    SLI_LOOP_START(SLI_LOOP_FLAGS_BC_ONLY)
+    if (pKernelBus == NULL)
     {
-        KernelBus *pKernelBus = GPU_GET_KERNEL_BUS(pGpu);
-        if (pKernelBus == NULL)
-        {
-            status = NV_ERR_INVALID_POINTER;
-            SLI_LOOP_BREAK;
-        }
-
-        kbusGetDeviceCaps(pGpu, pKernelBus, pHostCaps, bCapsInitialized);
-        bCapsInitialized = NV_TRUE;
-    }
-    SLI_LOOP_END
-
-    return status;
-}
-
-static NV_STATUS
-_getAspmL1FlagsSendRpc
-(
-    OBJGPU *pGpu,
-    NvBool *bCyaMaskL1,
-    NvBool *bEnableAspmDtL1
-)
-{
-    RM_API    *pRmApi = GPU_GET_PHYSICAL_RMAPI(pGpu);
-    NV_STATUS  rmStatus;
-    NV2080_CTRL_INTERNAL_BIF_GET_ASPM_L1_FLAGS_PARAMS *pBifAspmL1Flags;
-
-    // Allocate memory for the command parameter
-    pBifAspmL1Flags = portMemAllocNonPaged(sizeof(*pBifAspmL1Flags));
-    if (pBifAspmL1Flags == NULL)
-    {
-        NV_PRINTF(LEVEL_ERROR, "Could not allocate pBifAspmL1Flags.");
-        rmStatus = NV_ERR_NO_MEMORY;
-        goto _getAspmL1FlagsSendRpc_exit;
-    }
-    portMemSet(pBifAspmL1Flags, 0, sizeof(*pBifAspmL1Flags));
-
-    // Send RPC to GSP to get physical BIF PDBs
-    rmStatus = pRmApi->Control(pRmApi,
-                                pGpu->hInternalClient,
-                                pGpu->hInternalSubdevice,
-                                NV2080_CTRL_CMD_INTERNAL_BIF_GET_ASPM_L1_FLAGS,
-                                pBifAspmL1Flags, sizeof(*pBifAspmL1Flags));
-
-    if (NV_OK != rmStatus)
-    {
-        NV_PRINTF(LEVEL_ERROR,
-                    "Error 0x%x receiving bus ASPM disable flags from GSP.\n", rmStatus);
-        goto _getAspmL1FlagsSendRpc_exit;
+        return NV_ERR_INVALID_POINTER;
     }
 
-    *bCyaMaskL1      = pBifAspmL1Flags->bCyaMaskL1;
-    *bEnableAspmDtL1 = pBifAspmL1Flags->bEnableAspmDtL1;
+    kbusGetDeviceCaps(pGpu, pKernelBus, pHostCaps);
 
-_getAspmL1FlagsSendRpc_exit:
-    portMemFree(pBifAspmL1Flags);
-    return rmStatus;
+    return NV_OK;
 }
 
 //
@@ -170,8 +116,72 @@ deviceCtrlCmdHostGetCapsV2_IMPL
     return rmStatus;
 }
 
+NV_STATUS
+deviceCtrlCmdHostGetCapsV2_SOC
+(
+    Device *pDevice,
+    NV0080_CTRL_HOST_GET_CAPS_V2_PARAMS *pHostCapsParamsV2
+)
+{
+    portMemSet(pHostCapsParamsV2, '\0', sizeof(*pHostCapsParamsV2));
+
+    return NV_OK;
+}
+
 //
 // BUS RM SubDevice Controls
+//
+static NV_STATUS
+_subdeviceCtrlCmdBusFillPciInfo
+(
+    OBJGPU *pGpu,
+    NvU32 *pPciDeviceId,
+    NvU32 *pPciSubSystemId,
+    NvU32 *pPciRevisionId,
+    NvU32 *pPciExtDeviceId
+)
+{
+    if (!gpuIsPciBusFamily(pGpu))
+    {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+
+    *pPciDeviceId = pGpu->idInfo.PCIDeviceID;
+    *pPciSubSystemId = pGpu->idInfo.PCISubDeviceID;
+    *pPciRevisionId = pGpu->idInfo.PCIRevisionID;
+
+    //
+    // Return device ID field.  We no longer support probing past the BR02 bridge.
+    //
+    *pPciExtDeviceId = REF_VAL(NV_CONFIG_PCI_NV_0_DEVICE_ID, *pPciDeviceId);
+
+    return NV_OK;
+}
+
+static NV_STATUS
+_subdeviceCtrlCmdBusFillPciClassInfo
+(
+    OBJGPU *pGpu,
+    NvU32 *pPciProgrammingInterface,
+    NvU32 *pPciSubClass,
+    NvU32 *pPciBaseClass
+)
+{
+    if (!gpuIsPciBusFamily(pGpu))
+    {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+
+    *pPciProgrammingInterface = pGpu->idInfo.PCIProgrammingInterface;
+    *pPciSubClass = pGpu->idInfo.PCISubClass;
+    *pPciBaseClass = pGpu->idInfo.PCIBaseClass;
+
+    return NV_OK;
+}
+
+//
+// GET_PCI_INFO is kept for v1 ABI compatibility. Do not add new PCI fields
+// here; use GET_PCI_INFO_V2 or a later versioned control instead.
 //
 NV_STATUS
 subdeviceCtrlCmdBusGetPciInfo_IMPL
@@ -181,57 +191,38 @@ subdeviceCtrlCmdBusGetPciInfo_IMPL
 )
 {
     OBJGPU *pGpu = GPU_RES_GET_GPU(pSubdevice);
-    KernelBif *pKernelBif = GPU_GET_KERNEL_BIF(pGpu);
 
-    if (pKernelBif == NULL || !kbifIsPciBusFamily(pKernelBif))
-    {
-        return NV_ERR_NOT_SUPPORTED;
-    }
-
-    pPciInfoParams->pciDeviceId = pGpu->idInfo.PCIDeviceID;
-    pPciInfoParams->pciSubSystemId = pGpu->idInfo.PCISubDeviceID;
-    pPciInfoParams->pciRevisionId = pGpu->idInfo.PCIRevisionID;
-
-    //
-    // Return device ID field.  We no longer support probing past the BR02 bridge.
-    //
-    pPciInfoParams->pciExtDeviceId = REF_VAL(NV_CONFIG_PCI_NV_0_DEVICE_ID, pPciInfoParams->pciDeviceId);
-
-    return NV_OK;
+    return _subdeviceCtrlCmdBusFillPciInfo(pGpu,
+                                           &pPciInfoParams->pciDeviceId,
+                                           &pPciInfoParams->pciSubSystemId,
+                                           &pPciInfoParams->pciRevisionId,
+                                           &pPciInfoParams->pciExtDeviceId);
 }
 
 NV_STATUS
-subdeviceCtrlCmdBusGetAspmDisableFlags_IMPL
+subdeviceCtrlCmdBusGetPciInfoV2_IMPL
 (
     Subdevice *pSubdevice,
-    NV2080_CTRL_BUS_GET_ASPM_DISABLE_FLAGS_PARAMS *pParams
+    NV2080_CTRL_BUS_GET_PCI_INFO_V2_PARAMS *pPciInfoParams
 )
 {
-    OBJGPU    *pGpu   = GPU_RES_GET_GPU(pSubdevice);
-    OBJSYS    *pSys   = SYS_GET_INSTANCE();
-    OBJCL     *pCl    = SYS_GET_CL(pSys);
-    NV_STATUS  rmStatus;
-    NvBool     bCyaMaskL1, bEnableAspmDtL1;
+    NV_STATUS status;
+    OBJGPU *pGpu = GPU_RES_GET_GPU(pSubdevice);
 
-    // Send RPC to GSP to obtain BIF PDB values.
-    rmStatus = _getAspmL1FlagsSendRpc(pGpu, &bCyaMaskL1, &bEnableAspmDtL1);
-    if (NV_OK != rmStatus)
+    status = _subdeviceCtrlCmdBusFillPciInfo(pGpu,
+                                             &pPciInfoParams->pciDeviceId,
+                                             &pPciInfoParams->pciSubSystemId,
+                                             &pPciInfoParams->pciRevisionId,
+                                             &pPciInfoParams->pciExtDeviceId);
+    if (status != NV_OK)
     {
-        return rmStatus;
+        return status;
     }
 
-    pParams->aspmDisableFlags[NV2080_CTRL_ASPM_DISABLE_FLAGS_L1_MASK_REGKEY_OVERRIDE]                = bCyaMaskL1;
-    // This flag correnpond to an deprecated PDB_PROP_OS_RM_MAKES_POLICY_DECISIONS property which is always returing TURE on non-MACOSX.
-    pParams->aspmDisableFlags[NV2080_CTRL_ASPM_DISABLE_FLAGS_OS_RM_MAKES_POLICY_DECISIONS]           = NV_TRUE;
-    pParams->aspmDisableFlags[NV2080_CTRL_ASPM_DISABLE_FLAGS_GPU_BEHIND_BRIDGE]                      = pGpu->getProperty(pGpu, PDB_PROP_GPU_BEHIND_BRIDGE);
-    pParams->aspmDisableFlags[NV2080_CTRL_ASPM_DISABLE_FLAGS_GPU_UPSTREAM_PORT_L1_UNSUPPORTED]       = pGpu->getProperty(pGpu, PDB_PROP_GPU_UPSTREAM_PORT_L1_UNSUPPORTED);
-    pParams->aspmDisableFlags[NV2080_CTRL_ASPM_DISABLE_FLAGS_GPU_UPSTREAM_PORT_L1_POR_SUPPORTED]     = pGpu->getProperty(pGpu, PDB_PROP_GPU_UPSTREAM_PORT_L1_POR_SUPPORTED);
-    pParams->aspmDisableFlags[NV2080_CTRL_ASPM_DISABLE_FLAGS_GPU_UPSTREAM_PORT_L1_POR_MOBILE_ONLY]   = pGpu->getProperty(pGpu, PDB_PROP_GPU_UPSTREAM_PORT_L1_POR_MOBILE_ONLY);
-    pParams->aspmDisableFlags[NV2080_CTRL_ASPM_DISABLE_FLAGS_CL_ASPM_L1_CHIPSET_DISABLED]            = pCl->getProperty(pCl, PDB_PROP_CL_ASPM_L1_CHIPSET_DISABLED);
-    pParams->aspmDisableFlags[NV2080_CTRL_ASPM_DISABLE_FLAGS_CL_ASPM_L1_CHIPSET_ENABLED_MOBILE_ONLY] = pCl->getProperty(pCl, PDB_PROP_CL_ASPM_L1_CHIPSET_ENABLED_MOBILE_ONLY);
-    pParams->aspmDisableFlags[NV2080_CTRL_ASPM_DISABLE_FLAGS_BIF_ENABLE_ASPM_DT_L1]                  = bEnableAspmDtL1;
-
-    return NV_OK;
+    return _subdeviceCtrlCmdBusFillPciClassInfo(pGpu,
+                                                &pPciInfoParams->pciProgrammingInterface,
+                                                &pPciInfoParams->pciSubClass,
+                                                &pPciInfoParams->pciBaseClass);
 }
 
 NV_STATUS
@@ -283,6 +274,8 @@ getBusInfos(OBJGPU *pGpu, NV2080_CTRL_BUS_INFO *pBusInfos, NvU32 busInfoListSize
     {
         NvBool bSendRpc = NV_FALSE;
 
+        NV_CHECK_OK_OR_RETURN(LEVEL_INFO, gpuValidateBusInfoIndex_HAL(pGpu, pBusInfos[i].index));
+
         switch (pBusInfos[i].index)
         {
             case NV2080_CTRL_BUS_INFO_INDEX_PCIE_GEN_INFO:
@@ -327,7 +320,7 @@ getBusInfos(OBJGPU *pGpu, NV2080_CTRL_BUS_INFO *pBusInfos, NvU32 busInfoListSize
         {
             case NV2080_CTRL_BUS_INFO_INDEX_TYPE:
             {
-                pBusInfos[i].data = kbifGetBusIntfType_HAL(pKernelBif);
+                pBusInfos[i].data = gpuGetBusIntfType_HAL(pGpu);
                 break;
             }
             case NV2080_CTRL_BUS_INFO_INDEX_INTLINE:
@@ -342,10 +335,19 @@ getBusInfos(OBJGPU *pGpu, NV2080_CTRL_BUS_INFO *pBusInfos, NvU32 busInfoListSize
             }
             case NV2080_CTRL_BUS_INFO_INDEX_PCIE_GPU_LINK_CAPS:
             {
-                if (kbifIsPciBusFamily(pKernelBif) && IS_VIRTUAL(pGpu))
+                if (gpuIsPciBusFamily(pGpu) && IS_VIRTUAL(pGpu))
                 {
-                    VGPU_STATIC_INFO *pVSI = GPU_GET_STATIC_INFO(pGpu);
-                    pBusInfos[i].data = pVSI->pcieGpuLinkCaps;
+                    /*
+                     * Prefer the guest-visible LinkCap for vGPU guests.
+                     * PCIe capability is exposed on certain vGPU configs.
+                     * Guests that do not expose a usable guest LinkCap retain
+                     * the RM-provided static vGPU LinkCap via the fallback.
+                     */
+                    pBusInfos[i].data = kbifGetGpuLinkCapabilities(pGpu, pKernelBif);
+                    if (pBusInfos[i].data == 0)
+                    {
+                        pBusInfos[i].data = GPU_GET_STATIC_INFO(pGpu)->pcieGpuLinkCaps;
+                    }
                     break;
                 }
             }
@@ -387,7 +389,7 @@ getBusInfos(OBJGPU *pGpu, NV2080_CTRL_BUS_INFO *pBusInfos, NvU32 busInfoListSize
             case NV2080_CTRL_BUS_INFO_INDEX_PCIE_GPU_LINK_UNSUPPORTED_REQUESTS_CLEAR:
             case NV2080_CTRL_BUS_INFO_INDEX_MSI_INFO:
             {
-                if (kbifIsPciBusFamily(pKernelBif))
+                if (gpuIsPciBusFamily(pGpu))
                 {
                     NV_CHECK_OK_OR_RETURN(LEVEL_ERROR, kbifControlGetPCIEInfo(pGpu, pKernelBif, &pBusInfos[i]));
                 }
@@ -484,12 +486,14 @@ getBusInfos(OBJGPU *pGpu, NV2080_CTRL_BUS_INFO *pBusInfos, NvU32 busInfoListSize
             }
             case NV2080_CTRL_BUS_INFO_INDEX_GPU_GART_SIZE:
             {
-                pBusInfos[i].data = (NvU32)(kgmmuGetMaxVASize(pKernelGmmu) >> 20);
+                pBusInfos[i].data = (pKernelGmmu != NULL) ?
+                    (NvU32)(kgmmuGetMaxVASize(pKernelGmmu) >> 20) : 0;
                 break;
             }
             case NV2080_CTRL_BUS_INFO_INDEX_GPU_GART_SIZE_HI:
             {
-                pBusInfos[i].data = (NvU32)((kgmmuGetMaxVASize(pKernelGmmu) >> 20) >> 32);
+                pBusInfos[i].data = (pKernelGmmu != NULL) ?
+                    (NvU32)((kgmmuGetMaxVASize(pKernelGmmu) >> 20) >> 32) : 0;
                 break;
             }
             case NV2080_CTRL_BUS_INFO_INDEX_GPU_GART_FLAGS:
@@ -503,7 +507,7 @@ getBusInfos(OBJGPU *pGpu, NV2080_CTRL_BUS_INFO *pBusInfos, NvU32 busInfoListSize
             }
             case NV2080_CTRL_BUS_INFO_INDEX_BUS_NUMBER:
             {
-                if (kbifIsPciBusFamily(pKernelBif))
+                if (gpuIsPciBusFamily(pGpu))
                 {
                     pBusInfos[i].data = gpuGetBus(pGpu);
                 }
@@ -515,7 +519,7 @@ getBusInfos(OBJGPU *pGpu, NV2080_CTRL_BUS_INFO *pBusInfos, NvU32 busInfoListSize
             }
             case NV2080_CTRL_BUS_INFO_INDEX_DEVICE_NUMBER:
             {
-                if (kbifIsPciBusFamily(pKernelBif))
+                if (gpuIsPciBusFamily(pGpu))
                 {
                     pBusInfos[i].data = gpuGetDevice(pGpu);
                 }
@@ -532,7 +536,7 @@ getBusInfos(OBJGPU *pGpu, NV2080_CTRL_BUS_INFO *pBusInfos, NvU32 busInfoListSize
                 // We no longer support AGP/PCIe bridges so Bus/GPU interface
                 // types are the same
                 //
-                pBusInfos[i].data = kbifGetBusIntfType_HAL(pKernelBif);
+                pBusInfos[i].data = gpuGetBusIntfType_HAL(pGpu);
                 break;
             }
             case NV2080_CTRL_BUS_INFO_INDEX_DOMAIN_NUMBER:
@@ -620,7 +624,7 @@ subdeviceCtrlCmdBusGetPciBarInfo_IMPL
     KernelBus *pKernelBus = GPU_GET_KERNEL_BUS(pGpu);
     NvU32 i;
 
-    if (!kbifIsPciBusFamily(GPU_GET_KERNEL_BIF(pGpu)))
+    if (!gpuIsPciBusFamily(pGpu))
     {
         return NV_ERR_NOT_SUPPORTED;
     }
@@ -736,3 +740,12 @@ subdeviceCtrlCmdBusSetC2CLpwrStateVote_VF
     return NV_ERR_NOT_SUPPORTED;
 }
 
+NV_STATUS
+subdeviceCtrlCmdBusSetC2CIdleThreshold_VF
+(
+    Subdevice                                              *pSubdevice,
+    NV2080_CTRL_CMD_BUS_SET_C2C_LPWR_IDLE_THRESHOLD_PARAMS *pParams
+)
+{
+    return NV_ERR_NOT_SUPPORTED;
+}

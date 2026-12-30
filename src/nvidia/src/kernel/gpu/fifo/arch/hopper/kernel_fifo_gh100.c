@@ -22,12 +22,19 @@
  */
 
 #include "kernel/gpu/fifo/kernel_fifo.h"
+#include "kernel/gpu/bus/kern_bus.h"
 #include "kernel/gpu/mem_mgr/virt_mem_allocator.h"
 #include "kernel/gpu/mmu/kern_gmmu.h"
 #include "gpu/mem_mgr/mem_mgr.h"
+#include "lib/base_utils.h"
 
 #include "published/hopper/gh100/dev_fault.h"
 #include "published/hopper/gh100/dev_vm.h"
+#include "published/hopper/gh100/dev_ram.h"
+#include "published/hopper/gh100/dev_esched_pbdma.h"
+#include "published/hopper/gh100/dev_gin_zb.h"
+
+#include "kernel/gpu/conf_compute/conf_compute.h"
 
 /*!
  * Checks the USERD and GPFIFO/PushBuffer location attributes
@@ -117,12 +124,32 @@ kfifoConstructUsermodeMemdescs_GH100
         memdescSetPteKind(*ppMemDesc, memmgrGetMessageKind_HAL(pGpu, pMemoryManager));
         memdescSetFlag(*ppMemDesc, MEMDESC_FLAGS_MAP_SYSCOH_OVER_BAR1, NV_TRUE);
         memdescSetPageSize(*ppMemDesc, AT_GPU, RM_PAGE_SIZE);
+        
+        //
+        // Set cache snoop settings. SYSCOH_OVER_BAR1 signals a special mapping type of HW registers.
+        // By definition should be mapped as SYSCOH.
+        //
+        memdescSetGpuCacheSnoop(*ppMemDesc, MEMDESC_CACHE_SNOOP_ENABLE);
+        memdescSetCpuCacheSnoop(*ppMemDesc, MEMDESC_CACHE_SNOOP_ENABLE);
     }
 
+    pKernelFifo->bUseBar1Doorbell = !(kbusIsCpuVisibleBar2Disabled(GPU_GET_KERNEL_BUS(pGpu)) ||
+                         RMCFG_FEATURE_PLATFORM_GSP ||
+                         IsDFPGA(pGpu) ||
+                         pGpu->getProperty(pGpu, PDB_PROP_GPU_BROKEN_FB) ||
+                         pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_ALL_INST_IN_SYSMEM) ||
+                         pGpu->pGpuArch->bGpuArchIsZeroFb);
+
+    NV_ASSERT_OK_OR_GOTO(status, kfifoMapVfPage(pGpu, pKernelFifo), err);
+
     NV_ASSERT_OK_OR_GOTO(status,
-        kfifoConstructUsermodeMemdescs_GV100(pGpu, pKernelFifo),
-        err);
+        kfifoConstructUsermodeMemdescs_TU102(pGpu, pKernelFifo),
+        err_unmap);
+
     return NV_OK;
+    
+err_unmap:
+    kfifoUnmapVfPage(pGpu, pKernelFifo);
 err:
     memdescDestroy(pKernelFifo->pBar1VF);
     memdescDestroy(pKernelFifo->pBar1PrivVF);
@@ -559,21 +586,279 @@ kfifoGetClientIdString_GH100
     }
 }
 
-/*!
- * @brief Update the usermode doorbell register with work submit token to notify
- *        host that work is available on this channel.
- *
- * @param[in] pGpu
- * @param[in] pFifo
- * @param[in] pKernelChannel  Channel to ring the doorbell for
+
+/*
+ * @  Function to write gpfifo info in RAMFC
+ * @param[in] pGpu           - GPU object pointer
+ * @param[in] pKernelFifo    - KernelFifo pointer
+ * @param[in] pInstMem       - CPU pointer to instance mem
+ * @param[in] gpFifoOffset   - GPFIFO virtual address
+ * @param[in] gpFifoEntries  - GPFIFO entries
  */
-NV_STATUS
-kfifoRingChannelDoorBell_GH100
+void
+kfifoWriteRamfcGpfifo_GH100
 (
-    OBJGPU          *pGpu,
-    KernelFifo      *pKernelFifo,
-    KernelChannel   *pKernelChannel
+    OBJGPU        *pGpu,
+    KernelFifo    *pKernelFifo,
+    NvU8          *pInstMem,
+    NvU64         gpFifoOffset,
+    NvU32         gpFifoEntries
 )
 {
-    return kfifoRingChannelDoorBell_GV100(pGpu, pKernelFifo, pKernelChannel);
+    // GPBASE
+    NV_ASSERT(FLD_TEST_DRF(_PBDMA, _GP_BASE, _RSVD, _ZERO, NvU64_LO32(gpFifoOffset)));
+    MEM_WR32(pInstMem + SF_OFFSET(NV_RAMFC_GP_BASE), NvU64_LO32(gpFifoOffset));
+    
+    MEM_WR32(pInstMem + SF_OFFSET(NV_RAMFC_GP_BASE_HI),
+                 DRF_NUM(_PBDMA, _GP_BASE_HI, _OFFSET, NvU64_HI32(gpFifoOffset)));
+
+    MEM_WR32(pInstMem + SF_OFFSET(NV_RAMFC_GP_INFO),
+             DRF_NUM(_PBDMA, _GP_INFO, _LIMIT2, nvLogBase2(gpFifoEntries) |
+             DRF_NUM(_PBDMA, _GP_INFO, _PB_SEGMENT_EXTENDED_BASE, 0)));
+
+    MEM_WR32(pInstMem + SF_OFFSET(NV_RAMFC_GP_PUT), 0);
+    MEM_WR32(pInstMem + SF_OFFSET(NV_RAMFC_GP_GET), 0);
+}
+
+/**
+ * @brief Actually writes the per-context notification interrupt vector in RAMFC
+ *
+ * Host uses the value programmed in this field to decide which interrupt
+ * vector to send a context's PBDMA nonstall interrupt on.
+ */
+void
+kfifoInitRamfcIntrNotifyRouting_GH100
+(
+    OBJGPU           *pGpu,
+    KernelFifo       *pKernelFifo,
+    NvU32             intrVector,
+    NvU8             *pInstMem
+)
+{
+    NvU32 intrCtrl;
+
+    if ((DRF_SHIFTMASK(NV_GIN_ZB_INTR_CTRL_ACCESS_DEFINES_VECTOR) & intrVector) != intrVector)
+    {
+        NV_PRINTF(LEVEL_ERROR, "Interrupt vector (0x%x) is larger "
+            "than the space in RAMFC to hold it\n", intrVector);
+        DBG_BREAKPOINT();
+        return;
+    }
+
+    //
+    // CPU and GSP routing bits are moved into the NV_PBDMA_INTR_NOTIFY_CTRL_ROUTING(i) register,
+    // and do not have backing RAMFC memory in Hopper+. HW defaults to only CPU. If this needs to
+    // change in the future, that programming will need to be done in fifo stateload.
+    //
+    intrCtrl = MEM_RD32(pInstMem + SF_OFFSET(NV_RAMFC_INTR_NOTIFY_CTRL));
+    intrCtrl = FLD_SET_DRF_NUM(_GIN_ZB, _INTR_CTRL_ACCESS_DEFINES, _VECTOR, intrVector, intrCtrl);
+    MEM_WR32(pInstMem + SF_OFFSET(NV_RAMFC_INTR_NOTIFY_CTRL), intrCtrl);
+}
+
+void
+kfifoGetRamfcFaultMethodBufferAddrOffset_GH100
+(
+    OBJGPU     *pGpu,
+    KernelFifo *pKernelFifo,
+    NvU32      *pOffsetAddrLo,
+    NvU32      *pOffsetAddrHi
+)
+{
+    *pOffsetAddrLo = SF_OFFSET(NV_RAMIN_ENG_METHOD_BUFFER_ADDR_LO);
+    *pOffsetAddrHi = SF_OFFSET(NV_RAMIN_ENG_METHOD_BUFFER_ADDR_HI);
+}
+
+/**
+ * @brief Fill in per engine values for engine context setup
+ *
+ * @param pGpu
+ * @param pFifo
+ * @param [in] engine unused
+ * @param[out] targetAddr
+ * @param[out] targetAddrHi
+ *
+ * @returns NV_OK
+ */
+NV_STATUS
+kfifoChannelGetEngineContextOffset_GH100
+(
+    OBJGPU *pGpu,
+    KernelFifo *pKernelFifo,
+    NvU32 engine,
+    NvU32 *targetAddr,
+    NvU32 *targetAddrHi
+)
+{
+    NV_STATUS ret;
+    NvBool bSupported = NV_FALSE;
+
+    ret = kfifoCheckEngine_HAL(pGpu, pKernelFifo, engine, &bSupported);
+
+    if (ret != NV_OK)
+        return ret;
+
+    if (!bSupported)
+        return NV_ERR_INVALID_ARGUMENT;
+
+    /*
+     * Context can access single engine only
+     */
+    *targetAddr   = SF_OFFSET(NV_RAMIN_ENGINE_WFI_PTR_LO);
+    *targetAddrHi = SF_OFFSET(NV_RAMIN_ENGINE_WFI_PTR_HI);
+
+    return NV_OK;
+}
+
+/*
+ * Sets up the values to be written into PRIs obtained from
+ * kfifoChannelGetEngineContextOffset_HAL.
+ *
+ * @param[in]   pGpu               OBJGPU pointer
+ * @param[in]   pKernelFifo        KernelFifo pointer
+ * @param[in]   addr               Address to program
+ * @param[out] *pTargetVal         HW Reg value
+ * @param[out] *pTargetValHi       HW Reg value
+ */
+void
+kfifoChannelGetEngineContextFieldFormat_GH100
+(
+    OBJGPU *pGpu,
+    KernelFifo *pKernelFifo,
+    NvU64    addr,
+    NvU32   *pTargetVal,
+    NvU32   *pTargetValHi
+)
+{
+    NvU32 addrLo = NvU64_LO32(addr) >> RM_PAGE_SHIFT;
+    NvU32 addrHi = NvU64_HI32(addr);
+
+    NV_PRINTF(LEVEL_INFO, "addrLo=0x%08x addrHi=0x%08x\n", addrLo, addrHi);
+
+    NV_ASSERT_OR_RETURN_VOID(pTargetVal);
+    NV_ASSERT_OR_RETURN_VOID(pTargetValHi);
+
+    *pTargetVal   = SF_DEF( _RAMIN_ENGINE,       _CS,     _WFI     ) |
+                    SF_DEF( _RAMIN_ENGINE_WFI,   _MODE,   _VIRTUAL ) |
+                    SF_NUM( _RAMIN_ENGINE_WFI,   _PTR_LO, addrLo   );
+    *pTargetValHi = SF_NUM( _RAMIN_ENGINE_WFI,   _PTR_HI, addrHi );
+
+}
+
+NV_STATUS
+kfifoDisableChannelsForKeyRotation_GH100
+(
+    OBJGPU         *pGpu,
+    KernelFifo     *pKernelFifo,
+    RmCtrlParams   *pRmCtrlParams,
+    NvBool          bEnableAfterKeyRotation,
+    NvBool          bForceKeyRotation,
+    NV2080_CTRL_FIFO_DISABLE_CHANNELS_PARAMS *pParams
+)
+{
+    NvU32           i;
+    NV_STATUS       status        = NV_OK;
+    NV_STATUS       tmpStatus     = NV_OK;
+    KernelChannel  *pKernelChannel = NULL;
+    RM_API         *pRmApi        = GPU_GET_PHYSICAL_RMAPI(pGpu);
+
+    // Send RPC to handle message on GSP-RM
+    if (IS_GSP_CLIENT(pGpu))
+    {
+        status = pRmApi->Control(pRmApi,
+                                 pRmCtrlParams->hClient,
+                                 pRmCtrlParams->hObject,
+                                 pRmCtrlParams->cmd,
+                                 pRmCtrlParams->pParams,
+                                 pRmCtrlParams->paramsSize);
+    }
+    // Send internal control call to actually disable channels and preempt channels
+    else
+    {
+        status = NV_ERR_NOT_SUPPORTED;
+        NV_ASSERT_OR_RETURN(status == NV_OK, status);
+    }
+
+    // Loop through all the channels and mark them disabled
+    NvU32 keyIndex = 0;
+    NvBool bFound = NV_FALSE;
+    NvU32 h2dKeyList[CC_KEYSPACE_TOTAL_SIZE];
+    ConfidentialCompute *pConfCompute = GPU_GET_CONF_COMPUTE(pGpu);
+
+    for (i = 0; i < pParams->numChannels; i++)
+    {
+        RsClient              *pClient = NULL;
+        tmpStatus = serverGetClientUnderLock(&g_resServ,
+                                          pParams->hClientList[i], &pClient);
+        if (tmpStatus != NV_OK)
+        {
+            status = tmpStatus;
+            NV_PRINTF(LEVEL_ERROR, "Failed to get client with hClient = 0x%x status = 0x%x\n", pParams->hClientList[i], status);
+            continue;
+        }
+        tmpStatus = CliGetKernelChannel(pClient,
+                                     pParams->hChannelList[i], &pKernelChannel);
+        if (tmpStatus != NV_OK)
+        {
+            status = tmpStatus;
+            NV_PRINTF(LEVEL_ERROR, "Failed to get channel with hclient = 0x%x hChannel = 0x%x status = 0x%x\n",
+                                    pParams->hClientList[i], pParams->hChannelList[i], status);
+            continue;
+        }
+        kchannelDisableForKeyRotation(pGpu, pKernelChannel, NV_TRUE);
+        kchannelEnableAfterKeyRotation(pGpu, pKernelChannel, bEnableAfterKeyRotation);
+        if (IS_GSP_CLIENT(pGpu))
+        {
+            NvU32 h2dKey, d2hKey;
+            NV_ASSERT_OK_OR_RETURN(confComputeGetKeyPairByChannel_HAL(pGpu, pConfCompute, pKernelChannel,
+                                                                      &h2dKey, &d2hKey));
+            if (bForceKeyRotation)
+            {
+                //
+                // This loop doesn't need to execute in the first iteration of above loop
+                // since keyList is empty.
+                //
+                for (NvU32 j = 0; j < keyIndex; j++)
+                {
+                    if (h2dKeyList[j] == h2dKey)
+                    {
+                        bFound = NV_TRUE;
+                        break;
+                    }
+                }
+                if (!bFound)
+                {
+                    NV_ASSERT_OR_RETURN(keyIndex < CC_KEYSPACE_TOTAL_SIZE, NV_ERR_INVALID_STATE);
+                    h2dKeyList[keyIndex++] = h2dKey;
+                }
+                bFound = NV_FALSE;
+            }
+            else
+            {
+                KEY_ROTATION_STATUS state;
+                NV_ASSERT_OK_OR_RETURN(confComputeGetKeyRotationStatus(pConfCompute, h2dKey, &state));
+                if ((state == KEY_ROTATION_STATUS_PENDING) ||
+                    (state == KEY_ROTATION_STATUS_PENDING_TIMER_SUSPENDED))
+                {
+                    NV_ASSERT_OK_OR_RETURN(confComputeCheckAndPerformKeyRotation(pGpu, pConfCompute, h2dKey, d2hKey));
+                }
+            }
+        }
+    }
+
+    if (IS_GSP_CLIENT(pGpu) && bForceKeyRotation)
+    {
+        for (NvU32 j = 0; j < keyIndex; j++)
+        {
+            NvU32 h2dKey, d2hKey;
+            confComputeGetKeyPairByKey(pConfCompute, h2dKeyList[j], &h2dKey, &d2hKey);
+            NV_PRINTF(LEVEL_INFO, "Forcing key rotation on h2dKey 0x%x\n", h2dKey);
+            status = confComputeForceKeyRotation(pGpu, pConfCompute, h2dKey, d2hKey);
+            if (status != NV_OK)
+            {
+                NV_PRINTF(LEVEL_ERROR, "Forced key rotation for key 0x%x failed\n", h2dKey);
+                return status;
+            }
+        }
+    }
+    return status;
 }

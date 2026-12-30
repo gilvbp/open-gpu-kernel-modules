@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -28,6 +28,9 @@
 // This header describes the set of static GPU configuration information
 // that is collected during GSP RM init and made available to the
 // CPU RM (aka GSP client) via NV_RM_RPC_GET_GSP_STATIC_INFO() call.
+//
+
+#include "rmconfig.h"
 
 #include "ctrl/ctrl0080/ctrl0080gpu.h"
 #include "ctrl/ctrl2080/ctrl2080bios.h"
@@ -39,7 +42,7 @@
 #include "vgpu/rpc_headers.h" // MAX_GPC_COUNT
 #include "platform/chipset/chipset.h" // BUSINFO
 #include "gpu/nvbitmask.h" // NVGPU_ENGINE_CAPS_MASK_ARRAY_MAX
-
+#include "gmcapi/gmcapi_system_info.h" // NVGMC_SI_HOST_ARCH_*
 
 // VF related info for GSP-RM
 typedef struct GSP_VF_INFO
@@ -63,9 +66,7 @@ typedef struct
 
 typedef struct
 {
-    NvU32 ecidLow;
-    NvU32 ecidHigh;
-    NvU32 ecidExtended;
+    NvU64 info[2];
 } EcidManufacturingInfo;
 
 typedef struct
@@ -77,10 +78,12 @@ typedef struct
 // Fetched from GSP-RM into CPU-RM
 typedef struct GspStaticConfigInfo_t
 {
-    NvU8 grCapsBits[NV0080_CTRL_GR_CAPS_TBL_SIZE];
     NV2080_CTRL_GPU_GET_GID_INFO_PARAMS gidInfo;
     NV2080_CTRL_BIOS_GET_SKU_INFO_PARAMS SKUInfo;
     NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO_PARAMS fbRegionInfoParams;
+
+    NvBool bPdiValid;
+    NvU64 pdi;
 
     NV0080_CTRL_GPU_GET_SRIOV_CAPS_PARAMS sriovCaps;
     NvU32 sriovMaxGfid;
@@ -90,15 +93,9 @@ typedef struct GspStaticConfigInfo_t
     NvBool poisonFuseEnabled;
 
     NvU64 fb_length;
-    NvU64 fbio_mask;
-    NvU32 fb_bus_width;
-    NvU32 fb_ram_type;
-    NvU64 fbp_mask;
-    NvU32 l2_cache_size;
 
     NvU8 gpuNameString[NV2080_GPU_MAX_NAME_STRING_LENGTH];
     NvU8 gpuShortNameString[NV2080_GPU_MAX_NAME_STRING_LENGTH];
-    NvU16 gpuNameString_Unicode[NV2080_GPU_MAX_NAME_STRING_LENGTH];
     NvBool bGpuInternalSku;
     NvBool bIsQuadroGeneric;
     NvBool bIsQuadroAd;
@@ -108,6 +105,7 @@ typedef struct GspStaticConfigInfo_t
     NvBool bIsTitan;
     NvBool bIsTesla;
     NvBool bIsMobile;
+    NvBool bIsCmpSku;
     NvBool bIsGc6Rtd3Allowed;
     NvBool bIsGc8Rtd3Allowed;
     NvBool bIsGcOffRtd3Allowed;
@@ -135,16 +133,14 @@ typedef struct GspStaticConfigInfo_t
     NvBool bVbiosValid;
     NvU32 vbiosSubVendor;
     NvU32 vbiosSubDevice;
+    NvU32 vbiosRevision;       // packed 0xAABBCCDD
+    NvU32 vbiosOemRevision;    // low 8 bits are the OEM revision (EE)
 
     NvBool bPageRetirementSupported;
 
     NvBool bSplitVasBetweenServerClientRm;
 
     NvBool bClRootportNeedsNosnoopWAR;
-
-    VIRTUAL_DISPLAY_GET_NUM_HEADS_PARAMS displaylessMaxHeads;
-    VIRTUAL_DISPLAY_GET_MAX_RESOLUTION_PARAMS displaylessMaxResolution;
-    NvU64 displaylessMaxPixels;
 
     // Client handle for internal RMAPI control.
     NvHandle hInternalClient;
@@ -157,13 +153,20 @@ typedef struct GspStaticConfigInfo_t
 
     NvBool bSelfHostedMode;
     NvBool bAtsSupported;
+    NvBool bSysL2CacheCoherentMode;
 
     NvBool bIsGpuUefi;
     NvBool bIsEfiInit;
 
-    EcidManufacturingInfo ecidInfo[MAX_GROUP_COUNT];
+    EcidManufacturingInfo ecidInfo;
 
     FW_WPR_LAYOUT_OFFSET fwWprLayoutOffset;
+
+    NvBool bBusResetRequired;
+
+    NvU8   chipSubRev;
+    NvU32  emulationRev1;
+
 } GspStaticConfigInfo;
 
 // Pushed from CPU-RM to GSP-RM
@@ -185,7 +188,9 @@ typedef struct GspSystemInfo
     NvU32 PCISubDeviceID;
     NvU32 PCIRevisionID;
     NvU32 pcieAtomicsCplDeviceCapMask;
-    NvU8 oorArch;
+    NvU8 oorArch; /* RM OOR_ARCH (gpu.h), not NVGMC_SI_HOST_ARCH_* wire values */
+    NvBool bUnstableRpcs;
+    NvBool bUnstableEvents;
     NvU64 clPdbProperties;
     NvU32 Chipset;
     NvBool bGpuBehindBridge;
@@ -203,21 +208,68 @@ typedef struct GspSystemInfo
     BUSINFO chipsetIDInfo;
     ACPI_METHOD_DATA acpiMethodData;
     NvU32 hypervisorType;
+    NvU16 virtualConfigBits;
     NvBool bIsPassthru;
     NvU64 sysTimerOffsetNs;
     GSP_VF_INFO gspVFInfo;
     NvBool bIsPrimary;
+    NvBool bIsUnixHdmiFrlComplianceEnabled;
+    NvBool bHostDefaultChannelInterleavedSched;
     NvBool isGridBuild;
     GSP_PCIE_CONFIG_REG pcieConfigReg;
     NvU32 gridBuildCsp;
     NvBool bPreserveVideoMemoryAllocations;
     NvBool bTdrEventSupported;
+    NvBool bTdispEnabled;
     NvBool bFeatureStretchVblankCapable;
     NvBool bEnableDynamicGranularityPageArrays;
     NvBool bClockBoostSupported;
     NvU64  hostPageSize;
     NvBool bIsCmcBasedHws;
+    NvBool bGspNocatEnabled;
+    NvBool bS0ixSupport;
+    NvBool bWindowChannelAlwaysMapped;
+    NvU32  pciePowerControlValue;
+    NvBool bPciePowerControlPresent;
+    NvU32  pf0DeviceControl2Reg;
+    NvBool bIsCxlDevice;
+    NvBool bReserveZeroFbAddressAsRegion;
+    NvU32  defaultTimeoutUsVgpu;
+    NvU32  defaultTimeoutUsGraphicsMode;
+    NvU32  defaultTimeoutUsComputeMode;
 } GspSystemInfo;
 
+/*
+ * RM OOR_ARCH (gpu.h, NvU8 0..5) <-> NVGMC_SI_HOST_ARCH_* values placed in NVKV.
+ * Encode: write NVGMC_SI_HOST_ARCH_* into the key payload.  Decode: read that payload into RM OOR_ARCH.
+ */
+static inline NvU32 gmcapiOorArchRmToGmcapi(NvU8 rmOorArch)
+{
+    switch (rmOorArch)
+    {
+        case OOR_ARCH_X86_64:  return NVGMC_SI_HOST_ARCH_X86_64;
+        case OOR_ARCH_PPC64LE: return NVGMC_SI_HOST_ARCH_PPC64LE;
+        case OOR_ARCH_ARM:     return NVGMC_SI_HOST_ARCH_ARM;
+        case OOR_ARCH_AARCH64: return NVGMC_SI_HOST_ARCH_AARCH64;
+        case OOR_ARCH_RISCV64: return NVGMC_SI_HOST_ARCH_RISCV64;
+        case OOR_ARCH_NONE:    return NVGMC_SI_HOST_ARCH_NONE;
+        default:
+            return NVGMC_SI_HOST_ARCH_NONE;
+    }
+}
 
+static inline NvU8 gmcapiOorArchGmcapiToRm(NvU32 gmcapiOorArch)
+{
+    switch (gmcapiOorArch)
+    {
+        case NVGMC_SI_HOST_ARCH_NONE:     return OOR_ARCH_NONE;
+        case NVGMC_SI_HOST_ARCH_X86_64:   return OOR_ARCH_X86_64;
+        case NVGMC_SI_HOST_ARCH_PPC64LE:  return OOR_ARCH_PPC64LE;
+        case NVGMC_SI_HOST_ARCH_ARM:      return OOR_ARCH_ARM;
+        case NVGMC_SI_HOST_ARCH_AARCH64:  return OOR_ARCH_AARCH64;
+        case NVGMC_SI_HOST_ARCH_RISCV64:  return OOR_ARCH_RISCV64;
+        default:
+            return OOR_ARCH_NONE;
+    }
+}
 #endif /* GSP_STATIC_CONFIG_H */

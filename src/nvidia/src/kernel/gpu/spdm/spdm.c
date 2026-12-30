@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2022-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -109,6 +109,7 @@ _spdmClearContext
     portMemFree(pSpdm->pLibspdmContext);
     portMemFree(pSpdm->pLibspdmScratch);
     portMemFree(pSpdm->pAttestationCertChain);
+    portMemFree(pSpdm->pGspCertSerialNumber);
     portMemFree(pSpdm->pDeviceIOContext);
     portMemFree(pSpdm->pMsgLog);
     portMemFree(pSpdm->pTranscriptLog);
@@ -116,6 +117,7 @@ _spdmClearContext
     pSpdm->pLibspdmContext          = NULL;
     pSpdm->pLibspdmScratch          = NULL;
     pSpdm->pAttestationCertChain    = NULL;
+    pSpdm->pGspCertSerialNumber     = NULL;
     pSpdm->pDeviceIOContext         = NULL;
     pSpdm->pMsgLog                  = NULL;
     pSpdm->pTranscriptLog           = NULL;
@@ -123,6 +125,7 @@ _spdmClearContext
     pSpdm->libspdmContextSize       = 0;
     pSpdm->libspdmScratchSize       = 0;
     pSpdm->attestationCertChainSize = 0;
+    pSpdm->gspCertSerialNumberSize  = 0;
     pSpdm->msgLogMaxSize            = 0;
     pSpdm->transcriptLogSize        = 0;
 
@@ -258,91 +261,6 @@ _calcX509CertSize
     return NV_OK;
 }
 
-static NV_STATUS
-pem_write_buffer
-(
-    NvU8 const *der,
-    NvU64       derLen,
-    NvU8       *buffer,
-    NvU64       bufferLen,
-    NvU64      *bufferUsed
-)
-{
-    static const NvU8 base64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    NvU64 i, tmp, size;
-    NvU64 printed = 0;
-    NvU8 *ptr = buffer;
-
-    // Base64 encoded size
-    size = (derLen + 2) / 3 * 4;
-
-    // Add 1 byte per 64 for newline
-    size = size + (size + 63) / 64;
-
-    // Add header excluding the terminating null and footer including the null
-    size += sizeof(SPDM_PEM_BEGIN_CERTIFICATE) - 1 +
-            sizeof(SPDM_PEM_END_CERTIFICATE);
-
-    if (bufferLen < size)
-    {
-        return NV_ERR_BUFFER_TOO_SMALL;
-    }
-
-    portMemCopy(ptr, bufferLen - (ptr - buffer), SPDM_PEM_BEGIN_CERTIFICATE,
-                sizeof(SPDM_PEM_BEGIN_CERTIFICATE) - 1);
-    ptr += sizeof(SPDM_PEM_BEGIN_CERTIFICATE) - 1;
-
-    for (i = 0; (i + 2) < derLen; i += 3)
-    {
-        tmp = (der[i] << 16) | (der[i + 1] << 8) | (der[i + 2]);
-        *ptr++ = base64[(tmp >> 18) & 63];
-        *ptr++ = base64[(tmp >> 12) & 63];
-        *ptr++ = base64[(tmp >> 6) & 63];
-        *ptr++ = base64[(tmp >> 0) & 63];
-
-        printed += 4;
-        if (printed == 64)
-        {
-            *ptr++ = '\n';
-            printed = 0;
-        }
-    }
-
-    if ((i == derLen) && (printed != 0))
-    {
-        *ptr++ = '\n';
-    }
-
-    // 1 byte extra
-    if (i == (derLen - 1))
-    {
-        tmp = der[i] << 4;
-        *ptr++ = base64[(tmp >> 6) & 63];
-        *ptr++ = base64[(tmp >> 0) & 63];
-        *ptr++ = '=';
-        *ptr++ = '=';
-        *ptr++ = '\n';
-    }
-
-    // 2 byte extra
-    if (i == (derLen - 2))
-    {
-        tmp = ((der[i] << 8) | (der[i + 1])) << 2;
-        *ptr++ = base64[(tmp >> 12) & 63];
-        *ptr++ = base64[(tmp >> 6) & 63];
-        *ptr++ = base64[(tmp >> 0) & 63];
-        *ptr++ = '=';
-        *ptr++ = '\n';
-    }
-
-    portMemCopy(ptr, bufferLen - (ptr - buffer), SPDM_PEM_END_CERTIFICATE,
-                sizeof(SPDM_PEM_END_CERTIFICATE));
-    ptr += sizeof(SPDM_PEM_END_CERTIFICATE);
-
-    *bufferUsed = size;
-    return NV_OK;
-}
-
 /* ------------------------ Public Functions ------------------------------- */
 
 NV_STATUS
@@ -355,11 +273,16 @@ spdmSetupCommunicationBuffers_IMPL
     MemoryManager    *pMemoryManager = NULL;
     TRANSFER_SURFACE  surf           = {0};
     NV_STATUS         status         = NV_OK;
+    NvU64             memdescFlags   = MEMDESC_FLAGS_ALLOC_IN_UNPROTECTED_MEMORY;
+
+    memdescFlags = confComputeForceUnprotAlloc(pGpu) ?
+                   MEMDESC_FLAGS_ALLOC_IN_UNPROTECTED_MEMORY :
+                   MEMDESC_FLAGS_NONE;
 
     // Create memory descriptor for payload buffer
     status = memdescCreate(&pSpdm->pPayloadBufferMemDesc, pGpu, NV_SPDM_SYSMEM_SURFACE_SIZE_PAGE_ALIGNED,
                            NV_SPDM_SYSMEM_SURFACE_ALIGNMENT_IN_BYTES, NV_TRUE, ADDR_SYSMEM,
-                           NV_MEMORY_CACHED, MEMDESC_FLAGS_ALLOC_IN_UNPROTECTED_MEMORY);
+                           NV_MEMORY_CACHED, memdescFlags);
     if (status != NV_OK || pSpdm->pPayloadBufferMemDesc == NULL)
     {
         status = NV_ERR_INSUFFICIENT_RESOURCES;
@@ -372,8 +295,7 @@ spdmSetupCommunicationBuffers_IMPL
         goto ErrorExit;
     }
 
-    // We over-allocate since we must allocate page-aligned. Set size only to what we will use.
-    pSpdm->payloadBufferSize = NV_SPDM_SYSMEM_SURFACE_SIZE_IN_BYTES;
+    pSpdm->payloadBufferSize = spdmGetTransportSurfaceSize_HAL(pGpu, pSpdm);
 
     // Scrub surface
     SLI_LOOP_START(SLI_LOOP_FLAGS_BC_ONLY)
@@ -419,7 +341,7 @@ spdmContextInit_IMPL
     uint32_t                 maxSessionCount;
     uint8_t                  maxRetries;
     uint16_t                 reqAsymAlgo;
-    NvU8                    *pEncapCertChain;
+    NvU8                    *pEncapCertChain = NULL;
     NvU32                    encapCertChainSize;
 
     if (pGpu == NULL || pSpdm == NULL)
@@ -434,7 +356,7 @@ spdmContextInit_IMPL
     }
 
     // Allocate and initialize all required memory for context and certificates.
-    pSpdm->libspdmContextSize = libspdm_get_context_size();
+    pSpdm->libspdmContextSize = (NvU32)libspdm_get_context_size();
     pSpdm->pLibspdmContext    = portMemAllocNonPaged(pSpdm->libspdmContextSize);
 
     if (pSpdm->libspdmContextSize == 0 || pSpdm->pLibspdmContext == NULL)
@@ -460,7 +382,6 @@ spdmContextInit_IMPL
     // Get requester cert chain for mutual authentication process.
     if (spdmMutualAuthSupported(pGpu, pSpdm))
     {
-        pEncapCertChain = NULL;
         encapCertChainSize = 0;
         status = spdmGetReqEncapCertificates_HAL(pGpu, pSpdm, &pEncapCertChain, &encapCertChainSize);
 
@@ -577,7 +498,7 @@ spdmContextInit_IMPL
     }
 
     libspdm_register_device_buffer_func(pSpdm->pLibspdmContext,
-        NV_SPDM_SYSMEM_SURFACE_SIZE_IN_BYTES, NV_SPDM_SYSMEM_SURFACE_SIZE_IN_BYTES,
+        pSpdm->payloadBufferSize, pSpdm->payloadBufferSize,
         _spdmAcquireTransportBuffer, _spdmReleaseTransportBuffer,
         _spdmAcquireTransportBuffer, _spdmReleaseTransportBuffer);
 
@@ -586,7 +507,7 @@ spdmContextInit_IMPL
     // We need to wait for transport layer initialization (i.e. after device init)
     // in order to properly calculate the required scratch size.
     //
-    pSpdm->libspdmScratchSize = libspdm_get_sizeof_required_scratch_buffer(pSpdm->pLibspdmContext);
+    pSpdm->libspdmScratchSize = (NvU32)libspdm_get_sizeof_required_scratch_buffer(pSpdm->pLibspdmContext);
     pSpdm->pLibspdmScratch    = portMemAllocNonPaged(pSpdm->libspdmScratchSize);
     if (pSpdm->libspdmScratchSize == 0 || pSpdm->pLibspdmScratch == NULL)
     {
@@ -742,17 +663,6 @@ spdmStart_IMPL
             status = NV_ERR_GENERIC;
             goto ErrorExit;
         }
-        else if (heartbeatPeriodInSec != SPDM_DEFAULT_HEARTBEAT_PERIOD_IN_SEC)
-        {
-            //
-            // Do a basic check to make sure the SPDM heartbeat period agreed between
-            // Requester and Responder is expected, even if it is overridden via regkey.
-            //
-            NV_PRINTF(LEVEL_ERROR, "SPDM: Responder returned unexpected heartbeat 0x%x\n",
-                      heartbeatPeriodInSec);
-            status = NV_ERR_NOT_SUPPORTED;
-            goto ErrorExit;
-        }
 
         NV_PRINTF(LEVEL_INFO, "SPDM: Session establishment successful: sessionId 0x%x.\n",
                   pSpdm->sessionId);
@@ -761,7 +671,7 @@ spdmStart_IMPL
     }
 
     // Now that the session has been properly established, cache a log of the entire transcript.
-    pSpdm->transcriptLogSize = libspdm_get_msg_log_size(pSpdm->pLibspdmContext);
+    pSpdm->transcriptLogSize = (NvU32)libspdm_get_msg_log_size(pSpdm->pLibspdmContext);
     if (pSpdm->transcriptLogSize > pSpdm->msgLogMaxSize ||
         (size_t)pSpdm->transcriptLogSize < libspdm_get_msg_log_size(pSpdm->pLibspdmContext))
     {
@@ -822,6 +732,11 @@ spdmRetrieveExportSecret_IMPL
     // Ensure we are in valid state. Note that export master secret can only be retrieved once.
     if (pSpdm->pLibspdmContext == NULL || !pSpdm->bSessionEstablished || pSpdm->bExportSecretCleared)
     {
+        NV_PRINTF(LEVEL_ERROR,
+                  SPDM_HBEAT_LOG "RetrieveExportSecret: not ready "
+                  "(ctx=%p sessionEstablished=%u secretCleared=%u)\n",
+                  pSpdm->pLibspdmContext, pSpdm->bSessionEstablished,
+                  pSpdm->bExportSecretCleared);
         return NV_ERR_NOT_READY;
     }
 
@@ -878,7 +793,8 @@ spdmSendApplicationMessage_IMPL
     NV_STATUS status        = NV_OK;
     size_t    responseSizeT = 0;
 
-    if (pRequest == NULL || pResponse == NULL || pResponseSize == NULL ||
+    if (pSpdm == NULL || pSpdm->pLibspdmContext == NULL ||
+        pRequest == NULL || pResponse == NULL || pResponseSize == NULL ||
         requestSize < sizeof(RM_SPDM_NV_CMD_HDR) || *pResponseSize < sizeof(RM_SPDM_NV_CMD_HDR))
     {
         return NV_ERR_INVALID_PARAMETER;
@@ -890,7 +806,7 @@ spdmSendApplicationMessage_IMPL
                                                 pRequest, requestSize, pResponse, &responseSizeT));
 
     // Check for truncation on conversion back to NvU32
-    *pResponseSize = responseSizeT;
+    *pResponseSize = (NvU32)responseSizeT;
     if (*pResponseSize < responseSizeT)
     {
         return NV_ERR_OUT_OF_RANGE;
@@ -916,6 +832,8 @@ subdeviceSpdmRetrieveTranscript_IMPL
     OBJGPU *pGpu  = GPU_RES_GET_GPU(pSubdevice);
     Spdm   *pSpdm = GPU_GET_SPDM(pGpu);
 
+    NV_CHECK_OR_RETURN(LEVEL_ERROR, pSpdm != NULL, NV_ERR_INVALID_STATE);
+
     if (pSpdm->pTranscriptLog == NULL || pSpdm->transcriptLogSize == 0)
     {
         return NV_ERR_INVALID_STATE;
@@ -933,6 +851,198 @@ subdeviceSpdmRetrieveTranscript_IMPL
     pSpdmRetrieveSessionTranscriptParams->transcriptSize = pSpdm->transcriptLogSize;
 
     return NV_OK;
+}
+
+/*!
+ * Retrieves a single DER certificate out of a chain of back-to-back DER
+ * certificates.
+ *
+ * @param[in]  pGpu           Pointer to GPU object.
+ * @param[in]  pSpdm          Pointer to SPDM object.
+ * @param[in]  pCertChain     Buffer holding the concatenated DER certificates.
+ * @param[in]  certChainSize  The size of pCertChain in bytes.
+ * @param[in]  certIndex      Zero-based index of the certificate to return.
+ *                            -1 returns the last certificate in the chain.
+ * @param[out] ppCert         Set to the start of the certificate within pCertChain.
+ * @param[out] pCertSize      Set to the size of that certificate in bytes.
+ *
+ * @return  NV_OK if no error; otherwise return NV_ERR_XXXX
+ */
+NV_STATUS
+spdmGetCertFromChain_IMPL
+(
+    OBJGPU      *pGpu,
+    Spdm        *pSpdm,
+    const NvU8  *pCertChain,
+    NvU32        certChainSize,
+    NvS32        certIndex,
+    const NvU8 **ppCert,
+    NvU32       *pCertSize
+)
+{
+    size_t derCertSize;
+
+    if (pGpu == NULL || pSpdm == NULL || pCertChain == NULL ||
+        ppCert == NULL || pCertSize == NULL)
+    {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+
+    if (!libspdm_x509_get_cert_from_cert_chain(pCertChain, certChainSize,
+                                               (int32_t)certIndex, ppCert,
+                                               &derCertSize))
+    {
+        return NV_ERR_OBJECT_NOT_FOUND;
+    }
+
+    *pCertSize = (NvU32)derCertSize;
+
+    return NV_OK;
+}
+
+/*!
+ * Retrieves the serial number from a DER certificate.
+ *
+ * @param[in]     pGpu         Pointer to GPU object.
+ * @param[in]     pSpdm        Pointer to SPDM object.
+ * @param[in]     pCert        The DER certificate to parse.
+ * @param[in]     certSize     The size of pCert in bytes.
+ * @param[out]    pSerial      Buffer receiving the serial number. libspdm appends
+ *                             a NUL terminator, so the buffer must be one byte
+ *                             larger than the serial itself. Pass NULL to query
+ *                             the required size.
+ * @param[in,out] pSerialSize  On input, the size of pSerial in bytes. On output,
+ *                             the length of the serial number excluding the
+ *                             terminator, or the required buffer size when
+ *                             pSerial was NULL or too small.
+ *
+ * @return  NV_OK if no error; otherwise return NV_ERR_XXXX
+ */
+NV_STATUS
+spdmGetCertSerialNumber_IMPL
+(
+    OBJGPU     *pGpu,
+    Spdm       *pSpdm,
+    const NvU8 *pCert,
+    NvU32       certSize,
+    NvU8       *pSerial,
+    NvU32      *pSerialSize
+)
+{
+    size_t serialSize;
+
+    if (pGpu == NULL || pSpdm == NULL || pCert == NULL || pSerialSize == NULL)
+    {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+
+    //
+    // Probe for the required buffer size. libspdm counts the NUL terminator it
+    // appends, so the answer is one larger than the serial number itself.
+    //
+    serialSize = 0;
+    libspdm_x509_get_serial_number(pCert, certSize, NULL, &serialSize);
+    if (serialSize < 2)
+    {
+        return NV_ERR_INVALID_DATA;
+    }
+
+    if (pSerial == NULL)
+    {
+        *pSerialSize = (NvU32)serialSize;
+        return NV_OK;
+    }
+
+    if (*pSerialSize < serialSize)
+    {
+        *pSerialSize = (NvU32)serialSize;
+        return NV_ERR_BUFFER_TOO_SMALL;
+    }
+
+    serialSize = *pSerialSize;
+    if (!libspdm_x509_get_serial_number(pCert, certSize, pSerial, &serialSize))
+    {
+        *pSerialSize = 0;
+        return NV_ERR_INVALID_DATA;
+    }
+
+    // Report the serial number length, without the terminator libspdm added.
+    *pSerialSize = (NvU32)(serialSize - 1);
+
+    return NV_OK;
+}
+
+/*!
+ * Verifies a device certificate chain against the FSP root CA that RM ships.
+ *
+ * The chain carries its own root, but that root is only as trustworthy as the
+ * chain it came in, so verification is anchored on the FSP L1 certificate built
+ * into RM instead.
+ *
+ * @param[in] pGpu           Pointer to GPU object.
+ * @param[in] pSpdm          Pointer to SPDM object.
+ * @param[in] pCertChain     Chain of back-to-back DER certificates to verify.
+ * @param[in] certChainSize  The size of pCertChain in bytes.
+ *
+ * @return  NV_OK if the chain verifies; otherwise return NV_ERR_XXXX
+ */
+NV_STATUS
+spdmVerifyDeviceCertChain_IMPL
+(
+    OBJGPU     *pGpu,
+    Spdm       *pSpdm,
+    const NvU8 *pCertChain,
+    NvU32       certChainSize
+)
+{
+    NV_STATUS  status;
+    NvU8      *pRootCert    = NULL;
+    NvU64      rootCertSize = 0;
+
+    if (pGpu == NULL || pSpdm == NULL || pCertChain == NULL || certChainSize == 0)
+    {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+
+    // Query the size of the FSP root CA in DER form, then retrieve it.
+    status = spdmGetIndividualCertificate_HAL(pGpu, pSpdm, NV_SPDM_FSP_L1_CERTIFICATE_ID,
+                                              NV_TRUE, NULL, &rootCertSize);
+
+    if (status != NV_OK || rootCertSize == 0)
+    {
+        NV_PRINTF(LEVEL_ERROR, "Failed to query FSP root certificate size !!! \n");
+        return (status != NV_OK) ? status : NV_ERR_INVALID_DATA;
+    }
+
+    pRootCert = portMemAllocNonPaged(rootCertSize);
+
+    if (pRootCert == NULL)
+    {
+        return NV_ERR_NO_MEMORY;
+    }
+
+    status = spdmGetIndividualCertificate_HAL(pGpu, pSpdm, NV_SPDM_FSP_L1_CERTIFICATE_ID,
+                                              NV_TRUE, pRootCert, &rootCertSize);
+
+    if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR, "spdmGetIndividualCertificate() failed for FSP root cert !!! \n");
+        goto ErrorExit;
+    }
+
+    if (!libspdm_x509_verify_cert_chain(pRootCert, (size_t)rootCertSize,
+                                        pCertChain, certChainSize))
+    {
+        NV_PRINTF(LEVEL_ERROR, "libspdm_x509_verify_cert_chain() failed for device chain !!! \n");
+        status = NV_ERR_INVALID_DATA;
+
+    }
+
+ErrorExit:
+
+    portMemFree(pRootCert);
+
+    return status;
 }
 
 /*!
@@ -970,7 +1080,8 @@ spdmSetupResponderCertCtx_IMPL
     NV_SPDM_CERT_CONTEXT  *pCertCtx       = NULL;
     NV_STATUS              status;
 
-    if (pGpu == NULL || pSpdm == NULL || pCertResponder == NULL ||
+    if (pGpu == NULL || pSpdm == NULL || pSpdm->pLibspdmContext == NULL ||
+        pCertResponder == NULL ||
         pCertRespCtx == NULL || pCertCount == NULL)
     {
         return NV_ERR_INVALID_ARGUMENT;
@@ -997,14 +1108,14 @@ spdmSetupResponderCertCtx_IMPL
             return NV_ERR_INVALID_DATA;
         }
 
-        pCertCtx->pCert = pCertStartSrc;
-        pCertCtx->certSize = certSize;
-        certCount ++;
-
-        if (certCount > NV_SPDM_RESPONDER_CERT_COUNT_MAX)
+        if (certCount >= NV_SPDM_RESPONDER_CERT_COUNT_MAX)
         {
             return NV_ERR_BUFFER_TOO_SMALL;
         }
+
+        pCertCtx->pCert = pCertStartSrc;
+        pCertCtx->certSize = certSize;
+        certCount ++;
 
         pCertStartSrc += certSize;
         pCertCtx++;
@@ -1061,6 +1172,8 @@ spdmBuildCertChainDer_IMPL
 
     if (certCountResp == 0)
     {
+        // Nothing was written to the output buffer.
+        *pCertChainOutSize = 0;
         return NV_OK;
     }
 
@@ -1126,6 +1239,8 @@ spdmBuildCertChainDer_IMPL
 
         return NV_ERR_INVALID_DATA;
     }
+
+    *pCertChainOutSize = certTotalSize;
 
     return NV_OK;
 }
@@ -1197,18 +1312,20 @@ spdmBuildCertChainPem_IMPL
         //
         // Convert DER to PEM and write certificate to the output buffer
         //
-        status = pem_write_buffer(pCertCtx[certCtxIdx].pCert, pCertCtx[certCtxIdx].certSize, pCertChainOut,
-                                  remainingOutBufferSize, &certOutSize);
-        if (status != NV_OK)
+        certOutSize = remainingOutBufferSize;
+        if (!libspdm_der_to_pem(pCertCtx[certCtxIdx].pCert,
+                                pCertChainOut,
+                                pCertCtx[certCtxIdx].certSize,
+                                (size_t *)&certOutSize))
         {
-            NV_PRINTF(LEVEL_ERROR, "pem_write_buffer() failed \n");
-            return status;
+            NV_PRINTF(LEVEL_ERROR, "libspdm_der_to_pem() failed \n");
+            return NV_ERR_INVALID_DATA;
         }
 
         //
         // Keep track how much space we have left in the output buffer
         // and where the next certificate should start.
-        // Clear the last byte (NULL).
+        // Clear the last byte (NULL)
         //
         certOutSize -= 1;
         remainingOutBufferSize -= certOutSize;
@@ -1267,14 +1384,13 @@ spdmCheckRequesterIdValid_IMPL
     NvU32     requesterId
 )
 {
-    switch (requesterId)
+    if (requesterId == NV_SPDM_REQUESTER_ID_NULL || requesterId > NV_SPDM_REQUESTER_ID_LAST)
     {
-       case NV_SPDM_REQUESTER_ID_CONF_COMPUTE:
-           return NV_OK;
+        NV_PRINTF(LEVEL_ERROR, "Error, invalid NV SPDM requester id(0x%x) !!!!\n", requesterId);
+        return NV_ERR_NOT_SUPPORTED;
     }
 
-    NV_PRINTF(LEVEL_ERROR, "Error, invalid NV SPDM requester id(0x%x) !!!!\n", requesterId);
-    return NV_ERR_NOT_SUPPORTED;
+    return NV_OK;
 }
 
 /*!
@@ -1312,4 +1428,38 @@ spdmEstablishSession_IMPL
     pSpdm->nvSpdmRequesterId = requesterId;
 
     return NV_OK;
+}
+
+/*!
+ * @brief Return the active SPDM heartbeat responder for this GPU.
+ *
+ * @param[in] pGpu   GPU object pointer.
+ * @param[in] pSpdm  SPDM object pointer.
+ *
+ * @return Responder ID when heartbeat is enabled, otherwise
+ *         SPDM_HEARTBEAT_RESPONDER_UNKNOWN.
+ */
+NV_STATUS spdmGetHeartbeatResponder_IMPL
+(
+    OBJGPU *pGpu,
+    Spdm   *pSpdm,
+    NvU32  *pResponder
+)
+{
+    if (pResponder == NULL)
+    {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+
+    if (gpuIsSpdmHeartbeatEnabled(pGpu))
+    {
+        if (SPDM_HEARTBEAT_RESPONDER_DEFAULT == SPDM_HEARTBEAT_RESPONDER_SEC2)
+        {
+            *pResponder = SPDM_HEARTBEAT_RESPONDER_DEFAULT;
+            return NV_OK;
+        }
+    }
+
+   *pResponder = SPDM_HEARTBEAT_RESPONDER_UNKNOWN;
+    return NV_ERR_NOT_SUPPORTED;
 }

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2013-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2013-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -55,7 +55,6 @@
 #include "deprecated/rmapi_deprecated.h"
 #include "rmapi/rs_utils.h"
 #include "gpu/mem_mgr/vaspace_api.h"
-#include "platform/sli/sli.h"
 
 #include "nvmisc.h"
 
@@ -85,7 +84,6 @@ _gvaspaceGpuStateConstruct
     const NvU64     vaStartInternal,
     const NvU64     vaLimitInternal,
     const NvU32     flags,
-    const NvBool    bFirst,
     NvU64          *pFullPdeCoverage,
     NvU32          *pPartialPdeExpMax
 );
@@ -222,7 +220,7 @@ _gvaspacePopulatePDEentries
 );
 
 static NV_STATUS
-_gvaspaceBar1VaSpaceConstructFW
+_gvaspaceBar1VaSpaceConstruct
 (
     OBJGVASPACE *pGVAS,
     OBJGPU      *pGpu
@@ -242,7 +240,7 @@ _gvaspaceBar1VaSpaceConstructFW
 }
 
 static NV_STATUS
-_gvaspaceBar1VaSpaceConstructClient
+_gvaspaceSetSparseState
 (
     OBJGVASPACE *pGVAS,
     OBJGPU      *pGpu
@@ -252,32 +250,21 @@ _gvaspaceBar1VaSpaceConstructClient
     OBJVASPACE       *pVAS    = staticCast(pGVAS, OBJVASPACE);
     MMU_WALK_USER_CTX userCtx = {0};
 
-    if (!RMCFG_FEATURE_PLATFORM_GSP)
+    //
+    // BAR1 construction is split between GSP and CPU. Only CPU side performs the sparsification.
+    // Bail if sparsification is not requested.
+    //
+    if ((RMCFG_FEATURE_PLATFORM_GSP && (pGVAS->flags & VASPACE_FLAGS_BAR_BAR1)) ||
+        !(pGVAS->flags & VASPACE_FLAGS_SPARSIFIED))
     {
-        NV_ASSERT_OK_OR_RETURN(gvaspaceWalkUserCtxAcquire(pGVAS, pGpu, NULL, &userCtx));
-        status = mmuWalkSparsify(userCtx.pGpuState->pWalk, vaspaceGetVaStart(pVAS),
-                                 vaspaceGetVaLimit(pVAS), NV_FALSE);
-
-        gvaspaceWalkUserCtxRelease(pGVAS, &userCtx);
+        return NV_OK;
     }
 
-    return status;
-}
+    NV_ASSERT_OK_OR_RETURN(gvaspaceWalkUserCtxAcquire(pGVAS, pGpu, NULL, &userCtx));
+    status = mmuWalkSparsify(userCtx.pGpuState->pWalk, vaspaceGetVaStart(pVAS),
+                             vaspaceGetVaLimit(pVAS), NV_FALSE);
 
-static NV_STATUS
-_gvaspaceBar1VaSpaceConstruct
-(
-    OBJGVASPACE *pGVAS,
-    OBJGPU      *pGpu
-)
-{
-    NV_STATUS status = NV_OK;
-
-    status = _gvaspaceBar1VaSpaceConstructFW(pGVAS, pGpu);
-    NV_ASSERT_OR_RETURN(status == NV_OK, status);
-
-    status = _gvaspaceBar1VaSpaceConstructClient(pGVAS, pGpu);
-    NV_ASSERT_OR_RETURN(status == NV_OK, status);
+    gvaspaceWalkUserCtxRelease(pGVAS, &userCtx);
 
     return status;
 }
@@ -318,15 +305,17 @@ _gvaspaceReserveVaForClientRm
     OBJGPU      *pGpu
 )
 {
-    NV_STATUS   status = NV_OK;
-    OBJVASPACE *pVAS   = staticCast(pGVAS, OBJVASPACE);
+    NV_STATUS            status  = NV_OK;
+    OBJVASPACE          *pVAS    = staticCast(pGVAS, OBJVASPACE);
+    MMU_WALK_USER_CTX    userCtx = {0};
+    const MMU_FMT_LEVEL *pLevelFmt;
 
     //
     // Client RM needs to hold the GPU lock for any GPU it wants to RPC to.
     // We don't actually know which locks we potentially hold here, so use
     // SAFE_LOCK_UPGRADE.
     //
-    GPU_MASK gpuMask = pVAS->gpuMask;
+    GPU_MASK gpuMask = NVBIT(pVAS->pGpu->gpuInstance);
     status = rmGpuGroupLockAcquire(0, GPU_LOCK_GRP_MASK,
                 GPU_LOCK_FLAGS_SAFE_LOCK_UPGRADE, RM_LOCK_MODULES_MEM, &gpuMask);
 
@@ -344,44 +333,32 @@ _gvaspaceReserveVaForClientRm
                                    pGVAS->vaLimitServerRMOwned);
     NV_ASSERT_OR_GOTO(status == NV_OK, done);
 
-    // Loop over each GPU associated with VAS.
-    FOR_EACH_GPU_IN_MASK_UC(32, pSys, pGpu, pVAS->gpuMask)
+    status = gvaspaceWalkUserCtxAcquire(pGVAS, pGpu, NULL, &userCtx);
+    if (status != NV_OK)
     {
-        MMU_WALK_USER_CTX userCtx  = {0};
-        status = gvaspaceWalkUserCtxAcquire(pGVAS, pGpu, NULL, &userCtx);
-        if (status != NV_OK)
-        {
-            break;
-        }
-        else
-        {
-            //
-            // We're pinning only till PD0 for now to conserve memory. We don't know
-            // how much memory will be eventually consumed by leaf page tables.
-            //
-            const MMU_FMT_LEVEL *pLevelFmt =
-                   mmuFmtFindLevelWithPageShift(userCtx.pGpuState->pFmt->pRoot, GMMU_PD0_VADDR_BIT_LO);
-            status = mmuWalkReserveEntries(userCtx.pGpuState->pWalk,
-                                           pLevelFmt,
-                                           pGVAS->vaStartServerRMOwned,
-                                           pGVAS->vaLimitServerRMOwned,
-                                           NV_TRUE);
-
-            gvaspaceWalkUserCtxRelease(pGVAS, &userCtx);
-
-            if (status != NV_OK)
-            {
-                break;
-            }
-        }
-
-        status = gvaspaceCopyServerRmReservedPdesToServerRm(pGVAS, pGpu);
-        if (status != NV_OK)
-        {
-            break;
-        }
+        goto done;
     }
-    FOR_EACH_GPU_IN_MASK_UC_END
+
+    //
+    // We're pinning only till PD0 for now to conserve memory. We don't know
+    // how much memory will be eventually consumed by leaf page tables.
+    //
+    pLevelFmt = mmuFmtFindLevelWithPageShift(userCtx.pGpuState->pFmt->pRoot,
+                                             GMMU_PD0_VADDR_BIT_LO);
+    status = mmuWalkReserveEntries(userCtx.pGpuState->pWalk,
+                                   pLevelFmt,
+                                   pGVAS->vaStartServerRMOwned,
+                                   pGVAS->vaLimitServerRMOwned,
+                                   NV_TRUE);
+
+    gvaspaceWalkUserCtxRelease(pGVAS, &userCtx);
+
+    if (status != NV_OK)
+    {
+        goto done;
+    }
+
+    status = gvaspaceCopyServerRmReservedPdesToServerRm(pGVAS, pGpu);
 
 done:
     if (gpuMask != 0)
@@ -480,28 +457,19 @@ gvaspaceConstruct__IMPL
 )
 {
     OBJVASPACE      *pVAS  = staticCast(pGVAS, OBJVASPACE);
-    OBJGPU          *pGpu  = gpumgrGetGpu(gpumgrGetDefaultPrimaryGpu(pVAS->gpuMask));
+    OBJGPU          *pGpu  = pVAS->pGpu;
     NvU64            reqBigPageSize;
     NV_STATUS        status = NV_OK;
     GVAS_GPU_STATE  *pGpuState;
-    NvU32            highestBitIdx;
     NvU64            fullPdeCoverage = 0;
     NvU32            partialPdeExpMax = 0;
-    NvBool           bFirst = NV_TRUE;
     NvBool           bCallingContextPlugin;
 
     NV_ASSERT_OR_RETURN(FERMI_VASPACE_A == classId, NV_ERR_INVALID_ARGUMENT);
+    NV_ASSERT_OR_RETURN(pGpu != NULL, NV_ERR_INVALID_ARGUMENT);
 
     // Save off flags.
     pGVAS->flags = flags;
-
-    // Save off UVM mirroring flag.
-    if (flags & VASPACE_FLAGS_SET_MIRRORED)
-    {
-        NV_ASSERT_OR_RETURN(!(pGVAS->flags & VASPACE_FLAGS_BAR), NV_ERR_ILLEGAL_ACTION);
-        NV_ASSERT_OR_RETURN(!(pGVAS->flags & VASPACE_FLAGS_IS_EXTERNALLY_OWNED), NV_ERR_INVALID_ARGUMENT);
-        pGVAS->bIsMirrored = NV_TRUE;
-    }
 
     if (flags & VASPACE_FLAGS_ENABLE_FAULTING)
     {
@@ -526,11 +494,6 @@ gvaspaceConstruct__IMPL
         pGVAS->processAddrSpaceId = NV_U32_MAX;
     }
 
-    if (flags & VASPACE_FLAGS_FLA)
-    {
-        pGVAS->flags |= VASPACE_FLAGS_INVALIDATE_SCOPE_NVLINK_TLB;
-    }
-
     // Determine requested big page size based on flags.
     switch (DRF_VAL(_VASPACE, _FLAGS, _BIG_PAGE_SIZE, flags))
     {
@@ -548,32 +511,14 @@ gvaspaceConstruct__IMPL
             break;
     }
 
-    // Create per-GPU state array.
-    highestBitIdx = pVAS->gpuMask;
-    HIGHESTBITIDX_32(highestBitIdx);
-    pGVAS->pGpuStates = portMemAllocNonPaged(sizeof(*pGVAS->pGpuStates) * (highestBitIdx + 1));
-    NV_ASSERT_OR_RETURN(NULL != pGVAS->pGpuStates, NV_ERR_NO_MEMORY);
-    portMemSet(pGVAS->pGpuStates, 0, sizeof(*pGVAS->pGpuStates) * (highestBitIdx + 1));
-
     // Initialize channel group map
     mapInit(&pGVAS->chanGrpMap, portMemAllocatorGetGlobalNonPaged());
 
-    // Loop over each GPU associated with VAS.
-    FOR_EACH_GPU_IN_MASK_UC(32, pSys, pGpu, pVAS->gpuMask)
-    {
-        pGpuState = gvaspaceGetGpuState(pGVAS, pGpu);
-        status = _gvaspaceGpuStateConstruct(pGVAS, pGpu, pGpuState, reqBigPageSize,
-                                            vaStart, vaLimit,  vaStartInternal,
-                                            vaLimitInternal, flags,
-                                            bFirst,
-                                            &fullPdeCoverage, &partialPdeExpMax);
-        if (NV_OK != status)
-        {
-            break;
-        }
-        bFirst = NV_FALSE;
-    }
-    FOR_EACH_GPU_IN_MASK_UC_END
+    pGpuState = gvaspaceGetGpuState(pGVAS, pGpu);
+    status = _gvaspaceGpuStateConstruct(pGVAS, pGpu, pGpuState, reqBigPageSize,
+                                        vaStart, vaLimit,  vaStartInternal,
+                                        vaLimitInternal, flags,
+                                        &fullPdeCoverage, &partialPdeExpMax);
     if (NV_OK != status)
     {
         goto catch;
@@ -597,7 +542,6 @@ gvaspaceConstruct__IMPL
 
     if (gpuIsSplitVasManagementServerClientRmEnabled(pGpu) &&
         !(pGVAS->flags & VASPACE_FLAGS_BAR) &&
-        !(pGVAS->flags & VASPACE_FLAGS_FLA) &&
         !(pGVAS->flags & VASPACE_FLAGS_PMU) &&
         !(pGVAS->flags & VASPACE_FLAGS_HDA) &&
         !(pGVAS->flags & VASPACE_FLAGS_HWPM) &&
@@ -643,8 +587,6 @@ gvaspaceConstruct__IMPL
         NvU32               i;
 
         NV_ASSERT_OR_RETURN(!(flags & VASPACE_FLAGS_RESTRICTED_RM_INTERNAL_VALIMITS), NV_ERR_ILLEGAL_ACTION);
-
-        pGpu = gpumgrGetGpu(gpumgrGetDefaultPrimaryGpu(pVAS->gpuMask));
 
         //
         // Pick a size for partial page table ranges.
@@ -773,16 +715,20 @@ gvaspaceConstruct__IMPL
         }
     }
 
-    // Sparsify entire VAS for BAR1
     if (pGVAS->flags & VASPACE_FLAGS_BAR_BAR1)
     {
-        // Loop over each GPU associated with VAS.
-        FOR_EACH_GPU_IN_MASK_UC(32, pSys, pGpu, pVAS->gpuMask)
-        {
-            status = _gvaspaceBar1VaSpaceConstruct(pGVAS, pGpu);
-            NV_ASSERT(NV_OK == status);
-        }
-        FOR_EACH_GPU_IN_MASK_UC_END
+        status = _gvaspaceBar1VaSpaceConstruct(pGVAS, pGpu);
+        NV_ASSERT_OR_GOTO(NV_OK == status, catch);
+    }
+
+    //
+    // Sparsify entire VAS when requested.
+    // VA Spaces constructed in this mode will have their free range configured to sparse.
+    //
+    if (pGVAS->flags & VASPACE_FLAGS_SPARSIFIED)
+    {
+        status = _gvaspaceSetSparseState(pGVAS, pGpu);
+        NV_ASSERT_OR_GOTO(NV_OK == status, catch);
     }
 
 catch:
@@ -795,7 +741,7 @@ catch:
 }
 
 static void
-_gvaspaceBar1VaSpaceDestructFW
+_gvaspaceBar1VaSpaceDestruct
 (
     OBJGVASPACE *pGVAS,
     OBJGPU      *pGpu
@@ -810,7 +756,7 @@ _gvaspaceBar1VaSpaceDestructFW
 }
 
 static NV_STATUS
-_gvaspaceBar1VaSpaceDestructClient
+_gvaspaceUnsetSparseState
 (
     OBJGVASPACE *pGVAS,
     OBJGPU      *pGpu
@@ -820,66 +766,19 @@ _gvaspaceBar1VaSpaceDestructClient
     OBJVASPACE       *pVAS    = staticCast(pGVAS, OBJVASPACE);
     MMU_WALK_USER_CTX userCtx = {0};
 
-    if (!RMCFG_FEATURE_PLATFORM_GSP)
+    //
+    // BAR1 construction is split between GSP and CPU. Only CPU side performs the sparsification.
+    // Bail if sparsification is not requested.
+    //
+    if ((RMCFG_FEATURE_PLATFORM_GSP && (pGVAS->flags & VASPACE_FLAGS_BAR_BAR1)) ||
+        !(pGVAS->flags & VASPACE_FLAGS_SPARSIFIED))
     {
-
-        NV_ASSERT_OK_OR_RETURN(gvaspaceWalkUserCtxAcquire(pGVAS, pGpu, NULL, &userCtx));
-
-        status = mmuWalkUnmap(userCtx.pGpuState->pWalk, vaspaceGetVaStart(pVAS), vaspaceGetVaLimit(pVAS));
-
-        gvaspaceWalkUserCtxRelease(pGVAS, &userCtx);
+        return NV_OK;
     }
 
-    return status;
-}
-
-static NV_STATUS
-_gvaspaceBar1VaSpaceDestruct
-(
-    OBJGVASPACE *pGVAS,
-    OBJGPU      *pGpu
-)
-{
-    NV_STATUS status = NV_OK;
-
-    _gvaspaceBar1VaSpaceDestructFW(pGVAS, pGpu);
-
-    status = _gvaspaceBar1VaSpaceDestructClient(pGVAS, pGpu);
-    NV_ASSERT_OR_RETURN(status == NV_OK, status);
-
-    return status;
-}
-
-static NV_STATUS
-_gvaspaceFlaVaspaceDestruct
-(
-    OBJGVASPACE *pGVAS,
-    OBJGPU      *pGpu
-)
-{
-    NV_STATUS status = NV_OK;
-    MMU_WALK_USER_CTX userCtx = {0};
-    KernelBus *pKernelBus = GPU_GET_KERNEL_BUS(pGpu);
-    OBJVASPACE *pVAS = staticCast(pGVAS, OBJVASPACE);
-
-    gvaspaceUnpinRootPageDir(pGVAS, pGpu);
-
-    if (gvaspaceWalkUserCtxAcquire(pGVAS, pGpu, NULL, &userCtx) == NV_OK)
-    {
-        NV_ASSERT_OK_OR_RETURN(mmuWalkUnmap(userCtx.pGpuState->pWalk, vaspaceGetVaStart(pVAS), vaspaceGetVaLimit(pVAS)));
-        gvaspaceWalkUserCtxRelease(pGVAS, &userCtx);
-    }
-    else
-    {
-        NV_PRINTF(LEVEL_WARNING,
-            "Failed to acquire walk user context\n");
-    }
-
-    NV_PRINTF(LEVEL_INFO, "Releasing legacy FLA VASPACE, gpu: %x \n",
-            pGpu->gpuInstance);
-
-    pKernelBus->flaInfo.hFlaVASpace = NV01_NULL_OBJECT;
-    pKernelBus->flaInfo.pFlaVAS = NULL;
+    NV_ASSERT_OK_OR_RETURN(gvaspaceWalkUserCtxAcquire(pGVAS, pGpu, NULL, &userCtx));
+    status = mmuWalkUnmap(userCtx.pGpuState->pWalk, vaspaceGetVaStart(pVAS), vaspaceGetVaLimit(pVAS));
+    gvaspaceWalkUserCtxRelease(pGVAS, &userCtx);
 
     return status;
 }
@@ -931,66 +830,37 @@ gvaspaceDestruct_IMPL(OBJGVASPACE *pGVAS)
     }
     mapDestroy(&pGVAS->chanGrpMap);
 
-    // Destroy per-GPU state.
-    if (NULL != pGVAS->pGpuStates)
+    // Destroy the GPU state, if it was constructed.
+    if (pGVAS->gpuState.pWalk != NULL)
     {
         OBJVASPACE      *pVAS = staticCast(pGVAS, OBJVASPACE);
-        OBJGPU          *pGpu = NULL;
+        OBJGPU          *pGpu = pVAS->pGpu;
         GVAS_GPU_STATE  *pGpuState;
         NV_STATUS        status;
 
-        FOR_EACH_GPU_IN_MASK_UC(32, pSys, pGpu, pVAS->gpuMask)
+        if (pGVAS->flags & VASPACE_FLAGS_BAR_BAR1)
         {
-            // Unsparsify entire VAS for BAR1.
-            if (pGVAS->flags & VASPACE_FLAGS_BAR_BAR1)
-            {
-                status = _gvaspaceBar1VaSpaceDestruct(pGVAS, pGpu);
-                NV_ASSERT(NV_OK == status);
-            }
-
-            if (pGVAS->flags & VASPACE_FLAGS_FLA)
-            {
-                status = _gvaspaceFlaVaspaceDestruct(pGVAS, pGpu);
-                NV_ASSERT(NV_OK == status);
-            }
+            _gvaspaceBar1VaSpaceDestruct(pGVAS, pGpu);
         }
-        FOR_EACH_GPU_IN_MASK_UC_END
+
+        if (pGVAS->flags & VASPACE_FLAGS_SPARSIFIED)
+        {
+            status = _gvaspaceUnsetSparseState(pGVAS, pGpu);
+            NV_ASSERT(NV_OK == status);
+        }
 
         // Release the PDEs for the server owned portion of the VA range
-        FOR_EACH_GPU_IN_MASK_UC(32, pSys, pGpu, pVAS->gpuMask)
+        if ((IS_VIRTUAL_WITH_SRIOV(pGpu) || IS_GSP_CLIENT(pGpu)) &&
+            (0 != pGVAS->vaStartServerRMOwned))
         {
-            NvBool bClientRm = (IS_VIRTUAL_WITH_SRIOV(pGpu) || IS_GSP_CLIENT(pGpu));
-
-            if (bClientRm && (0 != pGVAS->vaStartServerRMOwned))
-            {
-                NV_ASSERT(NV_OK == _gvaspaceReleaseVaForServerRm(pGVAS, pGpu));
-            }
+            NV_ASSERT(NV_OK == _gvaspaceReleaseVaForServerRm(pGVAS, pGpu));
         }
-        FOR_EACH_GPU_IN_MASK_UC_END
 
-        FOR_EACH_GPU_IN_MASK_UC(32, pSys, pGpu, pVAS->gpuMask)
-        {
-            pGpuState = gvaspaceGetGpuState(pGVAS, pGpu);
-            _gvaspaceGpuStateDestruct(pGVAS, pGpu, pGpuState);
-        }
-        FOR_EACH_GPU_IN_MASK_UC_END
+        pGpuState = gvaspaceGetGpuState(pGVAS, pGpu);
+        _gvaspaceGpuStateDestruct(pGVAS, pGpu, pGpuState);
 
-        //
-        // Release the Big Page Table (BPT) caches *only* after all page level
-        // updates have been completed on all the GPUs in SLI. Destroying the
-        // cache on one GPU with unreleased BPT instances on another GPU can
-        // cause memory leaks in a SLI scenario. This is because in SLI, a GPU
-        // can share a BPT instance from another GPU's cache.
-        //
-        FOR_EACH_GPU_IN_MASK_UC(32, pSys, pGpu, pVAS->gpuMask)
-        {
-            pGpuState = gvaspaceGetGpuState(pGVAS, pGpu);
-            gmmuMemDescCacheFree(pGpuState);
-        }
-        FOR_EACH_GPU_IN_MASK_UC_END
-
-        portMemFree(pGVAS->pGpuStates);
-        pGVAS->pGpuStates = NULL;
+        // Release the Big Page Table (BPT) caches after the page level updates.
+        gmmuMemDescCacheFree(pGpuState);
     }
 }
 
@@ -1033,7 +903,6 @@ _gvaspaceGpuStateConstruct
     const NvU64     vaStartInternal,
     const NvU64     vaLimitInternal,
     const NvU32     flags,
-    const NvBool    bFirst,
     NvU64          *pFullPdeCoverage,
     NvU32          *pPartialPdeExpMax
 )
@@ -1057,8 +926,7 @@ _gvaspaceGpuStateConstruct
     const MEMORY_SYSTEM_STATIC_CONFIG *pMemorySystemConfig =
         kmemsysGetStaticConfig(pGpu, GPU_GET_KERNEL_MEMORY_SYSTEM(pGpu));
 
-    // Must be in UC.
-    NV_ASSERT_OR_RETURN(!gpumgrGetBcEnabledStatus(pGpu), NV_ERR_INVALID_STATE);
+    NV_CHECK_OR_RETURN(LEVEL_INFO, pKernelGmmu != NULL, NV_ERR_NOT_SUPPORTED);
 
     if (RMCFG_FEATURE_PMA &&
        (flags & VASPACE_FLAGS_PTETABLE_PMA_MANAGED))
@@ -1087,12 +955,6 @@ _gvaspaceGpuStateConstruct
     pFmt = kgmmuFmtGet(pKernelGmmu, GMMU_FMT_VERSION_DEFAULT, reqBigPageSize);
     NV_ASSERT_OR_RETURN(NULL != pFmt, NV_ERR_NOT_SUPPORTED);
     pGpuState->pFmt = pFmt;
-
-    // UVM mirroring works only with pre-Pascal format.
-    if (flags & VASPACE_FLAGS_SET_MIRRORED)
-    {
-        NV_ASSERT_OR_RETURN(GMMU_FMT_VERSION_1 == pFmt->version, NV_ERR_ILLEGAL_ACTION);
-    }
 
     // Determine GPU's page size settings.
     pageSizeMask = mmuFmtAllPageSizes(pFmt->pRoot);
@@ -1156,57 +1018,34 @@ _gvaspaceGpuStateConstruct
         vaLimitExt = NV_ALIGN_UP64(vaLimitExt + 1, mmuFmtLevelPageSize(pFmt->pRoot)) - 1;
     }
 
-    // First GPU sets the precedent.
-    if (bFirst)
+    pGVAS->bigPageSize  = bigPageSize;
+    pGVAS->compPageSize = compPageSize;
+    pGVAS->extManagedAlign = extManagedAlign;
+
+    //
+    // Determine VAS start and limit.
+    // vaStart of 0 is allowed if explicitly requested (e.g. BAR1).
+    //
+    if ((0 == vaStart) && !(flags & VASPACE_FLAGS_ALLOW_ZERO_ADDRESS))
     {
-        pGVAS->bigPageSize  = bigPageSize;
-        pGVAS->compPageSize = compPageSize;
-        pGVAS->extManagedAlign = extManagedAlign;
-
-        //
-        // Determine VAS start and limit.
-        // vaStart of 0 is allowed if explicitly requested (e.g. BAR1).
-        //
-        if ((0 == vaStart) && !(flags & VASPACE_FLAGS_ALLOW_ZERO_ADDRESS))
-        {
-            pVAS->vasStart = vaStartMin;
-        }
-        else
-        {
-            pVAS->vasStart = vaStart;
-        }
-
-        if (vaStartInt == 0)
-        {
-            vaStartInt = pVAS->vasStart;
-        }
-
-        pGVAS->vaStartInternal = vaStartInt;
-        pGVAS->vaLimitInternal = vaLimitInt;
-
-        pVAS->vasLimit         = vaLimitExt;
-        pGVAS->vaLimitInternal = vaLimitInt;
-        pGVAS->vaLimitMax      = vaLimitMax;
-        *pFullPdeCoverage      = fullPdeCoverage;
-        *pPartialPdeExpMax     = partialPdeExpMax;
+        pVAS->vasStart = vaStartMin;
     }
-    // Remaining must either match or take best-fit.
     else
     {
-        NV_ASSERT_OR_RETURN(bigPageSize == pGVAS->bigPageSize, NV_ERR_INVALID_ARGUMENT);
-        NV_ASSERT_OR_RETURN(compPageSize == pGVAS->compPageSize, NV_ERR_INVALID_ARGUMENT);
-        NV_ASSERT_OR_RETURN(extManagedAlign == pGVAS->extManagedAlign, NV_ERR_INVALID_ARGUMENT);
-        if ((0 == vaStart) && !(flags & VASPACE_FLAGS_ALLOW_ZERO_ADDRESS))
-        {
-            pVAS->vasStart = NV_MAX(pVAS->vasStart, vaStartMin);
-        }
-        pVAS->vasLimit         = NV_MIN(pVAS->vasLimit,         vaLimitExt);
-        pGVAS->vaStartInternal = NV_MAX(pGVAS->vaStartInternal, vaStartInt);
-        pGVAS->vaLimitInternal = NV_MIN(pGVAS->vaLimitInternal, vaLimitInt);
-        pGVAS->vaLimitMax      = NV_MIN(pGVAS->vaLimitMax,      vaLimitMax);
-        NV_ASSERT_OR_RETURN(*pFullPdeCoverage  == fullPdeCoverage,  NV_ERR_INVALID_ARGUMENT);
-        NV_ASSERT_OR_RETURN(*pPartialPdeExpMax == partialPdeExpMax, NV_ERR_INVALID_ARGUMENT);
+        pVAS->vasStart = vaStart;
     }
+
+    if (vaStartInt == 0)
+    {
+        vaStartInt = pVAS->vasStart;
+    }
+
+    pVAS->vasLimit         = vaLimitExt;
+    pGVAS->vaStartInternal = vaStartInt;
+    pGVAS->vaLimitInternal = vaLimitInt;
+    pGVAS->vaLimitMax      = vaLimitMax;
+    *pFullPdeCoverage      = fullPdeCoverage;
+    *pPartialPdeExpMax     = partialPdeExpMax;
 
     //
     // Create MMU walker library state.
@@ -1240,7 +1079,6 @@ _gvaspaceGpuStateDestruct
     GVAS_GPU_STATE *pGpuState
 )
 {
-    NV_ASSERT_OR_RETURN_VOID(!gpumgrGetBcEnabledStatus(pGpu));
     if (NULL != pGpuState->pRootInternal)
     {
         // Cleanup if client didn't call UnsetPageDir.
@@ -1262,132 +1100,9 @@ _gvaspaceGpuStateDestruct
         rmMemPoolRelease(pGpuState->pPageTableMemPool, pGVAS->flags);
 
     pGpuState->pWalk = NULL;
-    NV_ASSERT(NULL == pGpuState->pMirroredRoot);
 
     NV_ASSERT(NULL == listHead(&pGpuState->reservedPageTableEntries));
     listDestroy(&pGpuState->reservedPageTableEntries);
-}
-
-static void
-_gvaspaceCleanupFlaDummyPagesForFlaRange
-(
-    OBJGVASPACE    *pGVAS,
-    OBJGPU         *pGpu,
-    GVAS_GPU_STATE *pGpuState
-)
-{
-    RM_API *pRmApi = rmapiGetInterface(RMAPI_API_LOCK_INTERNAL);
-    KernelBus *pKernelBus = GPU_GET_KERNEL_BUS(pGpu);
-
-    if (pGpuState->flaDummyPage.hMemory != NV01_NULL_OBJECT)
-    {
-        portMemSet(&pGpuState->flaDummyPage.pte, 0, sizeof(pGpuState->flaDummyPage.pte));
-        pRmApi->Free(pRmApi, pKernelBus->flaInfo.hClient, pGpuState->flaDummyPage.hMemory);
-        pGpuState->flaDummyPage.hMemory =  NV01_NULL_OBJECT;
-    }
-}
-
-static NV_STATUS
-_gvaspaceAllocateFlaDummyPagesForFlaRange
-(
-    OBJGVASPACE    *pGVAS,
-    OBJGPU         *pGpu,
-    GVAS_GPU_STATE *pGpuState
-)
-{
-    NV_STATUS                   status;
-    KernelGmmu                 *pKernelGmmu = GPU_GET_KERNEL_GMMU(pGpu);
-    KernelBus                  *pKernelBus  = GPU_GET_KERNEL_BUS(pGpu);
-    const GMMU_FMT_FAMILY      *pFam = kgmmuFmtGetFamily(pKernelGmmu, pGpuState->pFmt->version);
-    NvU64                       addr;
-    NvBool                      bAcquireLock = NV_FALSE;
-    RM_API                     *pRmApi = rmapiGetInterface(RMAPI_API_LOCK_INTERNAL);
-    NV_MEMORY_ALLOCATION_PARAMS memAllocParams;
-    RsClient                   *pClient;
-    Memory                     *pMemory;
-
-    if (!kbusIsFlaDummyPageEnabled(pKernelBus))
-        return NV_OK;
-
-    portMemSet(&memAllocParams, 0, sizeof(memAllocParams));
-    memAllocParams.owner     = VAS_EHEAP_OWNER_NVRM;
-    memAllocParams.size      = RM_PAGE_SIZE_64K;
-    memAllocParams.type      = NVOS32_TYPE_IMAGE;
-    memAllocParams.attr      = DRF_DEF(OS32, _ATTR, _LOCATION, _VIDMEM) |
-                               DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG) |
-                               DRF_DEF(OS32, _ATTR, _PHYSICALITY, _CONTIGUOUS);
-    memAllocParams.flags     = NVOS32_ALLOC_FLAGS_PERSISTENT_VIDMEM |
-                               NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE;
-    memAllocParams.alignment = RM_PAGE_SIZE_64K;
-
-    NV_ASSERT_OK_OR_GOTO(status,
-       serverutilGenResourceHandle(pKernelBus->flaInfo.hClient, &pGpuState->flaDummyPage.hMemory),
-       cleanup);
-
-    //
-    // Allocate memory using vidHeapControl
-    //
-    // vidHeapControl calls should happen outside GPU locks
-    // This is a PMA requirement as memory allocation calls may invoke eviction
-    // which UVM could get stuck behind GPU lock
-    //
-    if (rmDeviceGpuLockIsOwner(pGpu->gpuInstance) || rmGpuLockIsOwner())
-    {
-        rmDeviceGpuLocksRelease(pGpu, GPUS_LOCK_FLAGS_NONE, NULL);
-        bAcquireLock = NV_TRUE;
-        pRmApi = rmapiGetInterface(RMAPI_API_LOCK_INTERNAL);
-    }
-
-    status = pRmApi->AllocWithHandle(pRmApi, pKernelBus->flaInfo.hClient, pKernelBus->flaInfo.hSubDevice,
-                                    pGpuState->flaDummyPage.hMemory, NV01_MEMORY_LOCAL_USER,
-                                    &memAllocParams, sizeof(memAllocParams));
-
-    if (bAcquireLock)
-    {
-        // Reacquire the GPU locks
-        if (rmDeviceGpuLocksAcquire(pGpu, GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_MEM) != NV_OK)
-        {
-            NV_ASSERT(0);
-            status = NV_ERR_GENERIC;
-            goto cleanup;
-        }
-        bAcquireLock = NV_FALSE;
-    }
-
-    if (status != NV_OK)
-    {
-        NV_PRINTF(LEVEL_ERROR, "failed to allocate dummy page for FLA, status: %x\n", status);
-        goto cleanup;
-    }
-
-    NV_ASSERT_OK_OR_GOTO(status,
-                         serverGetClientUnderLock(&g_resServ, pKernelBus->flaInfo.hClient, &pClient),
-                         cleanup);
-
-    NV_ASSERT_OK_OR_GOTO(status,
-                         memGetByHandle(pClient, pGpuState->flaDummyPage.hMemory, &pMemory),
-                         cleanup);
-
-    // prefill the big pte
-    const GMMU_APERTURE pgAperture = kgmmuGetMemAperture(pKernelGmmu, pMemory->pMemDesc);
-
-    nvFieldSetBool(&pFam->pte.fldValid, NV_TRUE, pGpuState->flaDummyPage.pte.v8);
-    nvFieldSetBool(&pFam->pte.fldVolatile, memdescGetVolatility(pMemory->pMemDesc),
-                    pGpuState->flaDummyPage.pte.v8);
-    gmmuFieldSetAperture(&pFam->pte.fldAperture, pgAperture,
-                            pGpuState->flaDummyPage.pte.v8);
-
-    addr = kgmmuEncodePhysAddr(pKernelGmmu, pgAperture,
-                       memdescGetPhysAddr(pMemory->pMemDesc, AT_GPU, 0),
-                       NVLINK_INVALID_FABRIC_ADDR);
-
-    gmmuFieldSetAddress(gmmuFmtPtePhysAddrFld(&pFam->pte, pgAperture), addr, pGpuState->flaDummyPage.pte.v8);
-
-    return NV_OK;
-
-cleanup:
-    _gvaspaceCleanupFlaDummyPagesForFlaRange(pGVAS, pGpu, pGpuState);
-    return status;
 }
 
 NV_STATUS
@@ -1404,8 +1119,7 @@ gvaspaceAlloc_IMPL
 )
 {
     OBJVASPACE *pVAS       = staticCast(pGVAS, OBJVASPACE);
-    OBJGPU     *pGpu       = gpumgrGetGpu(gpumgrGetDefaultPrimaryGpu(pVAS->gpuMask));
-    KernelBus  *pKernelBus = GPU_GET_KERNEL_BUS(pGpu);
+    OBJGPU     *pGpu       = pVAS->pGpu;
     NvU32       eheapFlags = 0;
     NV_STATUS   status     = NV_OK;
     OBJEHEAP   *pHeap      = pGVAS->pHeap;
@@ -1420,22 +1134,6 @@ gvaspaceAlloc_IMPL
                   "Cannot reserve VA on an externally owned VASPACE\n");
 
         return NV_ERR_NOT_SUPPORTED;
-    }
-
-    //
-    // TODO: To be removed after pKernelBus->flaInfo.pFlaVAS is removed.
-    // In case of FLA vaspace, check that fabric vaspace is not in use.
-    //
-    if ((pVAS == pKernelBus->flaInfo.pFlaVAS) && (pGpu->pFabricVAS != NULL))
-    {
-        FABRIC_VASPACE *pFabricVAS = dynamicCast(pGpu->pFabricVAS, FABRIC_VASPACE);
-
-        if (gvaspaceIsInUse(dynamicCast(pFabricVAS->pGVAS, OBJGVASPACE)))
-        {
-            NV_PRINTF(LEVEL_ERROR, "FabricVAS and FlaVAS cannot be used simultaneously! "
-                      "FlaVAS Alloc failed\n");
-            return NV_ERR_INVALID_OPERATION;
-        }
     }
 
     // Clip the input range to the original range.
@@ -1481,48 +1179,6 @@ gvaspaceAlloc_IMPL
                 }
                 // else do nothing as the ranges are disjoint
             }
-        }
-    }
-
-    //
-    // If this address space is marked as mirrored, then we will
-    // cap user allocations to be under the top PDE.
-    // If the allocations are privileged, then we will restrict the
-    // allocations to the top PDE.
-    //
-    if (pGVAS->bIsMirrored)
-    {
-        if (flags.bPrivileged)
-        {
-            //
-            // This is a kernel allocation so restrict the Allocations to
-            // the topmost PDE.
-            //
-            rangeLo = NV_MAX(rangeLo, pGVAS->vaLimitInternal -
-                                      UVM_KERNEL_PRIVILEGED_REGION_LENGTH + 1);
-            rangeHi = NV_MIN(rangeHi, pGVAS->vaLimitInternal);
-
-            // Verify the allocation range is within UVM_PRIVILEGED_REGION
-            NV_ASSERT_OR_RETURN(rangeLo >= UVM_KERNEL_PRIVILEGED_REGION_START,
-                              NV_ERR_OUT_OF_RANGE);
-            NV_ASSERT_OR_RETURN(rangeHi < UVM_KERNEL_PRIVILEGED_REGION_START +
-                                        UVM_KERNEL_PRIVILEGED_REGION_LENGTH,
-                              NV_ERR_OUT_OF_RANGE);
-        }
-        else
-        {
-            //
-            // This is a user space allocation. Restrict allocation from the last PDB
-            // because that is privileged
-            // vaRangeLo can still be based on the users override. We will return an error
-            // if the user requested for an address in the last PDE range
-            //
-            rangeHi = NV_MIN(rangeHi, pGVAS->vaLimitInternal -
-                                      UVM_KERNEL_PRIVILEGED_REGION_LENGTH);
-
-            // Verify range is not in the priviledged region.
-            NV_ASSERT_OR_RETURN(rangeHi < UVM_KERNEL_PRIVILEGED_REGION_START,
-                              NV_ERR_OUT_OF_RANGE);
         }
     }
 
@@ -1576,136 +1232,95 @@ gvaspaceAlloc_IMPL
     // VA reserved as sparse is sparsified immediately, changing its
     // unmapped state from "invalid" to "zero."
     //
-    if (flags.bSparse || (pGVAS->flags & VASPACE_FLAGS_BAR_BAR1))
+    if (flags.bSparse || (pGVAS->flags & VASPACE_FLAGS_SPARSIFIED))
     {
-        // Loop over each GPU associated with VAS.
-        FOR_EACH_GPU_IN_MASK_UC(32, pSys, pGpu, pVAS->gpuMask)
+        KernelBus         *pKernelBus = GPU_GET_KERNEL_BUS(pGpu);
+        MMU_WALK_USER_CTX  userCtx    = {0};
+
+        // Sparsify the VA range.
+        NV_ASSERT_OK_OR_GOTO(status,
+            gvaspaceWalkUserCtxAcquire(pGVAS, pGpu, pVASBlock, &userCtx),
+            catch);
+
+        status = mmuWalkSparsify(userCtx.pGpuState->pWalk, *pAddr,
+                                 *pAddr + size - 1, NV_FALSE);
+        gvaspaceWalkUserCtxRelease(pGVAS, &userCtx);
+
+        if (status != NV_OK)
         {
-            KernelBus  *pKernelBus = GPU_GET_KERNEL_BUS(pGpu);
-            MMU_WALK_USER_CTX userCtx = {0};
+            MMU_WALK_USER_CTX unmapCtx = {0};
+            NV_STATUS         acquireStatus;
 
-            // Sparsify the VA range.
-            status = gvaspaceWalkUserCtxAcquire(pGVAS, pGpu, pVASBlock, &userCtx);
-            NV_ASSERT(status == NV_OK);
+            DBG_BREAKPOINT();
 
-            if (status == NV_OK)
-            {
-                status = mmuWalkSparsify(userCtx.pGpuState->pWalk, *pAddr,
-                                         *pAddr + size - 1, NV_FALSE);
-                gvaspaceWalkUserCtxRelease(pGVAS, &userCtx);
-            }
-            if (NV_OK != status)
-            {
-                DBG_BREAKPOINT();
-                break;
-            }
+            // Unsparsify the VA range.
+            NV_ASSERT_OK_OR_GOTO(acquireStatus,
+                gvaspaceWalkUserCtxAcquire(pGVAS, pGpu, pVASBlock, &unmapCtx),
+                catch);
 
-            // Invalidate TLB to apply new sparse state.
-            kbusFlush_HAL(pGpu, pKernelBus, BUS_FLUSH_VIDEO_MEMORY  |
-                                            BUS_FLUSH_SYSTEM_MEMORY);
-            gvaspaceInvalidateTlb(pGVAS, pGpu, PTE_UPGRADE);
-        }
-        FOR_EACH_GPU_IN_MASK_UC_END
-        if (NV_OK != status)
-        {
-            FOR_EACH_GPU_IN_MASK_UC(32, pSys, pGpu, pVAS->gpuMask)
-            {
-                KernelBus  *pKernelBus = GPU_GET_KERNEL_BUS(pGpu);
-                MMU_WALK_USER_CTX userCtx = {0};
-
-                // Unsparsify the VA range.
-                NV_STATUS acquireStatus = gvaspaceWalkUserCtxAcquire(pGVAS, pGpu, pVASBlock, &userCtx);
-                NV_ASSERT(acquireStatus == NV_OK);
-                if (acquireStatus == NV_OK)
-                {
-                    // Not checking the returns status
-                    mmuWalkUnmap(userCtx.pGpuState->pWalk,
-                              pMemBlock->begin, pMemBlock->end);
-                    gvaspaceWalkUserCtxRelease(pGVAS, &userCtx);
-                }
-
-                // Invalidate TLB to apply new sparse state.
-                kbusFlush_HAL(pGpu, pKernelBus, BUS_FLUSH_VIDEO_MEMORY  |
-                                         BUS_FLUSH_SYSTEM_MEMORY);
-                gvaspaceInvalidateTlb(pGVAS, pGpu, PTE_UPGRADE);
-            }
-            FOR_EACH_GPU_IN_MASK_UC_END
-
+            // Not checking the returns status
+            mmuWalkUnmap(unmapCtx.pGpuState->pWalk,
+                      pMemBlock->begin, pMemBlock->end);
+            gvaspaceWalkUserCtxRelease(pGVAS, &unmapCtx);
             goto catch;
         }
+
+        // Invalidate TLB to apply new sparse state.
+        kbusFlush_HAL(pGpu, pKernelBus, BUS_FLUSH_VIDEO_MEMORY  |
+                                        BUS_FLUSH_SYSTEM_MEMORY);
+        gvaspaceInvalidateTlb(pGVAS, pGpu, PTE_UPGRADE);
     }
     // Pin page tables upfront for non-lazy, non-external VA reservations.
     else if (!(flags.bLazy || flags.bExternallyManaged) &&
              (0 != pVASBlock->pageSizeLockMask))
     {
-        // Loop over each GPU associated with VAS.
-        FOR_EACH_GPU_IN_MASK_UC(32, pSys, pGpu, pVAS->gpuMask)
+        NvU32             pageShift;
+        MMU_WALK_USER_CTX userCtx = {0};
+
+        NV_ASSERT_OK_OR_GOTO(status,
+            gvaspaceWalkUserCtxAcquire(pGVAS, pGpu, pVASBlock, &userCtx),
+            catch);
+
+        // Loop over each page size requested by client.
+        FOR_EACH_INDEX_IN_MASK(64, pageShift, pVASBlock->pageSizeLockMask)
         {
-            NvU32             pageShift;
-            MMU_WALK_USER_CTX userCtx = {0};
-
-            status = gvaspaceWalkUserCtxAcquire(pGVAS, pGpu, pVASBlock, &userCtx);
-            NV_ASSERT_OR_ELSE(status == NV_OK, break);
-
-
-            if (pGVAS->flags & VASPACE_FLAGS_FLA)
+            // Pre-reserve page level instances in the VA range.
+            const MMU_FMT_LEVEL *pLevelFmt =
+                mmuFmtFindLevelWithPageShift(userCtx.pGpuState->pFmt->pRoot, pageShift);
+            status = mmuWalkReserveEntries(userCtx.pGpuState->pWalk, pLevelFmt,
+                                           *pAddr, *pAddr + size - 1, NV_TRUE);
+            if (status != NV_OK)
             {
-                // currently FLA VASpace is associated with only GPU.
-                NV_ASSERT(ONEBITSET(pVAS->gpuMask));
-                status = _gvaspaceAllocateFlaDummyPagesForFlaRange(pGVAS, pGpu, userCtx.pGpuState);
-            }
-            // Loop over each page size requested by client.
-            FOR_EACH_INDEX_IN_MASK(64, pageShift, pVASBlock->pageSizeLockMask)
-            {
-                // Pre-reserve page level instances in the VA range.
-                const MMU_FMT_LEVEL *pLevelFmt =
-                    mmuFmtFindLevelWithPageShift(userCtx.pGpuState->pFmt->pRoot, pageShift);
-                status = mmuWalkReserveEntries(userCtx.pGpuState->pWalk, pLevelFmt,
-                                               *pAddr, *pAddr + size - 1, NV_TRUE);
-                if (NV_OK != status)
-                {
-                    DBG_BREAKPOINT();
-                    break;
-                }
-            }
-            FOR_EACH_INDEX_IN_MASK_END
-            gvaspaceWalkUserCtxRelease(pGVAS, &userCtx);
-
-
-            if (NV_OK != status)
-            {
+                DBG_BREAKPOINT();
                 break;
             }
         }
-        FOR_EACH_GPU_IN_MASK_UC_END
-        if (NV_OK != status)
-        {
-            // Unpin page tables for each GPU associated with VAS.
-            FOR_EACH_GPU_IN_MASK_UC(32, pSys, pGpu, pVAS->gpuMask)
-            {
-                NvU32             pageShift;
-                MMU_WALK_USER_CTX userCtx = {0};
-                NV_STATUS acquireStatus = gvaspaceWalkUserCtxAcquire(pGVAS, pGpu, pVASBlock, &userCtx);
-                NV_ASSERT_OR_ELSE(acquireStatus == NV_OK, continue);
+        FOR_EACH_INDEX_IN_MASK_END
+        gvaspaceWalkUserCtxRelease(pGVAS, &userCtx);
 
-                if (pGVAS->flags & VASPACE_FLAGS_FLA)
-                {
-                    _gvaspaceCleanupFlaDummyPagesForFlaRange(pGVAS, pGpu, userCtx.pGpuState);
-                }
-                // Loop over each page size requested by client during VA reservation.
-                FOR_EACH_INDEX_IN_MASK(64, pageShift, pVASBlock->pageSizeLockMask)
-                {
-                    // Release page level instances in the VA range.
-                    const MMU_FMT_LEVEL *pLevelFmt =
-                        mmuFmtFindLevelWithPageShift(userCtx.pGpuState->pFmt->pRoot, pageShift);
-                   // Not checking the returns status
-                   mmuWalkReleaseEntries(userCtx.pGpuState->pWalk, pLevelFmt,
-                                         pMemBlock->begin, pMemBlock->end);
-                }
-                FOR_EACH_INDEX_IN_MASK_END
-                gvaspaceWalkUserCtxRelease(pGVAS, &userCtx);
+        if (status != NV_OK)
+        {
+            MMU_WALK_USER_CTX releaseCtx = {0};
+            NV_STATUS         acquireStatus;
+
+            // Unpin the page tables reserved above.
+            NV_ASSERT_OK_OR_GOTO(acquireStatus,
+                gvaspaceWalkUserCtxAcquire(pGVAS, pGpu, pVASBlock, &releaseCtx),
+                catch);
+
+            // Loop over each page size requested by client during VA reservation.
+            FOR_EACH_INDEX_IN_MASK(64, pageShift, pVASBlock->pageSizeLockMask)
+            {
+                // Release page level instances in the VA range.
+                const MMU_FMT_LEVEL *pLevelFmt =
+                    mmuFmtFindLevelWithPageShift(releaseCtx.pGpuState->pFmt->pRoot, pageShift);
+               // Not checking the returns status
+               mmuWalkReleaseEntries(releaseCtx.pGpuState->pWalk, pLevelFmt,
+                                     pMemBlock->begin, pMemBlock->end);
             }
-            FOR_EACH_GPU_IN_MASK_UC_END
+            FOR_EACH_INDEX_IN_MASK_END
+            gvaspaceWalkUserCtxRelease(pGVAS, &releaseCtx);
+
             goto catch;
         }
     }
@@ -1723,11 +1338,12 @@ _gvaspaceInternalFree
     EMEMBLOCK    *pMemBlock
 )
 {
-    PGVAS_BLOCK   pVASBlock;
-    GVAS_MAPPING *pMapNode;
-    OBJVASPACE   *pVAS   = staticCast(pGVAS, OBJVASPACE);
-    OBJGPU       *pGpu   = gpumgrGetGpu(gpumgrGetDefaultPrimaryGpu(pVAS->gpuMask));
-    NV_STATUS     status = NV_OK;
+    PGVAS_BLOCK      pVASBlock;
+    NODE            *pMapNode;
+    OBJVASPACE      *pVAS   = staticCast(pGVAS, OBJVASPACE);
+    OBJGPU          *pGpu   = pVAS->pGpu;
+    GVAS_GPU_STATE  *pGpuState;
+    NV_STATUS        status = NV_OK;
 
     if (pGpu == NULL)
     {
@@ -1745,70 +1361,50 @@ _gvaspaceInternalFree
     // Before unmapping any CPU visible surfaces, make sure any CPU writes are flushed to L2.
     if (pGVAS->flags & VASPACE_FLAGS_BAR)
     {
-        // Loop over each GPU associated with VAS.
-        FOR_EACH_GPU_IN_MASK_UC(32, pSys, pGpu, pVAS->gpuMask)
-        {
-            KernelBus *pKernelBus = GPU_GET_KERNEL_BUS(pGpu);
-            kbusFlush_HAL(pGpu, pKernelBus, BUS_FLUSH_VIDEO_MEMORY  |
-                                            BUS_FLUSH_SYSTEM_MEMORY);
-        }
-        FOR_EACH_GPU_IN_MASK_UC_END
+        kbusFlush_HAL(pGpu, GPU_GET_KERNEL_BUS(pGpu), BUS_FLUSH_VIDEO_MEMORY  |
+                                                      BUS_FLUSH_SYSTEM_MEMORY);
     }
 
     //
     // Unmap any leaked mappings.
     //
-    btreeEnumStart(0, (NODE**)&pMapNode, &pVASBlock->pMapTree->node);
+    btreeEnumStart(0, &pMapNode, pVASBlock->pMapTree);
     while (NULL != pMapNode)
     {
-        FOR_EACH_GPU_IN_MASK_UC(32, pSys, pGpu, pMapNode->gpuMask)
-        {
-            gvaspaceUnmap(pGVAS, pGpu, pMapNode->node.keyStart, pMapNode->node.keyEnd);
-        }
-        FOR_EACH_GPU_IN_MASK_UC_END
+        gvaspaceUnmap(pGVAS, pGpu, pMapNode->keyStart, pMapNode->keyEnd);
 
-        btreeEnumStart(0, (NODE**)&pMapNode, &pVASBlock->pMapTree->node);
+        btreeEnumStart(0, &pMapNode, pVASBlock->pMapTree);
     }
 
-    // Unpin page tables for each GPU associated with VAS.
-    FOR_EACH_GPU_IN_MASK_UC(32, pSys, pGpu, pVAS->gpuMask)
+    // Unpin page tables.
+    pGpuState = gvaspaceGetGpuState(pGVAS, pGpu);
+    NV_ASSERT(NULL != pGpuState);
+
+    if (NULL != pGpuState)
     {
-        GVAS_GPU_STATE *pGpuState = gvaspaceGetGpuState(pGVAS, pGpu);
-        NvU32           pageShift;
+        NvU32 pageShift;
 
-        NV_ASSERT(NULL != pGpuState);
-
-        if (NULL != pGpuState)
+        FOR_EACH_INDEX_IN_MASK(64, pageShift, pVASBlock->pageSizeLockMask)
         {
-            FOR_EACH_INDEX_IN_MASK(64, pageShift, pVASBlock->pageSizeLockMask)
-            {
-                // Release page level instances in the VA range.
-                const MMU_FMT_LEVEL *pLevelFmt =
-                    mmuFmtFindLevelWithPageShift(pGpuState->pFmt->pRoot,
-                                                 pageShift);
+            // Release page level instances in the VA range.
+            const MMU_FMT_LEVEL *pLevelFmt =
+                mmuFmtFindLevelWithPageShift(pGpuState->pFmt->pRoot,
+                                             pageShift);
 
-                status = _gvaspaceReleaseUnreservedPTEs(pGVAS, pGpu,
-                                                        pMemBlock->begin,
-                                                        pMemBlock->end,
-                                                        pLevelFmt);
-                NV_ASSERT(NV_OK == status);
-            }
-            FOR_EACH_INDEX_IN_MASK_END
+            status = _gvaspaceReleaseUnreservedPTEs(pGVAS, pGpu,
+                                                    pMemBlock->begin,
+                                                    pMemBlock->end,
+                                                    pLevelFmt);
+            NV_ASSERT(NV_OK == status);
         }
+        FOR_EACH_INDEX_IN_MASK_END
     }
-    FOR_EACH_GPU_IN_MASK_UC_END
 
     if (!pVASBlock->flags.bSkipTlbInvalidateOnFree)
     {
-        // Invalidate TLB on each GPU associated with VAS.
-        FOR_EACH_GPU_IN_MASK_UC(32, pSys, pGpu, pVAS->gpuMask)
-        {
-            KernelBus *pKernelBus = GPU_GET_KERNEL_BUS(pGpu);
-            kbusFlush_HAL(pGpu, pKernelBus, BUS_FLUSH_VIDEO_MEMORY  |
-                                            BUS_FLUSH_SYSTEM_MEMORY);
-            gvaspaceInvalidateTlb(pGVAS, pGpu, PTE_DOWNGRADE);
-        }
-        FOR_EACH_GPU_IN_MASK_UC_END
+        kbusFlush_HAL(pGpu, GPU_GET_KERNEL_BUS(pGpu), BUS_FLUSH_VIDEO_MEMORY  |
+                                                      BUS_FLUSH_SYSTEM_MEMORY);
+        gvaspaceInvalidateTlb(pGVAS, pGpu, PTE_DOWNGRADE);
     }
 
     pGVAS->pHeap->eheapFree(pGVAS->pHeap, pMemBlock->begin);
@@ -1840,7 +1436,7 @@ gvaspaceApplyDefaultAlignment_IMPL
 )
 {
     OBJVASPACE *pVAS = staticCast(pGVAS, OBJVASPACE);
-    OBJGPU     *pGpu = gpumgrGetGpu(gpumgrGetDefaultPrimaryGpu(pVAS->gpuMask));
+    OBJGPU     *pGpu = pVAS->pGpu;
     NvU64       bigPageSize  = pGVAS->bigPageSize;
     NvU64       maxPageSize  = RM_PAGE_SIZE;
     NvU64       compPageSize = pGVAS->compPageSize;
@@ -1896,6 +1492,7 @@ gvaspaceApplyDefaultAlignment_IMPL
                 pageSizeMask |= RM_PAGE_SIZE_512M;
                 maxPageSize   = RM_PAGE_SIZE_512M;
                 break;
+
             case RM_ATTR_PAGE_SIZE_256GB:
                 NV_ASSERT_OR_RETURN(kgmmuIsPageSize256gbSupported(pKernelGmmu),
                                   NV_ERR_NOT_SUPPORTED);
@@ -2006,12 +1603,6 @@ gvaspaceGetBigPageSize_IMPL(OBJGVASPACE *pGVAS)
 }
 
 NvBool
-gvaspaceIsMirrored_IMPL(OBJGVASPACE *pGVAS)
-{
-    return pGVAS->bIsMirrored;
-}
-
-NvBool
 gvaspaceIsFaultCapable_IMPL(OBJGVASPACE *pGVAS)
 {
     return pGVAS->bIsFaultCapable;
@@ -2032,7 +1623,7 @@ gvaspaceIsAtsEnabled_IMPL(OBJGVASPACE *pGVAS)
     if (bAtsEnabled)
     {
         OBJVASPACE *pVAS = staticCast(pGVAS, OBJVASPACE);
-        OBJGPU *pGpu     = gpumgrGetGpu(gpumgrGetDefaultPrimaryGpu(pVAS->gpuMask));
+        OBJGPU *pGpu     = pVAS->pGpu;
         KernelMIGManager *pKernelMIGManager = (pGpu != NULL) ? GPU_GET_KERNEL_MIG_MANAGER(pGpu) : NULL;
 
         if ((pKernelMIGManager != NULL) && kmigmgrIsMIGMemPartitioningEnabled(pGpu, pKernelMIGManager))
@@ -2075,9 +1666,6 @@ gvaspaceGetPageDirBase_IMPL(OBJGVASPACE *pGVAS, OBJGPU *pGpu)
     MEMORY_DESCRIPTOR *pRootMem  = NULL;
     NvU32              rootSize  = 0;
 
-    NV_ASSERT_OR_RETURN(!gpumgrGetBcEnabledStatus(pGpu), NULL);
-
-
     if (pGVAS->bIsExternallyOwned)
     {
         return pGVAS->pExternalPDB;
@@ -2088,15 +1676,6 @@ gvaspaceGetPageDirBase_IMPL(OBJGVASPACE *pGVAS, OBJGPU *pGpu)
     return pRootMem;
 }
 
-MEMORY_DESCRIPTOR*
-gvaspaceGetKernelPageDirBase_IMPL(OBJGVASPACE *pGVAS, OBJGPU *pGpu)
-{
-    NV_ASSERT_OR_RETURN(!gpumgrGetBcEnabledStatus(pGpu), NULL);
-
-    GVAS_GPU_STATE *pGpuState = gvaspaceGetGpuState(pGVAS, pGpu);
-    return (MEMORY_DESCRIPTOR*)pGpuState->pMirroredRoot;
-}
-
 const GMMU_FMT *
 gvaspaceGetGmmuFmt_IMPL(OBJGVASPACE *pGVAS, OBJGPU *pGpu)
 {
@@ -2105,13 +1684,26 @@ gvaspaceGetGmmuFmt_IMPL(OBJGVASPACE *pGVAS, OBJGPU *pGpu)
     return pGpuState->pFmt;
 }
 
+NV_STATUS
+gvaspaceGetMmuWalker_IMPL(OBJGVASPACE *pGVAS, OBJGPU *pGpu, MMU_WALK **ppWalk)
+{
+    GVAS_GPU_STATE *pGpuState;
+
+    NV_ASSERT_OR_RETURN(ppWalk != NULL, NV_ERR_INVALID_ARGUMENT);
+
+    pGpuState = gvaspaceGetGpuState(pGVAS, pGpu);
+    NV_ASSERT_OR_RETURN(pGpuState != NULL, NV_ERR_INVALID_STATE);
+
+    *ppWalk = pGpuState->pWalk;
+    return NV_OK;
+}
+
 GVAS_GPU_STATE *
 gvaspaceGetGpuState_IMPL(OBJGVASPACE *pGVAS, OBJGPU *pGpu)
 {
     OBJVASPACE *pVAS = staticCast(pGVAS, OBJVASPACE);
-    NV_ASSERT_OR_RETURN(NULL != pGVAS->pGpuStates, NULL);
-    NV_ASSERT_OR_RETURN(pVAS->gpuMask & NVBIT32(pGpu->gpuInstance), NULL);
-    return pGVAS->pGpuStates + nvMaskPos32(pVAS->gpuMask, pGpu->gpuInstance);
+    NV_ASSERT_OR_RETURN(pVAS->pGpu == pGpu, NULL);
+    return &pGVAS->gpuState;
 }
 
 NV_STATUS
@@ -2123,12 +1715,6 @@ gvaspacePinRootPageDir_IMPL(OBJGVASPACE *pGVAS, OBJGPU *pGpu)
     NvU64                rootPdeCoverage;
     NvU64                vaLo;
     NvU64                vaHi;
-
-    if (NULL == pGVAS->pGpuStates)
-    {
-        // TODO: VMM must be enabled - remove once default.
-        return NV_ERR_NOT_SUPPORTED;
-    }
 
     NV_ASSERT_OK_OR_RETURN(gvaspaceWalkUserCtxAcquire(pGVAS, pGpu, NULL, &userCtx));
 
@@ -2156,12 +1742,6 @@ gvaspaceUnpinRootPageDir_IMPL(OBJGVASPACE *pGVAS, OBJGPU *pGpu)
     NvU64                rootPdeCoverage;
     NvU64                vaLo;
     NvU64                vaHi;
-
-    if (NULL == pGVAS->pGpuStates)
-    {
-        // TODO: VMM must be enabled - remove once default.
-        return;
-    }
 
     if (gvaspaceWalkUserCtxAcquire(pGVAS, pGpu, NULL, &userCtx) != NV_OK)
     {
@@ -2199,9 +1779,6 @@ gvaspaceMap_IMPL
     GVAS_BLOCK       *pVASBlock = NULL;
     NvU64             pageSize  = mmuFmtLevelPageSize(pTarget->pLevelFmt);
     MMU_WALK_USER_CTX userCtx   = {0};
-
-    // Enforce unicast.
-    NV_ASSERT_OR_RETURN(!gpumgrGetBcEnabledStatus(pGpu), NV_ERR_INVALID_STATE);
 
     // Check VA alignment.
     NV_ASSERT_OR_RETURN(0 == (vaLo       & (pageSize - 1)), NV_ERR_INVALID_ARGUMENT);
@@ -2259,9 +1836,6 @@ gvaspaceUnmap_IMPL
     GVAS_BLOCK       *pVASBlock = NULL;
     MMU_WALK_USER_CTX userCtx   = {0};
 
-    // Enforce unicast.
-    NV_ASSERT_OR_RETURN_VOID(!gpumgrGetBcEnabledStatus(pGpu));
-
     // Get VA block.
     pMemBlock = pGVAS->pHeap->eheapGetBlock(pGVAS->pHeap, vaLo, 0);
     NV_ASSERT_OR_RETURN_VOID(NULL != pMemBlock);
@@ -2273,9 +1847,7 @@ gvaspaceUnmap_IMPL
 
     NV_ASSERT_OR_RETURN_VOID(gvaspaceWalkUserCtxAcquire(pGVAS, pGpu, pVASBlock, &userCtx) == NV_OK);
 
-    if (pVASBlock->flags.bSparse || (pGVAS->flags & VASPACE_FLAGS_BAR_BAR1)
-        ||((pMemBlock->refCount >1) && (pGVAS->flags & VASPACE_FLAGS_FLA))
-       )
+    if (pVASBlock->flags.bSparse || (pGVAS->flags & VASPACE_FLAGS_SPARSIFIED))
     {
         // Return back to Sparse if that was the original state of this allocation.
         NV_ASSERT_OK(mmuWalkSparsify(userCtx.pGpuState->pWalk, vaLo, vaHi, NV_FALSE));
@@ -2288,7 +1860,7 @@ gvaspaceUnmap_IMPL
     gvaspaceWalkUserCtxRelease(pGVAS, &userCtx);
 }
 
-void
+NV_STATUS
 gvaspaceInvalidateTlb_IMPL
 (
     OBJGVASPACE         *pGVAS,
@@ -2299,8 +1871,7 @@ gvaspaceInvalidateTlb_IMPL
     OBJVASPACE *pVAS = staticCast(pGVAS, OBJVASPACE);
     NvU32      gfid  = GPU_GFID_PF;
 
-    NV_ASSERT_OR_RETURN_VOID(!gpumgrGetBcEnabledStatus(pGpu));
-    NV_ASSERT_OR_RETURN_VOID(0 != (NVBIT(pGpu->gpuInstance) & pVAS->gpuMask));
+    NV_ASSERT_OR_RETURN(pVAS->pGpu == pGpu, NV_ERR_INVALID_ARGUMENT);
 
     GVAS_GPU_STATE    *pGpuState = gvaspaceGetGpuState(pGVAS, pGpu);
     MEMORY_DESCRIPTOR *pRootMem  = NULL;
@@ -2308,10 +1879,10 @@ gvaspaceInvalidateTlb_IMPL
     NvU32              invalidation_scope = NV_GMMU_INVAL_SCOPE_ALL_TLBS;
     NvBool             bCallingContextPlugin;
 
-    NV_ASSERT_OR_RETURN_VOID(vgpuIsCallingContextPlugin(pGpu, &bCallingContextPlugin) == NV_OK);
+    NV_ASSERT_OK_OR_RETURN(vgpuIsCallingContextPlugin(pGpu, &bCallingContextPlugin));
     if (!bCallingContextPlugin)
     {
-        NV_ASSERT_OR_RETURN_VOID(vgpuGetCallingContextGfid(pGpu, &gfid) == NV_OK);
+        NV_ASSERT_OK_OR_RETURN(vgpuGetCallingContextGfid(pGpu, &gfid));
     }
 
     if (pGVAS->flags & VASPACE_FLAGS_INVALIDATE_SCOPE_NVLINK_TLB)
@@ -2328,20 +1899,14 @@ gvaspaceInvalidateTlb_IMPL
     if (pRootMem != NULL)
     {
         KernelGmmu *pKernelGmmu = GPU_GET_KERNEL_GMMU(pGpu);
-        kgmmuInvalidateTlb_HAL(pGpu, pKernelGmmu, pRootMem,
-                              pGVAS->flags,
-                              update_type, gfid,
-                              invalidation_scope);
-
-        if (pGVAS->bIsMirrored)
-        {
-            kgmmuInvalidateTlb_HAL(pGpu, pKernelGmmu,
-                                  (MEMORY_DESCRIPTOR*)pGpuState->pMirroredRoot,
-                                  pGVAS->flags,
-                                  update_type, gfid,
-                                  invalidation_scope);
-        }
+        return kgmmuInvalidateTlb_HAL(pGpu, pKernelGmmu, pRootMem,
+                                      pGVAS->flags,
+                                      update_type, gfid,
+                                      invalidation_scope,
+                                      NV_FALSE);
     }
+
+    return NV_OK;
 }
 
 NV_STATUS
@@ -2352,7 +1917,7 @@ gvaspaceGetVasInfo_IMPL
 )
 {
     OBJVASPACE          *pVAS  = staticCast(pGVAS, OBJVASPACE);
-    OBJGPU              *pGpu  = gpumgrGetGpu(gpumgrGetDefaultPrimaryGpu(pVAS->gpuMask));
+    OBJGPU              *pGpu  = pVAS->pGpu;
     KernelGmmu          *pKernelGmmu = GPU_GET_KERNEL_GMMU(pGpu);
     const MMU_FMT_LEVEL *pBigPageTable   = NULL;
     const MMU_FMT_LEVEL *pSmallPageTable = NULL;
@@ -2417,7 +1982,7 @@ gvaspaceGetPageTableInfo_IMPL
 )
 {
     OBJVASPACE              *pVAS = staticCast(pGVAS, OBJVASPACE);
-    OBJGPU                  *pGpu = gpumgrGetGpu(gpumgrGetDefaultPrimaryGpu(pVAS->gpuMask));
+    OBJGPU                  *pGpu = pVAS->pGpu;
     GVAS_GPU_STATE          *pGpuState;
     MMU_WALK                *pWalk;
     const MMU_FMT_LEVEL     *pRootFmt;
@@ -2425,22 +1990,9 @@ gvaspaceGetPageTableInfo_IMPL
     NvU32                    rootSize = 0;
     NvU32                    pteBlockIdx = 0;
     NvU32                    i;
-    NvBool                   bOrigBcState;
     NV_STATUS                rmStatus;
 
     NV_ASSERT_OR_RETURN(NULL != pParams, NV_ERR_INVALID_PARAM_STRUCT);
-
-    // Pick a specific sub-device if requested.
-    if (0 != pParams->subDeviceId)
-    {
-        pGpu = gpumgrGetGpuFromSubDeviceInst(gpuGetDeviceInstance(pGpu),
-                                             pParams->subDeviceId - 1);
-        NV_ASSERT_OR_RETURN(NULL != pGpu, NV_ERR_INVALID_ARGUMENT);
-    }
-
-    // Page tables are pinned and queried in UC. Force GPU to unicast.
-    bOrigBcState = gpumgrGetBcEnabledStatus(pGpu);
-    gpumgrSetBcEnabledStatus(pGpu, NV_FALSE);
 
     pGpuState = gvaspaceGetGpuState(pGVAS, pGpu);
     pWalk     = pGpuState->pWalk;
@@ -2448,9 +2000,6 @@ gvaspaceGetPageTableInfo_IMPL
 
     // Pin lazy page tables for WDDMv1 KMD.
     rmStatus = _gvaspacePinLazyPageTables(pGVAS, pGpu, pParams->gpuAddr);
-
-    gpumgrSetBcEnabledStatus(pGpu, bOrigBcState);
-
     NV_ASSERT_OR_RETURN((NV_OK == rmStatus), rmStatus);
 
     for (i = 0; i < pageSizeCount; i++)
@@ -2496,7 +2045,11 @@ gvaspaceGetPageTableInfo_IMPL
         // Page size supported by this page table
         pPteBlock->pageSize       = pageSize;
 
+        //
         // Phys addr of the Page Table
+        // The phys addr of the page table itself, not the address written into the page tables
+        // Not localized
+        //
         pPteBlock->ptePhysAddr    = memdescGetPhysAddr(pMemDesc, VAS_ADDRESS_TRANSLATION(pVAS), 0);
 
         // Number of bytes occupied by one PTE
@@ -2592,13 +2145,6 @@ gvaspaceGetPteInfo_IMPL
 
     NV_ASSERT_OR_RETURN(NULL != pParams, NV_ERR_INVALID_PARAM_STRUCT);
 
-    // Pick a specific sub-device if requested.
-    if (0 != pParams->subDeviceId)
-    {
-        pGpu = gpumgrGetGpuFromSubDeviceInst(gpuGetDeviceInstance(pGpu),
-                                             pParams->subDeviceId - 1);
-        NV_ASSERT_OR_RETURN(NULL != pGpu, NV_ERR_INVALID_ARGUMENT);
-    }
     pGpuState = gvaspaceGetGpuState(pGVAS, pGpu);
     pWalk     = pGpuState->pWalk;
     pFmt      = pGpuState->pFmt;
@@ -2667,8 +2213,10 @@ gvaspaceGetPteInfo_IMPL
         if ((NULL != pPhysAddr) &&
             nvFieldGetBool(&pFmt->pPte->fldValid, pte.v8))
         {
-            pAddrField = gmmuFmtPtePhysAddrFld(pFmt->pPte,
-                gmmuFieldGetAperture(&pFmt->pPte->fldAperture, pte.v8));
+            GMMU_APERTURE aperture = gmmuFieldGetAperture(&pFmt->pPte->fldAperture, pte.v8);
+            GMMU_PEER_TYPE peerType = GMMU_PEER_TYPE_LEGACY;
+
+            pAddrField = gmmuFmtPtePhysAddrFld(pFmt->pPte, pLevelFmt, aperture, peerType);
             *pPhysAddr = (RmPhysAddr)gmmuFieldGetAddress(pAddrField, pte.v8);
         }
     }
@@ -2723,220 +2271,191 @@ gvaspaceSetPteInfo_IMPL
     NV0080_CTRL_DMA_SET_PTE_INFO_PARAMS *pParams
 )
 {
-    OBJVASPACE              *pVAS = staticCast(pGVAS, OBJVASPACE);
     MemoryManager           *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
+    GVAS_GPU_STATE          *pGpuState = gvaspaceGetGpuState(pGVAS, pGpu);
+    MMU_WALK                *pWalk = pGpuState->pWalk;
+    const GMMU_FMT          *pFmt = pGpuState->pFmt;
+    const MMU_FMT_LEVEL     *pRootFmt = pFmt->pRoot;
     NvU8                     i;
-    NV_STATUS                status = NV_OK;
     NvBool                   bDowngrade = NV_FALSE;
     TRANSFER_SURFACE         surf = {0};
 
     NV_ASSERT_OR_RETURN(NULL != pParams, NV_ERR_INVALID_PARAM_STRUCT);
 
-    // Loop over each GPU associated with the VAS.
-    FOR_EACH_GPU_IN_MASK_UC(32, pSys, pGpu, pVAS->gpuMask)
+    for (i = 0; i < NV0080_CTRL_DMA_SET_PTE_INFO_PTE_BLOCKS; i++)
     {
-        GVAS_GPU_STATE      *pGpuState = gvaspaceGetGpuState(pGVAS, pGpu);
-        MMU_WALK            *pWalk     = pGpuState->pWalk;
-        const GMMU_FMT      *pFmt      = pGpuState->pFmt;
-        const MMU_FMT_LEVEL *pRootFmt  = pFmt->pRoot;
-        bDowngrade = NV_FALSE;
+        NV0080_CTRL_DMA_PTE_INFO_PTE_BLOCK *pPteBlock = NULL;
+        const MMU_FMT_LEVEL                *pLevelFmt;
+        PMEMORY_DESCRIPTOR                  pMemDesc  = NULL;
+        NvU32                               memSize   = 0;
+        GMMU_ENTRY_VALUE                    pte       = {{0}};
+        NvBool                              bValid;
+        NvBool                              bEncrypted;
+        NvBool                              bReadOnly;
+        NvBool                              bVolatile = NV_FALSE;
+        NvU32                               aperture;
+        NvU32                               pteIndex;
+        NvU64                               surfOffset;
 
-        // Skip the GPU if the caller requested a different specific sub-device.
-        if ((0 != pParams->subDeviceId) &&
-            (pGpu->subdeviceInstance != (pParams->subDeviceId - 1)))
+        //
+        // Ignore the index if a page size of 0 is specified. This is a valid
+        // check as the caller may send down 0 page size for indxes
+        // which are not of interest.
+        //
+        if (0 == pParams->pteBlocks[i].pageSize)
+            continue;
+
+        //
+        // Continue the loop if we see an unsupported page size.
+        // Ideally we should assert, but we're emulating the behavior of the old
+        // API @ref dmaSetPteInfo_GF100 here.
+        //
+        if (!(pGVAS->bigPageSize == pParams->pteBlocks[i].pageSize ||
+              RM_PAGE_SIZE_HUGE == pParams->pteBlocks[i].pageSize ||
+              RM_PAGE_SIZE_512M == pParams->pteBlocks[i].pageSize ||
+              RM_PAGE_SIZE_256G == pParams->pteBlocks[i].pageSize ||
+              RM_PAGE_SIZE == pParams->pteBlocks[i].pageSize))
         {
-            goto catchGpu;
+            continue;
         }
 
-        for (i = 0; i < NV0080_CTRL_DMA_SET_PTE_INFO_PTE_BLOCKS; i++)
+        // Query the Page Tables.
+        pLevelFmt = mmuFmtFindLevelWithPageShift(pRootFmt,
+                                                 BIT_IDX_64(pParams->pteBlocks[i].pageSize));
+        NV_ASSERT_OR_RETURN(pLevelFmt != NULL, NV_ERR_INVALID_STATE);
+
+        NV_ASSERT_OK_OR_RETURN(
+            mmuWalkGetPageLevelInfo(pWalk, pLevelFmt, pParams->gpuAddr,
+                                    (const MMU_WALK_MEMDESC**)&pMemDesc, &memSize));
+
+        // Can't set PTE for an unallocated VA.
+        NV_ASSERT_OR_RETURN(pMemDesc != NULL, NV_ERR_INVALID_ADDRESS);
+
+        pPteBlock  = &pParams->pteBlocks[i];
+
+        // Read the PTE
+        pteIndex = mmuFmtVirtAddrToEntryIndex(pLevelFmt, pParams->gpuAddr);
+
+        surf.pMemDesc = pMemDesc;
+        surf.offset = pteIndex * pLevelFmt->entrySize;
+
+        NV_ASSERT_OK_OR_RETURN(
+            memmgrMemRead(pMemoryManager, &surf, pte.v8,
+                          pLevelFmt->entrySize,
+                          TRANSFER_FLAGS_NONE));
+
+        //
+        // If any of these entries are being downgraded, we need to perform
+        // a full flush.
+        //
+        bDowngrade = isPteDowngrade(GPU_GET_KERNEL_GMMU(pGpu), pFmt, pPteBlock->pteFlags, pte);
+
+
+        // Insert the PTE fields from pParams
+
+        // Valid
+        bValid = FLD_TEST_DRF(0080, _CTRL_DMA_PTE_INFO_PARAMS_FLAGS,
+                                   _VALID, _TRUE, pPteBlock->pteFlags);
+
+        // Aperture
+        aperture = DRF_VAL(0080_CTRL, _DMA_PTE_INFO,
+                                     _PARAMS_FLAGS_APERTURE, pPteBlock->pteFlags);
+
+        // Encryption
+        bEncrypted = FLD_TEST_DRF(0080, _CTRL_DMA_PTE_INFO_PARAMS_FLAGS,
+                                       _ENCRYPTED, _TRUE, pPteBlock->pteFlags);
+
+        // Read Only
+        bReadOnly = FLD_TEST_DRF(0080, _CTRL_DMA_PTE_INFO_PARAMS_FLAGS,
+                                       _READ_ONLY, _TRUE, pPteBlock->pteFlags);
+
+        if (!FLD_TEST_DRF(0080, _CTRL_DMA_PTE_INFO_PARAMS_FLAGS,
+                _GPU_CACHED, _NOT_SUPPORTED, pPteBlock->pteFlags))
         {
-            NV0080_CTRL_DMA_PTE_INFO_PTE_BLOCK *pPteBlock = NULL;
-            const MMU_FMT_LEVEL                *pLevelFmt;
-            PMEMORY_DESCRIPTOR                  pMemDesc  = NULL;
-            NvU32                               memSize   = 0;
-            GMMU_ENTRY_VALUE                    pte       = {{0}};
-            NvBool                              bValid;
-            NvBool                              bEncrypted;
-            NvBool                              bReadOnly;
-            NvBool                              bVolatile = NV_FALSE;
-            NvU32                               aperture;
-            NvU32                               pteIndex;
-            NvU64                               surfOffset;
+            bVolatile = FLD_TEST_DRF(0080, _CTRL_DMA_PTE_INFO_PARAMS_FLAGS,
+                _GPU_CACHED, _FALSE, pPteBlock->pteFlags);
+        }
 
-            //
-            // Ignore the index if a page size of 0 is specified. This is a valid
-            // check as the caller may send down 0 page size for indxes
-            // which are not of interest.
-            //
-            if (0 == pParams->pteBlocks[i].pageSize)
-                continue;
+        if (pFmt->version == GMMU_FMT_VERSION_3)
+        {
+            NvU32 ptePcfHw  = 0;
+            NvU32 ptePcfSw  = 0;
 
-            //
-            // Continue the loop if we see an unsupported page size.
-            // Ideally we should assert, but we're emulating the behavior of the old
-            // API @ref dmaSetPteInfo_GF100 here.
-            //
-            if (!(pGVAS->bigPageSize == pParams->pteBlocks[i].pageSize ||
-                  RM_PAGE_SIZE_HUGE == pParams->pteBlocks[i].pageSize ||
-                  RM_PAGE_SIZE_512M == pParams->pteBlocks[i].pageSize ||
-                  RM_PAGE_SIZE_256G == pParams->pteBlocks[i].pageSize ||
-                  RM_PAGE_SIZE == pParams->pteBlocks[i].pageSize))
+            if (bValid)
             {
-                continue;
-            }
-
-            // Query the Page Tables.
-            pLevelFmt = mmuFmtFindLevelWithPageShift(pRootFmt,
-                                                     BIT_IDX_64(pParams->pteBlocks[i].pageSize));
-            if (NULL == pLevelFmt)
-            {
-                status = NV_ERR_INVALID_STATE;
-                NV_ASSERT_OR_GOTO(0, catchGpu);
-            }
-            status = mmuWalkGetPageLevelInfo(pWalk, pLevelFmt, pParams->gpuAddr,
-                                             (const MMU_WALK_MEMDESC**)&pMemDesc, &memSize);
-            NV_ASSERT_OR_GOTO(NV_OK == status, catchGpu);
-
-            // Can't set PTE for an unallocated VA.
-            if (NULL == pMemDesc)
-            {
-                status = NV_ERR_INVALID_ADDRESS;
-                NV_ASSERT_OR_GOTO(0, catchGpu);
-            }
-
-            pPteBlock  = &pParams->pteBlocks[i];
-
-            // Read the PTE
-            pteIndex = mmuFmtVirtAddrToEntryIndex(pLevelFmt, pParams->gpuAddr);
-
-            surf.pMemDesc = pMemDesc;
-            surf.offset = pteIndex * pLevelFmt->entrySize;
-
-            NV_ASSERT_OK_OR_GOTO(status,
-                memmgrMemRead(pMemoryManager, &surf, pte.v8,
-                              pLevelFmt->entrySize,
-                              TRANSFER_FLAGS_NONE),
-                catchGpu);
-
-            //
-            // If any of these entries are being downgraded, we need to perform
-            // a full flush.
-            //
-            bDowngrade = isPteDowngrade(GPU_GET_KERNEL_GMMU(pGpu), pFmt, pPteBlock->pteFlags, pte);
-
-
-            // Insert the PTE fields from pParams
-
-            // Valid
-            bValid = FLD_TEST_DRF(0080, _CTRL_DMA_PTE_INFO_PARAMS_FLAGS,
-                                       _VALID, _TRUE, pPteBlock->pteFlags);
-
-            // Aperture
-            aperture = DRF_VAL(0080_CTRL, _DMA_PTE_INFO,
-                                         _PARAMS_FLAGS_APERTURE, pPteBlock->pteFlags);
-
-            // Encryption
-            bEncrypted = FLD_TEST_DRF(0080, _CTRL_DMA_PTE_INFO_PARAMS_FLAGS,
-                                           _ENCRYPTED, _TRUE, pPteBlock->pteFlags);
-
-            // Read Only
-            bReadOnly = FLD_TEST_DRF(0080, _CTRL_DMA_PTE_INFO_PARAMS_FLAGS,
-                                           _READ_ONLY, _TRUE, pPteBlock->pteFlags);
-
-            if (!FLD_TEST_DRF(0080, _CTRL_DMA_PTE_INFO_PARAMS_FLAGS,
-                    _GPU_CACHED, _NOT_SUPPORTED, pPteBlock->pteFlags))
-            {
-                bVolatile = FLD_TEST_DRF(0080, _CTRL_DMA_PTE_INFO_PARAMS_FLAGS,
-                    _GPU_CACHED, _FALSE, pPteBlock->pteFlags);
-            }
-
-            if (pFmt->version == GMMU_FMT_VERSION_3)
-            {
-                NvU32 ptePcfHw  = 0;
-                NvU32 ptePcfSw  = 0;
-
-                if (bValid)
+                nvFieldSetBool(&pFmt->pPte->fldValid, NV_TRUE, pte.v8);
+                nvFieldSet32(&pFmt->pPte->fldAperture._enum.desc, aperture, pte.v8);
+                nvFieldSet32(&pFmt->pPte->fldKind, pPteBlock->kind, pte.v8);
+                ptePcfSw |= bVolatile ? (1 << SW_MMU_PCF_UNCACHED_IDX) : 0;
+                if (bReadOnly)
                 {
-                    nvFieldSetBool(&pFmt->pPte->fldValid, NV_TRUE, pte.v8);
-                    nvFieldSet32(&pFmt->pPte->fldAperture._enum.desc, aperture, pte.v8);
-                    nvFieldSet32(&pFmt->pPte->fldKind, pPteBlock->kind, pte.v8);
-                    ptePcfSw |= bVolatile ? (1 << SW_MMU_PCF_UNCACHED_IDX) : 0;
-                    if (bReadOnly)
-                    {
-                        ptePcfSw |= 1 << SW_MMU_PCF_RO_IDX;
-                        ptePcfSw |= 1 << SW_MMU_PCF_NOATOMIC_IDX;
-                    }
-                    ptePcfSw |= (1 << SW_MMU_PCF_REGULAR_IDX);
-                    ptePcfSw |= (1 << SW_MMU_PCF_ACE_IDX);
+                    ptePcfSw |= 1 << SW_MMU_PCF_RO_IDX;
+                    ptePcfSw |= 1 << SW_MMU_PCF_NOATOMIC_IDX;
                 }
-                else
-                {
-                    ptePcfSw |= (1 << SW_MMU_PCF_INVALID_IDX);
-                }
-                NV_ASSERT_OR_RETURN((kgmmuTranslatePtePcfFromSw_HAL(GPU_GET_KERNEL_GMMU(pGpu), ptePcfSw, &ptePcfHw) == NV_OK),
-                                     NV_ERR_INVALID_ARGUMENT);
-                nvFieldSet32(&pFmt->pPte->fldPtePcf, ptePcfHw, pte.v8);
+                ptePcfSw |= (1 << SW_MMU_PCF_REGULAR_IDX);
+                ptePcfSw |= (1 << SW_MMU_PCF_ACE_IDX);
             }
             else
             {
-                nvFieldSetBool(&pFmt->pPte->fldValid, bValid, pte.v8);
-                if (bValid)
+                ptePcfSw |= (1 << SW_MMU_PCF_INVALID_IDX);
+            }
+            NV_ASSERT_OR_RETURN((kgmmuTranslatePtePcfFromSw_HAL(GPU_GET_KERNEL_GMMU(pGpu), ptePcfSw, &ptePcfHw) == NV_OK),
+                                 NV_ERR_INVALID_ARGUMENT);
+            nvFieldSet32(&pFmt->pPte->fldPtePcf, ptePcfHw, pte.v8);
+        }
+        else
+        {
+            nvFieldSetBool(&pFmt->pPte->fldValid, bValid, pte.v8);
+            if (bValid)
+            {
+                nvFieldSet32(&pFmt->pPte->fldAperture._enum.desc, aperture, pte.v8);
+                nvFieldSetBool(&pFmt->pPte->fldEncrypted, bEncrypted, pte.v8);
+                nvFieldSetBool(&pFmt->pPte->fldReadOnly, bReadOnly, pte.v8);
+                nvFieldSetBool(&pFmt->pPte->fldVolatile, bVolatile, pte.v8);
+
+                //
+                // gmmuFmtInitPteCompTags assumes that lower/upper half of CTL is
+                // determined by the surfOffset passed in.
+                // We calculate the surface offset here based on the pteIndex to
+                // match the pre-GM20X behavior of selecting half based on VA alignment.
+                //
+                // compPageIndexLo/Hi are also set to always allow compression on
+                // the page index we are overriding. The 2MB page require 0x20 comptags to be
+                // contiguous, so set the endPage limit proprerly as well.
+                //
+                if (memmgrIsKind_HAL(pMemoryManager, FB_IS_KIND_COMPRESSIBLE, pPteBlock->kind))
                 {
-                    nvFieldSet32(&pFmt->pPte->fldAperture._enum.desc, aperture, pte.v8);
-                    nvFieldSetBool(&pFmt->pPte->fldEncrypted, bEncrypted, pte.v8);
-                    nvFieldSetBool(&pFmt->pPte->fldReadOnly, bReadOnly, pte.v8);
-                    nvFieldSetBool(&pFmt->pPte->fldVolatile, bVolatile, pte.v8);
+                    COMPR_INFO                comprInfo;
+                    const GMMU_FIELD_ADDRESS *pAddrField = gmmuFmtPtePhysAddrFld(pFmt->pPte,
+                                                                                 pLevelFmt,
+                                                                                 gmmuFieldGetAperture(&pFmt->pPte->fldAperture, pte.v8),
+                                                                                 GMMU_PEER_TYPE_LEGACY);
+                    RmPhysAddr                physAddr = (RmPhysAddr)gmmuFieldGetAddress(pAddrField, pte.v8);
 
-                    //
-                    // gmmuFmtInitPteCompTags assumes that lower/upper half of CTL is
-                    // determined by the surfOffset passed in.
-                    // We calculate the surface offset here based on the pteIndex to
-                    // match the pre-GM20X behavior of selecting half based on VA alignment.
-                    //
-                    // compPageIndexLo/Hi are also set to always allow compression on
-                    // the page index we are overriding. The 2MB page require 0x20 comptags to be
-                    // contiguous, so set the endPage limit proprerly as well.
-                    //
-                    if (memmgrIsKind_HAL(pMemoryManager, FB_IS_KIND_COMPRESSIBLE, pPteBlock->kind))
-                    {
-                        COMPR_INFO                comprInfo;
-                        const GMMU_FIELD_ADDRESS *pAddrField = gmmuFmtPtePhysAddrFld(pFmt->pPte,
-                                                                                     gmmuFieldGetAperture(&pFmt->pPte->fldAperture, pte.v8));
-                        RmPhysAddr                physAddr = (RmPhysAddr)gmmuFieldGetAddress(pAddrField, pte.v8);
-
-                        surfOffset = pteIndex * pPteBlock->pageSize;
-                        NV_CHECK_OK_OR_RETURN(LEVEL_ERROR, memmgrFillComprInfo(pGpu, pMemoryManager, pPteBlock->pageSize, 1, pPteBlock->kind,
-                                                                               surfOffset, pPteBlock->comptagLine, &comprInfo));
-                        kgmmuFieldSetKindCompTags(GPU_GET_KERNEL_GMMU(pGpu), pFmt, pLevelFmt, &comprInfo, physAddr, surfOffset, pteIndex, pte.v8);
-                    }
-                    else
-                    {
-                        nvFieldSet32(&pFmt->pPte->fldKind, pPteBlock->kind, pte.v8);
-                    }
+                    surfOffset = pteIndex * pPteBlock->pageSize;
+                    NV_CHECK_OK_OR_RETURN(LEVEL_ERROR, memmgrFillComprInfo(pGpu, pMemoryManager, pPteBlock->pageSize, 1, pPteBlock->kind,
+                                                                           surfOffset, pPteBlock->comptagLine, &comprInfo));
+                    kgmmuFieldSetKindCompTags(GPU_GET_KERNEL_GMMU(pGpu), pFmt, pLevelFmt, &comprInfo, physAddr, surfOffset, pteIndex, pte.v8);
+                }
+                else
+                {
+                    nvFieldSet32(&pFmt->pPte->fldKind, pPteBlock->kind, pte.v8);
                 }
             }
-
-            // Copy back the overwritten values to the actual PTE memory
-            NV_ASSERT_OK_OR_GOTO(status,
-                memmgrMemWrite(pMemoryManager, &surf, pte.v8,
-                               pLevelFmt->entrySize,
-                               TRANSFER_FLAGS_NONE),
-                catchGpu);
-
         }
 
-        // Invalidate TLB
-        gvaspaceInvalidateTlb(pGVAS, pGpu, bDowngrade ? PTE_DOWNGRADE : PTE_UPGRADE);
+        // Copy back the overwritten values to the actual PTE memory
+        NV_ASSERT_OK_OR_RETURN(
+            memmgrMemWrite(pMemoryManager, &surf, pte.v8,
+                           pLevelFmt->entrySize,
+                           TRANSFER_FLAGS_NONE));
 
-catchGpu:
-        if (NV_OK != status)
-        {
-            break;
-        }
     }
-    FOR_EACH_GPU_IN_MASK_UC_END
 
-    return status;
+    // Invalidate TLB
+    gvaspaceInvalidateTlb(pGVAS, pGpu, bDowngrade ? PTE_DOWNGRADE : PTE_UPGRADE);
+
+    return NV_OK;
 }
 
 static void
@@ -3078,13 +2597,12 @@ gvaspaceExternalRootDirCommit_IMPL
             NV_ASSERT_OR_RETURN(!"invalid aperture", NV_ERR_INVALID_ARGUMENT);
     }
 
-    NV_ASSERT_OR_RETURN(!pGVAS->bIsMirrored, NV_ERR_NOT_SUPPORTED);
     // Ensure new page directory is not smaller than RM-managed region of the VA heap.
     vaLimitOld = pVAS->vasLimit;
     vaLimitNew = mmuFmtEntryIndexVirtAddrHi(pGpuState->pFmt->pRoot, 0, pParams->numEntries - 1);
 
-    NV_ASSERT_OR_RETURN(vaLimitNew >= pGVAS->vaLimitInternal, NV_ERR_INVALID_ARGUMENT);
-    NV_ASSERT_OR_RETURN(vaLimitNew <= pGVAS->vaLimitMax,      NV_ERR_INVALID_ARGUMENT);
+    NV_CHECK_OR_RETURN(LEVEL_ERROR, vaLimitNew >= pGVAS->vaLimitInternal, NV_ERR_INVALID_ARGUMENT);
+    NV_CHECK_OR_RETURN(LEVEL_ERROR, vaLimitNew <= pGVAS->vaLimitMax,      NV_ERR_INVALID_ARGUMENT);
 
     // We have to truncate this later so we check for overflow here
     NV_ASSERT_OR_RETURN((NvU64)pParams->numEntries * (NvU64)pGpuState->pFmt->pRoot->entrySize <= NV_U32_MAX,
@@ -3196,14 +2714,10 @@ gvaspaceExternalRootDirCommit_IMPL
         mmuWalkGetPageLevelInfo(pGpuState->pWalk, pGpuState->pFmt->pRoot, 0,
                                 (const MMU_WALK_MEMDESC**)&pGpuState->pRootInternal,
                                 &rootSizeOld);
-        NV_ASSERT(NULL != pGpuState->pRootInternal);
+        NV_CHECK_OR_ELSE(LEVEL_ERROR, NULL != pGpuState->pRootInternal,
+            status = NV_ERR_INVALID_STATE; goto catch);
 
-        // TODO: Proper refcount with memdesc cleanup - inverse of memdescFree/memdescDestroy.
-        ++pGpuState->pRootInternal->RefCount;
-        if (pGpuState->pRootInternal->Allocated > 0)
-        {
-            ++pGpuState->pRootInternal->Allocated;
-        }
+        memdescAddRef(pGpuState->pRootInternal);
     }
 
     //
@@ -3321,8 +2835,7 @@ gvaspaceExternalRootDirRevoke_IMPL
         return status;
     }
 
-    NV_ASSERT_OR_RETURN(!pGVAS->bIsMirrored, NV_ERR_NOT_SUPPORTED);
-    NV_ASSERT_OR_RETURN(NULL != pGpuState->pRootInternal, NV_ERR_INVALID_STATE);
+    NV_CHECK_OR_RETURN(LEVEL_ERROR, NULL != pGpuState->pRootInternal, NV_ERR_INVALID_STATE);
 
     pRootMemNew = pGpuState->pRootInternal;
     rootSizeNew = (NvU32)pRootMemNew->Size;
@@ -3380,12 +2893,11 @@ gvaspaceResize_IMPL
     NV0080_CTRL_DMA_SET_VA_SPACE_SIZE_PARAMS *pParams
 )
 {
-    OBJGPU         *pGpu = NULL;
     OBJVASPACE     *pVAS = staticCast(pGVAS, OBJVASPACE);
+    OBJGPU         *pGpu = pVAS->pGpu;
     NvU64           vaLimitNew;
     NV_STATUS       status = NV_OK;
 
-    NV_ASSERT_OR_RETURN(!pGVAS->bIsMirrored, NV_ERR_NOT_SUPPORTED);
     NV_ASSERT_OR_RETURN(!(pGVAS->flags & VASPACE_FLAGS_SHARED_MANAGEMENT),
                      NV_ERR_NOT_SUPPORTED);
 
@@ -3406,8 +2918,8 @@ gvaspaceResize_IMPL
     }
 
     // Shrinking VAS space is not currently supported.
-    NV_ASSERT_OR_RETURN(vaLimitNew >= pVAS->vasLimit,    NV_ERR_INVALID_LIMIT);
-    NV_ASSERT_OR_RETURN(vaLimitNew <= pGVAS->vaLimitMax, NV_ERR_INVALID_LIMIT);
+    NV_CHECK_OR_RETURN(LEVEL_ERROR, vaLimitNew >= pVAS->vasLimit,    NV_ERR_INVALID_LIMIT);
+    NV_CHECK_OR_RETURN(LEVEL_ERROR, vaLimitNew <= pGVAS->vaLimitMax, NV_ERR_INVALID_LIMIT);
 
     if (gvaspaceIsInternalVaRestricted(pGVAS))
     {
@@ -3427,8 +2939,8 @@ gvaspaceResize_IMPL
     pGVAS->pHeap->eheapFree(pGVAS->pHeap, pGVAS->vaLimitMax);
     NV_ASSERT_OK_OR_RETURN(_gvaspaceReserveTopForGrowth(pGVAS));
 
-    // Loop over each GPU associated with the VAS.
-    FOR_EACH_GPU_IN_MASK_UC(32, pSys, pGpu, pVAS->gpuMask)
+    // If the root has not been allocated yet it will use the new limit later.
+    if (gvaspaceGetPageDirBase(pGVAS, pGpu) != NULL)
     {
         GVAS_GPU_STATE           *pGpuState = gvaspaceGetGpuState(pGVAS, pGpu);
         MMU_WALK_USER_CTX         userCtx  = {0};
@@ -3437,12 +2949,6 @@ gvaspaceResize_IMPL
         MMU_WALK_MEMDESC         *pRootMem = NULL;
         NvU32                     rootSize = 0;
         NvBool                    bChanged = NV_FALSE;
-
-        // If root has not been allocated yet it will use the new limit later.
-        if (NULL == gvaspaceGetPageDirBase(pGVAS, pGpu))
-        {
-            goto doneGpu;
-        }
 
         // Acquire walker context.
         NV_ASSERT_OK_OR_GOTO(status,
@@ -3499,12 +3005,7 @@ doneGpu:
         {
             gvaspaceWalkUserCtxRelease(pGVAS, &userCtx);
         }
-        if (NV_OK != status)
-        {
-            break;
-        }
     }
-    FOR_EACH_GPU_IN_MASK_UC_END
 
 done:
     if (NV_OK == status)
@@ -3540,7 +3041,7 @@ _gmmuWalkCBMapSingleEntry
 
     NV_PRINTF(LEVEL_INFO, "[GPU%u]: PA 0x%llX, Entries 0x%X-0x%X\n",
               pUserCtx->pGpu->gpuInstance,
-              memdescGetPhysAddr(pMemDesc, AT_GPU, 0), entryIndexLo,
+              memdescGetPtePhysAddr(pMemDesc, AT_GPU, 0), entryIndexLo,
               entryIndexHi);
 
     NV_ASSERT_OR_RETURN_VOID(entryIndexLo == entryIndexHi);
@@ -3772,9 +3273,6 @@ gvaspaceWalkUserCtxAcquire_IMPL
         return NV_ERR_INVALID_STATE;
     }
 
-    // Must be UC.
-    NV_ASSERT(!gpumgrGetBcEnabledStatus(pGpu));
-
     // If current context is non-NULL, a previous release was missed.
     NV_ASSERT_OR_RETURN(NULL == mmuWalkGetUserCtx(pGpuState->pWalk), NV_ERR_INVALID_STATE);
 
@@ -3948,84 +3446,14 @@ gvaspaceGetPageLevelInfo_IMPL
     NV90F1_CTRL_VASPACE_GET_PAGE_LEVEL_INFO_PARAMS *pParams
 )
 {
-    OBJVASPACE          *pVAS       = staticCast(pGVAS, OBJVASPACE);
-    MMU_WALK            *pWalk      = NULL;
-    const MMU_FMT_LEVEL *pLevelFmt  = NULL;
-    const MMU_FMT_LEVEL *pTargetFmt = NULL;
-    NvU32                level      = 0;
-    NvU32                sublevel   = 0;
-    GVAS_GPU_STATE      *pGpuState;
+    OBJVASPACE     *pVAS = staticCast(pGVAS, OBJVASPACE);
+    GVAS_GPU_STATE *pGpuState;
 
-    if (NULL == pGVAS->pGpuStates)
-    {
-        // TODO: VMM must be enabled - remove once default.
-        return NV_ERR_NOT_SUPPORTED;
-    }
+    pGpuState = gvaspaceGetGpuState(pGVAS, pGpu);
+    NV_ASSERT_OR_RETURN(pGpuState != NULL, NV_ERR_INVALID_ARGUMENT);
 
-    pGpuState  = gvaspaceGetGpuState(pGVAS, pGpu);
-    NV_ASSERT_OR_RETURN(NULL != pGpuState, NV_ERR_INVALID_ARGUMENT);
-
-    pWalk      = pGpuState->pWalk;
-    pLevelFmt  = pGpuState->pFmt->pRoot;
-
-    pTargetFmt = mmuFmtFindLevelWithPageShift(pLevelFmt, BIT_IDX_64(pParams->pageSize));
-    NV_ASSERT_OR_RETURN(NULL != pTargetFmt, NV_ERR_INVALID_ARGUMENT);
-
-    for (level = 0; NULL != pLevelFmt; ++level)
-    {
-        MEMORY_DESCRIPTOR *pMemDesc = NULL;
-        NvU32              memSize  = 0;
-
-        NV_ASSERT_OR_RETURN(level < GMMU_FMT_MAX_LEVELS, NV_ERR_INVALID_STATE);
-
-        NV_ASSERT_OK_OR_RETURN(
-            mmuWalkGetPageLevelInfo(pWalk, pLevelFmt, pParams->virtAddress,
-                                    (const MMU_WALK_MEMDESC**)&pMemDesc, &memSize));
-        if (NULL == pMemDesc)
-        {
-            break;
-        }
-
-        pParams->levels[level].pFmt = (MMU_FMT_LEVEL *) pLevelFmt;
-        pParams->levels[level].size = memSize;
-
-        // Copy level formats
-        portMemCopy((void *)&(pParams->levels[level].levelFmt), sizeof(MMU_FMT_LEVEL), (void *)pLevelFmt, sizeof(MMU_FMT_LEVEL));
-
-        for (sublevel = 0; (sublevel < MMU_FMT_MAX_SUB_LEVELS) && (sublevel < pLevelFmt->numSubLevels); sublevel++)
-        {
-            portMemCopy((void *)&(pParams->levels[level].sublevelFmt[sublevel]), sizeof(MMU_FMT_LEVEL), (void *)(pLevelFmt->subLevels + sublevel), sizeof(MMU_FMT_LEVEL));
-        }
-
-        pParams->levels[level].physAddress =
-            memdescGetPhysAddr(pMemDesc, VAS_ADDRESS_TRANSLATION(pVAS), 0);
-
-        switch (memdescGetAddressSpace(pMemDesc))
-        {
-            case ADDR_FBMEM:
-                pParams->levels[level].aperture = GMMU_APERTURE_VIDEO;
-                break;
-            case ADDR_SYSMEM:
-                if (NV_MEMORY_CACHED == memdescGetCpuCacheAttrib(pMemDesc))
-                {
-                    pParams->levels[level].aperture = GMMU_APERTURE_SYS_COH;
-                }
-                else
-                {
-                    pParams->levels[level].aperture = GMMU_APERTURE_SYS_NONCOH;
-                }
-                break;
-            default:
-                NV_ASSERT_OR_RETURN(0, NV_ERR_INVALID_STATE);
-        }
-
-        pParams->levels[level].entryIndex = mmuFmtVirtAddrToEntryIndex(pLevelFmt, pParams->virtAddress);
-        pLevelFmt = mmuFmtGetNextLevel(pLevelFmt, pTargetFmt);
-    }
-
-    pParams->numLevels = level;
-
-    return NV_OK;
+    return vaspaceGetPageLevelInfoCommon(pVAS, pGpuState->pWalk, pGpuState->pFmt->pRoot, pParams->virtAddress,
+                                         pParams->pageSize, &pParams->numLevels, pParams->levels);
 }
 
 NV_STATUS
@@ -4149,54 +3577,6 @@ done:
     return status;
 }
 
-static NV_STATUS
-_gvaspaceControl_Prolog
-(
-    VaSpaceApi   *pVaspaceApi,
-    NvHandle      hSubDevice,
-    NvU32         subDeviceId,
-    OBJGVASPACE **ppGVAS,
-    OBJGPU      **ppGpu
-)
-{
-    OBJVASPACE *pVAS = NULL;
-
-    NV_ASSERT_OK_OR_RETURN(
-        vaspaceGetByHandleOrDeviceDefault(RES_GET_CLIENT(pVaspaceApi),
-                                          RES_GET_PARENT_HANDLE(pVaspaceApi),
-                                          RES_GET_HANDLE(pVaspaceApi),
-                                          &pVAS));
-    *ppGVAS = dynamicCast(pVAS, OBJGVASPACE);
-    NV_ASSERT_OR_RETURN(NULL != *ppGVAS, NV_ERR_INVALID_CLASS);
-
-    if (0 != hSubDevice)
-    {
-        Subdevice *pSubDevice;
-
-        NV_ASSERT_OK_OR_RETURN(
-                subdeviceGetByHandle(RES_GET_CLIENT(pVaspaceApi),
-                    hSubDevice, &pSubDevice));
-
-        *ppGpu = GPU_RES_GET_GPU(pSubDevice);
-
-        GPU_RES_SET_THREAD_BC_STATE(pSubDevice);
-    }
-    else
-    {
-        *ppGpu = gpumgrGetGpu(gpumgrGetDefaultPrimaryGpu(pVAS->gpuMask));
-        // Pick a specific sub-device if requested.
-        if (0 != subDeviceId)
-        {
-            *ppGpu = gpumgrGetGpuFromSubDeviceInst(gpuGetDeviceInstance(*ppGpu), subDeviceId - 1);
-            NV_ASSERT_OR_RETURN(NULL != *ppGpu, NV_ERR_INVALID_ARGUMENT);
-        }
-        gpumgrSetBcEnabledStatus(*ppGpu, NV_FALSE);
-    }
-
-    return NV_OK;
-}
-
-
 NV_STATUS
 vaspaceapiCtrlCmdVaspaceGetGmmuFormat_IMPL
 (
@@ -4204,12 +3584,10 @@ vaspaceapiCtrlCmdVaspaceGetGmmuFormat_IMPL
     NV90F1_CTRL_VASPACE_GET_GMMU_FORMAT_PARAMS *pGmmuFormatParams
 )
 {
-    OBJGVASPACE *pGVAS = NULL;
-    OBJGPU      *pGpu  = NULL;
+    OBJGVASPACE *pGVAS = dynamicCast(pVaspaceApi->pVASpace, OBJGVASPACE);
+    OBJGPU      *pGpu  = GPU_RES_GET_GPU(pVaspaceApi);
 
-    NV_ASSERT_OK_OR_RETURN(
-        _gvaspaceControl_Prolog(pVaspaceApi, pGmmuFormatParams->hSubDevice,
-                                pGmmuFormatParams->subDeviceId, &pGVAS, &pGpu));
+    NV_ASSERT_OR_RETURN(pGVAS != NULL, NV_ERR_INVALID_CLASS);
 
     pGmmuFormatParams->pFmt = (GMMU_FMT *) gvaspaceGetGmmuFmt_IMPL(pGVAS, pGpu);
     NV_ASSERT_OR_RETURN(NULL != pGmmuFormatParams->pFmt, NV_ERR_INVALID_STATE);
@@ -4224,39 +3602,27 @@ vaspaceapiCtrlCmdVaspaceGetPageLevelInfo_IMPL
     NV90F1_CTRL_VASPACE_GET_PAGE_LEVEL_INFO_PARAMS *pPageLevelInfoParams
 )
 {
-    OBJGVASPACE *pGVAS = NULL;
-    OBJGPU      *pGpu  = NULL;
+    OBJGVASPACE *pGVAS = dynamicCast(pVaspaceApi->pVASpace, OBJGVASPACE);
+    OBJGPU      *pGpu  = GPU_RES_GET_GPU(pVaspaceApi);
 
     NV_ASSERT_OR_RETURN(pPageLevelInfoParams->flags <=
                 NV90F1_CTRL_VASPACE_GET_PAGE_LEVEL_INFO_FLAG_BAR1, NV_ERR_INVALID_ARGUMENT);
-
-    NV_ASSERT_OK_OR_RETURN(
-            _gvaspaceControl_Prolog(pVaspaceApi, pPageLevelInfoParams->hSubDevice,
-                                    pPageLevelInfoParams->subDeviceId, &pGVAS, &pGpu));
-
-    if (NULL == pGVAS->pGpuStates)
-    {
-        // TODO: VMM must be enabled - remove once default.
-        return NV_ERR_NOT_SUPPORTED;
-    }
+    NV_ASSERT_OR_RETURN(pGVAS != NULL, NV_ERR_INVALID_CLASS);
 
     if (IS_VIRTUAL(pGpu) && !gpuIsSplitVasManagementServerClientRmEnabled(pGpu))
     {
         NV_STATUS status = NV_OK;
-        if (!(gvaspaceGetFlags(pGVAS) & VASPACE_FLAGS_FLA))
-        {
-            CALL_CONTEXT *pCallContext = resservGetTlsCallContext();
-            RmCtrlParams *pRmCtrlParams = pCallContext->pControlParams->pLegacyParams;
+        CALL_CONTEXT *pCallContext = resservGetTlsCallContext();
+        RmCtrlParams *pRmCtrlParams = pCallContext->pControlParams->pLegacyParams;
 
-            NV_RM_RPC_CONTROL(pGpu,
-                              pRmCtrlParams->hClient,
-                              pRmCtrlParams->hObject,
-                              pRmCtrlParams->cmd,
-                              pRmCtrlParams->pParams,
-                              pRmCtrlParams->paramsSize,
-                              status);
-            return status;
-        }
+        NV_RM_RPC_CONTROL(pGpu,
+                          pRmCtrlParams->hClient,
+                          pRmCtrlParams->hObject,
+                          pRmCtrlParams->cmd,
+                          pRmCtrlParams->pParams,
+                          pRmCtrlParams->paramsSize,
+                          status);
+        return status;
     }
 
     if (pPageLevelInfoParams->flags & NV90F1_CTRL_VASPACE_GET_PAGE_LEVEL_INFO_FLAG_BAR1)
@@ -4297,39 +3663,28 @@ vaspaceapiCtrlCmdVaspaceReserveEntries_IMPL
     NV90F1_CTRL_VASPACE_RESERVE_ENTRIES_PARAMS *pReserveEntriesParams
 )
 {
-    OBJGVASPACE    *pGVAS  = NULL;
-    OBJGPU         *pGpu   = NULL;
+    OBJGVASPACE    *pGVAS  = dynamicCast(pVaspaceApi->pVASpace, OBJGVASPACE);
+    OBJGPU         *pGpu   = GPU_RES_GET_GPU(pVaspaceApi);
     NV_STATUS       status = NV_OK;
     GVAS_GPU_STATE *pGpuState;
 
-    NV_ASSERT_OK_OR_RETURN(
-        _gvaspaceControl_Prolog(pVaspaceApi, pReserveEntriesParams->hSubDevice,
-                                pReserveEntriesParams->subDeviceId, &pGVAS, &pGpu));
-
-    if (NULL == pGVAS->pGpuStates)
-    {
-        // TODO: VMM must be enabled - remove once default.
-        return NV_ERR_NOT_SUPPORTED;
-    }
+    NV_ASSERT_OR_RETURN(pGVAS != NULL, NV_ERR_INVALID_CLASS);
 
     NV_ASSERT_OR_RETURN(ONEBITSET(pReserveEntriesParams->pageSize), NV_ERR_INVALID_ARGUMENT);
 
     if (IS_VIRTUAL(pGpu) && !gpuIsSplitVasManagementServerClientRmEnabled(pGpu))
     {
-        if (!(gvaspaceGetFlags(pGVAS) & VASPACE_FLAGS_FLA))
-        {
-            CALL_CONTEXT *pCallContext = resservGetTlsCallContext();
-            RmCtrlParams *pRmCtrlParams = pCallContext->pControlParams->pLegacyParams;
+        CALL_CONTEXT *pCallContext = resservGetTlsCallContext();
+        RmCtrlParams *pRmCtrlParams = pCallContext->pControlParams->pLegacyParams;
 
-            NV_RM_RPC_CONTROL(pGpu,
-                              pRmCtrlParams->hClient,
-                              pRmCtrlParams->hObject,
-                              pRmCtrlParams->cmd,
-                              pRmCtrlParams->pParams,
-                              pRmCtrlParams->paramsSize,
-                              status);
-            return status;
-        }
+        NV_RM_RPC_CONTROL(pGpu,
+                          pRmCtrlParams->hClient,
+                          pRmCtrlParams->hObject,
+                          pRmCtrlParams->cmd,
+                          pRmCtrlParams->pParams,
+                          pRmCtrlParams->paramsSize,
+                          status);
+        return status;
     }
 
     pGpuState = gvaspaceGetGpuState(pGVAS, pGpu);
@@ -4351,38 +3706,27 @@ vaspaceapiCtrlCmdVaspaceReleaseEntries_IMPL
     NV90F1_CTRL_VASPACE_RELEASE_ENTRIES_PARAMS *pReleaseEntriesParams
 )
 {
-    OBJGVASPACE *pGVAS  = NULL;
-    OBJGPU      *pGpu   = NULL;
+    OBJGVASPACE *pGVAS  = dynamicCast(pVaspaceApi->pVASpace, OBJGVASPACE);
+    OBJGPU      *pGpu   = GPU_RES_GET_GPU(pVaspaceApi);
     NV_STATUS    status = NV_OK;
 
-    NV_ASSERT_OK_OR_RETURN(
-        _gvaspaceControl_Prolog(pVaspaceApi, pReleaseEntriesParams->hSubDevice,
-                                pReleaseEntriesParams->subDeviceId, &pGVAS, &pGpu));
-
-    if (NULL == pGVAS->pGpuStates)
-    {
-        // TODO: VMM must be enabled - remove once default.
-        return NV_ERR_NOT_SUPPORTED;
-    }
+    NV_ASSERT_OR_RETURN(pGVAS != NULL, NV_ERR_INVALID_CLASS);
 
     NV_ASSERT_OR_RETURN(ONEBITSET(pReleaseEntriesParams->pageSize), NV_ERR_INVALID_ARGUMENT);
 
     if (IS_VIRTUAL(pGpu) && !gpuIsSplitVasManagementServerClientRmEnabled(pGpu))
     {
-        if (!(gvaspaceGetFlags(pGVAS) & VASPACE_FLAGS_FLA))
-        {
-            CALL_CONTEXT *pCallContext = resservGetTlsCallContext();
-            RmCtrlParams *pRmCtrlParams = pCallContext->pControlParams->pLegacyParams;
+        CALL_CONTEXT *pCallContext = resservGetTlsCallContext();
+        RmCtrlParams *pRmCtrlParams = pCallContext->pControlParams->pLegacyParams;
 
-            NV_RM_RPC_CONTROL(pGpu,
-                              pRmCtrlParams->hClient,
-                              pRmCtrlParams->hObject,
-                              pRmCtrlParams->cmd,
-                              pRmCtrlParams->pParams,
-                              pRmCtrlParams->paramsSize,
-                              status);
-            return status;
-        }
+        NV_RM_RPC_CONTROL(pGpu,
+                          pRmCtrlParams->hClient,
+                          pRmCtrlParams->hObject,
+                          pRmCtrlParams->cmd,
+                          pRmCtrlParams->pParams,
+                          pRmCtrlParams->paramsSize,
+                          status);
+        return status;
     }
 
     // Unbind and free page level instances.
@@ -4401,12 +3745,10 @@ vaspaceapiCtrlCmdVaspaceCopyServerReservedPdes_IMPL
     NV90F1_CTRL_VASPACE_COPY_SERVER_RESERVED_PDES_PARAMS *pCopyServerReservedPdesParams
 )
 {
-    OBJGVASPACE      *pGVAS   = NULL;
-    OBJGPU           *pGpu    = NULL;
+    OBJGVASPACE      *pGVAS   = dynamicCast(pVaspaceApi->pVASpace, OBJGVASPACE);
+    OBJGPU           *pGpu    = GPU_RES_GET_GPU(pVaspaceApi);
 
-    NV_ASSERT_OK_OR_RETURN(
-        _gvaspaceControl_Prolog(pVaspaceApi, pCopyServerReservedPdesParams->hSubDevice,
-                                pCopyServerReservedPdesParams->subDeviceId, &pGVAS, &pGpu));
+    NV_ASSERT_OR_RETURN(pGVAS != NULL, NV_ERR_INVALID_CLASS);
 
     if (((pCopyServerReservedPdesParams->virtAddrHi < pCopyServerReservedPdesParams->virtAddrLo) &&
              !(RMCFG_FEATURE_PLATFORM_GSP || IS_GSP_CLIENT(pGpu) ||
@@ -4438,12 +3780,6 @@ gvaspaceCopyServerReservedPdes_IMPL
 
     pKernelGmmu = GPU_GET_KERNEL_GMMU(pGpu);
     pVAS = staticCast(pGVAS, OBJVASPACE);
-
-    if (NULL == pGVAS->pGpuStates)
-    {
-        // TODO: VMM must be enabled - remove once default.
-        return NV_ERR_NOT_SUPPORTED;
-    }
 
     NV_ASSERT_OR_RETURN(pCopyServerReservedPdesParams->numLevelsToCopy <= GMMU_FMT_MAX_LEVELS, NV_ERR_INVALID_ARGUMENT);
 
@@ -4503,7 +3839,11 @@ gvaspaceCopyServerReservedPdes_IMPL
                 aperture = ADDR_SYSMEM;
                 break;
             default:
-                NV_ASSERT_OR_GOTO(0, done);
+                NV_ASSERT(0);
+                NV_PRINTF(LEVEL_ERROR, "Unknown aperture: level %d aperture=%u\n",
+                          i, pCopyServerReservedPdesParams->levels[i].aperture);
+                status = NV_ERR_INVALID_ARGUMENT;
+                goto done;
         }
 
         status = memdescCreate(&pMemDescNew, pGpu,
@@ -4547,12 +3887,10 @@ vaspaceapiCtrlCmdVaspaceGetHostRmManagedSize_IMPL
     NV90F1_CTRL_VASPACE_GET_HOST_RM_MANAGED_SIZE_PARAMS *pVaspaceGetHostRmManagedSizeParams
 )
 {
-    OBJGVASPACE      *pGVAS   = NULL;
-    OBJGPU           *pGpu    = NULL;
+    OBJGVASPACE      *pGVAS   = dynamicCast(pVaspaceApi->pVASpace, OBJGVASPACE);
+    OBJGPU           *pGpu    = GPU_RES_GET_GPU(pVaspaceApi);
 
-    NV_ASSERT_OK_OR_RETURN(
-        _gvaspaceControl_Prolog(pVaspaceApi, pVaspaceGetHostRmManagedSizeParams->hSubDevice,
-                                pVaspaceGetHostRmManagedSizeParams->subDeviceId, &pGVAS, &pGpu));
+    NV_ASSERT_OR_RETURN(pGVAS != NULL, NV_ERR_INVALID_CLASS);
 
     // If GSP or guest-managed VA space are enabled, then RM requires extra VA range
     if (IS_GSP_CLIENT(pGpu) || IS_VIRTUAL_WITH_FULL_SRIOV(pGpu))
@@ -4737,48 +4075,30 @@ _gvaspaceMappingInsert
 {
     NV_STATUS     status    = NV_OK;
     OBJVASPACE   *pVAS      = staticCast(pGVAS, OBJVASPACE);
-    GVAS_MAPPING *pMapNode  = NULL;
-    const NvU32   gpuMask   = NVBIT(pGpu->gpuInstance);
+    NODE         *pMapNode  = NULL;
 
     // Ensure this is not a remap.
     NV_ASSERT_OR_RETURN(!flags.bRemap, NV_ERR_INVALID_ARGUMENT);
 
     // Check if GPU is valid for this VAS.
-    NV_ASSERT_OR_RETURN(gpuMask == (pVAS->gpuMask & gpuMask), NV_ERR_INVALID_ARGUMENT);
+    NV_ASSERT_OR_RETURN(pVAS->pGpu == pGpu, NV_ERR_INVALID_ARGUMENT);
 
-    // Search for existing mapping.
-    status = btreeSearch(vaLo, (NODE**)&pMapNode, &pVASBlock->pMapTree->node);
-    if (NV_OK == status)
+    // The range must not already be mapped.
+    status = btreeSearch(vaLo, &pMapNode, pVASBlock->pMapTree);
+    NV_CHECK_OR_RETURN(LEVEL_ERROR, status != NV_OK, NV_ERR_INVALID_ARGUMENT);
+
+    // Allocate and insert the new mapping node.
+    pMapNode = portMemAllocNonPaged(sizeof(*pMapNode));
+    NV_ASSERT_OR_RETURN(NULL != pMapNode, NV_ERR_NO_MEMORY);
+
+    portMemSet(pMapNode, 0, sizeof(*pMapNode));
+    pMapNode->keyStart = vaLo;
+    pMapNode->keyEnd   = vaHi;
+
+    status = btreeInsert(pMapNode, &pVASBlock->pMapTree);
+    if (NV_OK != status)
     {
-        // If it already exists, check for consistency.
-        NV_CHECK_OR_RETURN(LEVEL_ERROR, 0 == (pMapNode->gpuMask & gpuMask),
-                           NV_ERR_INVALID_ARGUMENT);
-        NV_ASSERT_OR_RETURN(pMapNode->node.keyStart == vaLo, NV_ERR_INVALID_ARGUMENT);
-        NV_ASSERT_OR_RETURN(pMapNode->node.keyEnd   == vaHi, NV_ERR_INVALID_ARGUMENT);
-
-        // Commit the new GPU mask to the mapping.
-        pMapNode->gpuMask |= gpuMask;
-    }
-    else
-    {
-        // If it doesn't exist, allocate new node.
-        pMapNode = portMemAllocNonPaged(sizeof(*pMapNode));
-        NV_ASSERT_OR_RETURN(NULL != pMapNode, NV_ERR_NO_MEMORY);
-
-        portMemSet(pMapNode, 0, sizeof(*pMapNode));
-        pMapNode->node.keyStart = vaLo;
-        pMapNode->node.keyEnd   = vaHi;
-        pMapNode->gpuMask       = gpuMask;
-
-        // Insert mapping node.
-        status = btreeInsert(&pMapNode->node, (NODE**)&pVASBlock->pMapTree);
-        NV_ASSERT_OR_GOTO(NV_OK == status, catch);
-
-catch:
-        if (NV_OK != status)
-        {
-            portMemFree(pMapNode);
-        }
+        portMemFree(pMapNode);
     }
 
     return status;
@@ -4801,8 +4121,6 @@ _gvaspaceSetExternalPageDirBase
     MEMORY_DESCRIPTOR *pPDB
 )
 {
-    NV_ASSERT_OR_RETURN(!gpumgrGetBcEnabledStatus(pGpu), NV_ERR_INVALID_STATE);
-
     if (pGVAS->bIsExternallyOwned)
     {
         pGVAS->pExternalPDB = pPDB;
@@ -4824,8 +4142,7 @@ _gvaspaceMappingRemove
 )
 {
     NV_STATUS     status    = NV_OK;
-    GVAS_MAPPING *pMapNode  = NULL;
-    const NvU32   gpuMask   = NVBIT(pGpu->gpuInstance);
+    NODE         *pMapNode  = NULL;
     NvU64 nodeVaLo;
     NvU64 nodeVaHi;
     const VAS_MAP_FLAGS flags = { 0 };
@@ -4834,35 +4151,25 @@ _gvaspaceMappingRemove
     NvBool bHiEntryAdded = NV_FALSE;
 
     // Search for existing mapping.
-    status = btreeSearch(vaLo, (NODE**)&pMapNode, &pVASBlock->pMapTree->node);
+    status = btreeSearch(vaLo, &pMapNode, pVASBlock->pMapTree);
     NV_ASSERT_OR_RETURN(NV_OK == status, status);
 
-    // Check for consistency.
-    NV_ASSERT_OR_RETURN(gpuMask == (pMapNode->gpuMask & gpuMask), NV_ERR_INVALID_ARGUMENT);
-    if (pMapNode->node.keyStart != vaLo ||
-        pMapNode->node.keyEnd   != vaHi)
+    if (pMapNode->keyStart != vaLo ||
+        pMapNode->keyEnd   != vaHi)
     {
         // check the entire range falls within the existing mapping
-        NV_ASSERT_OR_RETURN(pMapNode->node.keyStart <= vaLo &&
-                            pMapNode->node.keyEnd >= vaHi, NV_ERR_INVALID_ARGUMENT);
-        // Allow partial unmap only when the mapping is not shared
-        NV_ASSERT_OR_RETURN(pMapNode->gpuMask == gpuMask,
-                            NV_ERR_INVALID_ARGUMENT);
+        NV_ASSERT_OR_RETURN(pMapNode->keyStart <= vaLo &&
+                            pMapNode->keyEnd >= vaHi, NV_ERR_INVALID_ARGUMENT);
         NV_PRINTF(LEVEL_INFO, "Partial unmap: Removing vaLo: 0x%llx vaHi: 0x%llx.\n",
                   vaLo, vaHi);
         bPartialUnmap = NV_TRUE;
     }
 
-    // Remove GPU from mapping mask.
-    pMapNode->gpuMask &= ~gpuMask;
+    nodeVaLo = pMapNode->keyStart;
+    nodeVaHi = pMapNode->keyEnd;
 
-    nodeVaLo = pMapNode->node.keyStart;
-    nodeVaHi = pMapNode->node.keyEnd;
-    // Remove mapping if unused.
-    if (0 == pMapNode->gpuMask)
-    {
-        btreeUnlink(&pMapNode->node, (NODE**)&pVASBlock->pMapTree);
-    }
+    // Remove the mapping.
+    btreeUnlink(pMapNode, &pVASBlock->pMapTree);
 
     if (nodeVaLo < vaLo)
     {
@@ -4899,19 +4206,14 @@ done:
 
         // Add the original mapping back
         portMemSet(pMapNode, 0, sizeof(*pMapNode));
-        pMapNode->node.keyStart = nodeVaLo;
-        pMapNode->node.keyEnd   = nodeVaHi;
-        pMapNode->gpuMask       = gpuMask;
-        NV_ASSERT_OK(btreeInsert(&pMapNode->node, (NODE**)&pVASBlock->pMapTree));
+        pMapNode->keyStart = nodeVaLo;
+        pMapNode->keyEnd   = nodeVaHi;
+        NV_ASSERT_OK(btreeInsert(pMapNode, &pVASBlock->pMapTree));
 
         return status;
     }
 
-    // Free if unused.
-    if (0 == pMapNode->gpuMask)
-    {
-        portMemFree(pMapNode);
-    }
+    portMemFree(pMapNode);
     return status;
 }
 
@@ -5023,7 +4325,7 @@ _gvaspaceReservePageTableEntries
             break;
         }
 
-        if (pGVAS->flags & VASPACE_FLAGS_BAR_BAR1)
+        if (pGVAS->flags & VASPACE_FLAGS_SPARSIFIED)
         {
             status = mmuWalkSparsify(userCtx.pGpuState->pWalk, vaLo, vaHi, NV_FALSE);
             if (status != NV_OK)
@@ -5112,7 +4414,7 @@ _gvaspaceReleaseUnreservedPTEs
 
         if (piecewiseEnd)
         {
-            if (!(pGVAS->flags & VASPACE_FLAGS_BAR_BAR1))
+            if (!(pGVAS->flags & VASPACE_FLAGS_SPARSIFIED))
             {
                 // Clear out any mappings or sparse state.
                 status = mmuWalkUnmap(userCtx.pGpuState->pWalk,
@@ -5136,13 +4438,6 @@ _gvaspaceReleaseUnreservedPTEs
             piecewiseStart = NV_MAX(piecewiseStart, pIter->vaHi + 1);
             pIter = listNext(&pGpuState->reservedPageTableEntries, pIter);
         }
-    }
-
-
-    if (pGVAS->flags & VASPACE_FLAGS_FLA)
-    {
-        // free the dummy vas block
-        _gvaspaceCleanupFlaDummyPagesForFlaRange(pGVAS, pGpu, userCtx.pGpuState);
     }
 
     gvaspaceWalkUserCtxRelease(pGVAS, &userCtx);
@@ -5282,7 +4577,7 @@ gvaspaceReserveMempool_IMPL
     if ((pGVAS->flags & VASPACE_FLAGS_PTETABLE_PMA_MANAGED) == 0)
         return NV_OK;
 
-    pGpuState   = gvaspaceGetGpuState(pGVAS, pGpu);
+    pGpuState = gvaspaceGetGpuState(pGVAS, pGpu);
     if ((pGpuState == NULL) ||
         (pGpuState->pPageTableMemPool == NULL))
         return NV_OK;

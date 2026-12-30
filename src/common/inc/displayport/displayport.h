@@ -93,6 +93,9 @@
 #define NV_PRIMARY_HEAD_INDEX_2                         2
 #define NV_SECONDARY_HEAD_INDEX_3                       3
 
+// Size of the overall LTTPR caps data in bytes (0xF0000 ~ 0xF0009)
+#define LTTPR_CAPS_DATA_SIZE                           10
+
 typedef enum
 {
     displayPort_Lane0              = 0,
@@ -535,11 +538,11 @@ typedef struct VesaPsrEventIndicator
 typedef struct VesaPsrSinkCaps
 {
     NvU8  psrVersion;
-    NvU8  linkTrainingRequired : 1;
-    NvU8  psrSetupTime : 3;
-    NvU8  yCoordinateRequired : 1;
-    NvU8  psr2UpdateGranularityRequired : 1;
-    NvU8  reserved : 2;
+    NvU32 linkTrainingRequired : 1;
+    NvU32 psrSetupTime : 16;
+    NvU32 yCoordinateRequired : 1;
+    NvU32 psr2UpdateGranularityRequired : 1;
+    NvU32 reserved : 13;
     NvU16 suXGranularity;
     NvU8  suYGranularity;
 } vesaPsrSinkCaps;

@@ -21,6 +21,8 @@
  * DEALINGS IN THE SOFTWARE.
  */
 
+
+
 #include "core/core.h"
 #include "os/os.h"
 #include "mem_mgr/virt_mem_mgr.h"
@@ -67,7 +69,6 @@ deviceSetClientShare_IMPL
     pDevice->pVASpace = NULL;
     pDevice->hClientShare = hClientShare;
     pDevice->deviceAllocFlags = deviceAllocFlags;
-    pDevice->deviceInternalAllocFlags = 0;
     pDevice->vaSize = vaSize;
 
     if (deviceAllocFlags & NV_DEVICE_ALLOCATION_FLAGS_RESTRICT_RESERVED_VALIMITS)
@@ -84,6 +85,31 @@ deviceSetClientShare_IMPL
     return NV_OK;
 }
 
+static NvBool
+deviceIsClientShareRoot
+(
+    Device   *pDevice,
+    NvHandle  hClientShare
+)
+{
+    OBJGPU *pGpu = GPU_RES_GET_GPU(pDevice);
+
+    if ((hClientShare == NV01_NULL_OBJECT) ||
+        (hClientShare == RES_GET_CLIENT_HANDLE(pDevice)))
+    {
+        return NV_TRUE;
+    }
+
+    if (IS_VIRTUAL_WITH_SRIOV(pGpu) &&
+        gpuIsSplitVasManagementServerClientRmEnabled(pGpu) &&
+        (hClientShare == pGpu->hDefaultClientShare))
+    {
+        return NV_TRUE;
+    }
+
+    return NV_FALSE;
+}
+
 /*!
  * @brief Initialize the device VASPACE
  */
@@ -93,8 +119,7 @@ deviceInitClientShare
     Device     *pDevice,
     NvHandle    hClientShare,
     NvU64       vaSize,
-    NvU32       deviceAllocFlags,
-    NvU32       deviceAllocInternalFlags
+    NvU32       deviceAllocFlags
 )
 {
     Device      *pShareDevice;
@@ -104,7 +129,6 @@ deviceInitClientShare
     OBJVMM      *pVmm        = SYS_GET_VMM(pSys);
     NV_STATUS    status;
     OBJGPU      *pGpu        = GPU_RES_GET_GPU(pDevice);
-    NvU32        gpuMask      = gpumgrGetGpuMask(pGpu);
     NvU32        vaspaceClass = 0;
 
     pDevice->pVASpace = NULL;
@@ -186,17 +210,6 @@ deviceInitClientShare
             NV_ASSERT(!pDevice->vaLimitInternal);
         }
 
-        //
-        // NV_DEVICE_ALLOCATION_FLAGS_VASPACE_IS_MIRRORED will be removed once CUDA phases out
-        // and uses the ctrl call  NV0080_CTRL_DMA_ENABLE_PRIVILEGED_RANGE
-        // to set privileged address space
-        //
-        if ((deviceAllocFlags & NV_DEVICE_ALLOCATION_FLAGS_VASPACE_IS_MIRRORED)
-            || (deviceAllocInternalFlags & NV_DEVICE_INTERNAL_ALLOCATION_FLAGS_ENABLE_PRIVILEGED_VASPACE)
-           )
-        {
-            flags |= VASPACE_FLAGS_SET_MIRRORED;
-        }
         if (NULL != GPU_GET_KERNEL_GMMU(pGpu))
             vaspaceClass = kgmmuGetVaspaceClass_HAL(GPU_GET_KERNEL_GMMU(pGpu));
         if (NULL == GPU_GET_KERNEL_GMMU(pGpu) && (pGpu->getProperty(pGpu, PDB_PROP_GPU_TEGRA_SOC_NVDISPLAY) || IsDFPGA(pGpu)))
@@ -252,7 +265,7 @@ deviceInitClientShare
             flags |= VASPACE_FLAGS_REQUIRE_FIXED_OFFSET;
         }
 
-        status = vmmCreateVaspace(pVmm, vaspaceClass, 0, gpuMask, 0,
+        status = vmmCreateVaspace(pVmm, vaspaceClass, 0, pGpu, 0,
                                         vaLimit, pDevice->vaStartInternal,
                                         pDevice->vaLimitInternal, NULL, flags, &pVAS);
         if (NV_OK != status)
@@ -283,11 +296,14 @@ deviceInitClientShare
         // Init target share if needed
         if (pShareDevice->pVASpace == NULL)
         {
+            // Only lazily initialize concrete VASpace roots, not share chains.
+            if (!deviceIsClientShareRoot(pShareDevice, pShareDevice->hClientShare))
+                return NV_ERR_INVALID_ARGUMENT;
+
             status = deviceInitClientShare(pShareDevice,
                                            pShareDevice->hClientShare,
                                            pShareDevice->vaSize,
-                                           pShareDevice->deviceAllocFlags,
-                                           pShareDevice->deviceInternalAllocFlags);
+                                           pShareDevice->deviceAllocFlags);
             if (status != NV_OK)
                 return status;
         }
@@ -338,8 +354,7 @@ deviceGetDefaultVASpace_IMPL
         status = deviceInitClientShare(pDevice,
                                        pDevice->hClientShare,
                                        pDevice->vaSize,
-                                       pDevice->deviceAllocFlags,
-                                       pDevice->deviceInternalAllocFlags);
+                                       pDevice->deviceAllocFlags);
     }
 
     *ppVAS = pDevice->pVASpace;

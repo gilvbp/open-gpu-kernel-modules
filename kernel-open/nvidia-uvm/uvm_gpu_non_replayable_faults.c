@@ -1,5 +1,5 @@
 /*******************************************************************************
-    Copyright (c) 2017-2025 NVIDIA Corporation
+    Copyright (c) 2017-2026 NVIDIA Corporation
 
     Permission is hereby granted, free of charge, to any person obtaining a copy
     of this software and associated documentation files (the "Software"), to
@@ -50,10 +50,7 @@
 // Non-replayable faults originated in other engines are considered fatal, and
 // do not reach the UVM driver. While UVM can distinguish between faults
 // originated in the Copy Engine and faults originated in the PBDMA Engine, in
-// practice they are all processed in the same way. Replayable fault support in
-// Graphics was introduced in Pascal, and non-replayable fault support in CE and
-// PBDMA Engines was introduced in Volta; all non-replayable faults were fatal
-// before Volta.
+// practice they are all processed in the same way.
 //
 // An example of a Copy Engine non-replayable fault is a memory copy between two
 // virtual addresses on a GPU, in which either the source or destination
@@ -121,8 +118,6 @@ NV_STATUS uvm_parent_gpu_fault_buffer_init_non_replayable_faults(uvm_parent_gpu_
 {
     uvm_non_replayable_fault_buffer_t *non_replayable_faults = &parent_gpu->fault_buffer.non_replayable;
 
-    UVM_ASSERT(parent_gpu->non_replayable_faults_supported);
-
     non_replayable_faults->shadow_buffer_copy = NULL;
     non_replayable_faults->fault_cache        = NULL;
 
@@ -170,11 +165,41 @@ bool uvm_parent_gpu_non_replayable_faults_pending(uvm_parent_gpu_t *parent_gpu)
 
     UVM_ASSERT(parent_gpu->isr.non_replayable_faults.handling);
 
-    status = nvUvmInterfaceHasPendingNonReplayableFaults(&parent_gpu->fault_buffer.rm_info,
-                                                         &has_pending_faults);
+    // RM requires the caller to serialize calls on the same GPU
+    uvm_assert_spinlock_locked(&parent_gpu->isr.interrupts_lock);
+
+    status = nvUvmInterfaceHasPendingNonReplayableFaults(&parent_gpu->fault_buffer.rm_info, &has_pending_faults);
     UVM_ASSERT(status == NV_OK);
 
     return has_pending_faults == NV_TRUE;
+}
+
+void uvm_parent_gpu_non_replayable_buffer_flush(uvm_parent_gpu_t *parent_gpu)
+{
+    // If faults are pending we need to schedule a bottom half invocation. It's
+    // not enough to wait for in-flight bottom halves because we might have
+    // checked after RM added the faults but before UVM's top half was invoked
+    // to schedule the bottom half.
+    // uvm_parent_gpu_schedule_non_replayable_faults_handler() does that check
+    // for us.
+    uvm_spin_lock_irqsave(&parent_gpu->isr.interrupts_lock);
+    uvm_parent_gpu_schedule_non_replayable_faults_handler(parent_gpu);
+    uvm_spin_unlock_irqrestore(&parent_gpu->isr.interrupts_lock);
+
+    // Wait for the non-replayable bottom half to finish servicing. This relies
+    // on the greedy nature of the non-replayable bottom half:
+    // fetch_non_replayable_fault_buffer_entries() always pulls all available
+    // faults in one go and services them in that instance. Those fetched faults
+    // are the ones we need to flush. Therefore we just need to be sure that
+    // bottom halves scheduled prior to this call are complete.
+    //
+    // We have to wait even if no pending fault was detected, because we might
+    // have caught the window after fetch but before service.
+    //
+    // This is overkill since it will wait for all bottom half types, not just
+    // the non-replayable one, but this is not expected to be on the critical
+    // path.
+    nv_kthread_q_flush(&parent_gpu->isr.bottom_half_q);
 }
 
 static NV_STATUS fetch_non_replayable_fault_buffer_entries(uvm_parent_gpu_t *parent_gpu, NvU32 *cached_faults)
@@ -187,7 +212,6 @@ static NV_STATUS fetch_non_replayable_fault_buffer_entries(uvm_parent_gpu_t *par
     uvm_fault_buffer_entry_t *fault_entry = non_replayable_faults->fault_cache;
 
     UVM_ASSERT(uvm_sem_is_locked(&parent_gpu->isr.non_replayable_faults.service_lock));
-    UVM_ASSERT(parent_gpu->non_replayable_faults_supported);
 
     status = nvUvmInterfaceGetNonReplayableFaults(&parent_gpu->fault_buffer.rm_info,
                                                   current_hw_entry,
@@ -247,10 +271,10 @@ static bool use_clear_faulted_channel_sw_method(uvm_parent_gpu_t *parent_gpu)
     if (uvm_parent_gpu_is_virt_mode_sriov(parent_gpu))
         use_sw_method = true;
 
-    // In Confidential Computing access to the privileged registers is blocked,
-    // in order to prevent interference between guests, or between the
-    // (untrusted) host and the guests.
-    if (g_uvm_global.conf_computing_enabled)
+    // When the BAR0 decoupler is enabled, access to the privileged registers
+    // used to clear the faulted bit is blocked, so request RM to do the
+    // clearing via a SW method instead.
+    if (parent_gpu->cant_access_fault_clear_register)
         use_sw_method = true;
 
     if (use_sw_method)
@@ -354,6 +378,7 @@ static NV_STATUS service_managed_fault_in_block_locked(uvm_va_block_t *va_block,
     uvm_perf_thrashing_hint_t thrashing_hint;
     uvm_processor_id_t new_residency;
     bool read_duplicate;
+    bool ats_pte_fixup;
     uvm_va_space_t *va_space = uvm_va_block_get_va_space(va_block);
     uvm_non_replayable_fault_buffer_t *non_replayable_faults = &gpu->parent->fault_buffer.non_replayable;
     const uvm_va_policy_t *policy;
@@ -365,6 +390,13 @@ static NV_STATUS service_managed_fault_in_block_locked(uvm_va_block_t *va_block,
     UVM_ASSERT(fault_entry->va_space == va_space);
     UVM_ASSERT(fault_entry->fault_address >= va_block->start);
     UVM_ASSERT(fault_entry->fault_address <= va_block->end);
+
+    page_index = uvm_va_block_cpu_page_index(va_block, fault_entry->fault_address);
+
+    // Initialize the ATS PTE fixup masks to avoid stale entries from a
+    // previous fault
+    uvm_page_mask_zero(&service_context->ats_pte_fixup_mask);
+    uvm_page_mask_zero(&service_context->ats_pte_write_mask);
 
     policy = uvm_va_policy_get(va_block, fault_entry->fault_address);
 
@@ -387,9 +419,7 @@ static NV_STATUS service_managed_fault_in_block_locked(uvm_va_block_t *va_block,
                                                     gpu->id,
                                                     uvm_va_block_cpu_page_index(va_block,
                                                                                 fault_entry->fault_address),
-                                                    fault_entry->fault_access_type,
-                                                    uvm_range_group_address_migratable(va_space,
-                                                                                       fault_entry->fault_address));
+                                                    fault_entry->fault_access_type);
     if (status != NV_OK) {
         fault_entry->is_fatal = true;
         fault_entry->fatal_reason = uvm_tools_status_to_fatal_fault_reason(status);
@@ -402,7 +432,23 @@ static NV_STATUS service_managed_fault_in_block_locked(uvm_va_block_t *va_block,
     service_context->read_duplicate_count = 0;
     service_context->thrashing_pin_count = 0;
 
-    page_index = uvm_va_block_cpu_page_index(va_block, fault_entry->fault_address);
+    // If this is an ATS processor and the CPU PTE is present, the ATS
+    // translation failed on the CPU PTE itself (an access flag or dirty-bit
+    // fault, or a write to a PTE without write permission such as CoW). Block
+    // servicing cannot fix the CPU PTE, so fix it up once the va_block lock has
+    // been dropped instead. Note that this drops the va_block lock to snapshot
+    // the CPU PTE, and asks for a retry if the block changed.
+    status = uvm_hmm_ats_pte_fixup_check_and_record(va_block,
+                                                    gpu,
+                                                    page_index,
+                                                    fault_entry->fault_access_type,
+                                                    service_context,
+                                                    &ats_pte_fixup);
+    if (status != NV_OK)
+        return status;
+
+    if (ats_pte_fixup)
+        return NV_OK;
 
     // Compute new residency and update the masks
     new_residency = uvm_va_block_select_residency(va_block,
@@ -436,7 +482,7 @@ static NV_STATUS service_managed_fault_in_block_locked(uvm_va_block_t *va_block,
 
     service_context->region = uvm_va_block_region_for_page(page_index);
 
-    status = uvm_va_block_service_locked(gpu->id, va_block, va_block_retry, service_context);
+    status = uvm_va_block_service_locked(gpu, va_block, va_block_retry, service_context);
 
     ++service_context->num_retries;
 
@@ -472,8 +518,28 @@ static NV_STATUS service_managed_fault_in_block(uvm_va_block_t *va_block,
 
     uvm_mutex_unlock(&va_block->lock);
 
-    if (uvm_va_block_is_hmm(va_block))
+    if (uvm_va_block_is_hmm(va_block)) {
+        NV_STATUS fixup_status = uvm_hmm_ats_pte_fixup(va_block,
+                                                       service_context,
+                                                       fault_entry->fault_address,
+                                                       fault_entry->fault_access_type);
+
         uvm_hmm_migrate_finish(va_block);
+
+        if (fixup_status == NV_ERR_INVALID_ADDRESS) {
+            // The CPU PTE could not be fixed up (SIGSEGV, SIGBUS or a poisoned
+            // page). A CPU thread would be killed here, so cancel the fault
+            // the same way a logical permission failure is cancelled instead
+            // of replaying it forever.
+            fault_entry->is_fatal = true;
+            fault_entry->fatal_reason = uvm_tools_status_to_fatal_fault_reason(fixup_status);
+        }
+        else if (fixup_status != NV_OK && status == NV_OK) {
+            // NV_ERR_NO_MEMORY: report it like an allocation failure in
+            // uvm_va_block_service_locked().
+            status = fixup_status;
+        }
+    }
 
     return status == NV_OK? tracker_status: status;
 }
@@ -716,8 +782,24 @@ static NV_STATUS service_fault_once(uvm_parent_gpu_t *parent_gpu,
                                                       fault_entry->fault_address,
                                                       &va_block);
         }
-        if (status == NV_OK)
+
+        if (status == NV_OK) {
             status = service_managed_fault_in_block(va_block, fault_entry, hmm_migratable);
+
+            // Since mixed-coherency now involves the va_block to handle
+            // pageable memory ats faults, we need to ensure that 4K pages
+            // are handled the same way as in the ats faulting path for numa.
+            // See the comment at the end of uvm_ats_service_faults_region()
+            // in the numa path for why this flush is necessary.
+            if (status == NV_OK && PAGE_SIZE == UVM_PAGE_SIZE_4K &&
+                gpu->parent->ats_supported && uvm_va_block_is_hmm(va_block)) {
+                uvm_flush_tlb_va_region(gpu_va_space, fault_entry->fault_address, UVM_PAGE_SIZE_4K, UVM_FAULT_CLIENT_TYPE_HUB);
+
+                status = uvm_ats_invalidate_tlbs(gpu_va_space,
+                                                 &non_replayable_faults->ats_invalidate,
+                                                 &non_replayable_faults->fault_service_tracker);
+            }
+        }
         else
             status = service_non_managed_fault(gpu_va_space, mm, fault_entry, status);
 
@@ -786,6 +868,12 @@ void uvm_parent_gpu_service_non_replayable_fault_buffer(uvm_parent_gpu_t *parent
         NV_STATUS status;
         NvU32 i;
 
+        if (uvm_enable_builtin_tests) {
+            NvU32 sleep_us = atomic_read(&parent_gpu->fault_buffer.non_replayable.test.sleep_per_iteration_us);
+            if (sleep_us)
+                usleep_range(sleep_us, sleep_us * 2);
+        }
+
         status = fetch_non_replayable_fault_buffer_entries(parent_gpu, &cached_faults);
         if (status != NV_OK)
             return;
@@ -799,4 +887,44 @@ void uvm_parent_gpu_service_non_replayable_fault_buffer(uvm_parent_gpu_t *parent
                 return;
         }
     } while (cached_faults > 0);
+}
+
+NV_STATUS uvm_test_set_non_replayable_delay(UVM_TEST_SET_NON_REPLAYABLE_DELAY_PARAMS *params, struct file *filp)
+{
+    uvm_va_space_t *va_space = uvm_va_space_get(filp);
+    uvm_gpu_t *gpu;
+    NV_STATUS status = NV_OK;
+
+    uvm_va_space_down_write(va_space);
+
+    gpu = uvm_va_space_get_gpu_by_uuid(va_space, &params->gpu_uuid);
+    if (!gpu) {
+        status = NV_ERR_INVALID_DEVICE;
+        goto out;
+    }
+
+    if (uvm_parent_processor_mask_test(&va_space->test.non_replayable_delay_set, gpu->parent->id)) {
+        // If we already own the setting, just clobber it
+        atomic_set(&gpu->parent->fault_buffer.non_replayable.test.sleep_per_iteration_us,
+                   params->sleep_per_iteration_us);
+        if (params->sleep_per_iteration_us == 0)
+            uvm_parent_processor_mask_clear(&va_space->test.non_replayable_delay_set, gpu->parent->id);
+    }
+    else if (params->sleep_per_iteration_us == 0) {
+        status = NV_ERR_INVALID_ARGUMENT;
+    }
+    else {
+        // We don't own the setting. Try to take control.
+        int old = atomic_cmpxchg(&gpu->parent->fault_buffer.non_replayable.test.sleep_per_iteration_us,
+                                 0,
+                                 params->sleep_per_iteration_us);
+        if (old == 0)
+            uvm_parent_processor_mask_set(&va_space->test.non_replayable_delay_set, gpu->parent->id);
+        else
+            status = NV_ERR_IN_USE;
+    }
+
+out:
+    uvm_va_space_up_write(va_space);
+    return status;
 }

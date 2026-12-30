@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -38,10 +38,7 @@
 #include "mem_mgr/virt_mem_mgr.h"
 #include "core/system.h"
 #include "vgpu/vgpu_util.h"
-#include "platform/sli/sli.h"
 #include "resserv/rs_client.h"
-
-#include "gpu/mem_mgr/virt_mem_allocator.h"
 
 #include "rmconfig.h"
 #include "vgpu/rpc.h"
@@ -80,6 +77,8 @@ const NV_ADDRESS_SPACE ADDRLIST_FBMEM_PREFERRED[] = {ADDR_FBMEM, ADDR_SYSMEM, AD
 const NV_ADDRESS_SPACE ADDRLIST_SYSMEM_PREFERRED[] = {ADDR_SYSMEM, ADDR_FBMEM, ADDR_UNKNOWN};
 const NV_ADDRESS_SPACE ADDRLIST_FBMEM_ONLY[] = {ADDR_FBMEM, ADDR_UNKNOWN};
 const NV_ADDRESS_SPACE ADDRLIST_SYSMEM_ONLY[] = {ADDR_SYSMEM, ADDR_UNKNOWN};
+
+static void _memdescFreeInternal(MEMORY_DESCRIPTOR *pMemDesc);
 
 // XXX These could probably encode the whole list in the u32 bits.
 NvU32 memdescAddrSpaceListToU32(const NV_ADDRESS_SPACE *addrlist)
@@ -189,6 +188,72 @@ static NV_STATUS _memdescSetGuestAllocatedFlag
     return NV_OK;
 }
 
+#if (RMCFG_FEATURE_PLATFORM_UNIX || RMCFG_FEATURE_PLATFORM_MODS) && !NVCPU_IS_ARM
+static void _memdescReleaseIommuMapping(PIOVAMAPPING pIovaMapping, NvBool bIgnoreRefCount);
+#endif
+
+static NV_STATUS
+_memdescCalculateAllocSize(
+    OBJGPU *pGpu,
+    NvU64 requestedSize,
+    NvU64 Alignment,
+    NvBool PhysicallyContiguous,
+    NV_ADDRESS_SPACE AddressSpace,
+    NvU64 Flags,
+    NvU64 *allocSizeOutput
+)
+{
+    NvU64 allocSize = requestedSize;
+
+    if (allocSize == 0)
+    {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+
+    if (((AddressSpace == ADDR_SYSMEM) || (AddressSpace == ADDR_UNKNOWN)) &&
+        !(Flags & MEMDESC_FLAGS_OWNED_BY_CTX_BUF_POOL))
+    {
+        NvU64 pageSize = osGetPageSize();
+
+        allocSize = RM_ALIGN_UP(allocSize, pageSize);
+        if (allocSize < requestedSize)
+        {
+            return NV_ERR_INVALID_ARGUMENT;
+        }
+    }
+
+    if (RMCFG_FEATURE_PLATFORM_MODS ||
+        (pGpu != NULL && (IsT194(pGpu) || IsT234(pGpu))))
+    {
+        //
+        // Support for aligned contiguous SYSMEM allocations.
+        //
+        if ((AddressSpace == ADDR_SYSMEM || AddressSpace == ADDR_UNKNOWN) &&
+            PhysicallyContiguous && (Alignment > RM_PAGE_SIZE))
+        {
+            if (!portSafeAddU64(allocSize, (Alignment - RM_PAGE_SIZE), &allocSize))
+            {
+                return NV_ERR_INVALID_ARGUMENT;
+            }
+        }
+    }
+    *allocSizeOutput = allocSize;
+    return NV_OK;
+}
+
+NV_STATUS 
+memdescCalculateActualSize(MEMORY_DESCRIPTOR *pMemDesc, NvU64 requestedSize, NvU64 *allocSizeOutput) 
+{
+    return _memdescCalculateAllocSize(
+        pMemDesc->pGpu, 
+        requestedSize, 
+        pMemDesc->Alignment, 
+        !!(pMemDesc->_flags & MEMDESC_FLAGS_PHYSICALLY_CONTIGUOUS), 
+        pMemDesc->_addressSpace, 
+        pMemDesc->_flags, 
+        allocSizeOutput);
+}
+
 /*!
  *  @brief Allocate and initialize a new empty memory descriptor
  *
@@ -233,9 +298,6 @@ memdescCreate
     NV_STATUS          status         = NV_OK;
     NvU64              pageArraySize;
 
-
-    allocSize = Size;
-
     //
     // this memdesc may have gotten forced to sysmem if no carveout,
     // but for VPR it needs to be in vidmem, so check and re-direct here,
@@ -252,20 +314,6 @@ memdescCreate
     if (pGpu != NULL)
     {
         MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
-
-        if (((AddressSpace == ADDR_SYSMEM) || (AddressSpace == ADDR_UNKNOWN)) &&
-            !(Flags & MEMDESC_FLAGS_OWNED_BY_CTX_BUF_POOL))
-        {
-            if (pMemoryManager && pMemoryManager->sysmemPageSize)
-            {
-                allocSize = RM_ALIGN_UP(allocSize, pMemoryManager->sysmemPageSize);
-                if (allocSize < Size)
-                {
-                    return NV_ERR_INVALID_ARGUMENT;
-                }
-            }
-        }
-
         if (RMCFG_FEATURE_PLATFORM_MODS || IsT194(pGpu) || IsT234(pGpu))
         {
             if ( (AddressSpace == ADDR_FBMEM) &&
@@ -280,19 +328,13 @@ memdescCreate
                     CpuCacheAttrib = pGpu->instCacheOverride;
                 }
             }
-
-            //
-            // Support for aligned contiguous SYSMEM allocations.
-            //
-            if ((AddressSpace == ADDR_SYSMEM || AddressSpace == ADDR_UNKNOWN) &&
-                PhysicallyContiguous && (Alignment > RM_PAGE_SIZE))
-            {
-                if (!portSafeAddU64(allocSize, (Alignment - RM_PAGE_SIZE), &allocSize))
-                {
-                    return NV_ERR_INVALID_ARGUMENT;
-                }
-            }
         }
+    }
+
+    status = _memdescCalculateAllocSize(pGpu, Size, Alignment, PhysicallyContiguous, AddressSpace, Flags, &allocSize);
+    if (status != NV_OK)
+    {
+        return status;
     }
 
     //
@@ -306,16 +348,7 @@ memdescCreate
     // (4k >> 12 = 1). This modification helps us to avoid overflow of variable
     // allocSize, in case caller of this function passes highest value of NvU64.
     //
-    // If allocSize is passed as 0, PageCount should be returned as 0.
-    //
-    if (allocSize == 0)
-    {
-        PageCount = 0;
-    }
-    else
-    {
-        PageCount = ((allocSize - 1) >> RM_PAGE_SHIFT) + 1;
-    }
+    PageCount = ((allocSize - 1) >> RM_PAGE_SHIFT) + 1;
 
     if (PhysicallyContiguous)
     {
@@ -361,25 +394,35 @@ memdescCreate
     }
 
     portMemSet(pMemDesc, 0, (NvU32)MdSize);
+    listInitIntrusive(&pMemDesc->iommuMappings);
 
     // Fill in initial non-zero parameters
     pMemDesc->pGpu                 = pGpu;
     pMemDesc->Size                 = Size;
-    pMemDesc->PageCount            = PageCount;
     pMemDesc->ActualSize           = allocSize;
     pMemDesc->pageArraySize        = pageArraySize;
     pMemDesc->_addressSpace        = AddressSpace;
     pMemDesc->RefCount             = 1;
     pMemDesc->DupCount             = 1;
-    pMemDesc->_subDeviceAllocCount = 1;
     pMemDesc->_flags               = Flags;
     pMemDesc->_gpuCacheAttrib      = gpuCacheAttrib;
     pMemDesc->_gpuP2PCacheAttrib   = NV_MEMORY_UNCACHED;
     pMemDesc->Alignment            = Alignment;
     pMemDesc->gfid                 = GPU_GFID_PF;
     pMemDesc->bUsingSuballocator   = NV_FALSE;
-    pMemDesc->bDeferredFree        = NV_FALSE;
     pMemDesc->numaNode             = NV0000_CTRL_NO_NUMA_NODE;
+
+    if ((AddressSpace == ADDR_SYSMEM) &&
+        !(Flags & MEMDESC_FLAGS_PRE_ALLOCATED))
+    {
+        pMemDesc->pFabricIommuMappingLock =
+            portSyncMutexCreate(portMemAllocatorGetGlobalNonPaged());
+        if (pMemDesc->pFabricIommuMappingLock == NULL)
+        {
+            status = NV_ERR_NO_MEMORY;
+            goto failed;
+        }
+    }
 
     // parameter to determine page granularity
     pMemDesc->pageArrayGranularity = RM_PAGE_SIZE;
@@ -410,9 +453,27 @@ memdescCreate
         NV_ASSERT_OK_OR_GOTO(status, _memdescSetGuestAllocatedFlag(pGpu, pMemDesc, NV_TRUE), failed);
     }
 
+    //
+    // Set localized flag if we alread know we're localized. Must be set manually if flag is set
+    // after memdesc creation
+    //
+    if (Flags & MEMDESC_FLAGS_ALLOC_AS_LOCALIZED)
+    {
+        MEMORY_DESCRIPTOR *pRootMemDesc = memdescGetRootMemDesc(pMemDesc, NULL);
+        pMemDesc->localizedMask = GPU_GET_MEMORY_MANAGER(pRootMemDesc->pGpu)->localizedMask;
+    }
+
 failed:
     if (status != NV_OK)
     {
+        if (pMemDesc->pFabricIommuMappingLock != NULL)
+        {
+            portSyncMutexDestroy(pMemDesc->pFabricIommuMappingLock);
+            pMemDesc->pFabricIommuMappingLock = NULL;
+        }
+
+        listDestroy(&pMemDesc->iommuMappings);
+
         if (!(Flags & MEMDESC_FLAGS_PRE_ALLOCATED))
         {
             portMemFree(pMemDesc);
@@ -493,8 +554,7 @@ void memdescRemoveRef
 }
 
 //
-// Destroy all IOMMU mappings under this memdesc, including child
-// mappings for root memdescs.
+// Destroy all IOMMU mappings under this memdesc.
 //
 // TODO: merge the new IOMMU paths with the SMMU paths (see bug 1625121).
 //
@@ -502,25 +562,16 @@ static void
 _memdescFreeIommuMappings(PMEMORY_DESCRIPTOR pMemDesc)
 {
 #if (RMCFG_FEATURE_PLATFORM_UNIX || RMCFG_FEATURE_PLATFORM_MODS) && !NVCPU_IS_ARM
-    PIOVAMAPPING pIovaMapping = pMemDesc->_pIommuMappings;
+    PIOVAMAPPING pIovaMapping;
 
-    if (!pIovaMapping)
-        return;
+    pIovaMapping = listHead(&pMemDesc->iommuMappings);
 
-    if (memdescIsSubMemoryMemDesc(pMemDesc))
+    while (pIovaMapping != NULL)
     {
-        iovaMappingDestroy(pIovaMapping);
-        return;
+        _memdescReleaseIommuMapping(pIovaMapping, NV_TRUE);
+        pIovaMapping = listHead(&pMemDesc->iommuMappings);
     }
 
-    while (pIovaMapping)
-    {
-        PIOVAMAPPING pTmpIovaMapping = pIovaMapping->pNext;
-        iovaMappingDestroy(pIovaMapping);
-        pIovaMapping = pTmpIovaMapping;
-    }
-
-    pMemDesc->_pIommuMappings = NULL;
 #endif
 }
 
@@ -556,12 +607,16 @@ memdescDestroy
         MEM_DESC_DESTROY_CALLBACK *pCb = memdescGetDestroyCallbackList(pMemDesc);
         MEM_DESC_DESTROY_CALLBACK *pNext;
 
-        if (pMemDesc->_flags & MEMDESC_FLAGS_DUMMY_TOPLEVEL)
+        // Notify all interested parties of destruction
+        while (pCb)
         {
-            // When called from RmFreeFrameBuffer() and memdescFree could not do it because it is unallocated.
-            pMemDesc->_pNext = NULL;
-            pMemDesc->_subDeviceAllocCount = 1;
+            pNext = pCb->pNext;
+            pCb->destroyCallback(pMemDesc->pGpu, pCb->pObject, pMemDesc);
+            // pCb is now invalid
+            pCb = pNext;
         }
+
+        _memdescFreeInternal(pMemDesc);
 
         NV_ASSERT(pMemDesc->childDescriptorCnt == 0);
         NV_ASSERT(pMemDesc->_addressSpace == ADDR_FBMEM || pMemDesc->pHeap == NULL);
@@ -572,23 +627,6 @@ memdescDestroy
         if (pMemDesc->_pMemData && pMemDesc->_pMemDataReleaseCallback)
         {
             pMemDesc->_pMemDataReleaseCallback(pMemDesc);
-        }
-
-        if (pMemDesc->bDeferredFree)
-        {
-            memdescFree(pMemDesc);
-        }
-        else if (pMemDesc->Allocated != 0)
-        {
-            //
-            // The caller forgot to free the actual memory before destroying the memdesc.
-            // Please fix this by calling memdescFree().
-            // To prevent memory leaks, we explicitly free here until its fixed elsewhere.
-            //
-            NV_PRINTF(LEVEL_ERROR, "Destroying unfreed memory %p\n", pMemDesc);
-            NV_PRINTF(LEVEL_ERROR, "Please call memdescFree()\n");
-            memdescFree(pMemDesc);
-            NV_ASSERT(!pMemDesc->Allocated);
         }
 
         if (memdescGetStandbyBuffer(pMemDesc))
@@ -610,14 +648,12 @@ memdescDestroy
         // attached to this root memory descriptor, so release them now.
         //
         _memdescFreeIommuMappings(pMemDesc);
+        listDestroy(&pMemDesc->iommuMappings);
 
-        // Notify all interested parties of destruction
-        while (pCb)
+        if (pMemDesc->pFabricIommuMappingLock != NULL)
         {
-            pNext = pCb->pNext;
-            pCb->destroyCallback(pMemDesc->pGpu, pCb->pObject, pMemDesc);
-            // pCb is now invalid
-            pCb = pNext;
+            portSyncMutexDestroy(pMemDesc->pFabricIommuMappingLock);
+            pMemDesc->pFabricIommuMappingLock = NULL;
         }
 
         portMemFree(pMemDesc->pPteSpaMappings);
@@ -647,47 +683,6 @@ memdescDestroy
             portMemFree(pMemDesc);
         }
     }
-}
-
-/*!
- *  @brief Function that frees subdevice memory descriptors. If there are no
- *  subdevice memory descriptors function just simply resets memdesc structure.
- *  Top level memory descriptor is not destroyed.
- *
- *  @param[in,out] pMemDesc  Top level memory descriptor.
- *
- *  @returns None
- */
-static void
-_memSubDeviceFreeAndDestroy
-(
-    MEMORY_DESCRIPTOR *pMemDesc
-)
-{
-    MEMORY_DESCRIPTOR *pSubDevMemDesc = pMemDesc->_pNext;
-    MEMORY_DESCRIPTOR *pNextMemDesc;
-    OBJGPU            *pGpu           = pMemDesc->pGpu;
-    NvBool             bBcState;
-
-    // No subdevice memdescs
-    if (pSubDevMemDesc == NULL || pGpu == NULL)
-    {
-        return;
-    }
-
-    bBcState       = gpumgrGetBcEnabledStatus(pGpu);
-    gpumgrSetBcEnabledStatus(pGpu, NV_FALSE);
-
-    do
-    {
-        pNextMemDesc = pSubDevMemDesc->_pNext;
-        pSubDevMemDesc->_pNext = NULL;
-        memdescFree(pSubDevMemDesc);
-        memdescDestroy(pSubDevMemDesc);
-        pSubDevMemDesc = pNextMemDesc;
-    } while (pSubDevMemDesc != NULL);
-
-    gpumgrSetBcEnabledStatus(pGpu, bBcState);
 }
 
 /*!
@@ -722,12 +717,8 @@ _memdescAllocEgmArray
     MEMORY_DESCRIPTOR *pMemDesc
 )
 {
-    //
-    // Since we allocate an extra PTE, we need to account for that in case we
-    // need it for the EGM array. This is why there is a '+ 1' for pageCount.
-    //
     NvU64 i;
-    NvU64 pageCount = pMemDesc->PageCount + 1;
+    NvU64 pageCount = pMemDesc->PageCount;
 
     //
     // Get the root memory descriptor's memory manager to be able to get the
@@ -792,7 +783,6 @@ _memdescAllocInternal
 
     switch (pMemDesc->_addressSpace)
     {
-        case ADDR_EGM:
         case ADDR_SYSMEM:
             // System memory can be obtained from osAllocPages
             status = osAllocPages(pMemDesc);
@@ -961,7 +951,10 @@ _memdescAllocInternal
                 // Assume all RM internal allocations to go into protected (CPR)
                 // video memory unless specified otherwise explicitly
                 //
-                if (gpuIsCCFeatureEnabled(pGpu))
+                NvBool bCprMemEnabled = gpuIsCCFeatureEnabled(pGpu);
+
+                bCprMemEnabled = bCprMemEnabled || gpuIsTdispFeatureEnabled(pGpu);
+                if (bCprMemEnabled)
                 {
                     if (pMemDesc->_flags & MEMDESC_FLAGS_ALLOC_IN_UNPROTECTED_MEMORY)
                     {
@@ -1072,21 +1065,16 @@ memdescAlloc
 {
     OBJGPU             *pGpu        = pMemDesc->pGpu;
     NV_STATUS           status      = NV_OK;
-    NvBool              bcState     = NV_FALSE;
-    OBJSYS             *pSys        = SYS_GET_INSTANCE();
-    NvBool              reAcquire;
-    NvU32               gpuMask     = 0;
 
     NV_ASSERT_OR_RETURN(!pMemDesc->Allocated, NV_ERR_INVALID_OBJECT_BUFFER);
 
     switch (pMemDesc->_addressSpace)
     {
         case ADDR_SYSMEM:
-        case ADDR_EGM:
             // Can only alloc sysmem on 0FB GSP
             if (RMCFG_FEATURE_PLATFORM_GSP &&
                 !memdescGetFlag(pMemDesc, MEMDESC_FLAGS_GUEST_ALLOCATED) &&
-                !pGpu->getProperty(pGpu, PDB_PROP_GPU_ZERO_FB))
+                !pGpu->pGpuArch->bGpuArchIsZeroFb)
             {
                 //
                 // TO DO: Make this an error once existing allocations are cleaned up.
@@ -1106,14 +1094,25 @@ memdescAlloc
             // use such memory has to be unprotected as protected sysmem is not
             // accessible to GPU
             //
-            if ((sysGetStaticConfig(pSys))->bOsCCEnabled)
+            if ((sysGetStaticConfig(SYS_GET_INSTANCE()))->bOsCCEnabled)
             {
-                if (!gpuIsCCorApmFeatureEnabled(pGpu) ||
-                    (gpuIsApmFeatureEnabled(pGpu) &&
-                     !memdescGetFlag(pMemDesc, MEMDESC_FLAGS_SYSMEM_OWNED_BY_CLIENT)))
+                if (!gpuIsCCFeatureEnabled(pGpu))
                 {
-                    memdescSetFlag(pMemDesc,
-                        MEMDESC_FLAGS_ALLOC_IN_UNPROTECTED_MEMORY, NV_TRUE);
+                    if (!gpuIsTdispFeatureEnabled(pGpu))
+                    {
+                        memdescSetFlag(pMemDesc,
+                            MEMDESC_FLAGS_ALLOC_IN_UNPROTECTED_MEMORY, NV_TRUE);
+                    }
+                }
+                //
+                // Warning: Track allocations going to unprotected memory when TDISP is enabled
+                //
+                if (memdescGetFlag(pMemDesc, MEMDESC_FLAGS_ALLOC_IN_UNPROTECTED_MEMORY) &&
+                    gpuIsTdispFeatureEnabled(pGpu))
+                {
+                    NV_PRINTF(LEVEL_INFO,
+                              "TDISP enabled: Allocation going to UNPROTECTED memory (size: 0x%llx bytes)\n",
+                              pMemDesc->Size);
                 }
             }
             else
@@ -1130,25 +1129,17 @@ memdescAlloc
             break;
         case ADDR_FBMEM:
         {
-            // On 0FB GSP, all FB allocations go to kernel-allocated sysmem heap
-            if (RMCFG_FEATURE_PLATFORM_GSP && pGpu->getProperty(pGpu, PDB_PROP_GPU_ZERO_FB))
+            //
+            // On 0FB configs, all FB allocations go to kernel-allocated sysmem heap
+            // TODO: Bug 5248693: Fail this allocation after moving all usages to addressSpace
+            // based on config
+            //
+            if (pGpu->pGpuArch->bGpuArchIsZeroFb)
             {
                 NV_PRINTF(LEVEL_WARNING,
-                          "WARNING FB alloc on GSP Firmware moved to sysmem\n");
+                          "WARNING FB alloc on ZERO_FB config moved to sysmem\n");
                 pMemDesc->_addressSpace = ADDR_SYSMEM;
                 break;
-            }
-            //
-            // When APM is enabled, all RM internal vidmem allocations go to
-            // unprotected memory. There is an underlying assumption that
-            // memdescAlloc won't be directly called in the client vidmem alloc
-            // codepath. Note that memdescAlloc still gets called in the client
-            // sysmem alloc codepath. See CONFCOMP-529
-            //
-            if (gpuIsApmFeatureEnabled(pGpu))
-            {
-                memdescSetFlag(pMemDesc,
-                    MEMDESC_FLAGS_ALLOC_IN_UNPROTECTED_MEMORY, NV_TRUE);
             }
             // If FB is broken then don't allow the allocation, unless running in L2 cache only mode
             if (pGpu->getProperty(pGpu, PDB_PROP_GPU_BROKEN_FB) &&
@@ -1201,154 +1192,6 @@ memdescAlloc
         return status;
     }
 
-    if (gpumgrGetBcEnabledStatus(pGpu))
-    {
-        // Broadcast memdescAlloc call with flag set to allocate per subdevice.
-        if (pMemDesc->_flags & MEMDESC_FLAGS_ALLOC_PER_SUBDEVICE)
-        {
-            NvU32               i;
-            MEMORY_DESCRIPTOR   *pSubDevMemDesc = pMemDesc;
-            MEMORY_DESCRIPTOR   *pPrev = pMemDesc;
-            OBJGPU             *pGpuChild;
-
-            pMemDesc->_subDeviceAllocCount = NumSubDevices(pGpu);
-
-            for (i = 0; i < pMemDesc->_subDeviceAllocCount; i++)
-            {
-                // Get pGpu for this subdeviceinst
-                pGpuChild = gpumgrGetGpuFromSubDeviceInst(gpuGetDeviceInstance(pGpu), i);
-                if (NULL == pGpuChild)
-                {
-                    NV_ASSERT(0);
-                    status = NV_ERR_OBJECT_NOT_FOUND;
-                    goto subdeviceAlloc_failed;
-                }
-
-                //
-                // We are accessing the fields of the top level desc here directly without using the
-                // accessor routines on purpose.
-                //
-                status = memdescCreate(&pSubDevMemDesc, pGpuChild, pMemDesc->Size, pMemDesc->Alignment,
-                                       !!(pMemDesc->_flags & MEMDESC_FLAGS_PHYSICALLY_CONTIGUOUS),
-                                       pMemDesc->_addressSpace,
-                                       pMemDesc->_cpuCacheAttrib,
-                                       pMemDesc->_flags & ~MEMDESC_FLAGS_ALLOC_PER_SUBDEVICE);
-
-                if (status != NV_OK)
-                {
-                    NV_ASSERT(0);
-                    goto subdeviceAlloc_failed;
-                }
-
-                pSubDevMemDesc->_gpuCacheAttrib   = pMemDesc->_gpuCacheAttrib;
-                pSubDevMemDesc->_pageSize = pMemDesc->_pageSize;
-
-                // Force broadcast state to false when allocating a subdevice memdesc
-                gpumgrSetBcEnabledStatus(pGpuChild, NV_FALSE);
-
-                status = memdescAlloc(pSubDevMemDesc);
-
-                if (pMemDesc->_addressSpace == ADDR_FBMEM)
-                {
-                    //
-                    // The top level memdesc could have flags that don't reflect contiguity which
-                    // is set after memdescAlloc.
-                    //
-                    pMemDesc->Alignment            = pSubDevMemDesc->Alignment;
-                    pMemDesc->_flags               = pSubDevMemDesc->_flags | MEMDESC_FLAGS_ALLOC_PER_SUBDEVICE;
-                    pMemDesc->ActualSize           = pSubDevMemDesc->ActualSize;
-                }
-
-                // Restore broadcast state to true after allocating a subdevice memdesc
-                gpumgrSetBcEnabledStatus(pGpuChild, NV_TRUE);
-
-                if (status != NV_OK)
-                {
-                    memdescDestroy(pSubDevMemDesc);
-                    NV_ASSERT(0);
-                    goto subdeviceAlloc_failed;
-                }
-
-                // Check for similarity in allocations for previous allocated subdev with current allocated subdev.
-                // If subdev0 ~ subdev1 && subdev1~subdev2 then subdev0 ~ subdev2 and so on...Thus can check symmetry across all subdev allocations
-                if (i > 0)
-                {
-                    NV_ASSERT(pPrev->Size == pSubDevMemDesc->Size);
-                    NV_ASSERT(pPrev->PteAdjust == pSubDevMemDesc->PteAdjust);
-                    NV_ASSERT(pPrev->_addressSpace == pSubDevMemDesc->_addressSpace);
-                    NV_ASSERT(pPrev->_flags == pSubDevMemDesc->_flags);
-                    NV_ASSERT(pPrev->_pteKind == pSubDevMemDesc->_pteKind);
-                    NV_ASSERT(pPrev->_pteKindCompressed == pSubDevMemDesc->_pteKindCompressed);
-                    NV_ASSERT(pPrev->pHeap != pSubDevMemDesc->pHeap);
-                }
-
-                pPrev->_pNext = pSubDevMemDesc;
-                pPrev        = pSubDevMemDesc;
-            }
-            pMemDesc->Allocated = 1;
-            return NV_OK;
-        }
-        else if (pMemDesc->_addressSpace == ADDR_FBMEM)
-        {
-            // Broadcast memdescAlloc call on vidmem *without* flag set to allocate per subdevice
-            NV_ASSERT(0);
-        }
-    }
-
-    // Unicast memdescAlloc call but with flag set to allocate per subdevice.
-    NV_ASSERT(!((pMemDesc->_flags & MEMDESC_FLAGS_ALLOC_PER_SUBDEVICE) && !gpumgrGetBcEnabledStatus(pGpu)));
-
-    reAcquire = NV_FALSE;
-    bcState = NV_FALSE;
-
-    if ((pMemDesc->_flags & MEMDESC_FLAGS_LOCKLESS_SYSMEM_ALLOC) && (pMemDesc->_addressSpace != ADDR_FBMEM))
-    {
-        bcState = gpumgrGetBcEnabledStatus(pGpu);
-        if (RMCFG_FEATURE_RM_BASIC_LOCK_MODEL)
-        {
-            //
-            // There is no equivalent routine for osCondReleaseRmSema in
-            // the new basic lock model.
-
-            //
-            // However, we can't drop the RM system semaphore in this
-            // path because on non-windows platforms (i.e. MODS) it
-            // has undesirable consequences.  So for now we must
-            // bracket this section with a reference to the feature
-            // flag until we can rework this interface.
-            //
-            //
-            // Check to make sure we own the lock and that we are
-            // not at elevated IRQL; this models the behavior
-            // of osCondReleaseRmSema.
-            //
-            if (!osIsRaisedIRQL() &&
-                (rmGpuGroupLockIsOwner(pGpu->gpuInstance, GPU_LOCK_GRP_DEVICE, &gpuMask) ||
-                 rmGpuGroupLockIsOwner(pGpu->gpuInstance, GPU_LOCK_GRP_SUBDEVICE, &gpuMask)))
-            {
-                //
-                // Release all owned gpu locks rather than just the
-                // device-related locks because the caller may be holding more
-                // than the required device locks. All currently owned
-                // locks will be re-acquired before returning.
-                //
-                // This prevents potential GPU locking violations (e.g., if the
-                // caller is holding all the gpu locks but only releases the
-                // first of two device locks, then attempting to re-acquire
-                // the first device lock will be a locking violation with
-                // respect to the second device lock.)
-                //
-                gpuMask = rmGpuLocksGetOwnedMask();
-                rmGpuGroupLockRelease(gpuMask, GPUS_LOCK_FLAGS_NONE);
-                reAcquire = NV_TRUE;
-            }
-        }
-        else
-        {
-            reAcquire = osCondReleaseRmSema(pSys->pSema);
-        }
-    }
-
     // Actually allocate the memory
     NV_CHECK_OK(status, LEVEL_ERROR, _memdescAllocInternal(pMemDesc));
 
@@ -1357,31 +1200,6 @@ memdescAlloc
         pMemDesc->pHeap = NULL;
     }
 
-    if (reAcquire)
-    {
-        if (osAcquireRmSema(pSys->pSema) != NV_OK)
-        {
-            DBG_BREAKPOINT();
-
-        }
-
-        if (rmGpuGroupLockAcquire(pGpu->gpuInstance, GPU_LOCK_GRP_MASK,
-                                  GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_MEM,
-                                  &gpuMask) != NV_OK)
-        {
-            DBG_BREAKPOINT();
-        }
-        // Releasing the semaphore allows another thread to enter RM and
-        // modify broadcast state. We need to set it back (see bug 368643)
-        gpumgrSetBcEnabledStatus(pGpu, bcState);
-    }
-
-    return status;
-
-subdeviceAlloc_failed:
-    _memSubDeviceFreeAndDestroy(pMemDesc);
-    pMemDesc->_subDeviceAllocCount = 1;
-    pMemDesc->_pNext               = NULL;
     return status;
 }
 
@@ -1455,28 +1273,34 @@ _memdescFreeInternal
     MEMORY_DESCRIPTOR *pMemDesc
 )
 {
-    MEM_DESC_DESTROY_CALLBACK *pCb, *pNext;
     NvU64 oldSize;
 
-    // Allow null frees
-    if (!pMemDesc)
+    if (!pMemDesc->Allocated)
     {
         return;
     }
 
-    pCb = memdescGetDestroyCallbackList(pMemDesc);
-
-    // Notify all interested parties of destruction
-    while (pCb)
+    // If standbyBuffer memory was allocated then free it
+    if (pMemDesc->_pStandbyBuffer)
     {
-        pNext = pCb->pNext;
-        pCb->destroyCallback(pMemDesc->pGpu, pCb->pObject, pMemDesc);
-        // pCb is now invalid
-        pCb = pNext;
+        memdescFree(pMemDesc->_pStandbyBuffer);
+        memdescDestroy(pMemDesc->_pStandbyBuffer);
+        pMemDesc->_pStandbyBuffer = NULL;
     }
 
-    if (memdescHasSubDeviceMemDescs(pMemDesc))
+    NV_ASSERT(!pMemDesc->_pInternalMapping);
+
+    if (pMemDesc->_addressSpace == ADDR_SYSMEM)
+    {
+        // The memdesc is being freed so destroy all of its IOMMU mappings.
+        _memdescFreeIommuMappings(pMemDesc);
+    }
+
+    if (pMemDesc->_addressSpace != ADDR_FBMEM &&
+        pMemDesc->_addressSpace != ADDR_SYSMEM)
+    {
         return;
+    }
 
     memdescPrintMemdesc(pMemDesc, NV_FALSE, MAKE_NV_PRINTF_STR("memdesc being freed"));
 
@@ -1487,32 +1311,9 @@ _memdescFreeInternal
     switch (pMemDesc->_addressSpace)
     {
         case ADDR_SYSMEM:
-        case ADDR_EGM:
-            // invalidate if memory is cached in FB L2 cache.
-            if (pMemDesc->_gpuCacheAttrib == NV_MEMORY_CACHED)
+            if (pMemDesc->bInvalidateL2OnFree)
             {
-                OBJGPU *pGpu = pMemDesc->pGpu;
-
-                //
-                // If this memdesc managed to outlive its pGpu getting detached,
-                // we're plenty off the rails already, but avoid using the pGpu
-                // and carry on as best we can
-                //
-                if (gpumgrIsGpuPointerValid(pGpu))
-                {
-                    SLI_LOOP_START(SLI_LOOP_FLAGS_BC_ONLY)
-                    {
-                        KernelMemorySystem *pKernelMemorySystem = GPU_GET_KERNEL_MEMORY_SYSTEM(pGpu);
-                        NV_ASSERT_OK(kmemsysCacheOp_HAL(pGpu, pKernelMemorySystem, pMemDesc,
-                                                                  FB_CACHE_SYSTEM_MEMORY,
-                                                                  FB_CACHE_INVALIDATE));
-                    }
-                    SLI_LOOP_END
-                }
-                else
-                {
-                    NV_ASSERT_FAILED("Sysmemdesc outlived its attached pGpu");
-                }
+                memdescFlushGpuCaches(pMemDesc->pGpu, pMemDesc);
             }
 
             oldSize             = pMemDesc->Size;
@@ -1542,7 +1343,15 @@ _memdescFreeInternal
                     NV_PRINTF(LEVEL_ERROR, "ctx buf pool not found\n");
                     return;
                 }
-                NV_STATUS status = ctxBufPoolFree(pCtxBufPool, pMemDesc);
+                //
+                // WAR: ctxBufPoolFree() may scrub the buffer via memmgrMemsetInBlocks()
+                // it creates a temporary sub-memdesc, which calls memdescAddRef() on the parent
+                // this triggers recursive memdescDestroy() when the reference is dropped
+                //
+                NV_STATUS status;
+                pMemDesc->RefCount = 1;
+                status = ctxBufPoolFree(pCtxBufPool, pMemDesc);
+                pMemDesc->RefCount = 0;
                 if (status != NV_OK)
                 {
                     DBG_BREAKPOINT();
@@ -1576,124 +1385,6 @@ _memdescFreeInternal
         default:
             // Don't know how to do any other types of memory yet
             DBG_BREAKPOINT();
-    }
-}
-
-/*!
- *  @brief Upper memdesc free layer. Provides support for per-subdevice
- *  sysmem buffers and lockless sysmem allocation. Because of SLI and subdevice
- *  submem allocations (refer to submem chart) support, if memory has never
- *  been allocated function will just unlink subdevice structure and destroy
- *  subdevice descriptors.
- *
- *  @param[in,out] pMemDesc Memory descriptor to free
- *
- *  @returns None
- */
-void
-memdescFree
-(
-    MEMORY_DESCRIPTOR *pMemDesc
-)
-{
-    // Allow null frees
-    if (!pMemDesc)
-    {
-        return;
-    }
-
-
-    if (memdescIsSubMemoryMemDesc(pMemDesc))
-    {
-        NV_ASSERT(!pMemDesc->_pInternalMapping);
-
-        if (pMemDesc->_addressSpace == ADDR_SYSMEM)
-        {
-            // The memdesc is being freed so destroy all of its IOMMU mappings.
-            _memdescFreeIommuMappings(pMemDesc);
-        }
-
-        if (pMemDesc->_addressSpace != ADDR_FBMEM &&
-            pMemDesc->_addressSpace != ADDR_SYSMEM &&
-            pMemDesc->_addressSpace != ADDR_EGM)
-        {
-            return;
-        }
-
-        _memSubDeviceFreeAndDestroy(pMemDesc);
-    }
-    else
-    {
-        //
-        // In case RM attempts to free memory that has more than 1 refcount, the free is deferred until refcount reaches 0
-        //
-        // Bug 3307574 RM crashes when client's specify sysmem UserD location.
-        // RM attempts to peek at the client allocated UserD when waiting for a channel to go idle.
-        //
-        if (pMemDesc->RefCount > 1 && pMemDesc->Allocated == 1)
-        {
-            pMemDesc->bDeferredFree = NV_TRUE;
-            return;
-        }
-
-        if (!pMemDesc->Allocated)
-        {
-            return;
-        }
-        pMemDesc->Allocated--;
-        if (0 != pMemDesc->Allocated)
-        {
-            return;
-        }
-
-        // If standbyBuffer memory was allocated then free it
-        if (pMemDesc->_pStandbyBuffer)
-        {
-            memdescFree(pMemDesc->_pStandbyBuffer);
-            memdescDestroy(pMemDesc->_pStandbyBuffer);
-            pMemDesc->_pStandbyBuffer = NULL;
-        }
-
-        NV_ASSERT(!pMemDesc->_pInternalMapping);
-
-        if (pMemDesc->_addressSpace == ADDR_SYSMEM)
-        {
-            // The memdesc is being freed so destroy all of its IOMMU mappings.
-            _memdescFreeIommuMappings(pMemDesc);
-        }
-
-        if (pMemDesc->_addressSpace != ADDR_FBMEM &&
-            pMemDesc->_addressSpace != ADDR_EGM &&
-            pMemDesc->_addressSpace != ADDR_SYSMEM)
-        {
-            return;
-        }
-
-        _memSubDeviceFreeAndDestroy(pMemDesc);
-
-        _memdescFreeInternal(pMemDesc);
-    }
-
-    // Reset tracking state
-    pMemDesc->_pNext = NULL;
-    pMemDesc->_subDeviceAllocCount = 1;
-
-    //
-    // Reset tracking state of parent
-    // Why it is needed:
-    // When a submemory toplevel memdesc with subdevices is freed,
-    // the subdecice memdescs and their parent are destroyed or their
-    // refcount decreased.
-    // When the parent subdevice descriptors are destroyed, their
-    // top level descriptor is left alone and has a dangling
-    // _pNext pointer
-    //
-    if ((pMemDesc->_pParentDescriptor != NULL) &&
-        (memdescHasSubDeviceMemDescs(pMemDesc->_pParentDescriptor)) &&
-        (pMemDesc->_pParentDescriptor->RefCount == 1))
-    {
-        pMemDesc->_pParentDescriptor->_pNext = NULL;
-        pMemDesc->_pParentDescriptor->_subDeviceAllocCount = 1;
     }
 }
 
@@ -1814,7 +1505,6 @@ memdescMap
     switch (pMemDesc->_addressSpace)
     {
         case ADDR_SYSMEM:
-        case ADDR_EGM:
         {
             status = osMapSystemMemory(pMemDesc, Offset, Size,
                                        Kernel, Protect, pAddress, pPriv);
@@ -1945,14 +1635,12 @@ memdescUnmapOld
 (
     MEMORY_DESCRIPTOR *pMemDesc,
     NvBool Kernel,
-    NvU32 ProcessId,
     void *Address,
     void *Priv
 )
 {
     memdescUnmap(pMemDesc,
                  Kernel,
-                 ProcessId,
                  NV_PTR_TO_NvP64(Address),
                  NV_PTR_TO_NvP64(Priv));
 }
@@ -1962,7 +1650,6 @@ memdescUnmapOld
  *
  *  @param[in]   pMemDesc       Memory descriptor to unmap
  *  @param[in]   Kernel         Kernel or user address space
- *  @param[in]   ProcessId      Process ID if user space
  *  @param[in]   Address        Mapped address
  *  @param[in]   Priv           Return priv cookie from memdescMap
  *
@@ -1973,7 +1660,6 @@ memdescUnmap
 (
     MEMORY_DESCRIPTOR *pMemDesc,
     NvBool Kernel,
-    NvU32 ProcessId,
     NvP64 Address,
     NvP64 Priv
 )
@@ -1987,9 +1673,8 @@ memdescUnmap
     switch (pMemDesc->_addressSpace)
     {
         case ADDR_SYSMEM:
-        case ADDR_EGM:
         {
-            osUnmapSystemMemory(pMemDesc, Kernel, ProcessId, Address, Priv);
+            osUnmapSystemMemory(pMemDesc, Kernel, Address, Priv);
             break;
         }
 
@@ -2146,12 +1831,13 @@ memdescMapInternal
 
     NV_ASSERT_OR_RETURN(pMemDesc != NULL, NULL);
 
-    if (pMemDesc->_addressSpace == ADDR_FBMEM)
-    {
-        pMemDesc = memdescGetMemDescFromGpu(pMemDesc, pGpu);
-    }
-
     mapType = memdescGetMapInternalType(pGpu, pMemDesc);
+
+    if ((API_GPU_IN_RESET_SANITY_CHECK(pGpu) || API_GPU_NOT_REACHABLE(pGpu)) &&
+        (mapType == MEMDESC_MAP_INTERNAL_TYPE_COHERENT_FBMEM || mapType == MEMDESC_MAP_INTERNAL_TYPE_BAR2))
+    {
+        return NULL;
+    }
 
     // We need to flush & invalidate GPU L2 cache only for directed BAR mappings.
     // Reflected BAR mappings will access memory via GPU, and hence go through GPU L2 cache.
@@ -2161,14 +1847,6 @@ memdescMapInternal
     if (pMemDesc->_pInternalMapping != NULL)
     {
         NV_ASSERT(pMemDesc->_internalMappingRefCount);
-
-        // Existing BAR2 mapping may be invalid due to GPU reset
-        if (mapType == MEMDESC_MAP_INTERNAL_TYPE_BAR2)
-        {
-            pMemDesc->_pInternalMapping = kbusValidateBar2ApertureMapping_HAL(pGpu, GPU_GET_KERNEL_BUS(pGpu), pMemDesc,
-                                                                              pMemDesc->_pInternalMapping);
-            NV_CHECK_OR_RETURN(LEVEL_ERROR, pMemDesc->_pInternalMapping != NULL, NULL);
-        }
 
         pMemDesc->_internalMappingRefCount++;
         return pMemDesc->_pInternalMapping;
@@ -2223,11 +1901,6 @@ void memdescUnmapInternal
     NV_ASSERT_OR_RETURN_VOID(pMemDesc != NULL);
     NV_ASSERT_OR_RETURN_VOID(pMemDesc->_pInternalMapping != NULL && pMemDesc->_internalMappingRefCount != 0);
 
-    if (pMemDesc->_addressSpace == ADDR_FBMEM)
-    {
-        pMemDesc = memdescGetMemDescFromGpu(pMemDesc, pGpu);
-    }
-
     mapType = memdescGetMapInternalType(pGpu, pMemDesc);
 
     if (mapType == MEMDESC_MAP_INTERNAL_TYPE_SYSMEM_DIRECT || mapType == MEMDESC_MAP_INTERNAL_TYPE_BAR2)
@@ -2241,7 +1914,7 @@ void memdescUnmapInternal
         {
             case MEMDESC_MAP_INTERNAL_TYPE_GSP:
             case MEMDESC_MAP_INTERNAL_TYPE_SYSMEM_DIRECT:
-                memdescUnmapOld(pMemDesc, NV_TRUE, 0,
+                memdescUnmapOld(pMemDesc, NV_TRUE,
                                 pMemDesc->_pInternalMapping, pMemDesc->_pInternalMappingPriv);
                 break;
 
@@ -2255,7 +1928,8 @@ void memdescUnmapInternal
                 //
                 if (flags & TRANSFER_FLAGS_FLUSH_CPU_CACHE_WAR_BUG4686457)
                 {
-                    osFlushGpuCoherentCpuCacheRange(pGpu->pOsGpuInfo,
+                    KernelMemorySystem *pKernelMemorySystem = GPU_GET_KERNEL_MEMORY_SYSTEM(pGpu);
+                    kmemsysFlushCoherentCpuCache(pGpu, pKernelMemorySystem,
                                                     (NvUPtr)pMemDesc->_pInternalMapping,
                                                     pMemDesc->ActualSize);
                 }
@@ -2325,7 +1999,7 @@ memdescDescribe
               (memdescGetDestroyCallbackList(pMemDesc) == NULL) &&
               (pMemDesc->PteAdjust == 0));
 
-    NV_ASSERT(pMemDesc->_pIommuMappings == NULL);
+    NV_ASSERT(listCount(&pMemDesc->iommuMappings) == 0);
     NV_ASSERT(pMemDesc->Allocated == 0);
     NV_ASSERT(!memdescHasSubDeviceMemDescs(pMemDesc));
 
@@ -2351,15 +2025,12 @@ memdescDescribe
     }
 
     pMemDesc->Size                 = Size;
-    pMemDesc->ActualSize           = NV_ROUNDUP(Size, pMemDesc->pageArrayGranularity);
     pMemDesc->_flags              |= MEMDESC_FLAGS_PHYSICALLY_CONTIGUOUS;
     pMemDesc->_addressSpace        = AddressSpace;
-    pMemDesc->_pteArray[0]         = Base & ~RM_PAGE_MASK;
-    pMemDesc->_subDeviceAllocCount = 1;
-    pMemDesc->PteAdjust            = NvU64_LO32(Base) & RM_PAGE_MASK;
-    pMemDesc->PageCount            = ((Size + pMemDesc->PteAdjust + RM_PAGE_SIZE - 1) >> RM_PAGE_SHIFT);
-    pMemDesc->_pParentDescriptor   = NULL;
-    pMemDesc->childDescriptorCnt   = 0;
+    pMemDesc->PteAdjust            = Base & RM_PAGE_MASK;
+    pMemDesc->_pteArray[0]         = Base - pMemDesc->PteAdjust;
+    pMemDesc->ActualSize           = NV_ALIGN_UP64(pMemDesc->PteAdjust + Size, RM_PAGE_SIZE);
+    pMemDesc->PageCount            = pMemDesc->ActualSize >> RM_PAGE_SHIFT;
 }
 
 /*!
@@ -2441,7 +2112,6 @@ memdescFillPages
     NvU64                pageSize
 )
 {
-    OBJGPU *pGpu = gpumgrGetSomeGpu();
     NvU32 i, j, k;
     NvU32 numChunks4k = pageSize / RM_PAGE_SIZE;
     NvU32 offset4k = numChunks4k * pageIndex;
@@ -2455,7 +2125,7 @@ memdescFillPages
     NV_ASSERT_OR_RETURN_VOID(pageSize > 0);
 
 
-    if (GPU_GET_MEMORY_MANAGER(pGpu)->bEnableDynamicGranularityPageArrays)
+    if (SYS_GET_INSTANCE()->bEnableDynamicGranularityPageArrays)
     {
         _memdescFillPagesAtNativeGranularity(pMemDesc, pageIndex, pPages, pageCount, pageSize);
         return;
@@ -2582,14 +2252,12 @@ memdescCreateSubMem
 {
     NV_STATUS status;
     MEMORY_DESCRIPTOR *pMemDescNew;
-    NvU32 subDevInst;
-    NvU64 tmpSize = Size;
-    MEMORY_DESCRIPTOR *pLast;
-    MEMORY_DESCRIPTOR *pNew;
-    OBJGPU *pGpuChild;
-    const NvU64 pageArrayGranularity = pMemDesc->pageArrayGranularity;
-    const NvU64 pageArrayGranularityMask = pMemDesc->pageArrayGranularity - 1;
-    const NvU32 pageArrayGranularityShift = BIT_IDX_64(pMemDesc->pageArrayGranularity);
+    NvU64 OffsetAdjust;
+    NvU64 tmpEnd;
+
+    NV_ASSERT_OR_RETURN(Offset < pMemDesc->Size, NV_ERR_INVALID_ARGUMENT);
+    NV_ASSERT_OR_RETURN(Size != 0, NV_ERR_INVALID_ARGUMENT);
+    NV_ASSERT_OR_RETURN(portSafeAddU64(Offset, Size, &tmpEnd) && tmpEnd <= pMemDesc->Size, NV_ERR_INVALID_ARGUMENT);
 
     // Default to the original memdesc's GPU if none is specified
     if (pGpu == NULL)
@@ -2597,43 +2265,8 @@ memdescCreateSubMem
         pGpu = pMemDesc->pGpu;
     }
 
-    // Allocation size should be adjusted for the memory descriptor _pageSize.
-    // Also note that the first 4k page may not be at _pageSize boundary so at
-    // the time of the mapping, we maybe overmapping at the beginning or end of
-    // the descriptor. To fix it in the right way, memory descriptor needs to
-    // be further cleaned. Do not round to page size if client specifies so.
-    if (!(pMemDesc->_flags & MEMDESC_FLAGS_PAGE_SIZE_ALIGN_IGNORE) &&
-          pMemDesc->_pageSize != 0)
-    {
-        PMEMORY_DESCRIPTOR pTempMemDesc = pMemDesc;
-        NvU64              pageOffset;
-
-        if (memdescHasSubDeviceMemDescs(pMemDesc))
-        {
-            NV_ASSERT(pGpu);
-            pTempMemDesc = memdescGetMemDescFromGpu(pMemDesc, pGpu);
-        }
-
-        pageOffset = memdescGetPhysAddr(pTempMemDesc, AT_CPU, Offset) &
-                     (pTempMemDesc->_pageSize - 1);
-
-        // Check for integer overflow
-        if (!portSafeAddU64(pageOffset, Size, &tmpSize))
-        {
-            return NV_ERR_INVALID_ARGUMENT;
-        }
-
-        tmpSize = RM_ALIGN_UP(pageOffset + Size, pTempMemDesc->_pageSize);
-
-        // Check for integer overflow
-        if (tmpSize < pageOffset + Size)
-        {
-            return NV_ERR_INVALID_ARGUMENT;
-        }
-    }
-
     // Allocate the new MEMORY_DESCRIPTOR
-    status = memdescCreate(&pMemDescNew, pGpu, tmpSize, 0,
+    status = memdescCreate(&pMemDescNew, pGpu, Size, 0,
                            !!(pMemDesc->_flags & MEMDESC_FLAGS_PHYSICALLY_CONTIGUOUS),
                            pMemDesc->_addressSpace,
                            pMemDesc->_cpuCacheAttrib,
@@ -2659,10 +2292,16 @@ memdescCreateSubMem
         pMemDescNew->_flags |= MEMDESC_FLAGS_ENCRYPTED;
     else
         pMemDescNew->_flags &= ~MEMDESC_FLAGS_ENCRYPTED;
+    if (pMemDesc->_flags & MEMDESC_FLAGS_ALLOC_AS_LOCALIZED)
+        pMemDescNew->_flags |= MEMDESC_FLAGS_ALLOC_AS_LOCALIZED;
+    else
+        pMemDescNew->_flags &= ~MEMDESC_FLAGS_ALLOC_AS_LOCALIZED;
     pMemDescNew->_pageSize   = pMemDesc->_pageSize;
-    pMemDescNew->pageArrayGranularity = pageArrayGranularity;
+    pMemDescNew->pageArrayGranularity = pMemDesc->pageArrayGranularity;
     pMemDescNew->_gpuCacheAttrib = pMemDesc->_gpuCacheAttrib;
     pMemDescNew->_gpuP2PCacheAttrib  = pMemDesc->_gpuP2PCacheAttrib;
+    pMemDescNew->cpuCacheSnoop       = pMemDesc->cpuCacheSnoop;
+    pMemDescNew->gpuCacheSnoop       = pMemDesc->gpuCacheSnoop;
     pMemDescNew->gfid                = pMemDesc->gfid;
     pMemDescNew->bUsingSuballocator  = pMemDesc->bUsingSuballocator;
     pMemDescNew->_pParentDescriptor  = pMemDesc;
@@ -2675,77 +2314,40 @@ memdescCreateSubMem
     // increase refCount of parent descriptor
     memdescAddRef(pMemDesc);
 
-    // Fill in the PteArray and PteAdjust
-    if ((pMemDesc->_flags & MEMDESC_FLAGS_PHYSICALLY_CONTIGUOUS) ||
-        (pMemDesc->PageCount == 1))
-    {
-        // Compute the base address, then fill it in
-        RmPhysAddr Base = pMemDesc->_pteArray[0] + pMemDesc->PteAdjust + Offset;
-        pMemDescNew->_pteArray[0] = Base & ~pageArrayGranularityMask;
-        pMemDescNew->PteAdjust   = NvU64_LO32(Base) & pageArrayGranularityMask;
+    // We start this many bytes into the memory alloc
+    OffsetAdjust = pMemDesc->PteAdjust + Offset;
 
-        if (memdescIsEgm(pMemDesc))
-        {
-            NV_ASSERT_OK_OR_GOTO(status,
-                                 _memdescAllocEgmArray(pMemDescNew),
-                                 fail);
-        }
+    // Fill in the PteArray and PteAdjust
+    if (pMemDesc->_flags & MEMDESC_FLAGS_PHYSICALLY_CONTIGUOUS)
+    {
+        memdescDescribe(pMemDescNew, pMemDescNew->_addressSpace, pMemDesc->_pteArray[0] + OffsetAdjust, Size);
     }
     else
     {
-        // More complicated...
-        RmPhysAddr Adjust;
-        NvU32 PageIndex, i;
+        NvU64 pageArrayGranularity = pMemDesc->pageArrayGranularity;
+        NvU64 pageArrayGranularityMask = pageArrayGranularity - 1;
+        NvU32 pageArrayGranularityShift = BIT_IDX_64(pageArrayGranularity);
+        NvU64 PageIndex = OffsetAdjust >> pageArrayGranularityShift;
+        NvU64 PageCount;
 
-        // We start this many bytes into the memory alloc
-        Adjust = pMemDesc->PteAdjust + Offset;
+        pMemDescNew->PteAdjust = OffsetAdjust & pageArrayGranularityMask;
 
-        // Break it down into pages (PageIndex) and bytes (PteAdjust)
-        PageIndex = (NvU32)(Adjust >> pageArrayGranularityShift);
-        pMemDescNew->PteAdjust = NvU64_LO32(Adjust) & pageArrayGranularityMask;
+        PageCount = NV_ALIGN_UP64(pMemDescNew->PteAdjust + Size, pageArrayGranularity) >> pageArrayGranularityShift;
+        memdescFillPages(pMemDescNew, 0, &pMemDesc->_pteArray[PageIndex], PageCount, pageArrayGranularity);
+    }
 
-        // Fill in the PTEs; remember to copy the extra PTE, in case we need it
-        if (pMemDesc->PageCount)
-        {
-            for (i = 0; i < pMemDescNew->PageCount+1; i++)
-            {
-                NvU32 j = i + PageIndex;
-                if (j < pMemDesc->PageCount)
-                {
-                    pMemDescNew->_pteArray[i] = pMemDesc->_pteArray[j];
-                }
-                else
-                {
-                    //
-                    // This case can happen with page size greater than 4KB.
-                    // Since pages are always tracked at 4KB granularity the
-                    // subset description may overflow the parent memdesc.
-                    //
-                    // In this case the best we can do is describe the contiguous
-                    // memory after the last 4KB page in the sub-memdesc.
-                    //
-                    // TODO: Tracking memdesc pages at native page size would
-                    //       remove the need for several hacks, including this one.
-                    //
-                    NV_ASSERT(i > 0);
-                    pMemDescNew->_pteArray[i] = pMemDescNew->_pteArray[i - 1] + pMemDescNew->pageArrayGranularity;
-                }
-            }
-
-            if (memdescIsEgm(pMemDesc))
-            {
-                NV_ASSERT_OK_OR_GOTO(status,
-                                     _memdescAllocEgmArray(pMemDescNew),
-                                     fail);
-            }
-        }
+    if (memdescIsEgm(pMemDesc))
+    {
+        NV_ASSERT_OK_OR_GOTO(status,
+                             _memdescAllocEgmArray(pMemDescNew),
+                             fail);
     }
 
     if ((pMemDesc->_addressSpace == ADDR_SYSMEM) &&
         !memdescIsEgm(pMemDesc) &&
-        !memdescGetFlag(memdescGetMemDescFromGpu(pMemDesc, pGpu), MEMDESC_FLAGS_CPU_ONLY) &&
-        !memdescGetFlag(memdescGetMemDescFromGpu(pMemDesc, pGpu), MEMDESC_FLAGS_MAP_SYSCOH_OVER_BAR1) &&
-        !memdescGetFlag(memdescGetMemDescFromGpu(pMemDesc, pGpu), MEMDESC_FLAGS_SKIP_IOMMU_MAPPING))
+        !memdescGetFlag(pMemDesc, MEMDESC_FLAGS_CPU_ONLY) &&
+        !memdescGetFlag(pMemDesc, MEMDESC_FLAGS_MAP_SYSCOH_OVER_BAR1) &&
+        !memdescGetFlag(pMemDesc, MEMDESC_FLAGS_SKIP_IOMMU_MAPPING))
     {
         //
         // For different IOVA spaces, the IOMMU mapping will often not be a
@@ -2762,43 +2364,6 @@ memdescCreateSubMem
             memdescDestroy(pMemDescNew);
             return status;
         }
-    }
-
-    // Support for SLI submemory per-subdevice allocations (refer to chart)
-    if (memdescHasSubDeviceMemDescs(pMemDesc))
-    {
-        NvBool bBcState = gpumgrGetBcEnabledStatus(pGpu);
-
-        if (gpumgrGetBcEnabledStatus(pGpu) && (pMemDesc->_addressSpace == ADDR_FBMEM))
-        {
-            NV_ASSERT(!!(pMemDesc->_flags & MEMDESC_FLAGS_ALLOC_PER_SUBDEVICE));
-            gpumgrSetBcEnabledStatus(pGpu, NV_FALSE);
-        }
-        pLast = pMemDescNew;
-
-        pMemDescNew->_subDeviceAllocCount = pMemDesc->_subDeviceAllocCount;
-
-        for (subDevInst = 0; subDevInst < pMemDesc->_subDeviceAllocCount; subDevInst++)
-        {
-            pGpuChild = gpumgrGetGpuFromSubDeviceInst(gpuGetDeviceInstance(pGpu), subDevInst);
-            status = memdescCreateSubMem(&pNew, memdescGetMemDescFromGpu(pMemDesc, pGpuChild), pGpuChild, Offset, Size);
-
-            if (status != NV_OK)
-            {
-                while (NULL != pMemDescNew)
-                {
-                    pNew = pMemDescNew;
-                    pMemDescNew = pMemDescNew->_pNext;
-                    memdescDestroy(pNew);
-                }
-                return status;
-            }
-
-            pLast->_pNext = pNew;
-            pLast = pNew;
-        }
-
-        gpumgrSetBcEnabledStatus(pGpu, bBcState);
     }
 
     *ppMemDescNew = pMemDescNew;
@@ -3032,11 +2597,10 @@ void memdescGetPtePhysAddrsForGpu(MEMORY_DESCRIPTOR *pMemDesc,
             pAddresses[i] = pteArray[pageIndex] + (offset & pageArrayGranularityMask);
         }
 
-        // TODO: localized doesn't require virt mem
         if (pMemDesc->_flags & MEMDESC_FLAGS_ALLOC_AS_LOCALIZED)
         {
-            // Set the bit in the address itself
-            pAddresses[i] |= DMA_PAGE_ARRAY_LOCALIZED_OFFSET;
+            // Set the bit in the physical address itself
+            pAddresses[i] |= pMemDesc->localizedMask;
         }
 
         offset += stride;
@@ -3065,6 +2629,28 @@ void memdescGetPhysAddrs(MEMORY_DESCRIPTOR *pMemDesc,
     memdescGetPhysAddrsForGpu(pMemDesc, pMemDesc->pGpu, addressTranslation, offset, stride, count, pAddresses);
 }
 
+/*!
+ *  @brief Return the physical addresses of pMemdesc
+ *         for use in a PTE or to give to HW
+ *  @param[in]  pMemDesc           Memory descriptor used
+ *  @param[in]  addressTranslation Address translation identifier
+ *  @param[in]  offset             Offset into memory descriptor
+ *  @param[in]  stride             How much to advance the offset for each
+ *                                 consecutive address
+ *  @param[in]  count              How many addresses to retrieve
+ *  @param[out] pAddresses         Returned array of addresses
+ *
+ */
+void memdescGetPtePhysAddrs(MEMORY_DESCRIPTOR *pMemDesc,
+                            ADDRESS_TRANSLATION addressTranslation,
+                            NvU64 offset,
+                            NvU64 stride,
+                            NvU64 count,
+                            RmPhysAddr *pAddresses)
+{
+    memdescGetPtePhysAddrsForGpu(pMemDesc, pMemDesc->pGpu, addressTranslation, offset, stride, count, pAddresses);
+
+}
 
 /*!
  *  @brief Return the physical address of pMemdesc+Offset
@@ -3443,103 +3029,20 @@ memdescRemoveDestroyCallback
 }
 
 /*!
- *  @brief Retrieves a subdevice's memory descriptor by subdevice instance
- *
- *  Subdevice memory descriptors are memory descriptors that describe
- *  per-subdevice memory buffers. This functionality is required by our current
- *  SLI programming model as our memdescAlloc() calls are primarily broadcast
- *  operations. A singular memdesc works for video memory as the
- *  heaps are symmetric. However, we run into trouble when dealing with system
- *  memory as both GPUs then share the same address space and symmetric
- *  addressing is no longer possible.
- *
- *  N.B. The rational for exposing this routine is that it keeps SLI-isms out of
- *  most of the RM -- the alternative approach would've been to pass in the
- *  subdevice or a pGpu for all memdesc methods which would require more code
- *  changes solely for SLI. Long term hopefully we can transition to a unicast
- *  allocation model (SLI loops above memdescAlloc()/memdescCreate()) and the
- *  subdevice support in memdesc can (easily) be deleted. This approach also
- *  provides a safety net against misuse, e.g., if we added pGpu to
- *  memdescGetPhysAddr, current code which utilizes that routine outside an SLI loop
- *  would execute cleanly even though it's incorrect.
- *
- *  @param[in]  pMemDesc        Memory descriptor to query
- *  @param[in]  subDeviceInst   SLI subdevice instance (subdevice - 1)
- *
- *  @returns Memory descriptor if one exist for the subdevice.
- *           NULL if none is found.
- */
-MEMORY_DESCRIPTOR *
-memdescGetMemDescFromSubDeviceInst(MEMORY_DESCRIPTOR *pMemDesc, NvU32 subDeviceInst)
-{
-    if (!memdescHasSubDeviceMemDescs(pMemDesc))
-    {
-        return pMemDesc;
-    }
-    else
-    {
-        return memdescGetMemDescFromIndex(pMemDesc, subDeviceInst);
-    }
-}
-
-/*!
  *  @brief Retrieves a subdevice's memory descriptor by GPU object
  *
- *  See memdescGetMemDescFromSubDeviceInst for an explanation of subdevice memory
- *  descriptors
+ *  Per-subdevice memory descriptors were an SLI construct. With SLI removed a
+ *  memdesc always maps to a single GPU, so this returns the descriptor itself.
  *
  *  @param[in]  pMemDesc  Memory descriptor to query
  *  @param[in]  pGpu
  *
- *  @returns Memory descriptor if one exist for the GPU.
- *           NULL if none is found.
+ *  @returns The memory descriptor.
  */
 MEMORY_DESCRIPTOR *
 memdescGetMemDescFromGpu(MEMORY_DESCRIPTOR *pMemDesc, OBJGPU *pGpu)
 {
-    NvU32 subDeviceInst = gpumgrGetSubDeviceInstanceFromGpu(pGpu);
-
-    return memdescGetMemDescFromSubDeviceInst(pMemDesc, subDeviceInst);
-}
-
-/*!
- *  @brief Retrieves a subdevice's memory descriptor by memdesc index.
- *
- *  See memdescGetMemDescFromSubDeviceInst for an explanation of subdevice memory
- *  descriptors
- *
- *  @param[in]  pMemDesc  Memory descriptor to query
- *  @param[in]  index     Index into array of memdesc
- *
- *  @returns Memory descriptor if one exist for the GPU.
- *           NULL if none is found.
- */
-MEMORY_DESCRIPTOR *
-memdescGetMemDescFromIndex(MEMORY_DESCRIPTOR *pMemDesc, NvU32 index)
-{
-    if (!memdescHasSubDeviceMemDescs(pMemDesc))
-    {
-        return pMemDesc;
-    }
-    else
-    {
-        MEMORY_DESCRIPTOR *pSubDevMemDesc = pMemDesc->_pNext;
-
-        NV_ASSERT(pSubDevMemDesc);
-
-        while (index--)
-        {
-            pSubDevMemDesc = pSubDevMemDesc->_pNext;
-
-            if (!pSubDevMemDesc)
-            {
-                NV_ASSERT(0);
-                return NULL;
-            }
-        }
-
-        return pSubDevMemDesc;
-    }
+    return pMemDesc;
 }
 
 /*!
@@ -3560,12 +3063,20 @@ memdescSetHeapOffset
     RmPhysAddr fbOffset
 )
 {
+    NvU64 tmpSize;
+
     NV_ASSERT(pMemDesc->_addressSpace == ADDR_FBMEM);
     NV_ASSERT(pMemDesc->Allocated == NV_FALSE);
 
     NV_ASSERT(!memdescHasSubDeviceMemDescs(pMemDesc));
     pMemDesc->_flags      |= MEMDESC_FLAGS_FIXED_ADDRESS_ALLOCATE;
     pMemDesc->_pteArray[0] = fbOffset;
+    NV_ASSERT_OR_RETURN_VOID(
+        memdescCalculateActualSize(pMemDesc, pMemDesc->Size, &tmpSize) == NV_OK);
+    NV_ASSERT_OR_RETURN_VOID(
+        memdescSetAllocSizeFields(pMemDesc,
+                NV_ALIGN_UP64(tmpSize, pMemDesc->pageArrayGranularity),
+                pMemDesc->pageArrayGranularity) == NV_OK);
 }
 
 /*!
@@ -3680,7 +3191,7 @@ void memdescPrintMemdesc
 )
 {
 #if NV_PRINTF_ENABLED
-    NvU32 i;
+    PIOVAMAPPING pIovaMap;
 
     if ((DBG_RMMSG_CHECK(LEVEL_INFO) == 0) || (pPrefixMessage == NULL) || (pMemDesc == NULL))
     {
@@ -3698,35 +3209,22 @@ void memdescPrintMemdesc
         (pMemDesc->PageCount > 1) &&
         (!(pMemDesc->_flags & MEMDESC_FLAGS_PHYSICALLY_CONTIGUOUS)))
     {
-        for (i = 0; i < pMemDesc->PageCount; i++)
-        {
-            NV_PRINTF(LEVEL_INFO,
-                        "     contains page starting @0x%llx\n",
-                        pMemDesc->_pteArray[i]);
-        }
+        NV_PRINTF(LEVEL_INFO,"     contains total of %llu pages\n", pMemDesc->PageCount);
+        NV_PRINTF(LEVEL_INFO,"     contains first page starting @0x%llx\n",
+                    pMemDesc->_pteArray[0]);
+        NV_PRINTF(LEVEL_INFO,"     contains last page starting @0x%llx\n",
+                    pMemDesc->_pteArray[pMemDesc->PageCount-1]);
     }
 
     // TODO: merge with SMMU path above (see bug 1625121).
-    if (pMemDesc->_pIommuMappings != NULL)
+    for (pIovaMap = listHead(&pMemDesc->iommuMappings);
+         pIovaMap != NULL;
+         pIovaMap = listNext(&pMemDesc->iommuMappings, pIovaMap))
     {
-        if (!memdescIsSubMemoryMemDesc(pMemDesc))
-        {
-            PIOVAMAPPING pIovaMap = pMemDesc->_pIommuMappings;
-            while (pIovaMap != NULL)
-            {
-                NV_PRINTF(LEVEL_INFO,
-                    "Has additional IOMMU mapping for IOVA space 0x%x starting @ 0x%llx\n",
-                    pIovaMap->iovaspaceId,
-                    pIovaMap->iovaArray[0]);
-                pIovaMap = pIovaMap->pNext;
-            }
-        }
-        else
-        {
-            NV_PRINTF(LEVEL_INFO,
-                "Has additional IOMMU mapping starting @ 0x%llx\n",
-                memdescGetPhysAddr(pMemDesc, AT_PA, 0));
-        }
+        NV_PRINTF(LEVEL_INFO,
+            "Has additional IOMMU mapping for IOVA space 0x%x starting @ 0x%llx\n",
+            pIovaMap->iovaspaceId,
+            pIovaMap->iovaArray[0]);
     }
 #endif // NV_PRINTF_ENABLED
 }
@@ -3997,12 +3495,34 @@ NvBool memdescGetFlag
 {
     // For checking contiguity, use the memdescGetContiguity() api
     NV_ASSERT(flag != MEMDESC_FLAGS_PHYSICALLY_CONTIGUOUS);
-    // GPU_IN_RESET is set/got from top level memdesc always.
-    if (flag != MEMDESC_FLAGS_GPU_IN_RESET)
-    {
-        NV_ASSERT(!memdescHasSubDeviceMemDescs(pMemDesc));
-    }
+    NV_ASSERT(!memdescHasSubDeviceMemDescs(pMemDesc));
     return !!(pMemDesc->_flags & flag);
+}
+
+/*!
+ * @brief Check device write protection on a descriptor and its backing descriptors.
+ *
+ * @param[in]  pMemDesc    Memory descriptor pointer
+ *
+ * @returns whether memdesc is readonly
+ */
+NvBool
+memdescIsReadOnlyForDevice
+(
+    MEMORY_DESCRIPTOR *pMemDesc
+)
+{
+    for (; pMemDesc != NULL; pMemDesc = pMemDesc->_pParentDescriptor)
+    {
+        if (memdescGetFlag(pMemDesc, MEMDESC_FLAGS_DEVICE_READ_ONLY) ||
+            (memdescGetFlag(pMemDesc, MEMDESC_FLAGS_EXT_PAGE_ARRAY_MEM) &&
+             memdescGetFlag(pMemDesc, MEMDESC_FLAGS_USER_READ_ONLY)))
+        {
+            return NV_TRUE;
+        }
+    }
+
+    return NV_FALSE;
 }
 
 /*!
@@ -4024,11 +3544,7 @@ void memdescSetFlag
     // For setting contiguity, use the memdescSetContiguity() api
     NV_ASSERT(flag != MEMDESC_FLAGS_PHYSICALLY_CONTIGUOUS);
 
-    // GPU_IN_RESET is set/got from top level memdesc always.
-    if (flag != MEMDESC_FLAGS_GPU_IN_RESET)
-    {
-        NV_ASSERT(!memdescHasSubDeviceMemDescs(pMemDesc));
-    }
+    NV_ASSERT(!memdescHasSubDeviceMemDescs(pMemDesc));
 
     if (flag == MEMDESC_FLAGS_OWNED_BY_CURRENT_DEVICE)
     {
@@ -4045,44 +3561,6 @@ void memdescSetFlag
         pMemDesc->_flags |= flag;
     else
         pMemDesc->_flags &= ~flag;
-}
-
-/*!
- *  @brief Return memory descriptor address pointer
- *
- *  The address value is returned by osAllocPages
- *
- *  @param[in]  pMemDesc    Memory descriptor pointer
- *
- *  @returns Memory descriptor address pointer
- */
-NvP64 memdescGetAddress
-(
-    MEMORY_DESCRIPTOR *pMemDesc
-)
-{
-    NV_ASSERT(!memdescHasSubDeviceMemDescs(pMemDesc));
-    return pMemDesc->_address;
-}
-
-/*!
- *  @brief Set memory descriptor address pointer
- *
- *  The address value is returned by osAllocPages
- *
- *  @param[in]  pMemDesc    Memory descriptor pointer
- *  @param[in]  pAddress    Pointer to address information
- *
- *  @returns nothing
- */
-void memdescSetAddress
-(
-    MEMORY_DESCRIPTOR *pMemDesc,
-    NvP64 pAddress
-)
-{
-    NV_ASSERT(!memdescHasSubDeviceMemDescs(pMemDesc));
-    pMemDesc->_address = pAddress;
 }
 
 /*!
@@ -4239,7 +3717,6 @@ NvU64 memdescGetPageSize
     ADDRESS_TRANSLATION addressTranslation
 )
 {
-    NV_ASSERT(!memdescHasSubDeviceMemDescs(pMemDesc));
     return pMemDesc->_pageSize;
 }
 
@@ -4317,7 +3794,11 @@ memdescSetCustomHeap
     MEMDESC_CUSTOM_HEAP heap
 )
 {
-    NV_ASSERT(0);
+    if (heap == MEMDESC_CUSTOM_HEAP_ACR)
+        pMemDesc->_flags |= MEMDESC_FLAGS_CUSTOM_HEAP_ACR;
+
+    if (heap == MEMDESC_CUSTOM_HEAP_SCANOUT_CARVEOUT)
+        pMemDesc->_flags |= MEMDESC_FLAGS_ALLOC_FROM_SCANOUT_CARVEOUT;
 }
 
 /*!
@@ -4334,8 +3815,33 @@ memdescGetCustomHeap
     PMEMORY_DESCRIPTOR pMemDesc
 )
 {
+    if (!!(pMemDesc->_flags & MEMDESC_FLAGS_CUSTOM_HEAP_ACR))
+        return MEMDESC_CUSTOM_HEAP_ACR;
+
+    if (!!(pMemDesc->_flags & MEMDESC_FLAGS_ALLOC_FROM_SCANOUT_CARVEOUT))
+        return MEMDESC_CUSTOM_HEAP_SCANOUT_CARVEOUT;
 
     return MEMDESC_CUSTOM_HEAP_NONE;
+}
+
+static PIOVAMAPPING
+_memdescGetIommuMap
+(
+    PMEMORY_DESCRIPTOR pMemDesc,
+    NvU32 iovaspaceId
+)
+{
+    PIOVAMAPPING pIommuMap;
+
+    for (pIommuMap = listHead(&pMemDesc->iommuMappings);
+         pIommuMap != NULL;
+         pIommuMap = listNext(&pMemDesc->iommuMappings, pIommuMap))
+    {
+        if (pIommuMap->iovaspaceId == iovaspaceId)
+            return pIommuMap;
+    }
+
+    return NULL;
 }
 
 PIOVAMAPPING memdescGetIommuMap
@@ -4344,88 +3850,74 @@ PIOVAMAPPING memdescGetIommuMap
     NvU32 iovaspaceId
 )
 {
-    PIOVAMAPPING pIommuMap = pMemDesc->_pIommuMappings;
-    while (pIommuMap != NULL)
-    {
-        if (pIommuMap->iovaspaceId == iovaspaceId)
-        {
-            break;
-        }
-
-        pIommuMap = pIommuMap->pNext;
-    }
-
-    return pIommuMap;
+    return _memdescGetIommuMap(pMemDesc, iovaspaceId);
 }
 
-NV_STATUS memdescAddIommuMap
+#if (RMCFG_FEATURE_PLATFORM_UNIX || RMCFG_FEATURE_PLATFORM_MODS) && !NVCPU_IS_ARM
+static void
+_memdescReleaseIommuMapping
 (
-    PMEMORY_DESCRIPTOR pMemDesc,
-    PIOVAMAPPING pIommuMap
+    PIOVAMAPPING pIovaMapping,
+    NvBool bIgnoreRefCount
 )
 {
-    NV_ASSERT_OR_RETURN((pMemDesc->_pIommuMappings == NULL) ||
-        (!memdescIsSubMemoryMemDesc(pMemDesc)), NV_ERR_INVALID_ARGUMENT);
+    PMEMORY_DESCRIPTOR pMemDesc = pIovaMapping->pPhysMemDesc;
+    PIOVAMAPPING pParentIovaMapping = pIovaMapping->pParent;
 
-    //
-    // Only root physical memdescs can have multiple IOMMU mappings.
-    // Submemdescs can only have one, and the list linkage is used
-    // instead to link it as a child of the root IOMMU mapping, so we
-    // don't want to overwrite that here.
-    //
-    if (!memdescIsSubMemoryMemDesc(pMemDesc))
+    if (!bIgnoreRefCount)
     {
-        pIommuMap->pNext = pMemDesc->_pIommuMappings;
+        NV_ASSERT_OR_RETURN_VOID(pIovaMapping->refcount != 0);
+
+        if (--pIovaMapping->refcount != 0)
+            return;
     }
 
-    pMemDesc->_pIommuMappings = pIommuMap;
+    listRemove(&pMemDesc->iommuMappings, pIovaMapping);
+    iovaspaceDestroyMapping(iovaspaceFromMapping(pIovaMapping), pIovaMapping);
 
-    return NV_OK;
+    if (pParentIovaMapping != NULL)
+        _memdescReleaseIommuMapping(pParentIovaMapping, NV_FALSE);
 }
 
-void memdescRemoveIommuMap
+static PIOVAMAPPING
+_memdescAcquireIommuMapping
 (
     PMEMORY_DESCRIPTOR pMemDesc,
-    PIOVAMAPPING pIommuMap
+    OBJIOVASPACE *pIOVAS,
+    NvU32 iovaspaceId
 )
 {
-    //
-    // Only root physical memdescs can have multiple IOMMU mappings.
-    // Submemdescs can only have one, and the list linkage is used
-    // instead to link it as a child of the root IOMMU mapping, so we
-    // don't want to overwrite that here.
-    //
-    if (!memdescIsSubMemoryMemDesc(pMemDesc))
-    {
-        PIOVAMAPPING *ppTmpIommuMap = &pMemDesc->_pIommuMappings;
-        while ((*ppTmpIommuMap != NULL) && (*ppTmpIommuMap != pIommuMap))
-        {
-            ppTmpIommuMap = &(*ppTmpIommuMap)->pNext;
-        }
+    PIOVAMAPPING pIovaMapping = _memdescGetIommuMap(pMemDesc, iovaspaceId);
+    PIOVAMAPPING pParentIovaMapping = NULL;
 
-        if (*ppTmpIommuMap != NULL)
-        {
-            *ppTmpIommuMap = pIommuMap->pNext;
+    if (pIovaMapping != NULL)
+    {
+        NV_ASSERT(pIovaMapping->refcount != 0);
+        ++pIovaMapping->refcount;
+        return pIovaMapping;
+    }
 
-        }
-        else
-        {
-            NV_ASSERT(*ppTmpIommuMap != NULL);
-        }
-    }
-    else if (pMemDesc->_pIommuMappings == pIommuMap)
+    if (memdescIsSubMemoryMemDesc(pMemDesc))
     {
-        pMemDesc->_pIommuMappings = NULL;
+        PMEMORY_DESCRIPTOR pRootMemDesc = memdescGetRootMemDesc(pMemDesc, NULL);
+
+        pParentIovaMapping = _memdescAcquireIommuMapping(pRootMemDesc, pIOVAS, iovaspaceId);
+        NV_ASSERT_OR_RETURN(pParentIovaMapping != NULL, NULL);
     }
-    else
+
+    pIovaMapping = iovaspaceCreateMapping(pIOVAS, pMemDesc, pParentIovaMapping);
+    if (pIovaMapping == NULL)
     {
-        //
-        // Trying to remove a submemory mapping that doesn't belong to this
-        // descriptor?
-        //
-        NV_ASSERT(pMemDesc->_pIommuMappings == pIommuMap);
+        if (pParentIovaMapping != NULL)
+            _memdescReleaseIommuMapping(pParentIovaMapping, NV_FALSE);
+        return NULL;
     }
+
+    pIovaMapping->refcount = 1;
+    listAppendExisting(&pMemDesc->iommuMappings, pIovaMapping);
+    return pIovaMapping;
 }
+#endif
 
 NV_STATUS memdescMapIommu
 (
@@ -4441,12 +3933,10 @@ NV_STATUS memdescMapIommu
         PMEMORY_DESCRIPTOR pRootMemDesc = memdescGetRootMemDesc(pMemDesc, NULL);
         if ((addrSpace == ADDR_SYSMEM) || gpumgrCheckIndirectPeer(pMappingGpu, pRootMemDesc->pGpu))
         {
-            NV_STATUS status;
             OBJIOVASPACE *pIOVAS = iovaspaceFromId(iovaspaceId);
             NV_ASSERT_OR_RETURN(pIOVAS, NV_ERR_OBJECT_NOT_FOUND);
 
-            status = iovaspaceAcquireMapping(pIOVAS, pMemDesc);
-            NV_ASSERT_OR_RETURN(status == NV_OK, status);
+            NV_ASSERT_OR_RETURN(_memdescAcquireIommuMapping(pMemDesc, pIOVAS, iovaspaceId) != NULL, NV_ERR_NO_MEMORY);
         }
     }
 #endif
@@ -4510,95 +4000,15 @@ void memdescUnmapIommu
 {
 #if (RMCFG_FEATURE_PLATFORM_UNIX || RMCFG_FEATURE_PLATFORM_MODS) && !NVCPU_IS_ARM
     PIOVAMAPPING pIovaMapping;
-    OBJIOVASPACE *pIOVAS;
 
     if (iovaspaceId == NV_IOVA_DOMAIN_NONE)
         return;
 
-    pIovaMapping = memdescGetIommuMap(pMemDesc, iovaspaceId);
-    NV_ASSERT(pIovaMapping);
+    pIovaMapping = _memdescGetIommuMap(pMemDesc, iovaspaceId);
+    NV_ASSERT_OR_RETURN_VOID(pIovaMapping != NULL);
 
-    pIOVAS = iovaspaceFromMapping(pIovaMapping);
-    iovaspaceReleaseMapping(pIOVAS, pIovaMapping);
+    _memdescReleaseIommuMapping(pIovaMapping, NV_FALSE);
 #endif
-}
-
-void memdescCheckSubDevicePageSizeConsistency
-(
-    OBJGPU              *pGpu,
-    PMEMORY_DESCRIPTOR   pMemDesc,
-    OBJVASPACE          *pVAS,
-    NvU64                pageSize,
-    NvU64                pageOffset
-)
-{
-    NvU64 tempPageSize, tempPageOffset;
-    PMEMORY_DESCRIPTOR pTempMemDesc = NULL;
-
-    SLI_LOOP_START(SLI_LOOP_FLAGS_BC_ONLY)
-       pTempMemDesc   = memdescGetMemDescFromGpu(pMemDesc, pGpu);
-       tempPageSize   = memdescGetPageSize(pTempMemDesc, VAS_ADDRESS_TRANSLATION(pVAS));
-       tempPageOffset = memdescGetPhysAddr(pTempMemDesc, VAS_ADDRESS_TRANSLATION(pVAS), 0) & (tempPageSize - 1);
-
-       // Assert if inconsistent
-       NV_ASSERT(pageSize == tempPageSize);
-       NV_ASSERT(pageOffset == tempPageOffset);
-    SLI_LOOP_END
-}
-
-void memdescCheckSubDeviceMemContiguityConsistency
-(
-    OBJGPU              *pGpu,
-    PMEMORY_DESCRIPTOR   pMemDesc,
-    OBJVASPACE          *pVAS,
-    NvBool               bIsMemContiguous
-)
-{
-    NvBool bTempIsMemContiguous = NV_FALSE;
-
-    SLI_LOOP_START(SLI_LOOP_FLAGS_BC_ONLY)
-       bTempIsMemContiguous = memdescGetContiguity(memdescGetMemDescFromGpu(pMemDesc, pGpu), VAS_ADDRESS_TRANSLATION(pVAS));
-       // Assert if inconsistent
-       NV_ASSERT(bIsMemContiguous == bTempIsMemContiguous);
-    SLI_LOOP_END
-}
-
-NV_STATUS memdescCheckSubDeviceKindComprConsistency
-(
-    OBJGPU             *pGpu,
-    MEMORY_DESCRIPTOR  *pMemDesc,
-    OBJVASPACE         *pVAS,
-    NvU32               kind,
-    COMPR_INFO         *pComprInfo
-)
-{
-    SLI_LOOP_START(SLI_LOOP_FLAGS_BC_ONLY)
-    {
-        MemoryManager    *MemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
-        NvU32             tempKind;
-        COMPR_INFO        tempComprInfo = {0};
-        NV_STATUS         status;
-
-        status = memmgrGetKindComprFromMemDesc(MemoryManager,
-                                               memdescGetMemDescFromGpu(pMemDesc, pGpu),
-                                               0,
-                                               &tempKind, &tempComprInfo);
-
-        if (NV_OK != status)
-            SLI_LOOP_RETURN(status);
-
-        // Assert if inconsistent
-        NV_ASSERT(kind == tempKind);
-        NV_ASSERT(tempComprInfo.compPageShift         == pComprInfo->compPageShift &&
-                  tempComprInfo.kind                  == pComprInfo->kind &&
-                  tempComprInfo.compPageIndexLo       == pComprInfo->compPageIndexLo &&
-                  tempComprInfo.compPageIndexHi       == pComprInfo->compPageIndexHi &&
-                  tempComprInfo.compTagLineMin        == pComprInfo->compTagLineMin &&
-                  tempComprInfo.compTagLineMultiplier == pComprInfo->compTagLineMultiplier);
-    }
-    SLI_LOOP_END
-
-    return NV_OK;
 }
 
 /*  @brief Get GPA(guest physical addresses) for given GPU physical addresses.
@@ -4738,7 +4148,7 @@ memdescOverridePhysicalAddressWidthWindowsWAR
 {
     if (RMCFG_FEATURE_PLATFORM_WINDOWS)
     {
-        if (addressWidth < gpuGetPhysAddrWidth_HAL(pGpu, ADDR_SYSMEM))
+        if (addressWidth < gpuarchGetSystemPhysAddrWidth_HAL(gpuGetArch(pGpu)))
         {
             pMemDesc->_flags |= MEMDESC_FLAGS_OVERRIDE_SYSTEM_ADDRESS_LIMIT;
             pMemDesc->_overridenAddressWidth = addressWidth;
@@ -4753,108 +4163,17 @@ memdescSetName(OBJGPU *pGpu, MEMORY_DESCRIPTOR *pMemDesc, const char *name, cons
 }
 
 NV_STATUS
-memdescSendMemDescToGSP(OBJGPU *pGpu, MEMORY_DESCRIPTOR *pMemDesc, NvHandle *pHandle)
-{
-    NV_STATUS                         status          = NV_OK;
-    RsClient                         *pClient;
-    MemoryManager                    *pMemoryManager  = GPU_GET_MEMORY_MANAGER(pGpu);
-    NvU32                             flags           = 0;
-    NvU32                             index           = 0;
-    NvU32                             hClass;
-    NvU64                            *pageNumberList  = NULL;
-    RM_API                           *pRmApi          = rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL);
-    NV_MEMORY_LIST_ALLOCATION_PARAMS  listAllocParams = {0};
-
-    // Nothing to do without GSP
-    if (!IS_GSP_CLIENT(pGpu))
-    {
-        return NV_OK;
-    }
-
-    switch (memdescGetAddressSpace(pMemDesc))
-    {
-
-        case ADDR_FBMEM:
-            hClass = NV01_MEMORY_LIST_FBMEM;
-            break;
-
-        case ADDR_SYSMEM:
-            hClass = NV01_MEMORY_LIST_SYSTEM;
-            break;
-
-        default:
-            return NV_ERR_NOT_SUPPORTED;
-    }
-
-    // Initialize parameters with pMemDesc information
-    listAllocParams.pteAdjust = pMemDesc->PteAdjust;
-    listAllocParams.format    = memdescGetPteKind(pMemDesc);
-    listAllocParams.size      = pMemDesc->Size;
-    listAllocParams.hClient   = NV01_NULL_OBJECT;
-    listAllocParams.hParent   = NV01_NULL_OBJECT;
-    listAllocParams.hObject   = NV01_NULL_OBJECT;
-    listAllocParams.limit     = pMemDesc->Size - 1;
-    listAllocParams.flagsOs02 = (DRF_DEF(OS02,_FLAGS,_MAPPING,_NO_MAP) |
-                                (flags & DRF_SHIFTMASK(NVOS02_FLAGS_COHERENCY)));
-
-    // Handle pageCount based on pMemDesc contiguity
-    if (!memdescGetContiguity(pMemDesc, AT_GPU))
-    {
-        listAllocParams.flagsOs02 |=  DRF_DEF(OS02,_FLAGS,_PHYSICALITY,_NONCONTIGUOUS);
-        listAllocParams.pageCount = pMemDesc->PageCount;
-    }
-    else
-    {
-        listAllocParams.pageCount = 1;
-    }
-
-
-    // Initialize pageNumberList
-    pageNumberList = portMemAllocNonPaged(sizeof(NvU64) * listAllocParams.pageCount);
-    for (index = 0; index < listAllocParams.pageCount; index++)
-        pageNumberList[index] = memdescGetPte(pMemDesc, AT_GPU, index) >> RM_PAGE_SHIFT;
-    listAllocParams.pageNumberList = pageNumberList;
-
-    // Create MemoryList object
-    NV_ASSERT_OK_OR_GOTO(status,
-                         pRmApi->Alloc(pRmApi,
-                                       pMemoryManager->hClient,
-                                       pMemoryManager->hSubdevice,
-                                       pHandle,
-                                       hClass,
-                                       &listAllocParams,
-                                       sizeof(listAllocParams)),
-                         end);
-
-    NV_ASSERT_OK_OR_GOTO(status,
-        serverGetClientUnderLock(&g_resServ, pMemoryManager->hClient, &pClient),
-        end);
-
-    // Register MemoryList object to GSP
-    NV_ASSERT_OK_OR_GOTO(status,
-                         memRegisterWithGsp(pGpu,
-                                            pClient,
-                                            pMemoryManager->hSubdevice,
-                                            *pHandle),
-                         end);
-
-end:
-    if ((status != NV_OK) && (*pHandle != NV01_NULL_OBJECT))
-        pRmApi->Free(pRmApi, pMemoryManager->hClient, *pHandle);
-
-    if (pageNumberList != NULL)
-        portMemFree(pageNumberList);
-
-    return status;
-}
-
-NV_STATUS
 memdescSetPageArrayGranularity
 (
     MEMORY_DESCRIPTOR *pMemDesc,
     NvU64 pageArrayGranularity
 )
 {
+    if (pageArrayGranularity != RM_PAGE_SIZE && memdescGetContiguity(pMemDesc, AT_CPU))
+    {
+        pageArrayGranularity = RM_PAGE_SIZE;
+    }
+
     // Make sure pageArrayGranularity is a power of 2 value.
     NV_ASSERT_OR_RETURN((pageArrayGranularity & (pageArrayGranularity - 1)) == 0, NV_ERR_INVALID_ARGUMENT);
 
@@ -4880,14 +4199,12 @@ memdescFillMemdescForPhysAttr
     NvU64 *pOffset,
     NvU32 *pMemAperture,
     NvU32 *pMemKind,
-    NvU32 *pZCullId,
     NvU32 *pGpuCacheAttr,
     NvU32 *pGpuP2PCacheAttr,
     NvU64 *contigSegmentSize
 )
 {
     NvU64 surfOffset = *pOffset, surfBase, surfLimit;
-    NvU32 zcbitmap;
 
     surfBase  = memdescGetPhysAddr(pMemDesc, addressTranslation, 0);
     surfLimit = surfBase + pMemDesc->Size - 1;
@@ -4898,8 +4215,6 @@ memdescFillMemdescForPhysAttr
     if (memdescGetAddressSpace(pMemDesc) == ADDR_FBMEM )
         *pMemAperture = NV0041_CTRL_CMD_GET_SURFACE_PHYS_ATTR_APERTURE_VIDMEM;
     else if (memdescGetAddressSpace(pMemDesc) == ADDR_SYSMEM)
-        *pMemAperture = NV0041_CTRL_CMD_GET_SURFACE_PHYS_ATTR_APERTURE_SYSMEM;
-    else if (memdescGetAddressSpace(pMemDesc) == ADDR_EGM)
         *pMemAperture = NV0041_CTRL_CMD_GET_SURFACE_PHYS_ATTR_APERTURE_SYSMEM;
     else if (memdescGetAddressSpace(pMemDesc) == ADDR_VIRTUAL )
     {
@@ -4938,10 +4253,6 @@ memdescFillMemdescForPhysAttr
     {
         *pGpuP2PCacheAttr = NV0041_CTRL_GET_SURFACE_PHYS_ATTR_GPU_CACHED_UNKNOWN;
     }
-
-    zcbitmap = FB_HWRESID_ZCULL_VAL_FERMI(memdescGetHwResId(pMemDesc)); //bitmap form... need a scalar
-    for ( *pZCullId = 0;  zcbitmap; zcbitmap >>= 1, *pZCullId += 1) {;;;}
-    *pZCullId -= 1; // side effect if there is no zcull id of setting ~0
 
     *contigSegmentSize = surfLimit - (surfBase + surfOffset) + 1;
 
@@ -4989,8 +4300,7 @@ memdescIsEgm
         return NV_FALSE;
     }
 
-    if ((addrSpace == ADDR_EGM) ||
-        (memmgrIsLocalEgmEnabled(pMemoryManager) &&
+    if ((memmgrIsLocalEgmEnabled(pMemoryManager) &&
          (addrSpace == ADDR_SYSMEM) &&
          (pMemoryManager->localEgmNodeId != NV0000_CTRL_NO_NUMA_NODE) &&
          (memdescGetNumaNode(pMemDesc) == pMemoryManager->localEgmNodeId)))
@@ -5027,3 +4337,32 @@ NvU64 memdescGetAdjustedPageSize(
 
     return pageSize;
 }
+
+MemoryIterator
+memdescIteratorInit
+(
+    MEMORY_DESCRIPTOR *pMemDesc,
+    ADDRESS_TRANSLATION addressTranslation,
+    MemoryRange range
+)
+{
+    NvU64 *pPteArray = (NvU64 *) memdescGetPteArray(pMemDesc, addressTranslation);
+    NvU64 numEntries = memdescGetPteArraySize(pMemDesc, addressTranslation);
+    NvU64 entrySize = numEntries == 1 ? pMemDesc->ActualSize : pMemDesc->pageArrayGranularity;
+
+    range.start += pMemDesc->PteAdjust;
+
+    // If the range is outside the memdesc, return an empty iterator
+    if (mrangeLimit(range) > pMemDesc->ActualSize)
+    {
+        return memoryIteratorInvalid;
+    }
+
+    //
+    // The end alignment is the offset from the end of the pte array,
+    // so we need to subtract from actual size.
+    //
+    return memoryArrayIteratorInit(pPteArray, numEntries, entrySize,
+        range.start, pMemDesc->ActualSize - mrangeLimit(range));
+}
+

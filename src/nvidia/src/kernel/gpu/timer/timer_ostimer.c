@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -53,7 +53,7 @@ tmrGetTimeEx_OSTIMER
     // We get the time in seconds and microseconds since 1970
     // Note that we don't really need the real time of day
     //
-    osGetCurrentTime(&seconds, &useconds);
+    osGetSystemTime(&seconds, &useconds);
 
     //
     // Calculate ns since 1970.
@@ -150,8 +150,14 @@ NV_STATUS tmrEventServiceOSTimerCallback_OSTIMER
 
     if (pEvent && (pEvent->super.pTimeProc != NULL))
     {
-        pEvent->super.pTimeProc(pGpu, pTmr, (TMR_EVENT *)pEvent);
+        //
+        // Becuase RM pass event pointer with call-by-val method,
+        // this means even callback destroy itself timerEvent pointer, it still doesn't clear *pEvent here.
+        // But this will make *pEvent as dangling pointer and point to unsafe memory address.
+        // So we need to clear event flag before executing callback.
+        //
         pEvent->super.flags &= ~TMR_FLAG_OS_TIMER_QUEUED;
+        pEvent->super.pTimeProc(pGpu, pTmr, (TMR_EVENT *)pEvent);
     }
     else
     {

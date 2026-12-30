@@ -65,54 +65,114 @@
 #include "nv-retpoline.h"
 #endif
 
+/*
+ * Commit 0911b8c52c4d ("x86/bugs: Rename CONFIG_RETHUNK => 
+ * CONFIG_MITIGATION_RETHUNK)" in v6.9 renamed CONFIG_RETHUNK.
+ */
+#if !defined(CONFIG_RETHUNK) && !defined(CONFIG_MITIGATION_RETHUNK)
+#include "nv-rethunk.h"
+#endif
+
 #include <linux/backlight.h>
+#if IS_ENABLED(CONFIG_EXTCON_DISP_CABLE_STATE)
+#include <linux/extcon/extcon-disp.h>
+#endif
 
 #define NVKMS_LOG_PREFIX "nvidia-modeset: "
 
 static bool output_rounding_fix = true;
-module_param_named(output_rounding_fix, output_rounding_fix, bool, 0400);
+module_param_named(output_rounding_fix, output_rounding_fix, bool, 0444);
 
 static bool disable_hdmi_frl = false;
-module_param_named(disable_hdmi_frl, disable_hdmi_frl, bool, 0400);
+module_param_named(disable_hdmi_frl, disable_hdmi_frl, bool, 0444);
 
 static bool disable_vrr_memclk_switch = false;
-module_param_named(disable_vrr_memclk_switch, disable_vrr_memclk_switch, bool, 0400);
+module_param_named(disable_vrr_memclk_switch, disable_vrr_memclk_switch, bool, 0444);
 
 static bool hdmi_deepcolor = true;
-module_param_named(hdmi_deepcolor, hdmi_deepcolor, bool, 0400);
+module_param_named(hdmi_deepcolor, hdmi_deepcolor, bool, 0444);
 
-static bool vblank_sem_control = true;
-module_param_named(vblank_sem_control, vblank_sem_control, bool, 0400);
+static unsigned int max_output_color_depth = 10;
+module_param_named(max_output_color_depth, max_output_color_depth, uint, 0444);
 
 static bool opportunistic_display_sync = true;
-module_param_named(opportunistic_display_sync, opportunistic_display_sync, bool, 0400);
+module_param_named(opportunistic_display_sync, opportunistic_display_sync, bool, 0444);
 
 static enum NvKmsDebugForceColorSpace debug_force_color_space = NVKMS_DEBUG_FORCE_COLOR_SPACE_NONE;
-module_param_named(debug_force_color_space, debug_force_color_space, uint, 0400);
+module_param_named(debug_force_color_space, debug_force_color_space, uint, 0444);
 
 static bool enable_overlay_layers = true;
-module_param_named(enable_overlay_layers, enable_overlay_layers, bool, 0400);
+module_param_named(enable_overlay_layers, enable_overlay_layers, bool, 0444);
+
+static bool opportunistic_flip_sync = true;
+module_param_named(opportunistic_flip_sync, opportunistic_flip_sync, bool, 0444);
 
 /* These parameters are used for fault injection tests.  Normally the defaults
  * should be used. */
 MODULE_PARM_DESC(fail_malloc, "Fail the Nth call to nvkms_alloc");
 static int fail_malloc_num = -1;
-module_param_named(fail_malloc, fail_malloc_num, int, 0400);
+module_param_named(fail_malloc, fail_malloc_num, int, 0444);
 
 MODULE_PARM_DESC(malloc_verbose, "Report information about malloc calls on module unload");
 static bool malloc_verbose = false;
-module_param_named(malloc_verbose, malloc_verbose, bool, 0400);
+module_param_named(malloc_verbose, malloc_verbose, bool, 0444);
 
-MODULE_PARM_DESC(conceal_vrr_caps, 
+MODULE_PARM_DESC(force_frl_rate,
+                 "Override the default FRL rate selection (2 = max FRL rate w/ DSC, 1 = max FRL rate, 0 = default rate)");
+static int force_frl_rate = 0;
+module_param_named(force_frl_rate, force_frl_rate, int, 0444);
+
+MODULE_PARM_DESC(conceal_vrr_caps,
                  "Conceal all display VRR capabilities");
 static bool conceal_vrr_caps = false;
-module_param_named(conceal_vrr_caps, conceal_vrr_caps, bool, 0400);
+module_param_named(conceal_vrr_caps, conceal_vrr_caps, bool, 0444);
+
+MODULE_PARM_DESC(enhanced_pcon_support,
+                 "Enable enhanced display protocol converter features (e.g. VRR over active DP-HDMI converters)");
+static bool enhanced_pcon_support = false;
+module_param_named(enhanced_pcon_support, enhanced_pcon_support, bool, 0444);
 
 /* Fail allocating the RM core channel for NVKMS using the i-th method (see
  * FailAllocCoreChannelMethod). Failures not using the i-th method are ignored. */
 MODULE_PARM_DESC(fail_alloc_core_channel, "Control testing for hardware core channel allocation failure");
 static int fail_alloc_core_channel_method = -1;
-module_param_named(fail_alloc_core_channel, fail_alloc_core_channel_method, int, 0400);
+module_param_named(fail_alloc_core_channel, fail_alloc_core_channel_method, int, 0444);
+
+MODULE_PARM_DESC(debug, "Enable debug logging");
+static int debug = 0;
+module_param_named(debug, debug, int, 0644);
+
+#if IS_ENABLED(CONFIG_EXTCON_DISP_CABLE_STATE)
+/*
+ * Extcon reporting for HDMI video and audio state.
+ *
+ * The extcon-disp-state driver (CONFIG_EXTCON_DISP_CABLE_STATE) is an Android-specific
+ * kernel driver that exposes HDMI hotplug and audio state to userspace via the
+ * extcon subsystem. This is required for AOSP's WiredAccessoryManager (audio routing)
+ * and WindowManager (display management) to receive HDMI state notifications.
+ *
+ * These APIs handle device management and duplicate-state checking internally.
+ */
+void nvkms_extcon_report_hdmi(NvBool state)
+{
+    disp_state_extcon_hdmi_report(state);
+}
+
+void nvkms_extcon_report_hdmi_audio(NvBool state)
+{
+    disp_state_extcon_hdmi_audio_report(state);
+}
+#else
+/* Unsupported STUB for nvkms_extcon APIs */
+void nvkms_extcon_report_hdmi(NvBool state)
+{
+}
+
+void nvkms_extcon_report_hdmi_audio(NvBool state)
+{
+}
+#endif
+
 
 #if NVKMS_CONFIG_FILE_SUPPORTED
 /* This parameter is used to find the dpy override conf file */
@@ -121,13 +181,22 @@ module_param_named(fail_alloc_core_channel, fail_alloc_core_channel_method, int,
 MODULE_PARM_DESC(config_file,
                  "Path to the nvidia-modeset configuration file (default: disabled)");
 static char *nvkms_conf = NULL;
-module_param_named(config_file, nvkms_conf, charp, 0400);
+module_param_named(config_file, nvkms_conf, charp, 0444);
 #endif
 
 static atomic_t nvkms_alloc_called_count;
 
+#define NV_SUPPORTS_PLATFORM_DEVICE_PUT NV_IS_EXPORT_SYMBOL_GPL_platform_device_put
+
+#if defined(NV_LINUX_NVHOST_H_PRESENT) && NV_SUPPORTS_PLATFORM_DEVICE_PUT
+#if defined(NV_LINUX_HOST1X_NEXT_H_PRESENT) || defined(CONFIG_TEGRA_GRHOST)
+#define NVKMS_NVHOST_SYNCPT_SUPPORTED
+struct platform_device *nvhost_platform_device = NULL;
+#endif
+#endif
+
 NvBool nvkms_test_fail_alloc_core_channel(
-    enum FailAllocCoreChannelMethod method
+    enum NvKmsFailAllocCoreChannelMethod method
 )
 {
     if (method != fail_alloc_core_channel_method) {
@@ -142,9 +211,26 @@ NvBool nvkms_test_fail_alloc_core_channel(
     return NV_TRUE;
 }
 
+enum NvKmsFrlRateForce nvkms_force_frl_rate(void)
+{
+    switch (force_frl_rate) {
+    case 2:
+        return NVKMS_FRL_RATE_FORCE_MAX_DSC;
+    case 1:
+        return NVKMS_FRL_RATE_FORCE_MAX;
+    }
+
+    return NVKMS_FRL_RATE_FORCE_NONE;
+}
+
 NvBool nvkms_conceal_vrr_caps(void)
 {
     return conceal_vrr_caps;
+}
+
+NvBool nvkms_enhanced_pcon_support(void)
+{
+    return enhanced_pcon_support;
 }
 
 NvBool nvkms_output_rounding_fix(void)
@@ -167,9 +253,20 @@ NvBool nvkms_hdmi_deepcolor(void)
     return hdmi_deepcolor;
 }
 
-NvBool nvkms_vblank_sem_control(void)
+NvU32 nvkms_max_output_color_bpc(void)
 {
-    return vblank_sem_control;
+    switch (max_output_color_depth) {
+        case 6:
+            return 6;
+        case 8:
+            return 8;
+        case 12:
+            return 12;
+        case 10:
+        case 0:
+        default:
+            return 10;
+    }
 }
 
 NvBool nvkms_opportunistic_display_sync(void)
@@ -190,6 +287,16 @@ NvBool nvkms_enable_overlay_layers(void)
     return enable_overlay_layers;
 }
 
+NvBool nvkms_opportunistic_flip_sync(void)
+{
+    return opportunistic_flip_sync;
+}
+
+NvBool nvkms_debug_logging(void)
+{
+    return debug != 0;
+}
+
 NvBool nvkms_kernel_supports_syncpts(void)
 {
 /*
@@ -197,20 +304,234 @@ NvBool nvkms_kernel_supports_syncpts(void)
  * support for syncpts; callers must also check that the hardware
  * supports syncpts.
  */
-#if (defined(CONFIG_TEGRA_GRHOST) || defined(NV_LINUX_HOST1X_NEXT_H_PRESENT))
+#if defined(NVKMS_NVHOST_SYNCPT_SUPPORTED)
     return NV_TRUE;
 #else
     return NV_FALSE;
 #endif
 }
 
-#define NVKMS_SYNCPT_STUBS_NEEDED
-
 /*************************************************************************
  * NVKMS interface for nvhost unit for sync point APIs.
  *************************************************************************/
 
-#ifdef NVKMS_SYNCPT_STUBS_NEEDED
+#if defined(NVKMS_NVHOST_SYNCPT_SUPPORTED) && defined(CONFIG_TEGRA_GRHOST)
+
+#include <linux/nvhost.h>
+
+NvBool nvkms_syncpt_op(
+    enum NvKmsSyncPtOp op,
+    NvKmsSyncPtOpParams *params)
+{
+    if (nvhost_platform_device == NULL) {
+        nvkms_log(NVKMS_LOG_LEVEL_ERROR, NVKMS_LOG_PREFIX,
+                  "Failed to get default nvhost device");
+        return NV_FALSE;
+    }
+
+    switch (op) {
+
+    case NVKMS_SYNCPT_OP_ALLOC:
+        params->alloc.id = nvhost_get_syncpt_client_managed(
+                                nvhost_platform_device, params->alloc.syncpt_name);
+        break;
+
+    case NVKMS_SYNCPT_OP_PUT:
+        nvhost_syncpt_put_ref_ext(nvhost_platform_device, params->put.id);
+        break;
+
+    case NVKMS_SYNCPT_OP_FD_TO_ID_AND_THRESH: {
+
+        struct nvhost_fence *fence;
+        NvU32 id, thresh;
+
+        fence = nvhost_fence_get(params->fd_to_id_and_thresh.fd);
+        if (fence == NULL) {
+            return NV_FALSE;
+        }
+
+        if (nvhost_fence_num_pts(fence) > 1) {
+            /*! Syncpoint fence fd contains more than one syncpoint */
+            nvhost_fence_put(fence);
+            return NV_FALSE;
+        }
+
+        if (nvhost_fence_get_pt(fence, 0, &id, &thresh) != 0) {
+            nvhost_fence_put(fence);
+            return NV_FALSE;
+        }
+
+        params->fd_to_id_and_thresh.id = id;
+        params->fd_to_id_and_thresh.thresh = thresh;
+
+        nvhost_fence_put(fence);
+
+        break;
+    }
+
+    case NVKMS_SYNCPT_OP_ID_AND_THRESH_TO_FD:
+        nvhost_syncpt_create_fence_single_ext(
+                nvhost_platform_device,
+                params->id_and_thresh_to_fd.id,
+                params->id_and_thresh_to_fd.thresh,
+                "nvkms-fence",
+                &params->id_and_thresh_to_fd.fd);
+        break;
+
+    case NVKMS_SYNCPT_OP_READ_MINVAL:
+        params->read_minval.minval =
+                nvhost_syncpt_read_minval(nvhost_platform_device, params->read_minval.id);
+        break;
+
+    }
+
+    return NV_TRUE;
+}
+
+#elif defined(NVKMS_NVHOST_SYNCPT_SUPPORTED) && defined(NV_LINUX_HOST1X_NEXT_H_PRESENT)
+
+#include <linux/dma-fence.h>
+#include <linux/file.h>
+#include <linux/host1x-next.h>
+#include <linux/sync_file.h>
+
+/*
+ * If the host1x.h header is present, then we are using the upstream
+ * host1x driver and so make sure CONFIG_TEGRA_HOST1X is defined to pick
+ * up the correct prototypes/definitions in nvhost.h.
+ */
+#define CONFIG_TEGRA_HOST1X
+
+#include <linux/nvhost.h>
+
+NvBool nvkms_syncpt_op(
+    enum NvKmsSyncPtOp op,
+    NvKmsSyncPtOpParams *params)
+{
+    struct host1x_syncpt *host1x_sp;
+    struct host1x *host1x;
+
+    if (nvhost_platform_device == NULL) {
+        nvkms_log(NVKMS_LOG_LEVEL_ERROR, NVKMS_LOG_PREFIX,
+                  "Failed to get default nvhost device");
+        return NV_FALSE;
+    }
+
+    host1x = nvhost_get_host1x(nvhost_platform_device);
+    if (host1x == NULL) {
+        nvkms_log(NVKMS_LOG_LEVEL_ERROR, NVKMS_LOG_PREFIX,
+                  "Failed to get host1x");
+        return  NV_FALSE;
+    }
+
+    switch (op) {
+
+    case NVKMS_SYNCPT_OP_ALLOC:
+        host1x_sp = host1x_syncpt_alloc(host1x,
+                                        HOST1X_SYNCPT_CLIENT_MANAGED,
+                                        params->alloc.syncpt_name);
+        if (host1x_sp == NULL) {
+            return NV_FALSE;
+        }
+
+        params->alloc.id = host1x_syncpt_id(host1x_sp);
+        break;
+
+    case NVKMS_SYNCPT_OP_PUT:
+        host1x_sp = host1x_syncpt_get_by_id_noref(host1x, params->put.id);
+        if (host1x_sp == NULL) {
+            return NV_FALSE;
+        }
+
+        host1x_syncpt_put(host1x_sp);
+        break;
+
+    case NVKMS_SYNCPT_OP_FD_TO_ID_AND_THRESH: {
+
+        struct dma_fence *f;
+        NvU32 id, thresh;
+        int err;
+
+        f = sync_file_get_fence(params->fd_to_id_and_thresh.fd);
+        if (f == NULL) {
+            return NV_FALSE;
+        }
+
+        if (dma_fence_is_array(f)) {
+            struct dma_fence_array *array = to_dma_fence_array(f);
+
+            if (array->num_fences > 1) {
+                /* Syncpoint fence fd contains more than one syncpoint */
+                dma_fence_put(f);
+                return NV_FALSE;
+            }
+
+            f = array->fences[0];
+        }
+
+        err = host1x_fence_extract(f, &id, &thresh);
+        dma_fence_put(f);
+
+        if (err < 0) {
+            return NV_FALSE;
+        }
+
+        params->fd_to_id_and_thresh.id = id;
+        params->fd_to_id_and_thresh.thresh = thresh;
+
+        break;
+    }
+
+    case NVKMS_SYNCPT_OP_ID_AND_THRESH_TO_FD: {
+
+        struct sync_file *file;
+        struct dma_fence *f;
+        int fd;
+
+        host1x_sp = host1x_syncpt_get_by_id_noref(host1x,
+                                params->id_and_thresh_to_fd.id);
+        if (host1x_sp == NULL) {
+            return NV_FALSE;
+        }
+
+        f = host1x_fence_create(host1x_sp,
+                                params->id_and_thresh_to_fd.thresh, true);
+        if (IS_ERR(f)) {
+            return NV_FALSE;
+        }
+
+        fd = get_unused_fd_flags(O_CLOEXEC);
+        if (fd < 0) {
+            dma_fence_put(f);
+            return NV_FALSE;
+        }
+
+        file = sync_file_create(f);
+        dma_fence_put(f);
+
+        if (!file) {
+            return NV_FALSE;
+        }
+
+        fd_install(fd, file->file);
+
+        params->id_and_thresh_to_fd.fd = fd;
+        break;
+    }
+
+    case NVKMS_SYNCPT_OP_READ_MINVAL:
+        host1x_sp = host1x_syncpt_get_by_id_noref(host1x, params->read_minval.id);
+        if (host1x_sp == NULL) {
+            return NV_FALSE;
+        }
+
+        params->read_minval.minval = host1x_syncpt_read(host1x_sp);
+        break;
+    }
+
+    return NV_TRUE;
+}
+#else
 /* Unsupported STUB for nvkms_syncpt APIs */
 NvBool nvkms_syncpt_op(
     enum NvKmsSyncPtOp op,
@@ -222,20 +543,6 @@ NvBool nvkms_syncpt_op(
 
 #define NVKMS_MAJOR_DEVICE_NUMBER 195
 #define NVKMS_MINOR_DEVICE_NUMBER 254
-
-/*
- * Convert from microseconds to jiffies.  The conversion is:
- * ((usec) * HZ / 1000000)
- *
- * Use do_div() to avoid gcc-generated references to __udivdi3().
- * Note that the do_div() macro divides the first argument in place.
- */
-static inline unsigned long NVKMS_USECS_TO_JIFFIES(NvU64 usec)
-{
-    unsigned long result = usec * HZ;
-    do_div(result, 1000000);
-    return result;
-}
 
 
 /*************************************************************************
@@ -413,11 +720,6 @@ int nvkms_strcmp(const char *s1, const char *s2)
     return strcmp(s1, s2);
 }
 
-char* nvkms_strncpy(char *dest, const char *src, size_t n)
-{
-    return strncpy(dest, src, n);
-}
-
 void nvkms_usleep(NvU64 usec)
 {
     if (usec < 1000) {
@@ -451,13 +753,7 @@ void nvkms_usleep(NvU64 usec)
 
 NvU64 nvkms_get_usec(void)
 {
-    struct timespec64 ts;
-    NvU64 ns;
-
-    ktime_get_raw_ts64(&ts);
-
-    ns = timespec64_to_ns(&ts);
-    return ns / 1000;
+    return nv_ktime_get_raw_ns() / NSEC_PER_USEC;
 }
 
 int nvkms_copyin(void *kptr, NvU64 uaddr, size_t n)
@@ -592,6 +888,20 @@ static void nvkms_resume(NvU32 gpuId)
     nvKmsKapiSuspendResume(NV_FALSE /* suspend */);
 }
 
+static void nvkms_remove(NvU32 gpuId)
+{
+    nvKmsKapiRemove(gpuId);
+
+    // Eventually, this function should also terminate all NVKMS clients and
+    // free the NVDevEvoRec. Until that is implemented, all NVKMS clients must
+    // be closed before a device is removed.
+}
+
+static void nvkms_probe(const nv_gpu_info_t *gpu_info)
+{
+    nvKmsKapiProbe(gpu_info);
+}
+
 
 /*************************************************************************
  * Interface with resman.
@@ -600,7 +910,9 @@ static void nvkms_resume(NvU32 gpuId)
 static nvidia_modeset_rm_ops_t __rm_ops = { 0 };
 static nvidia_modeset_callbacks_t nvkms_rm_callbacks = {
     .suspend = nvkms_suspend,
-    .resume  = nvkms_resume
+    .resume  = nvkms_resume,
+    .remove  = nvkms_remove,
+    .probe   = nvkms_probe,
 };
 
 static int nvkms_alloc_rm(void)
@@ -819,12 +1131,6 @@ inline static void nvkms_timer_callback_typed_data(struct timer_list *timer)
     _nvkms_timer_callback_internal(nvkms_timer);
 }
 
-inline static void nvkms_timer_callback_anon_data(unsigned long arg)
-{
-    struct nvkms_timer_t *nvkms_timer = (struct nvkms_timer_t *) arg;
-    _nvkms_timer_callback_internal(nvkms_timer);
-}
-
 static void
 nvkms_init_timer(struct nvkms_timer_t *timer, nvkms_timer_proc_t *proc,
                  void *dataPtr, NvU32 dataU32, NvBool isRefPtr, NvU64 usec)
@@ -857,16 +1163,10 @@ nvkms_init_timer(struct nvkms_timer_t *timer, nvkms_timer_proc_t *proc,
         timer->kernel_timer_created = NV_FALSE;
         nvkms_queue_work(&nvkms_kthread_q, &timer->nv_kthread_q_item);
     } else {
-#if defined(NV_TIMER_SETUP_PRESENT)
         timer_setup(&timer->kernel_timer, nvkms_timer_callback_typed_data, 0);
-#else
-        init_timer(&timer->kernel_timer);
-        timer->kernel_timer.function = nvkms_timer_callback_anon_data;
-        timer->kernel_timer.data = (unsigned long) timer;
-#endif
 
         timer->kernel_timer_created = NV_TRUE;
-        mod_timer(&timer->kernel_timer, jiffies + NVKMS_USECS_TO_JIFFIES(usec));
+        mod_timer(&timer->kernel_timer, jiffies + usecs_to_jiffies(usec));
     }
     spin_unlock_irqrestore(&nvkms_timers.lock, flags);
 }
@@ -943,7 +1243,7 @@ done:
     return ret;
 }
 
-NvBool nvkms_open_gpu(NvU32 gpuId)
+NvBool nvkms_open_gpu(NvU32 gpuId, NvBool reset_aware)
 {
     nvidia_modeset_stack_ptr stack = NULL;
     NvBool ret;
@@ -952,14 +1252,14 @@ NvBool nvkms_open_gpu(NvU32 gpuId)
         return NV_FALSE;
     }
 
-    ret = __rm_ops.open_gpu(gpuId, stack) == 0;
+    ret = __rm_ops.open_gpu(gpuId, stack, reset_aware) == 0;
 
     __rm_ops.free_stack(stack);
 
     return ret;
 }
 
-void nvkms_close_gpu(NvU32 gpuId)
+void nvkms_close_gpu(NvU32 gpuId, NvBool reset_aware)
 {
     nvidia_modeset_stack_ptr stack = NULL;
 
@@ -967,7 +1267,7 @@ void nvkms_close_gpu(NvU32 gpuId)
         return;
     }
 
-    __rm_ops.close_gpu(gpuId, stack);
+    __rm_ops.close_gpu(gpuId, stack, reset_aware);
 
     __rm_ops.free_stack(stack);
 }
@@ -1142,6 +1442,7 @@ static void nvkms_kapi_event_kthread_q_callback(void *arg)
 
 static struct nvkms_per_open *nvkms_open_common(enum NvKmsClientType type,
                                          struct NvKmsKapiDevice *device,
+                                         NvBool interruptible,
                                          int *status)
 {
     struct nvkms_per_open *popen = NULL;
@@ -1155,10 +1456,13 @@ static struct nvkms_per_open *nvkms_open_common(enum NvKmsClientType type,
 
     popen->type = type;
 
-    *status = down_interruptible(&nvkms_lock);
-
-    if (*status != 0) {
-        goto failed;
+    if (interruptible) {
+        *status = down_interruptible(&nvkms_lock);
+        if (*status != 0) {
+            goto failed;
+        }
+    } else {
+        down(&nvkms_lock);
     }
 
     popen->data = nvKmsOpen(current->tgid, type, popen);
@@ -1258,15 +1562,19 @@ static void nvkms_close_popen(struct nvkms_per_open *popen)
 static int nvkms_ioctl_common
 (
     struct nvkms_per_open *popen,
-    NvU32 cmd, NvU64 address, const size_t size
+    NvU32 cmd, NvU64 address, const size_t size,
+    NvBool interruptible
 )
 {
-    int status;
     NvBool ret;
 
-    status = down_interruptible(&nvkms_lock);
-    if (status != 0) {
-        return status;
+    if (interruptible) {
+        int status = down_interruptible(&nvkms_lock);
+        if (status != 0) {
+            return status;
+        }
+    } else {
+        down(&nvkms_lock);
     }
 
     if (popen->data != NULL) {
@@ -1293,7 +1601,10 @@ struct nvkms_per_open* nvkms_open_from_kapi
     struct nvkms_per_open *ret;
 
     nvkms_read_lock_pm_lock();
-    ret = nvkms_open_common(NVKMS_CLIENT_KERNEL_SPACE, device, &status);
+    ret = nvkms_open_common(NVKMS_CLIENT_KERNEL_SPACE,
+                            device,
+                            NV_FALSE /* interruptible */,
+                            &status);
     nvkms_read_unlock_pm_lock();
 
     return ret;
@@ -1312,13 +1623,15 @@ NvBool nvkms_ioctl_from_kapi_try_pmlock
 {
     NvBool ret;
 
+    // XXX PM lock must be allowed to fail, see bug 4432810.
     if (nvkms_read_trylock_pm_lock()) {
         return NV_FALSE;
     }
 
     ret = nvkms_ioctl_common(popen,
                              cmd,
-                             (NvU64)(NvUPtr)params_address, param_size) == 0;
+                             (NvU64)(NvUPtr)params_address, param_size,
+                             NV_FALSE /* interruptible */) == 0;
     nvkms_read_unlock_pm_lock();
 
     return ret;
@@ -1335,10 +1648,21 @@ NvBool nvkms_ioctl_from_kapi
     nvkms_read_lock_pm_lock();
     ret = nvkms_ioctl_common(popen,
                              cmd,
-                             (NvU64)(NvUPtr)params_address, param_size) == 0;
+                             (NvU64)(NvUPtr)params_address, param_size,
+                             NV_FALSE /* interruptible */) == 0;
     nvkms_read_unlock_pm_lock();
 
     return ret;
+}
+
+void nvkms_lock_pm_from_kapi(void)
+{
+    nvkms_read_lock_pm_lock();
+}
+
+void nvkms_unlock_pm_from_kapi(void)
+{
+    nvkms_read_unlock_pm_lock();
 }
 
 /*************************************************************************
@@ -1504,9 +1828,7 @@ static size_t nvkms_config_file_open
     struct inode *file_inode;
     size_t file_size = 0;
     size_t read_size = 0;
-#if defined(NV_KERNEL_READ_HAS_POINTER_POS_ARG)
     loff_t pos = 0;
-#endif
 
     *buff = NULL;
     
@@ -1549,14 +1871,8 @@ static size_t nvkms_config_file_open
      * kernel_read_file for kernels >= 4.6
      */
     while ((read_size < file_size) && (i++ < NVKMS_READ_FILE_MAX_LOOPS)) {
-#if defined(NV_KERNEL_READ_HAS_POINTER_POS_ARG)
         ssize_t ret = kernel_read(file, *buff + read_size,
                                   file_size - read_size, &pos);
-#else
-        ssize_t ret = kernel_read(file, read_size,
-                                  *buff + read_size,
-                                  file_size - read_size);
-#endif
         if (ret <= 0) {
             break;
         }
@@ -1677,7 +1993,10 @@ static int nvkms_open(struct inode *inode, struct file *filp)
     }
 
     filp->private_data =
-        nvkms_open_common(NVKMS_CLIENT_USER_SPACE, NULL, &status);
+        nvkms_open_common(NVKMS_CLIENT_USER_SPACE,
+                          NULL,
+                          NV_TRUE /* interruptible */,
+                          &status);
 
     nvkms_read_unlock_pm_lock();
 
@@ -1736,7 +2055,8 @@ static int nvkms_ioctl(struct inode *inode, struct file *filp,
     status = nvkms_ioctl_common(popen,
                                 params.cmd,
                                 params.address,
-                                params.size);
+                                params.size,
+                                NV_TRUE /* interruptible */);
 
     nvkms_read_unlock_pm_lock();
 
@@ -1783,9 +2103,7 @@ static struct file_operations nvkms_fops = {
     .owner       = THIS_MODULE,
     .poll        = nvkms_poll,
     .unlocked_ioctl = nvkms_unlocked_ioctl,
-#if NVCPU_IS_X86_64 || NVCPU_IS_AARCH64
     .compat_ioctl = nvkms_unlocked_ioctl,
-#endif
     .mmap        = nvkms_mmap,
     .open        = nvkms_open,
     .release     = nvkms_close,
@@ -1849,6 +2167,14 @@ static int __init nvkms_init(void)
 
     atomic_set(&nvkms_alloc_called_count, 0);
 
+#if defined(NVKMS_NVHOST_SYNCPT_SUPPORTED)
+    /*
+     * nvhost_get_default_device() might return NULL; don't check it
+     * until we use it.
+     */
+    nvhost_platform_device = nvhost_get_default_device();
+#endif
+
     ret = nvkms_alloc_rm();
 
     if (ret != 0) {
@@ -1909,6 +2235,10 @@ static void __exit nvkms_exit(void)
 {
     struct nvkms_timer_t *timer, *tmp_timer;
     unsigned long flags = 0;
+
+#if defined(NVKMS_NVHOST_SYNCPT_SUPPORTED)
+    platform_device_put(nvhost_platform_device);
+#endif
 
     nvkms_proc_exit();
 
@@ -1979,3 +2309,4 @@ module_exit(nvkms_exit);
 
 MODULE_INFO(supported, "external");
 MODULE_VERSION(NV_VERSION_STRING);
+MODULE_DESCRIPTION("NVIDIA modeset kernel module");

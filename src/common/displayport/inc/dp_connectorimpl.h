@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -23,7 +23,7 @@
 
 /******************************* DisplayPort********************************\
 *                                                                           *
-* Module: dp_connectorimpl.cpp                                              *
+* Module: dp_connectorimpl.h                                                *
 *    DP connector implementation                                            *
 *                                                                           *
 \***************************************************************************/
@@ -42,7 +42,10 @@
 #include "dp_discovery.h"
 #include "dp_groupimpl.h"
 #include "dp_deviceimpl.h"
+#include "dp_qse.h"
 #include "./dptestutil/dp_testmessage.h"
+
+#include "dp_displayid2.h"
 
 // HDCP abort codes
 #define    HDCP_FLAGS_ABORT_DEVICE_REVOKED     0x00000800 // Abort due to a revoked device in DP1.2 topology
@@ -71,6 +74,8 @@ static inline unsigned getDataClockMultiplier(NvU64 linkRate, NvU64 laneCount)
 
 namespace DisplayPort
 {
+
+    class QSENonceGenerator;
 
     typedef enum
     {
@@ -119,9 +124,12 @@ namespace DisplayPort
         bool    isDP12AuthCap;                  // To tell whether this DP1.2 connector/ upmost device has the authentication Cap.
         bool    isHDCPAuthOn;                   // To tell whether this connector has the authentication on.
         bool    isHDCPReAuthPending;            // To tell whether HDCP Auth is pending (at every stream addition and cleared at handler).
-        bool    isHDCPAuthTriggered;            // To tell whether HDCP Auth is triggered and only cleared at unplug/device detach for MST.
+        bool    isHDCPAuthTriggered;            // To tell whether HDCP Auth is triggered. Only cleared at last-group detach (activeGroups
+                                                 // isEmpty()); deliberately NOT cleared at HPD high/low or in cancelHdcpCallbacks(), so it
+                                                 // is kept true as long as possible to avoid racing a real in-flight reAuth's CP_IRQ.
         bool    isHopLimitExceeded;             // To tell the current topology is over limitation.
         bool    bIsDiscoveryDetectActive;       // To tell device discovery is active ( isDiscoveryDetectComplete is also used as DD notify and not want to impacts that. )
+        bool    bNotifyDetectCompletePending;   // To tell if we are pending to notify detect complete to client.
         bool    isDiscoveryDetectComplete;      // To tell device discovery is finished.
         bool    bDeferNotifyLostDevice;         // To tell if we should defer notify lost device event to client.
 
@@ -134,9 +142,12 @@ namespace DisplayPort
         bool    bFromResumeToNAB;               // True if from resume to NAB, WAR flag for unblocking GA1.5
         bool    bAttachOnResume;                // True if notifyLongPulse is called for resume (reboot/S3/S4)
         bool    bSkipAssessLinkForEDP;          // Skip assessLink() for eDP. Assuming max is reachable.
+        bool    bSkipDpLinkAssess;              // Skip assessLink() via regkey. Assuming max is reachable.
         bool    bPConConnected;                 // HDMI2.1-Protocol Converter (Support SRC control mode) connected.
         bool    bSkipAssessLinkForPCon;         // Skip assessLink() for PCON. DD will call assessFRLLink later.
         bool    bHdcpAuthOnlyOnDemand;          // True if only initiate Hdcp authentication on demand and MST won't auto-trigger authenticate at device attach.
+        bool    bMstRestoreHdcpStateAtAttach;   // True if restore previous HDCP state at attach
+        bool    bHdcpStrmEncrEnblOnlyOnDemand;  // True if only initiate Hdcp Stream Encryption Enable on demand and MST won't auto-trigger.
         bool    bReassessMaxLink;               // Retry assessLink() if the first assessed link config is lower than the panel max config.
 
         bool    constructorFailed;
@@ -186,6 +197,7 @@ namespace DisplayPort
         List activeGroups;
         LinkedList<GroupImpl> intransitionGroups;
         LinkedList<GroupImpl> addStreamMSTIntransitionGroups;
+        LinkedList<GroupImpl> hdcpEnableTransitionGroups;
         List inactiveGroups;
 
         LinkedList<Device> dscEnabledDevices;
@@ -197,7 +209,6 @@ namespace DisplayPort
         unsigned compoundQueryLocalLinkPBN;
         NvU64 compoundQueryUsedTunnelingBw;
         bool compoundQueryForceEnableFEC;
-        // WAR
         bool bDP2XPreferNonDSCForLowPClk;
 
         unsigned freeSlots;
@@ -245,13 +256,27 @@ namespace DisplayPort
 
         bool previousPlugged;
         bool connectorActive;                    // Keep track of if connector is active to serve any IRQ
+        bool bClientForcedConnected;             // True if client has forced a connection
 
         Group           * firmwareGroup;         // The group used for book-keeping when we're in firmware mode
 
         List pendingEdidReads;                   // List of DevicePendingEDIDRead structures.
                                                  // This list tracks the currently in progress MST Edid Reads
+        List pendingPowerUpPhyMessages;          // List of pending async POWER_UP_PHY messages.
+
+        List pendingDid2Reads;                   // List of DevicePendingDID2Read structures.
+                                                     // This list tracks the currently in progress MST Did2 Reads
 
         Device          * lastDeviceSetForVbios;
+
+        QSENonceGenerator * qseNonceGenerator;
+
+        // Tells whether requests made by library to Downstream Device (i.e QSE messages sent to Branch Device) and RM
+        // (i.e KSV validation and Stream Validation requests sent by library to RM after getting QSE message reply from Downstream)
+        // during querying stream status is valid or not.
+        bool        bValidQSERequest;
+        ListElement       * message;             // Outstanding QSE message pointer for which Stream Validation submission failed.
+        NvU8              * clientId;            // ClientId of the group for which Stream Validation submission failed.
 
         // Flag which gets set when ACPI init is done. DD calls notifyAcpiInitDone to tell client that ACPI init is completed
         // & client can now initiate DDC EDID read for a device which supports EDID through SBIOS
@@ -259,6 +284,14 @@ namespace DisplayPort
 
         // Flag to check if the system is UEFI.
         bool        bIsUefiSystem;
+
+        //
+        // Flag to minimize link config for SST if it is 128b/132b.
+        // Enables gR-3336 if set.
+        //
+        bool        bEnable128b132bDSCLnkCfgReduction;
+
+        bool        bSkipResetLinkStateDuringPlug;
 
         // Flag to check if LT should be skipped.
         bool        bSkipLt;
@@ -297,6 +330,11 @@ namespace DisplayPort
         //
         bool        bKeepOptLinkAlive;
 
+        bool        bSwAutoReadWarActive;
+
+        // Force max link config during mode-set for DP compliance testing devices
+        bool        bForceMaxLinkConfig;
+
         // Keep both DP and FRL link alive to save time.
         bool        bKeepLinkAliveForPCON;
 
@@ -327,6 +365,12 @@ namespace DisplayPort
         //
         bool        bForceHeadShutdownOnModeTransition;
 
+         // Use max DSC compression for MST topologies
+        bool        bUseMaxDSCCompressionMST;
+
+        // Flag to tell whether to send QSE after stream encryption on
+        bool        bIsEncryptionQseValid;
+
         bool        bReportDeviceLostBeforeNew;
         bool        bDisableSSC;
         bool        bEnableFastLT;
@@ -338,6 +382,8 @@ namespace DisplayPort
         //
         NvU32       LT2FecLatencyMs;
 
+        bool        bIgnoreCapsAndForceHighestLc;
+
         // On eDP, do not cache the source OUI if it reads 0. See bug 4793112
         bool        bSkipZeroOuiCache;
 
@@ -345,7 +391,22 @@ namespace DisplayPort
 
         bool        bForceHeadShutdownPerMonitor;
 
-        bool        bEnableLowerBppCheckForDsc;
+        // Bug 4949066: Disable pclk WAR applied for LG monitors when regkey is set
+        bool        bDisable4949066PclkWar;
+
+        // Bug 5339220: Force the original link config after a failed post-IRQ restore
+        // instead of trying the max link config first, when regkey is set
+        bool        bDisable5339220IrqMaxLcRecovery;
+
+        // When true, DP2.x falls back to the legacy >= head-shutdown policy (regkey-driven, see dp_regkeydatabase.h).
+        bool        bUseLegacyHeadShutdownPolicy;
+
+        // Enable stats collection for compoundQueryAttach()
+        bool        bEnableCqaStatsCollection;
+        NvU64       cqaStatsMinUs = static_cast<NvU64>(-1);
+        NvU64       cqaStatsMaxUs = 0;
+        NvU64       cqaStatsSumUs = 0;
+        NvU64       cqaStatsCount = 0;
 
         //
         // Dual SST Partner connector object pointer
@@ -353,6 +414,18 @@ namespace DisplayPort
 
         // Set to true when a DSC mode is requested.
         bool bFECEnable;
+
+        // Disable FEC for eDP
+        bool bDisableFecOnEdp;
+
+        // Disable NO_VCPF WAR for DP_MST Tunneling via regkey
+        bool bDisableDpMstTunnelingNoVcpfWar;
+
+        // Disable FEC for DP_MST Tunneling via regkey
+        bool bDisableDpMstTunnelingFec;
+
+        // Disable the notifyAttachBegin early exit on an offline DP tunnel sink via regkey
+        bool bDisableDpTunNabEarlyExit;
 
         // Save link config before entering PSR.
         LinkConfiguration psrLinkConfig;
@@ -389,6 +462,9 @@ namespace DisplayPort
         bool        bForceDisableTunnelBwAllocation;
         bool        bDisableEffBppSST8b10b;
 
+        // Use regkey DP_DSC_DEVID_WAR to toggle this flag.
+        bool        bEnableDevId;
+
         Group *perHeadAttachedGroup[NV_MAX_HEADS];
         NvU32 inTransitionHeadMask;
 
@@ -398,19 +474,36 @@ namespace DisplayPort
         void setPolicyForceLTAtNAB(bool enabled);
         void setPolicyAssessLinkSafely(bool enabled);
 
+        void setDisplayId2MSTPolicy(DISPLAYID2_MST_POLICY policy) { return; };
+        virtual void discoveryNewDevice(const DiscoveryManager::Device &device);
+        bool bDisableNativeDisplayId2xSupport;
+
+        //
+        // Read Native DisplayID at I2C 0xA4/0xA5 even when the Receiver reports
+        // LOCAL_NATIVE_DISPLAYID_PRESENT as 0 (pre-SCR probing behavior).
+        //
+        bool bForceNativeDisplayId2xRead;
+
         void discoveryDetectComplete();
-        void discoveryNewDevice(const DiscoveryManager::Device &device);
         void discoveryLostDevice(const Address &address);
-        void processNewDevice(const DiscoveryManager::Device &device,
-            const Edid &edid,
-            bool isMultistream,
-            DwnStreamPortType portType,
-            DwnStreamPortAttribute portAttribute,
-            bool isCompliance = false);
+
+        struct ProcessNewDeviceParams {
+            const DiscoveryManager::Device &device;
+            const Edid &edid;
+            const DisplayID2x &displayId2x;
+            bool isMultistream;
+            DwnStreamPortType portType;
+            DwnStreamPortAttribute portAttribute;
+            bool isCompliance;
+        };
+
+        void processNewDevice(const ProcessNewDeviceParams &params);
 
         void applyEdidWARs(Edid &edid, DiscoveryManager::Device &device);
         virtual void handleEdidWARs(Edid &edid, DiscoveryManager::Device &device){};
         void applyRegkeyOverrides(const DP_REGKEY_DATABASE &dpRegkeyDatabase);
+        bool isInternalDpTunnelTbt3Downstream();
+        bool isDpTunnelSinkOfflineForNab();
 
         ResStatusNotifyMessage ResStatus;
 
@@ -424,7 +517,7 @@ namespace DisplayPort
         virtual void hardwareWasReset();
         virtual LinkConfiguration getMaxLinkConfig();
         virtual LinkConfiguration getActiveLinkConfig();
-        virtual void powerdownLink(bool bPowerdownPanel = false);
+        void powerdownLink(bool bPowerdownPanel = false);
         LinkConfiguration initMaxLinkConfig();
 
         GroupImpl * getActiveGroupForSST();
@@ -524,8 +617,8 @@ namespace DisplayPort
 
         virtual bool compoundQueryAttachSSTDsc(const DpModesetParams &modesetParams,
                                                LinkConfiguration lc,
-                                               DscParams *pDscParams = NULL,       
-                                               DP_IMP_ERROR *pErrorCode = NULL);  
+                                               DscParams *pDscParams = NULL,
+                                               DP_IMP_ERROR *pErrorCode = NULL);
 
 
         //
@@ -536,7 +629,9 @@ namespace DisplayPort
         char tagHDCPReauthentication;
         char tagDelayedHdcpCapRead;
         char tagDelayedHDCPCPIrqHandling;
+        char tagSendQseMessage;
         char tagDpBwAllocationChanged;
+        char tagHDCPStreamEncrEnable;
 
         //
         //  Enable disable TMDS mode
@@ -560,6 +655,8 @@ namespace DisplayPort
         virtual bool isHeadShutDownNeeded(Group * target,   // Group of panels we're attaching to this head
             unsigned headIndex,
             ModesetInfo modesetInfo);
+
+        virtual bool avoidHeadShutdownForLinkConfig(const LinkConfiguration &targetLc);
 
         virtual bool isLinkTrainingNeededForModeset(ModesetInfo modesetInfo);
 
@@ -594,10 +691,11 @@ namespace DisplayPort
             unsigned rasterBlankEndX,
             unsigned depth) ;
 
+        void ensureMstNodesPoweredUp(Group * target);
         virtual void readRemoteHdcpCaps();
         virtual void notifyAttachEnd(bool modesetCancelled);
         virtual void notifyDetachBegin(Group * target);
-        virtual void notifyDetachEnd(bool bKeepOdAlive = false);
+        virtual void notifyDetachEnd(bool bKeepOdAlive = false, bool bKeepLinkOn = false);
         virtual bool willLinkSupportModeSST(const LinkConfiguration &linkConfig,
                                             const ModesetInfo &modesetInfo,
                                             const DscParams *pDscParams = NULL);
@@ -613,6 +711,7 @@ namespace DisplayPort
         bool     allocateMaxDpTunnelBw();
         NvU64    getMaxTunnelBw();
         void     enableDpTunnelingBwAllocationSupport();
+        void     cancelDpTunnelBwAllocation();
 
         void assessLink(LinkTrainingType trainType = NORMAL_LINK_TRAINING);
 
@@ -646,7 +745,9 @@ namespace DisplayPort
         void populateDscBranchCaps(DSC_INFO* dscInfo, DeviceImpl * dev);
         void populateDscModesetInfo(MODESET_INFO * pModesetInfo, const DpModesetParams * pModesetParams);
 
-        virtual bool train(const LinkConfiguration &lConfig, bool force, LinkTrainingType trainType = NORMAL_LINK_TRAINING);
+        virtual bool train(const LinkConfiguration &lConfig, bool force,
+                           LinkTrainingType trainType = NORMAL_LINK_TRAINING,
+                           bool bAllowFullFallback = false);
         virtual bool validateLinkConfiguration(const LinkConfiguration &lConfig);
 
         virtual bool assessPCONLinkCapability(PCONLinkControl *params);
@@ -656,7 +757,8 @@ namespace DisplayPort
         bool setDeviceDscState(Device * dev, bool bEnableDsc);
 
         // the lowest level function(nearest to the hal) for the connector.
-        bool rawTrain(const LinkConfiguration &lConfig, bool force, LinkTrainingType linkTrainingType);
+        bool rawTrain(const LinkConfiguration &lConfig, bool force, LinkTrainingType linkTrainingType,
+                      bool bAllowFullFallback = false);
 
         virtual bool enableFlush();
         virtual bool beforeAddStream(GroupImpl * group, bool force=false, bool forFlushMode = false);
@@ -672,9 +774,13 @@ namespace DisplayPort
         bool deleteAllVirtualChannels();
         void clearTimeslices();
         virtual void applyTimeslotWAR(unsigned &slot_count){};
+        unsigned calculateAllocatePayloadPBN(unsigned basePBN, unsigned slotCount);
+        NvU32 calculateHwAllocatedPbn(unsigned basePBN, int slotCount);
         virtual bool allocateTimeslice(GroupImpl * targetGroup);
         void freeTimeslice(GroupImpl * targetGroup);
         void flushTimeslotsToHardware();
+        void hdcpRenegotiate(NvU64 cN, NvU64 cKsv);
+        void hdcpActiveGroupsSetECF();
         bool getHDCPAbortCodesDP12(NvU32 &hdcpAbortCodesDP12);
         bool getOuiSink(unsigned &ouiId, unsigned char * modelName, size_t modelNameBufferSize, NvU8 &chipRevision);
         bool hdcpValidateKsv(const NvU8 *ksv, NvU32 Size);
@@ -691,7 +797,11 @@ namespace DisplayPort
         virtual DeviceImpl* findDeviceInList(const Address &address);
         virtual void disconnectDeviceList();
         void notifyLongPulseInternal(bool statusConnected);
+        void notifyLongPulseHotplugMST();
+        void notifyLongPulseHotplugSST();
+        void notifyLongPulseUnplug();
         virtual void notifyLongPulse(bool status);
+        virtual void setClientForcedConnected(bool enabled);
         virtual void notifyShortPulse();
         virtual Group * newGroup();
         virtual void destroy();
@@ -702,6 +812,7 @@ namespace DisplayPort
         virtual bool isFlushSupported();
         virtual bool isStreamCloningEnabled();
         virtual bool isFECSupported();
+        bool disableFecOnEdp() const;
         virtual bool isFECCapable();
         virtual NvU32 maxLinkRateSupported();
         bool setPreferredLinkConfig(LinkConfiguration &lc, bool commit,
@@ -779,6 +890,23 @@ namespace DisplayPort
         {
             activeLinkConfig.setLTCounter(0);
         }
+
+        virtual bool isDpInTunnelingSupported();
+        virtual bool isDpInTunnelingPanelReplayOptimizationSupported();
+        virtual bool isDpInTunnelingBwAllocationSupported();
+        virtual bool getUSBDpInAdapterInfo(NvU32 displayId, NV0073_CTRL_DP_USB4_INFO *pInfo);
+    };
+
+    struct PendingPowerUpPhyMessage : public ListElement, public MessageManager::Message::MessageEventSink
+    {
+        ConnectorImpl     * connector;
+        Address             deviceAddress;
+        PowerUpPhyMessage   powerUpPhyMessage;
+
+        PendingPowerUpPhyMessage(ConnectorImpl * connector, const Address & deviceAddress);
+        void post();
+        void messageFailed(MessageManager::Message * from, NakData * nakData);
+        void messageCompleted(MessageManager::Message * from);
     };
 
     //

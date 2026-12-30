@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2002-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2002-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -29,6 +29,7 @@
 #include "gpu/timer/objtmr.h"
 #include "core/thread_state.h"
 #include "core/locks.h"
+#include "core/system.h"
 
 static NvBool _os1HzCallbackIsOnList(OBJTMR *pTmr, OS1HZPROC callback, void *pData, NvU32 flags);
 static NV_STATUS _os1HzCallback(OBJGPU *pGpu, OBJTMR *pTmr, TMR_EVENT *pTmrEvent);
@@ -288,7 +289,7 @@ static void _osRunAll1HzCallbacks(OBJGPU *pGpu)
             ppEntryPtr = &entry->next;
         }
     }
-    pGpu->lastCallbackTime = osGetCurrentTick();
+    pGpu->lastCallbackTime = osGetMonotonicTimeNs();
 }
 
 //

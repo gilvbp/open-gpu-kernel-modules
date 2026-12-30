@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2015-2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2015-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -47,6 +47,8 @@ extern "C" {
 /**
  * Define NV_PRINTF_LEVEL to the minimum level for debug output.  This is compared
  * to the level for each NV_PRINT to cull them at compile time.
+ * In order to enable LEVEL_INFO NV_PRINTF logs, we need to set
+ * NVreg_ResmanDebugLevel regkey to 0 and NV_PRINTF_LEVEL to LEVEL_INFO.
  */
 #define NV_PRINTF_LEVEL  LEVEL_NOTICE
 
@@ -67,13 +69,7 @@ extern "C" {
 // Direct dmesg printing through NV_PRINTF_STRING is a no-op on GSP-RM
 #define NV_PRINTF_STRING(module, level, format, ...)
 
-#if defined(GSP_PLUGIN_BUILD)
-void log_vgpu_log_entry(const NvU64 n_args, const NvU64 * args);
-#define LIBOS_LOG_ENTRY log_vgpu_log_entry
-#else
-void log_rm_log_entry(const NvU64 n_args, const NvU64 * args);
-#define LIBOS_LOG_ENTRY log_rm_log_entry
-#endif
+#define LIBOS_LOG_ENTRY LibosLogEntry
 
 #define NV_PRINTF(level, format, ...) do {                                     \
     if (NV_PRINTF_LEVEL_ENABLED(level))                                        \
@@ -162,6 +158,19 @@ void log_rm_log_entry(const NvU64 n_args, const NvU64 * args);
 #define NV_PRINTF_STRING_SECTION
 
 #define MAKE_NV_PRINTF_STR(str) str
+
+#if NVOS_IS_DCECORE
+#define NV_PRINTF_EX(module, level, format, ...)                            \
+    do                                                                      \
+    {                                                                       \
+        if (NV_PRINTF_LEVEL_ENABLED(level))                                 \
+        {                                                                   \
+            LIBOS_LOG_INTERNAL(LIBOS_LOG_ENTRY, level,                      \
+                format, ##__VA_ARGS__);                                     \
+        }                                                                   \
+        NV_PRINTF_STRING(module, level, format, ##__VA_ARGS__);             \
+    } while (0)
+#endif
 
 /**
  * @def NV_PRINTF(level, format, args...)
@@ -279,15 +288,24 @@ void NVRM_PRINTF_FUNCTION(const char *file,
  * debug prints or binary logging)
  *
  * By default, it is available on all builds that allow strings
+ * In order to enable LEVEL_INFO NV_PRINTF logs, we need to set
+ * NVreg_ResmanDebugLevel regkey to 0 and NV_PRINTF_LEVEL to LEVEL_INFO.
  */
 #ifndef NV_PRINTF_ENABLED
 #define NV_PRINTF_ENABLED NV_PRINTF_STRINGS_ALLOWED
 #endif
 
+/* if log level is defined in RM top level makefile, use it,
+ * otherwise use default level, LEVEL_NOTICE
+ * if strings are allowed i.e. debug, use LEVEL_INFO
+ * if strings are not allowed, i.e. release, use LEVEL_NOTICE
+ */
+#ifndef NV_PRINTF_LEVEL
 #if NV_PRINTF_STRINGS_ALLOWED
 #define NV_PRINTF_LEVEL  LEVEL_INFO
 #else
 #define NV_PRINTF_LEVEL  LEVEL_NOTICE
+#endif
 #endif
 
 /**

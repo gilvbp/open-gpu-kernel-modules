@@ -55,11 +55,11 @@
 
 #endif
 
-#if defined(NV_DRM_DRIVER_HAS_GEM_PRIME_RES_OBJ) || \
-    defined(NV_DRM_GEM_OBJECT_HAS_RESV)
-#define NV_DRM_FENCE_AVAILABLE
-#else
-#undef NV_DRM_FENCE_AVAILABLE
+#include <linux/kconfig.h> // for IS_ENABLED()
+
+#if (IS_ENABLED(CONFIG_DRM) && IS_ENABLED(CONFIG_DRM_KMS_HELPER)) ||           \
+    defined(__FreeBSD__)
+#define NV_DRM_AVAILABLE
 #endif
 
 #if defined(NV_DRM_FBDEV_GENERIC_SETUP_PRESENT) &&                             \
@@ -87,15 +87,23 @@
 #endif
 #endif
 
+
 /*
- * We can support color management if either drm_helper_crtc_enable_color_mgmt()
- * or drm_crtc_enable_color_mgmt() exist.
+ * DRM color pipeline support (drm_colorop) was added by commit cfc27680ee20
+ * ("drm/colorop: Introduce new drm_colorop mode object") in Linux v6.19-rc1.
  */
-#if defined(NV_DRM_HELPER_CRTC_ENABLE_COLOR_MGMT_PRESENT) || \
-    defined(NV_DRM_CRTC_ENABLE_COLOR_MGMT_PRESENT)
-#define NV_DRM_COLOR_MGMT_AVAILABLE
-#else
-#undef NV_DRM_COLOR_MGMT_AVAILABLE
+#if defined(NV_DRM_DRM_COLOROP_H_PRESENT)
+#define NV_DRM_HAS_COLOROP
+#endif
+
+
+#if defined(NV_DRM_CONNECTOR_ATTACH_CONTENT_PROTECTION_PROPERTY_PRESENT) && \
+    defined(NV_DRM_HDCP_UPDATE_CONTENT_PROTECTION_PRESENT)
+#if (IS_ENABLED(CONFIG_DRM_DISPLAY_HDCP_HELPER))
+#include <drm/display/drm_hdcp_helper.h>
+// Support content protection prop only from K5.19 onwards
+#define NV_DRM_SUPPORT_CONTENT_PROTECTION_PROPERTY
+#endif
 #endif
 
 /*
@@ -123,6 +131,13 @@
 #endif
 
 /*
+ * For now just use set_page_dirty as the lock variant
+ * is not ported for FreeBSD. (in progress). This calls
+ * vm_page_dirty. Used in nv-mm.h, and must be defined before including it
+ */
+#define set_page_dirty_lock set_page_dirty
+
+/*
  * FreeBSD does not define vm_flags_t in its linuxkpi, since there is already
  * a FreeBSD vm_flags_t (of a different size) and they don't want the names to
  * collide. Temporarily redefine it when including nv-mm.h
@@ -137,13 +152,6 @@
  */
 #undef _NV_H_
 #include <sys/nv.h>
-
-/*
- * For now just use set_page_dirty as the lock variant
- * is not ported for FreeBSD. (in progress). This calls
- * vm_page_dirty. Used in nv-mm.h
- */
-#define set_page_dirty_lock set_page_dirty
 
 /*
  * FreeBSD does not implement drm_atomic_state_free, simply

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2006-2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2006-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -89,6 +89,7 @@ typedef struct NV0080_CTRL_FIFO_GET_CAPS_PARAMS {
 
 
 #define NV0080_CTRL_FIFO_CAPS_SUPPORT_WDDM_INTERLEAVING              1:0x40
+#define NV0080_CTRL_FIFO_CAPS_IS_GRCE_VALID_REQUIRED                 1:0x80
 
 /* size in bytes of fifo caps table */
 #define NV0080_CTRL_FIFO_CAPS_TBL_SIZE                                                    2
@@ -152,114 +153,6 @@ typedef struct NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_PARAMS {
     NvU32 alignment;
     NvU32 size;
 } NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_PARAMS;
-
-/*
- * NV0080_CTRL_CMD_FIFO_RUNLIST_GROUP_CHANNELS      <Deprecated since Fermi+>
- *
- * This command allows the caller to group two sets of channels.  A channel 
- * set includes one or more channels.  After grouping, the grouped channel IDs 
- * are set to next to each other in the runlist.  This command can be used 
- * several times to group more than two channels. 
- *
- * Using a NV0080_CTRL_CMD_FIFO_RUNLIST_DIVIDE_TIMESLICE after 
- * NV0080_CTRL_CMD_FIFO_RUNLIST_GROUP_CHANNELS is the general usage.  A 
- * NV0080_CTRL_CMD_FIFO_RUNLIST_GROUP_CHANNELS after a 
- * NV0080_CTRL_CMD_FIFO_RUNLIST_DIVIDE_TIMESLICE for a channel handle is not 
- * allowed.
- *
- * NV0080_CTRL_FIFO_RUNLIST_GROUP_MAX_CHANNELS defines the max channels in a 
- * group.
- *
- *   hChannel1
- *     This parameter specifies the handle of the channel that belongs to the 
- *     base set of channels.
- *   hChannel2
- *     This parameter specifies the handle of the channel that belongs to the 
- *     additional set of channels.
-
- * Possible status values returned are:
- *   NV_OK
- *   NV_ERR_NOT_SUPPORTED
- *   NV_ERR_INVALID_DEVICE
- *   NV_ERR_INVALID_CHANNEL
- *   NV_ERR_INVALID_ARGUMENT
- */
-
-#define NV0080_CTRL_CMD_FIFO_RUNLIST_GROUP_CHANNELS (0x801709) /* finn: Evaluated from "(FINN_NV01_DEVICE_0_FIFO_INTERFACE_ID << 8) | 0x9" */
-
-typedef struct NV0080_CTRL_FIFO_RUNLIST_GROUP_CHANNELS_PARAM {
-    NvHandle hChannel1;
-    NvHandle hChannel2;
-} NV0080_CTRL_FIFO_RUNLIST_GROUP_CHANNELS_PARAM;
-
-#define NV0080_CTRL_FIFO_RUNLIST_GROUP_MAX_CHANNELS   (8)
-
-/*
- * NV0080_CTRL_CMD_FIFO_RUNLIST_DIVIDE_TIMESLICE        <Deprecated since Fermi+>
- *
- * This command allows the caller to divide the timeslice (DMA_TIMESLICE) of a 
- * channel between the channels in the group in which the channel resides.  
- * After applying this command, a timeslice divided channel (group) has a
- * short timeslice and repeats more than once in the runlist.  The total
- * available execution time is not changed.
- *
- * Using this command after NV0080_CTRL_CMD_FIFO_RUNLIST_GROUP_CHANNELS is the 
- * general usage.  A NV0080_CTRL_CMD_FIFO_RUNLIST_GROUP_CHANNELS after a 
- * NV0080_CTRL_CMD_FIFO_RUNLIST_DIVIDE_TIMESLICE for a channel handle is not 
- * allowed.
- *
- *   hChannel
- *     This parameter specifies the handle of the channel for the channel
- *     group to which the divided timeslice operation will apply.
- *   tsDivisor
- *     This parameter specifies the timeslice divisor value.  This value
- *     should not exceed NV0080_CTRL_FIFO_RUNLIST_MAX_TIMESLICE_DIVISOR
- *
- * Possible status values returned are:
- *   NV_OK
- *   NV_ERR_NOT_SUPPORTED
- *   NV_ERR_INVALID_DEVICE
- *   NV_ERR_INVALID_CHANNEL
- *   NV_ERR_INVALID_ARGUMENT
- *   NV_ERR_INSUFFICIENT_RESOURCES
- */
-#define NV0080_CTRL_CMD_FIFO_RUNLIST_DIVIDE_TIMESLICE (0x80170b) /* finn: Evaluated from "(FINN_NV01_DEVICE_0_FIFO_INTERFACE_ID << 8) | 0xB" */
-
-typedef struct NV0080_CTRL_FIFO_RUNLIST_DIVIDE_TIMESLICE_PARAM {
-    NvHandle hChannel;
-    NvU32    tsDivisor;
-} NV0080_CTRL_FIFO_RUNLIST_DIVIDE_TIMESLICE_PARAM;
-
-#define NV0080_CTRL_FIFO_RUNLIST_MAX_TIMESLICE_DIVISOR (12)
-
-/*
- * NV0080_CTRL_CMD_FIFO_PREEMPT_RUNLIST                 <Deprecated since Fermi+>
- *
- * This command preepmts the engine represented by the specified runlist.
- * 
- *   hRunlist
- *     This parameter specifies the per engine runlist handle. This
- *     parameter is being retained to maintain backwards compatibility
- *     with clients that have not transitioned over to using runlists
- *     on a per subdevice basis.
- *
- *   engineID
- *     This parameter specifies the engine to be preempted. Engine defines
- *     can be found in cl2080.h. 
- *
- * Possible status values returned are:
- *   NV_OK
- *   NV_ERR_INVALID_PARAM_STRUCT
- *   NV_ERR_INVALID_OBJECT_HANDLE
- *   NV_ERR_INVALID_ARGUMENT
- */
-#define NV0080_CTRL_CMD_FIFO_PREEMPT_RUNLIST           (0x80170c) /* finn: Evaluated from "(FINN_NV01_DEVICE_0_FIFO_INTERFACE_ID << 8) | 0xC" */
-
-typedef struct NV0080_CTRL_FIFO_PREEMPT_RUNLIST_PARAMS {
-    NvHandle hRunlist;
-    NvU32    engineID;
-} NV0080_CTRL_FIFO_PREEMPT_RUNLIST_PARAMS;
-
 
 /*
  * NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST
@@ -344,25 +237,8 @@ typedef struct NV0080_CTRL_FIFO_GET_LATENCY_BUFFER_SIZE_PARAMS {
  *
  *   value
  *     The new value for the property.
- *     When property = NV0080_CTRL_FIFO_SET_CHANNEL_PROPERTIES_ENGINETIMESLICEINMICROSECONDS
- *          value    = timeslice in microseconds
- *          desc:      Used to change a channel's engine timeslice in microseconds
  *
- *          property = NV0080_CTRL_FIFO_SET_CHANNEL_PROPERTIES_PBDMATIMESLICEINMICROSECONDS
- *          value    = timeslice in microseconds
- *          desc:      Used to change a channel's pbdma timeslice in microseconds
- *
- *          property = NV0080_CTRL_FIFO_SET_CHANNEL_PROPERTIES_ENGINETIMESLICEDISABLE
- *          value    is ignored
- *          desc:      Disables a channel from being timesliced out from an engine.
- *                     Other scheduling events like explicit yield, acquire failures will
- *                     switch out the channel though.
- *
- *          property = NV0080_CTRL_FIFO_SET_CHANNEL_PROPERTIES_PBDMATIMESLICEDISABLE
- *          value    is ignored
- *          desc:      Disables a channel from being timesliced out from its pbdma.
- *
- *          property = NV0080_CTRL_FIFO_SET_CHANNEL_PROPERTIES_INVALIDATE_PDB_TARGET
+ *     When property = NV0080_CTRL_FIFO_SET_CHANNEL_PROPERTIES_INVALIDATE_PDB_TARGET
  *          value    is ignored
  *          desc:      Override the channel's page directory pointer table with an
  *                     erroneous aperture value. (TODO: make test calls NV_VERIF_FEATURES
@@ -405,14 +281,10 @@ typedef struct NV0080_CTRL_FIFO_SET_CHANNEL_PROPERTIES_PARAMS {
     NV_DECLARE_ALIGNED(NvU64 value, 8);
 } NV0080_CTRL_FIFO_SET_CHANNEL_PROPERTIES_PARAMS;
 
-#define NV0080_CTRL_FIFO_SET_CHANNEL_PROPERTIES_ENGINETIMESLICEINMICROSECONDS (0x00000000)
-#define NV0080_CTRL_FIFO_SET_CHANNEL_PROPERTIES_PBDMATIMESLICEINMICROSECONDS  (0x00000001)
-#define NV0080_CTRL_FIFO_SET_CHANNEL_PROPERTIES_ENGINETIMESLICEDISABLE        (0x00000002)
-#define NV0080_CTRL_FIFO_SET_CHANNEL_PROPERTIES_PBDMATIMESLICEDISABLE         (0x00000003)
-#define NV0080_CTRL_FIFO_SET_CHANNEL_PROPERTIES_INVALIDATE_PDB_TARGET         (0x00000004)
-#define NV0080_CTRL_FIFO_SET_CHANNEL_PROPERTIES_RESETENGINECONTEXT            (0x00000005)
-#define NV0080_CTRL_FIFO_SET_CHANNEL_PROPERTIES_NOOP                          (0x00000007)
-#define NV0080_CTRL_FIFO_SET_CHANNEL_PROPERTIES_RESETENGINECONTEXT_NOPREEMPT  (0x00000008)
+#define NV0080_CTRL_FIFO_SET_CHANNEL_PROPERTIES_INVALIDATE_PDB_TARGET        (0x00000004)
+#define NV0080_CTRL_FIFO_SET_CHANNEL_PROPERTIES_RESETENGINECONTEXT           (0x00000005)
+#define NV0080_CTRL_FIFO_SET_CHANNEL_PROPERTIES_NOOP                         (0x00000007)
+#define NV0080_CTRL_FIFO_SET_CHANNEL_PROPERTIES_RESETENGINECONTEXT_NOPREEMPT (0x00000008)
 
 
 

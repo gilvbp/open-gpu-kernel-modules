@@ -1,5 +1,5 @@
 /*******************************************************************************
-    Copyright (c) 2015-2024 NVIDIA Corporation
+    Copyright (c) 2015-2026 NVIDIA Corporation
 
     Permission is hereby granted, free of charge, to any person obtaining a copy
     of this software and associated documentation files (the "Software"), to
@@ -22,20 +22,36 @@
 *******************************************************************************/
 
 #include "uvm_common.h"
+#include "uvm_forward_decl.h"
 #include "uvm_linux.h"
+#include "uvm_lock.h"
 #include "uvm_types.h"
 #include "uvm_api.h"
+#include "uvm_processors.h"
 #include "uvm_global.h"
+#include "uvm_gpu.h"
 #include "uvm_hal.h"
+#include "uvm_va_space.h"
 #include "uvm_va_range.h"
 #include "uvm_va_block.h"
 #include "uvm_kvmalloc.h"
 #include "uvm_map_external.h"
+#include "uvm_va_range_dmabuf.h"
 #include "uvm_perf_thrashing.h"
 #include "nv_uvm_interface.h"
 
+#include <linux/sched.h>
+
+#if UVM_PROVIDES_DMA_BUF_IMPORTER()
+#include <linux/dma-buf.h>
+#include <linux/dma-resv.h>
+#endif
+
 static struct kmem_cache *g_uvm_va_range_managed_cache __read_mostly;
 static struct kmem_cache *g_uvm_va_range_external_cache __read_mostly;
+#if UVM_PROVIDES_DMA_BUF_IMPORTER()
+static struct kmem_cache *g_uvm_va_range_dma_buf_cache __read_mostly;
+#endif
 static struct kmem_cache *g_uvm_va_range_channel_cache __read_mostly;
 static struct kmem_cache *g_uvm_va_range_sked_reflected_cache __read_mostly;
 static struct kmem_cache *g_uvm_va_range_semaphore_pool_cache __read_mostly;
@@ -52,6 +68,12 @@ NV_STATUS uvm_va_range_init(void)
     g_uvm_va_range_external_cache = NV_KMEM_CACHE_CREATE("uvm_va_range_external_t", uvm_va_range_external_t);
     if (!g_uvm_va_range_external_cache)
         return NV_ERR_NO_MEMORY;
+
+#if UVM_PROVIDES_DMA_BUF_IMPORTER()
+    g_uvm_va_range_dma_buf_cache = NV_KMEM_CACHE_CREATE("uvm_va_range_dma_buf_t", uvm_va_range_dma_buf_t);
+    if (!g_uvm_va_range_dma_buf_cache)
+        return NV_ERR_NO_MEMORY;
+#endif
 
     g_uvm_va_range_channel_cache = NV_KMEM_CACHE_CREATE("uvm_va_range_channel_t", uvm_va_range_channel_t);
     if (!g_uvm_va_range_channel_cache)
@@ -83,6 +105,9 @@ void uvm_va_range_exit(void)
     uvm_va_block_exit();
     kmem_cache_destroy_safe(&g_uvm_va_range_managed_cache);
     kmem_cache_destroy_safe(&g_uvm_va_range_external_cache);
+#if UVM_PROVIDES_DMA_BUF_IMPORTER()
+    kmem_cache_destroy_safe(&g_uvm_va_range_dma_buf_cache);
+#endif
     kmem_cache_destroy_safe(&g_uvm_va_range_channel_cache);
     kmem_cache_destroy_safe(&g_uvm_va_range_sked_reflected_cache);
     kmem_cache_destroy_safe(&g_uvm_va_range_semaphore_pool_cache);
@@ -114,12 +139,12 @@ static NvU64 block_calc_end(uvm_va_range_managed_t *managed_range, size_t index)
 // this function cannot fail.
 static void blocks_array_shrink(uvm_va_range_managed_t *managed_range, size_t new_num_blocks)
 {
-    size_t new_size = new_num_blocks * sizeof(managed_range->va_range.blocks[0]);
+    size_t new_size = new_num_blocks * sizeof(managed_range->blocks[0]);
     atomic_long_t *new_blocks;
 
-    UVM_ASSERT(managed_range->va_range.blocks);
-    UVM_ASSERT(uvm_kvsize(managed_range->va_range.blocks) >= uvm_va_range_num_blocks(managed_range) *
-                                                             sizeof(managed_range->va_range.blocks[0]));
+    UVM_ASSERT(managed_range->blocks);
+    UVM_ASSERT(uvm_kvsize(managed_range->blocks) >= uvm_va_range_num_blocks(managed_range) *
+                                                    sizeof(managed_range->blocks[0]));
     UVM_ASSERT(new_num_blocks);
     UVM_ASSERT(new_num_blocks <= uvm_va_range_num_blocks(managed_range));
 
@@ -128,18 +153,18 @@ static void blocks_array_shrink(uvm_va_range_managed_t *managed_range, size_t ne
     //       threshold. Need to profile this on real apps to see if that's worth
     //       doing.
 
-    new_blocks = uvm_kvrealloc(managed_range->va_range.blocks, new_size);
+    new_blocks = uvm_kvrealloc(managed_range->blocks, new_size);
     if (!new_blocks) {
         // If we failed to allocate a smaller array, just leave the old one as-is
         UVM_DBG_PRINT("Failed to shrink range [0x%llx, 0x%llx] from %zu blocks to %zu blocks\n",
                       managed_range->va_range.node.start,
                       managed_range->va_range.node.end,
-                      uvm_kvsize(managed_range->va_range.blocks) / sizeof(managed_range->va_range.blocks[0]),
+                      uvm_kvsize(managed_range->blocks) / sizeof(managed_range->blocks[0]),
                       new_num_blocks);
         return;
     }
 
-    managed_range->va_range.blocks = new_blocks;
+    managed_range->blocks = new_blocks;
 }
 
 // va_range must already be zeroed.
@@ -169,10 +194,16 @@ NV_STATUS uvm_va_range_initialize_reclaim(uvm_va_range_t *va_range,
                                           NvU64 start,
                                           NvU64 end)
 {
+    NvU64 reclaim_start, reclaim_end;
     NV_STATUS status;
 
-    // Check for no overlap with HMM blocks.
-    status = uvm_hmm_va_block_reclaim(va_space, mm, start, end);
+    // Ensure there's no HMM blocks overlapping with the new range. We need to
+    // page align the bounds of the new range since we permit external ranges
+    // to be 4K aligned even if this is smaller than the system page size.
+    reclaim_start = ALIGN_DOWN(start, PAGE_SIZE);
+    reclaim_end = ALIGN(end, PAGE_SIZE) - 1;
+
+    status = uvm_hmm_va_block_reclaim(va_space, mm, reclaim_start, reclaim_end);
     if (status != NV_OK)
         return status;
 
@@ -192,9 +223,9 @@ static uvm_va_range_managed_t *uvm_va_range_alloc_managed(uvm_va_space_t *va_spa
 
     managed_range->policy = uvm_va_policy_default;
 
-    managed_range->va_range.blocks = uvm_kvmalloc_zero(uvm_va_range_num_blocks(managed_range) *
-                                                       sizeof(managed_range->va_range.blocks[0]));
-    if (!managed_range->va_range.blocks) {
+    managed_range->blocks = uvm_kvmalloc_zero(uvm_va_range_num_blocks(managed_range) *
+                                              sizeof(managed_range->blocks[0]));
+    if (!managed_range->blocks) {
         UVM_DBG_PRINT("Failed to allocate %zu blocks\n", uvm_va_range_num_blocks(managed_range));
         uvm_va_range_destroy(&managed_range->va_range, NULL);
         return NULL;
@@ -293,6 +324,74 @@ error:
 
     return status;
 }
+
+#if UVM_PROVIDES_DMA_BUF_IMPORTER()
+NV_STATUS uvm_va_range_create_dma_buf(uvm_va_space_t *va_space,
+                                      struct mm_struct *mm,
+                                      struct dma_buf *dmabuf,
+                                      NvU64 start,
+                                      NvU64 length,
+                                      uvm_va_range_dma_buf_t **out_dmabuf_range)
+{
+    NV_STATUS status;
+    uvm_va_range_dma_buf_t *dmabuf_range = NULL;
+    NvU32 i;
+
+    // Assigns to zero mapped_gpus, revoked_gpus bitmasks.
+    dmabuf_range = nv_kmem_cache_zalloc(g_uvm_va_range_dma_buf_cache, NV_UVM_GFP_FLAGS);
+    if (!dmabuf_range)
+        return NV_ERR_NO_MEMORY;
+
+    get_dma_buf(dmabuf);
+    dmabuf_range->dmabuf = dmabuf;
+
+    status = uvm_va_range_initialize_reclaim(&dmabuf_range->va_range,
+                                             mm,
+                                             UVM_VA_RANGE_TYPE_DMA_BUF,
+                                             va_space,
+                                             start,
+                                             start + length - 1);
+    if (status != NV_OK) {
+        kmem_cache_free(g_uvm_va_range_dma_buf_cache, dmabuf_range);
+        return status;
+    }
+
+    dmabuf_range->retained_mask = uvm_processor_mask_cache_alloc();
+    if (!dmabuf_range->retained_mask) {
+        status = NV_ERR_NO_MEMORY;
+        goto error;
+    }
+
+    for (i = 0; i < ARRAY_SIZE(dmabuf_range->gpu_ranges); i++) {
+        uvm_mutex_init(&dmabuf_range->gpu_ranges[i].base.lock, UVM_LOCK_ORDER_DMA_BUF_RANGE_TREE);
+        uvm_range_tree_init(&dmabuf_range->gpu_ranges[i].base.tree);
+    }
+
+    status = uvm_range_tree_add(&va_space->va_range_tree, &dmabuf_range->va_range.node);
+    if (status != NV_OK)
+        goto error;
+
+    if (out_dmabuf_range)
+        *out_dmabuf_range = dmabuf_range;
+
+    return NV_OK;
+
+error:
+    uvm_va_range_destroy(&dmabuf_range->va_range, NULL);
+
+    return status;
+}
+#else
+NV_STATUS uvm_va_range_create_dma_buf(uvm_va_space_t *va_space,
+                                      struct mm_struct *mm,
+                                      struct dma_buf *dmabuf,
+                                      NvU64 start,
+                                      NvU64 length,
+                                      uvm_va_range_dma_buf_t **out_dmabuf_range)
+{
+    return NV_ERR_NOT_SUPPORTED;
+}
+#endif // UVM_PROVIDES_DMA_BUF_IMPORTER()
 
 NV_STATUS uvm_va_range_create_channel(uvm_va_space_t *va_space,
                                       struct mm_struct *mm,
@@ -475,24 +574,26 @@ static void uvm_va_range_destroy_managed(uvm_va_range_managed_t *managed_range)
     uvm_va_block_t *block;
     uvm_va_block_t *block_tmp;
     uvm_perf_event_data_t event_data;
-    NV_STATUS status;
 
-    if (managed_range->va_range.blocks) {
+    if (managed_range->blocks) {
         // Unmap and drop our ref count on each block
-        for_each_va_block_in_va_range_safe(managed_range, block, block_tmp)
+        for_each_va_block_in_va_range_safe(managed_range, block, block_tmp) {
             uvm_va_block_kill(block);
 
-        uvm_kvfree(managed_range->va_range.blocks);
+            // During tear down and with CONFIG_PREEMPT_NONE or an equivalent
+            // configuration, uvm_va_block_kill() will not yield, and its mutex
+            // acquisitions for va_blocks/chunks are unlikely to block due to
+            // lack of contention. Conditionally yield per block to avoid
+            // soft-lockup.
+            cond_resched();
+        }
+
+        uvm_kvfree(managed_range->blocks);
     }
 
     event_data.range_destroy.range = &managed_range->va_range;
     uvm_perf_event_notify(&managed_range->va_range.va_space->perf_events, UVM_PERF_EVENT_RANGE_DESTROY, &event_data);
 
-    status = uvm_range_group_assign_range(managed_range->va_range.va_space,
-                                          NULL,
-                                          managed_range->va_range.node.start,
-                                          managed_range->va_range.node.end);
-    UVM_ASSERT(status == NV_OK);
     kmem_cache_free(g_uvm_va_range_managed_cache, managed_range);
 }
 
@@ -522,6 +623,26 @@ static void uvm_va_range_destroy_external(uvm_va_range_external_t *external_rang
 out:
     kmem_cache_free(g_uvm_va_range_external_cache, external_range);
 }
+
+#if UVM_PROVIDES_DMA_BUF_IMPORTER()
+static void uvm_va_range_destroy_dma_buf(uvm_va_range_dma_buf_t *dmabuf_range,
+                                         struct list_head *deferred_free_list)
+{
+    uvm_gpu_t *gpu;
+
+    uvm_processor_mask_cache_free(dmabuf_range->retained_mask);
+
+    for_each_va_space_gpu(gpu, dmabuf_range->va_range.va_space)
+        uvm_dma_buf_gpu_range_tree_deinit(dmabuf_range, gpu, deferred_free_list);
+    UVM_ASSERT(uvm_processor_mask_empty(&dmabuf_range->mapped_gpus));
+
+    dma_buf_put(dmabuf_range->dmabuf);
+    kmem_cache_free(g_uvm_va_range_dma_buf_cache, dmabuf_range);
+}
+#else
+static void uvm_va_range_destroy_dma_buf(uvm_va_range_dma_buf_t *dmabuf_range,
+                                         struct list_head *deferred_free_list) {}
+#endif // UVM_PROVIDES_DMA_BUF_IMPORTER()
 
 static void uvm_va_range_destroy_channel(uvm_va_range_channel_t *channel_range)
 {
@@ -597,6 +718,13 @@ void uvm_va_range_destroy(uvm_va_range_t *va_range, struct list_head *deferred_f
         case UVM_VA_RANGE_TYPE_EXTERNAL:
             uvm_va_range_destroy_external(uvm_va_range_to_external(va_range), deferred_free_list);
             return;
+        case UVM_VA_RANGE_TYPE_DMA_BUF:
+#if !UVM_PROVIDES_DMA_BUF_IMPORTER()
+            UVM_ASSERT_MSG(0, "[0x%llx, 0x%llx] unexpected DMA_BUF range\n",
+                           va_range->node.start, va_range->node.end);
+#endif
+            uvm_va_range_destroy_dma_buf(uvm_va_range_to_dma_buf(va_range), deferred_free_list);
+            return;
         case UVM_VA_RANGE_TYPE_CHANNEL:
             uvm_va_range_destroy_channel(uvm_va_range_to_channel(va_range));
             return;
@@ -607,6 +735,7 @@ void uvm_va_range_destroy(uvm_va_range_t *va_range, struct list_head *deferred_f
             uvm_va_range_destroy_semaphore_pool(uvm_va_range_to_semaphore_pool(va_range));
             return;
         case UVM_VA_RANGE_TYPE_DEVICE_P2P:
+            unmap_mapping_range(va_range->va_space->mapping, va_range->node.start, uvm_va_range_size(va_range), 1);
             uvm_va_range_destroy_device_p2p(uvm_va_range_to_device_p2p(va_range), deferred_free_list);
             return;
         default:
@@ -624,6 +753,138 @@ void uvm_va_range_zombify(uvm_va_range_managed_t *managed_range)
 
     // Destroy will be done by uvm_destroy_vma_managed
     managed_range->vma_wrapper = NULL;
+}
+
+static NV_STATUS uvm_free_semaphore_pool(uvm_va_range_semaphore_pool_t *semaphore_pool_range)
+{
+    // Semaphore pools must be first unmapped from the CPU with munmap to
+    // invalidate the vma.
+    if (uvm_mem_mapped_on_cpu_user(semaphore_pool_range->mem))
+        return NV_ERR_INVALID_ARGUMENT;
+
+    return NV_OK;
+}
+
+static uvm_processor_mask_t *uvm_free_external(uvm_va_range_external_t *external_range)
+{
+    uvm_processor_mask_t *retained_mask = external_range->retained_mask;
+    uvm_va_space_t *va_space = external_range->va_range.va_space;
+
+    // Set the retained_mask to NULL to prevent uvm_va_range_destroy_external()
+    // from freeing the mask.
+    external_range->retained_mask = NULL;
+
+    UVM_ASSERT(retained_mask);
+
+    // External ranges may have deferred free work, so the GPUs may have to be
+    // retained. Construct the mask of all the GPUs that need to be retained.
+    uvm_processor_mask_and(retained_mask, &external_range->mapped_gpus, &va_space->registered_gpus);
+
+    return retained_mask;
+}
+
+static uvm_processor_mask_t *uvm_free_dma_buf(uvm_va_range_dma_buf_t *dmabuf_range)
+{
+    uvm_processor_mask_t *retained_mask = dmabuf_range->retained_mask;
+    uvm_va_space_t *va_space = dmabuf_range->va_range.va_space;
+    uvm_gpu_t *gpu;
+
+    // Set the retained_mask to NULL to prevent uvm_va_range_destroy_dma_buf()
+    // from freeing the mask, should no attachments require deferred free.
+    dmabuf_range->retained_mask = NULL;
+
+    UVM_ASSERT(retained_mask);
+    uvm_processor_mask_zero(retained_mask);
+
+    // DMA-BUF ranges defer free the destruction of attachments, so GPUs must be
+    // retained. Construct the mask of all the GPUs that need to be retained.
+    uvm_assert_rwsem_locked(&va_space->lock);
+    for_each_va_space_gpu(gpu, va_space) {
+        if (uvm_dma_buf_gpu_range_tree(dmabuf_range, gpu)->attach)
+            uvm_processor_mask_set(retained_mask, gpu->id);
+    }
+
+    return retained_mask;
+}
+
+// This destroys VA ranges created by ioctl. VA ranges created by mmap, such as
+// through UvmMemMap, go through munmap.
+static NV_STATUS uvm_free(uvm_va_space_t *va_space, NvU64 base)
+{
+    uvm_va_range_t *va_range;
+    NV_STATUS status = NV_OK;
+    uvm_processor_mask_t *retained_mask = NULL;
+    uvm_gpu_t *retained_gpu = NULL;
+    LIST_HEAD(deferred_free_list);
+
+    uvm_va_space_down_write(va_space);
+
+    va_range = uvm_va_range_find(va_space, base);
+    if (!va_range || va_range->node.start != base) {
+        status = NV_ERR_INVALID_ADDRESS;
+        goto out;
+    }
+
+    switch (va_range->type) {
+        case UVM_VA_RANGE_TYPE_EXTERNAL:
+            retained_mask = uvm_free_external(uvm_va_range_to_external(va_range));
+            break;
+
+        case UVM_VA_RANGE_TYPE_DMA_BUF:
+            retained_mask = uvm_free_dma_buf(uvm_va_range_to_dma_buf(va_range));
+            break;
+
+        case UVM_VA_RANGE_TYPE_SEMAPHORE_POOL:
+            status = uvm_free_semaphore_pool(uvm_va_range_to_semaphore_pool(va_range));
+            break;
+
+        case UVM_VA_RANGE_TYPE_DEVICE_P2P:
+            retained_gpu = uvm_va_range_to_device_p2p(va_range)->gpu;
+            break;
+
+        case UVM_VA_RANGE_TYPE_SKED_REFLECTED:
+            break;
+
+        default:
+            status = NV_ERR_INVALID_ADDRESS;
+            break;
+    }
+
+    if (status != NV_OK)
+        goto out;
+
+    uvm_va_range_destroy(va_range, &deferred_free_list);
+
+    // If there is deferred work, retain the required GPUs.
+    if (!list_empty(&deferred_free_list)) {
+        if (retained_mask)
+            uvm_global_gpu_retain(retained_mask);
+        else
+            uvm_gpu_retain(retained_gpu);
+    }
+
+out:
+    uvm_va_space_up_write(va_space);
+
+    if (!list_empty(&deferred_free_list)) {
+        UVM_ASSERT(status == NV_OK);
+        uvm_deferred_free_object_list(&deferred_free_list);
+        if (retained_mask)
+            uvm_global_gpu_release(retained_mask);
+        else
+            uvm_gpu_release(retained_gpu);
+    }
+
+    // Free the mask allocated in uvm_va_range_create_external() since
+    // uvm_va_range_destroy() won't free this mask.
+    uvm_processor_mask_cache_free(retained_mask);
+
+    return status;
+}
+
+NV_STATUS uvm_api_free(UVM_FREE_PARAMS *params, struct file *filp)
+{
+    return uvm_free(uvm_va_space_get(filp), params->base);
 }
 
 NV_STATUS uvm_api_clean_up_zombie_resources(UVM_CLEAN_UP_ZOMBIE_RESOURCES_PARAMS *params, struct file *filp)
@@ -660,6 +921,460 @@ NV_STATUS uvm_api_validate_va_range(UVM_VALIDATE_VA_RANGE_PARAMS *params, struct
     return status;
 }
 
+// Helper to update residency histogram for a single page
+static void query_residency_update_page_residency(uvm_processor_id_t processor,
+                                                  NvU32 *processor_histogram,
+                                                  int numa_node,
+                                                  NvU32 *numa_node_histogram)
+{
+    UVM_ASSERT(processor_histogram);
+
+    processor_histogram[uvm_id_value(processor)]++;
+
+    // Track NUMA node for CPU pages (skip if NUMA disabled)
+    if (numa_node_histogram && UVM_ID_IS_CPU(processor) && numa_node >= 0 && numa_node < nr_node_ids)
+        numa_node_histogram[numa_node]++;
+}
+
+// Query residency for a single page in a VA block.
+// Locking: Caller must hold va_block->lock.
+static void query_residency_va_block_page(uvm_va_block_t *va_block,
+                                          NvU64 addr,
+                                          uvm_processor_mask_t *scratch_mask,
+                                          NvU32 *processor_histogram,
+                                          NvU32 *numa_node_histogram)
+{
+    uvm_processor_id_t processor;
+    uvm_page_index_t page_index = uvm_va_block_cpu_page_index(va_block, addr);
+    int numa_node = NUMA_NO_NODE;
+
+    uvm_processor_mask_zero(scratch_mask);
+    uvm_va_block_page_resident_processors(va_block, page_index, scratch_mask);
+
+    if (uvm_processor_mask_empty(scratch_mask))
+        return;
+
+    // Prioritize GPUs over CPUs for read-duplicated pages
+    if (uvm_processor_mask_get_count(scratch_mask) > 1)
+        processor = uvm_processor_mask_find_first_gpu_id(scratch_mask);
+    else
+        processor = uvm_processor_mask_find_first_id(scratch_mask);
+
+    // For CPU pages, verify the page is actually allocated (has physical backing).
+    // If not, it's unpopulated and should not count towards any processor.
+    if (UVM_ID_IS_CPU(processor)) {
+        struct page *page;
+
+        // Check allocated mask first before accessing the page
+        if (!uvm_page_mask_test(&va_block->cpu.allocated, page_index))
+            return;
+
+        page = uvm_va_block_get_cpu_page(va_block, page_index);
+        if (!page)
+            return;
+
+        // Get NUMA node for physically backed CPU pages
+        if (numa_node_histogram)
+            numa_node = page_to_nid(page);
+    }
+
+    query_residency_update_page_residency(processor,
+                                          processor_histogram,
+                                          numa_node,
+                                          numa_node_histogram);
+}
+
+// Helper to find and update HMM va_block for residency queries.
+// Returns NULL if no HMM block exists or if updating residency info fails.
+// The update step is critical: it calls hmm_range_fault() to get the current
+// page state from the Linux kernel, ensuring we report fresh data.
+static uvm_va_block_t *query_residency_find_hmm_va_block_or_null(uvm_va_space_t *va_space,
+                                                                 struct mm_struct *mm,
+                                                                 NvU64 addr)
+{
+    uvm_va_block_t *va_block = NULL;
+    NV_STATUS status;
+
+    status = uvm_hmm_va_block_find(va_space, addr, &va_block);
+    if (status != NV_OK)
+        return NULL;
+
+    if (va_block) {
+        // Update the va_block's residency info from the kernel via hmm_range_fault().
+        // This ensures we query the actual current state, not stale cached data.
+        status = uvm_hmm_va_block_update_residency_info_unlocked(va_block, mm, addr, false);
+        if (status != NV_OK)
+            va_block = NULL;
+    }
+
+    return va_block;
+}
+
+// Query residency for a single failed page (for slow path with failed
+// move_pages).
+static NV_STATUS query_residency_single_page(uvm_va_space_t *va_space,
+                                             struct mm_struct *mm,
+                                             NvU64 addr,
+                                             uvm_processor_mask_t *scratch_mask,
+                                             NvU32 *processor_histogram,
+                                             NvU32 *numa_node_histogram)
+{
+    uvm_va_range_t *va_range;
+    uvm_va_range_managed_t *managed_range;
+    uvm_va_block_t *va_block = NULL;
+    size_t block_index;
+
+    // First try managed ranges
+    va_range = uvm_va_range_find(va_space, addr);
+    managed_range = uvm_va_range_to_managed_or_null(va_range);
+
+    if (managed_range) {
+        // Found a managed range - get the VA block
+        block_index = uvm_va_range_block_index(managed_range, addr);
+        va_block = uvm_va_range_block(managed_range, block_index);
+    } else if (!va_range) {
+        // No managed range - try HMM
+        // Note: This only finds HMM pages that already have va_blocks
+        va_block = query_residency_find_hmm_va_block_or_null(va_space, mm, addr);
+    } else {
+        // Non-managed VA range (e.g., external, semaphore pool), skip
+        return NV_OK;
+    }
+
+    if (!va_block)
+        return NV_OK; // No block allocated, skip
+
+    uvm_mutex_lock(&va_block->lock);
+    query_residency_va_block_page(va_block,
+                                  addr,
+                                  scratch_mask,
+                                  processor_histogram,
+                                  numa_node_histogram);
+    uvm_mutex_unlock(&va_block->lock);
+
+    return NV_OK;
+}
+
+// Fast path: query residency for managed memory ranges.
+static NV_STATUS query_residency_managed(uvm_va_space_t *va_space,
+                                         struct mm_struct *mm,
+                                         NvU64 base,
+                                         NvU64 length,
+                                         NvU32 sampling_stride,
+                                         NvU32 *processor_histogram,
+                                         NvU32 *numa_node_histogram)
+{
+    NvU64 addr;
+    NvU64 end_addr = base + length;
+    uvm_processor_mask_t *scratch_mask;
+
+    scratch_mask = uvm_processor_mask_cache_alloc();
+    if (!scratch_mask)
+        return NV_ERR_NO_MEMORY;
+
+    // Walk through sampled addresses in the range
+    for (addr = base; addr < end_addr; addr += sampling_stride) {
+        uvm_va_range_t *va_range = uvm_va_range_find(va_space, addr);
+        uvm_va_range_managed_t *managed_range = uvm_va_range_to_managed_or_null(va_range);
+        uvm_va_block_t *va_block;
+        size_t block_index;
+
+        if (!managed_range)
+            continue;
+
+        block_index = uvm_va_range_block_index(managed_range, addr);
+        va_block = uvm_va_range_block(managed_range, block_index);
+        if (!va_block)
+            continue;
+
+        uvm_mutex_lock(&va_block->lock);
+        query_residency_va_block_page(va_block,
+                                      addr,
+                                      scratch_mask,
+                                      processor_histogram,
+                                      numa_node_histogram);
+        uvm_mutex_unlock(&va_block->lock);
+    }
+
+    uvm_processor_mask_cache_free(scratch_mask);
+    return NV_OK;
+}
+
+// Validates that the queried range is homogeneous (all managed or all
+// non-managed) and contiguous. Returns NV_OK if valid, NV_ERR_INVALID_ADDRESS
+// if mixed, mismatched, or non-contiguous.
+static NV_STATUS query_residency_validate_range_homogeneity(uvm_va_space_t *va_space,
+                                                            NvU64 base,
+                                                            NvU64 length,
+                                                            NvBool is_managed_memory)
+{
+    uvm_va_range_t *va_range;
+    uvm_va_range_t *last_range = NULL;
+    NvU64 range_end = base + length - 1;
+
+    uvm_assert_rwsem_locked(&va_space->lock);
+
+    // Iterate over contiguous VA ranges only, gaps will cause early
+    // termination.
+    for (va_range = uvm_va_space_iter_first(va_space, base, range_end);
+         va_range != NULL;
+         va_range = uvm_va_space_iter_next_contig(va_range, range_end)) {
+
+        NvBool is_range_managed = (va_range->type == UVM_VA_RANGE_TYPE_MANAGED);
+
+        // All ranges must match the expected type
+        if (is_range_managed != is_managed_memory)
+            return NV_ERR_INVALID_ADDRESS;
+
+        last_range = va_range;
+    }
+
+    // No VA ranges found covering the queried region.
+    // For managed memory: error (user claims managed but no ranges exist).
+    // For non-managed memory: OK (pure system memory handled by move_pages).
+    if (!last_range)
+        return is_managed_memory ? NV_ERR_INVALID_ADDRESS : NV_OK;
+
+    // Verify the range is fully covered: first range must start at or before
+    // base, last range must end at or after range_end
+    va_range = uvm_va_space_iter_first(va_space, base, range_end);
+    if (!va_range || va_range->node.start > base || last_range->node.end < range_end)
+        return NV_ERR_INVALID_ADDRESS;
+
+    return NV_OK;
+}
+
+// TODO: Bug 5687193: Investigate performance optimizations for query residency
+NV_STATUS uvm_api_query_residency(UVM_QUERY_RESIDENCY_PARAMS *params, struct file *filp)
+{
+    uvm_va_space_t *va_space = uvm_va_space_get(filp);
+    NV_STATUS status = NV_OK;
+    void **pages = NULL;
+    int *pageStatus = NULL;
+    NvU64 i;
+    NvU32 *processor_histogram = NULL;
+    NvU32 *numa_node_histogram = NULL;
+    struct mm_struct *mm = NULL;
+    uvm_processor_id_t max_processor = UVM_ID_INVALID;
+    NvU32 max_count = 0;
+    NvU32 max_numa_node = 0;
+    NvU32 max_numa_count = 0;
+
+    // Validate input parameters (includes overflow check)
+    if (uvm_api_range_invalid(params->base, params->length))
+        return NV_ERR_INVALID_ADDRESS;
+
+    if (params->samplingStride == 0)
+        return NV_ERR_INVALID_ARGUMENT;
+
+    if (!PAGE_ALIGNED(params->samplingStride))
+        return NV_ERR_INVALID_ARGUMENT;
+
+    if (params->numSamples == 0)
+        return NV_ERR_INVALID_ARGUMENT;
+
+    // Allocate histograms
+    processor_histogram = uvm_kvmalloc_zero(UVM_ID_MAX_PROCESSORS * sizeof(*processor_histogram));
+    if (!processor_histogram)
+        return NV_ERR_NO_MEMORY;
+
+    // Allocate NUMA histogram for tracking per-node residency
+    // nr_node_ids is always >= 1 (even single-node systems have node 0)
+    numa_node_histogram = uvm_kvmalloc_zero(nr_node_ids * sizeof(*numa_node_histogram));
+    if (!numa_node_histogram) {
+        status = NV_ERR_NO_MEMORY;
+        goto cleanup;
+    }
+
+    // Copy the page arrays from userspace
+    pages = uvm_kvmalloc(params->numSamples * sizeof(void *));
+    if (!pages) {
+        status = NV_ERR_NO_MEMORY;
+        goto cleanup;
+    }
+
+    pageStatus = uvm_kvmalloc(params->numSamples * sizeof(int));
+    if (!pageStatus) {
+        status = NV_ERR_NO_MEMORY;
+        goto cleanup;
+    }
+
+    // Use NV_ERR_INVALID_ARGUMENT for copy_from_user failures to align with
+    // userspace UvmErrnoToNvStatus().
+    if (copy_from_user(pages, (void *)params->pageAddresses, params->numSamples * sizeof(void *))) {
+        status = NV_ERR_INVALID_ARGUMENT;
+        goto cleanup;
+    }
+
+    if (copy_from_user(pageStatus, (void *)params->pageStatus, params->numSamples * sizeof(int))) {
+        status = NV_ERR_INVALID_ARGUMENT;
+        goto cleanup;
+    }
+
+    mm = uvm_va_space_mm_or_current_retain_lock(va_space);
+    uvm_va_space_down_read(va_space);
+
+    // Validate range homogeneity: the entire range must be consistently
+    // managed or non-managed to ensure correct residency tracking
+    status = query_residency_validate_range_homogeneity(va_space,
+                                                        params->base,
+                                                        params->length,
+                                                        params->isManagedMemory);
+    if (status != NV_OK)
+        goto unlock;
+
+    if (params->isManagedMemory) {
+        // FAST PATH: All pages are invalid from move_pages()
+        // This is UVM-managed memory - walk VA blocks directly
+        status = query_residency_managed(va_space,
+                                         mm,
+                                         params->base,
+                                         params->length,
+                                         params->samplingStride,
+                                         processor_histogram,
+                                         numa_node_histogram);
+        if (status != NV_OK)
+            goto unlock;
+    } else {
+        // SLOW PATH: Build histogram from move_pages() results with 50% optimization
+        NvU32 valid_cpu_pages = 0;
+        NvU32 total_samples = params->numSamples;
+        uvm_processor_mask_t *scratch_mask;
+
+        scratch_mask = uvm_processor_mask_cache_alloc();
+        if (!scratch_mask) {
+            status = NV_ERR_NO_MEMORY;
+            goto unlock;
+        }
+
+        // STEP 1: Count pages from move_pages() results
+        // On coherent systems with NUMA-enabled GPUs, move_pages() returns
+        // the GPU's NUMA node ID for pages in GPU memory. We must check if
+        // each node belongs to a GPU to correctly attribute residency.
+        for (i = 0; i < total_samples; i++) {
+            int nid = pageStatus[i];
+            if (nid >= 0) {
+                uvm_gpu_t *gpu = uvm_va_space_find_gpu_with_memory_node_id(va_space, nid);
+
+                if (gpu) {
+                    // This is a GPU NUMA node - attribute to that GPU
+                    processor_histogram[uvm_id_value(gpu->id)]++;
+                } else {
+                    // This is a CPU NUMA node
+                    valid_cpu_pages++;
+                    processor_histogram[uvm_id_value(UVM_ID_CPU)]++;
+                }
+
+                // Track NUMA histogram regardless of processor type
+                if (numa_node_histogram && nid < nr_node_ids)
+                    numa_node_histogram[nid]++;
+            }
+        }
+
+        // STEP 2: Check for 50% optimization (non-coherent systems)
+        // If CPU has > 50% of pages, we can skip UVM queries
+        if (valid_cpu_pages > (total_samples / 2)) {
+            // CPU wins - no need to query UVM for failed pages
+            // Histogram already updated above
+        } else {
+            // CPU has ≤ 50% - must query ALL failed pages to find global
+            // maximum
+            for (i = 0; i < total_samples; i++) {
+                if (pageStatus[i] < 0) {
+                    // This page failed in move_pages() - query UVM
+                    void *addr = pages[i];
+
+                    status = query_residency_single_page(va_space,
+                                                        mm,
+                                                        (NvU64)addr,
+                                                        scratch_mask,
+                                                        processor_histogram,
+                                                        numa_node_histogram);
+                    if (status != NV_OK) {
+                        uvm_processor_mask_cache_free(scratch_mask);
+                        goto unlock;
+                    }
+                }
+            }
+        }
+
+        uvm_processor_mask_cache_free(scratch_mask);
+    }
+
+    // Find processor with most pages. On ties, prefer lowest ordinal GPU over
+    // CPU. Check GPUs first (starting from GPU0) so lowest ordinal GPU wins
+    // ties.
+    for (i = UVM_ID_GPU0_VALUE; i < UVM_ID_MAX_PROCESSORS; i++) {
+        if (processor_histogram[i] > max_count) {
+            max_count = processor_histogram[i];
+            max_processor = uvm_id_from_value(i);
+        }
+    }
+
+    // Check CPU last, it only wins if it has strictly more pages than any GPU.
+    if (processor_histogram[UVM_ID_CPU_VALUE] > max_count) {
+        max_count = processor_histogram[UVM_ID_CPU_VALUE];
+        max_processor = UVM_ID_CPU;
+    }
+
+    // If no processor has any pages (unpopulated memory), return zero UUID
+    // This is valid for mapped but unpopulated memory ranges
+    if (!UVM_ID_IS_VALID(max_processor)) {
+        memset(&params->residency, 0, sizeof(params->residency));
+        params->resident_nid = NUMA_NO_NODE;
+        goto unlock;
+    }
+
+    // Map processor ID to UUID
+    uvm_processor_get_uuid(max_processor, &params->residency);
+
+    // Handle NUMA node based on system type and winner
+    // Skip NUMA node tracking if histogram wasn't allocated (NUMA disabled)
+    if (!numa_node_histogram) {
+        params->resident_nid = NUMA_NO_NODE;
+    } else if (UVM_ID_IS_CPU(max_processor)) {
+        // CPU won - return CPU NUMA node with most pages
+        // Skip GPU NUMA nodes (coherent systems have GPU memory as NUMA nodes)
+        for (i = 0; i < nr_node_ids; i++) {
+            if (numa_node_histogram[i] > max_numa_count &&
+                !uvm_va_space_memory_node_is_gpu(va_space, i)) {
+                max_numa_count = numa_node_histogram[i];
+                max_numa_node = i;
+            }
+        }
+
+        params->resident_nid = (max_numa_count > 0) ? (NvS32)max_numa_node : NUMA_NO_NODE;
+    } else {
+        // GPU won, return appropriate NUMA node based on coherency
+        uvm_gpu_t *gpu = uvm_gpu_get(max_processor);
+
+        UVM_ASSERT(UVM_ID_IS_GPU(max_processor));
+        if (gpu) {
+            if (gpu->mem_info.numa.enabled) {
+                // Coherent GPU - return GPU's NUMA node
+                params->resident_nid = (NvS32)uvm_gpu_numa_node(gpu);
+            } else {
+                // Non-coherent GPU - return NUMA_NO_NODE
+                params->resident_nid = NUMA_NO_NODE;
+            }
+        } else {
+            params->resident_nid = NUMA_NO_NODE;
+        }
+    }
+
+unlock:
+    uvm_va_space_up_read(va_space);
+    uvm_va_space_mm_or_current_release_unlock(va_space, mm);
+
+cleanup:
+    uvm_kvfree(pages);
+    uvm_kvfree(pageStatus);
+    uvm_kvfree(processor_histogram);
+    uvm_kvfree(numa_node_histogram);
+
+    return status;
+}
+
 static NV_STATUS va_range_add_gpu_va_space_managed(uvm_va_range_managed_t *managed_range,
                                                    uvm_gpu_va_space_t *gpu_va_space,
                                                    struct mm_struct *mm)
@@ -669,15 +1384,10 @@ static NV_STATUS va_range_add_gpu_va_space_managed(uvm_va_range_managed_t *manag
     NV_STATUS status = NV_OK;
     const bool should_add_remote_mappings =
         uvm_processor_mask_test(&managed_range->policy.accessed_by, gpu->id) ||
-        uvm_processor_mask_test(&managed_range->va_range.uvm_lite_gpus, gpu->id);
-
-    // By this time, the gpu is already in the registration mask.
-    const bool should_disable_read_duplication =
-        managed_range->policy.read_duplication == UVM_READ_DUPLICATION_ENABLED &&
-        (uvm_va_space_can_read_duplicate(va_space, NULL) != uvm_va_space_can_read_duplicate(va_space, gpu));
+        gpu->parent->is_integrated_gpu;
 
     // Combine conditions to perform a single VA block traversal
-    if (gpu_va_space->ats.enabled || should_add_remote_mappings || should_disable_read_duplication) {
+    if (gpu_va_space->ats.enabled || should_add_remote_mappings) {
         uvm_va_block_t *va_block;
         uvm_va_block_context_t *va_block_context = uvm_va_space_block_context(va_space, mm);
 
@@ -696,14 +1406,8 @@ static NV_STATUS va_range_add_gpu_va_space_managed(uvm_va_range_managed_t *manag
 
             if (should_add_remote_mappings) {
                 // Now that we have a GPU VA space, map any VA ranges for which
-                // this GPU is a UVM-Lite GPU or has accessed_by set.
+                // this GPU has accessed_by set.
                 status = uvm_va_block_set_accessed_by(va_block, va_block_context, gpu->id);
-                if (status != NV_OK)
-                    break;
-            }
-
-            if (should_disable_read_duplication) {
-                status = uvm_va_block_unset_read_duplication(va_block, va_block_context);
                 if (status != NV_OK)
                     break;
             }
@@ -757,20 +1461,12 @@ static void va_range_remove_gpu_va_space_managed(uvm_va_range_managed_t *managed
 {
     uvm_va_block_t *va_block;
     uvm_va_space_t *va_space = managed_range->va_range.va_space;
-    bool should_enable_read_duplicate;
     uvm_va_block_context_t *va_block_context = uvm_va_space_block_context(va_space, mm);
-
-    should_enable_read_duplicate =
-        managed_range->policy.read_duplication == UVM_READ_DUPLICATION_ENABLED &&
-        uvm_va_space_can_read_duplicate(va_space, NULL) != uvm_va_space_can_read_duplicate(va_space, gpu_va_space->gpu);
 
     for_each_va_block_in_va_range(managed_range, va_block) {
         uvm_mutex_lock(&va_block->lock);
         uvm_va_block_remove_gpu_va_space(va_block, gpu_va_space, va_block_context);
         uvm_mutex_unlock(&va_block->lock);
-
-        if (should_enable_read_duplicate)
-            uvm_va_block_set_read_duplication(va_block, va_block_context);
     }
 }
 
@@ -790,6 +1486,13 @@ static void va_range_remove_gpu_va_space_external(uvm_va_range_external_t *exter
         uvm_ext_gpu_map_destroy(external_range, ext_map, deferred_free_list);
 
     uvm_mutex_unlock(&range_tree->lock);
+}
+
+static void va_range_remove_gpu_va_space_dma_buf(uvm_va_range_dma_buf_t *dmabuf_range,
+                                                 uvm_gpu_t *gpu,
+                                                 struct list_head *deferred_free_list)
+{
+    uvm_dma_buf_gpu_range_tree_deinit(dmabuf_range, gpu, deferred_free_list);
 }
 
 static void va_range_remove_gpu_va_space_semaphore_pool(uvm_va_range_semaphore_pool_t *semaphore_pool_range,
@@ -816,6 +1519,15 @@ void uvm_va_range_remove_gpu_va_space(uvm_va_range_t *va_range,
                                                   gpu_va_space->gpu,
                                                   deferred_free_list);
             break;
+        case UVM_VA_RANGE_TYPE_DMA_BUF:
+#if !UVM_PROVIDES_DMA_BUF_IMPORTER()
+            UVM_ASSERT_MSG(0, "[0x%llx, 0x%llx] unexpected DMA_BUF range\n",
+                           va_range->node.start, va_range->node.end);
+#endif
+            va_range_remove_gpu_va_space_dma_buf(uvm_va_range_to_dma_buf(va_range),
+                                                 gpu_va_space->gpu,
+                                                 deferred_free_list);
+            break;
         case UVM_VA_RANGE_TYPE_CHANNEL:
             // All channels under this GPU VA space should've been removed before
             // removing the GPU VA space.
@@ -830,7 +1542,12 @@ void uvm_va_range_remove_gpu_va_space(uvm_va_range_t *va_range,
                                                         gpu_va_space->gpu);
             break;
         case UVM_VA_RANGE_TYPE_DEVICE_P2P:
-            uvm_va_range_deinit_device_p2p(uvm_va_range_to_device_p2p(va_range), deferred_free_list);
+            // Device P2P ranges are associated with a specific GPU so destroy
+            // the range entirely if unregistering the associated GPU.
+            if (uvm_va_range_to_device_p2p(va_range)->gpu == gpu_va_space->gpu) {
+                unmap_mapping_range(va_range->va_space->mapping, va_range->node.start, uvm_va_range_size(va_range), 1);
+                uvm_va_range_deinit_device_p2p(uvm_va_range_to_device_p2p(va_range), deferred_free_list);
+            }
             break;
         default:
             UVM_ASSERT_MSG(0, "[0x%llx, 0x%llx] has type %d\n",
@@ -851,8 +1568,6 @@ static NV_STATUS uvm_va_range_enable_peer_managed(uvm_va_range_managed_t *manage
 
 
     for_each_va_block_in_va_range(managed_range, va_block) {
-        // For UVM-Lite at most one GPU needs to map the peer GPU if it's the
-        // preferred location, but it doesn't hurt to just try mapping both.
         if (gpu0_accessed_by) {
             status = uvm_va_block_set_accessed_by(va_block,
                                                   va_block_context,
@@ -880,6 +1595,9 @@ NV_STATUS uvm_va_range_enable_peer(uvm_va_range_t *va_range, uvm_gpu_t *gpu0, uv
             return uvm_va_range_enable_peer_managed(uvm_va_range_to_managed(va_range), gpu0, gpu1);
         case UVM_VA_RANGE_TYPE_EXTERNAL:
             // UVM_VA_RANGE_TYPE_EXTERNAL doesn't create new mappings when enabling peer access
+            return NV_OK;
+        case UVM_VA_RANGE_TYPE_DMA_BUF:
+            // UVM_VA_RANGE_TYPE_DMA_BUF should never have peer mappings
             return NV_OK;
         case UVM_VA_RANGE_TYPE_CHANNEL:
             // UVM_VA_RANGE_TYPE_CHANNEL should never have peer mappings
@@ -919,42 +1637,11 @@ static void uvm_va_range_disable_peer_external(uvm_va_range_external_t *external
 static void uvm_va_range_disable_peer_managed(uvm_va_range_managed_t *managed_range, uvm_gpu_t *gpu0, uvm_gpu_t *gpu1)
 {
     uvm_va_block_t *va_block;
-    uvm_gpu_t *uvm_lite_gpu_to_unmap = NULL;
-
-    bool uvm_lite_mode = uvm_processor_mask_test(&managed_range->va_range.uvm_lite_gpus, gpu0->id) &&
-                         uvm_processor_mask_test(&managed_range->va_range.uvm_lite_gpus, gpu1->id);
-
-    if (uvm_lite_mode) {
-        // In UVM-Lite mode, the UVM-Lite GPUs can only have mappings to the the
-        // preferred location. If peer mappings are being disabled to the
-        // preferred location, then unmap the other GPU.
-        // Nothing to do otherwise.
-        if (uvm_va_policy_preferred_location_equal(&managed_range->policy, gpu0->id, NUMA_NO_NODE))
-            uvm_lite_gpu_to_unmap = gpu1;
-        else if (uvm_va_policy_preferred_location_equal(&managed_range->policy, gpu1->id, NUMA_NO_NODE))
-            uvm_lite_gpu_to_unmap = gpu0;
-        else
-            return;
-    }
 
     for_each_va_block_in_va_range(managed_range, va_block) {
         uvm_mutex_lock(&va_block->lock);
-        if (uvm_lite_mode)
-            uvm_va_block_unmap_preferred_location_uvm_lite(va_block, uvm_lite_gpu_to_unmap);
-        else
-            uvm_va_block_disable_peer(va_block, gpu0, gpu1);
+        uvm_va_block_disable_peer(va_block, gpu0, gpu1);
         uvm_mutex_unlock(&va_block->lock);
-    }
-
-    if (uvm_lite_mode && !uvm_range_group_all_migratable(managed_range->va_range.va_space,
-                                                         managed_range->va_range.node.start,
-                                                         managed_range->va_range.node.end)) {
-        UVM_ASSERT(uvm_lite_gpu_to_unmap);
-
-        // Migration is prevented, but we had to unmap a UVM-Lite GPU. Update
-        // the accessed by and UVM-Lite GPUs masks as it cannot be considered a
-        // UVM-Lite GPU any more.
-        uvm_va_range_unset_accessed_by(managed_range, uvm_lite_gpu_to_unmap->id, NULL);
     }
 }
 
@@ -973,6 +1660,9 @@ void uvm_va_range_disable_peer(uvm_va_range_t *va_range,
             uvm_va_range_disable_peer_external(uvm_va_range_to_external(va_range), gpu0, gpu1, deferred_free_list);
             // If GPU 1 has a mapping to GPU 0, remove GPU 1's mapping
             uvm_va_range_disable_peer_external(uvm_va_range_to_external(va_range), gpu1, gpu0, deferred_free_list);
+            break;
+        case UVM_VA_RANGE_TYPE_DMA_BUF:
+            // UVM_VA_RANGE_TYPE_DMA_BUF should never have peer mappings
             break;
         case UVM_VA_RANGE_TYPE_CHANNEL:
             // UVM_VA_RANGE_TYPE_CHANNEL should never have peer mappings
@@ -1089,6 +1779,18 @@ void uvm_va_range_unregister_gpu(uvm_va_range_t *va_range,
         case UVM_VA_RANGE_TYPE_EXTERNAL:
             va_range_unregister_gpu_external(uvm_va_range_to_external(va_range), gpu, deferred_free_list);
             break;
+        case UVM_VA_RANGE_TYPE_DMA_BUF:
+#if !UVM_PROVIDES_DMA_BUF_IMPORTER()
+            UVM_ASSERT_MSG(0, "[0x%llx, 0x%llx] unexpected DMA_BUF range\n",
+                           va_range->node.start, va_range->node.end);
+#endif
+            // All ranges for this GPU should have been unmapped by GPU VA space
+            // unregister (va_range_remove_gpu_va_space_dma_buf), which should
+            // have already happened.
+            UVM_ASSERT(!uvm_processor_mask_test(&uvm_va_range_to_dma_buf(va_range)->mapped_gpus, gpu->id));
+            UVM_ASSERT(uvm_range_tree_empty(
+                    &uvm_dma_buf_gpu_range_tree(uvm_va_range_to_dma_buf(va_range), gpu)->base.tree));
+            break;
         case UVM_VA_RANGE_TYPE_CHANNEL:
             // All ranges should have been destroyed by GPU VA space unregister,
             // which should have already happened.
@@ -1105,9 +1807,10 @@ void uvm_va_range_unregister_gpu(uvm_va_range_t *va_range,
             va_range_unregister_gpu_semaphore_pool(uvm_va_range_to_semaphore_pool(va_range), gpu);
             break;
         case UVM_VA_RANGE_TYPE_DEVICE_P2P:
-            // All ranges should have been deinited by GPU VA space unregister,
-            // which should have already happened.
-            UVM_ASSERT(!uvm_va_range_to_device_p2p(va_range)->p2p_mem);
+            // All ranges for this GPU should have been deinited by GPU VA space
+            // unregister, which should have already happened.
+            if (uvm_va_range_to_device_p2p(va_range)->p2p_mem != NULL)
+                UVM_ASSERT(uvm_va_range_to_device_p2p(va_range)->gpu != gpu);
             break;
         default:
             UVM_ASSERT_MSG(0, "[0x%llx, 0x%llx] has type %d\n",
@@ -1146,7 +1849,7 @@ static NV_STATUS uvm_va_range_split_blocks(uvm_va_range_managed_t *existing, uvm
 
             // No memory barrier is needed since we're holding the va_space lock in
             // write mode, so no other thread can access the blocks array.
-            atomic_long_set(&new->va_range.blocks[0], (long)block);
+            atomic_long_set(&new->blocks[0], (long)block);
         }
 
         new_index = 1;
@@ -1162,9 +1865,9 @@ static NV_STATUS uvm_va_range_split_blocks(uvm_va_range_managed_t *existing, uvm
     // of our blocks doesn't have the 'inject_split_error' flag set. We clear
     // that here to prevent multiple errors caused by one
     // 'uvm_test_va_range_inject_split_error' call.
-    if (existing->va_range.inject_split_error) {
+    if (existing->inject_split_error) {
         UVM_ASSERT(!block);
-        existing->va_range.inject_split_error = false;
+        existing->inject_split_error = false;
 
         for_each_va_block_in_va_range(existing, block) {
             uvm_va_block_test_t *block_test = uvm_va_block_get_test(block);
@@ -1194,7 +1897,7 @@ static NV_STATUS uvm_va_range_split_blocks(uvm_va_range_managed_t *existing, uvm
     //  existing (before) [----- A ----][----- B ----][----- C ----]
     //  existing (after   [----- A ----][- B -]
     //  new                                    [- N -][----- C ----]
-    //                                            ^new->va_range.blocks[0]
+    //                                            ^new->blocks[0]
 
     // Note, if we split the last block of existing, this won't iterate at all.
     for (; new_index < uvm_va_range_num_blocks(new); new_index++) {
@@ -1214,8 +1917,8 @@ static NV_STATUS uvm_va_range_split_blocks(uvm_va_range_managed_t *existing, uvm
 
         // No memory barrier is needed since we're holding the va_space lock in
         // write mode, so no other thread can access the blocks array.
-        atomic_long_set(&new->va_range.blocks[new_index], (long)block);
-        atomic_long_set(&existing->va_range.blocks[split_index + new_index], (long)NULL);
+        atomic_long_set(&new->blocks[new_index], (long)block);
+        atomic_long_set(&existing->blocks[split_index + new_index], (long)NULL);
     }
 
     blocks_array_shrink(existing, existing_blocks);
@@ -1255,7 +1958,6 @@ NV_STATUS uvm_va_range_split(uvm_va_range_managed_t *existing_managed_range,
     new_policy->preferred_nid = existing_policy->preferred_nid;
     uvm_processor_mask_copy(&new_policy->accessed_by,
                             &existing_policy->accessed_by);
-    uvm_processor_mask_copy(&new->va_range.uvm_lite_gpus, &existing_managed_range->va_range.uvm_lite_gpus);
 
     status = uvm_va_range_split_blocks(existing_managed_range, new);
     if (status != NV_OK) {
@@ -1370,9 +2072,7 @@ NV_STATUS uvm_va_range_block_create(uvm_va_range_managed_t *managed_range, size_
             return status;
 
         // Try to insert it
-        old = (uvm_va_block_t *)atomic_long_cmpxchg(&managed_range->va_range.blocks[index],
-                                                    (long)NULL,
-                                                    (long)block);
+        old = (uvm_va_block_t *)atomic_long_cmpxchg(&managed_range->blocks[index], (long)NULL, (long)block);
         if (old) {
             // Someone else beat us on the insert
             uvm_va_block_release(block);
@@ -1406,128 +2106,6 @@ uvm_va_block_t *uvm_va_range_block_next(uvm_va_range_managed_t *managed_range, u
     return NULL;
 }
 
-static NV_STATUS range_unmap_mask(uvm_va_range_managed_t *managed_range,
-                                  const uvm_processor_mask_t *mask,
-                                  uvm_tracker_t *out_tracker)
-{
-    uvm_va_space_t *va_space = managed_range->va_range.va_space;
-    uvm_va_block_context_t *block_context = uvm_va_space_block_context(va_space, NULL);
-    uvm_va_block_t *block;
-
-    if (uvm_processor_mask_empty(mask))
-        return NV_OK;
-
-    for_each_va_block_in_va_range(managed_range, block) {
-        NV_STATUS status;
-        uvm_va_block_region_t region = uvm_va_block_region_from_block(block);
-
-        uvm_mutex_lock(&block->lock);
-        status = uvm_va_block_unmap_mask(block, block_context, mask, region, NULL);
-        if (out_tracker)
-            uvm_tracker_add_tracker_safe(out_tracker, &block->tracker);
-
-        uvm_mutex_unlock(&block->lock);
-        if (status != NV_OK)
-            return status;
-    }
-
-    return NV_OK;
-}
-
-static NV_STATUS range_unmap(uvm_va_range_managed_t *managed_range,
-                             uvm_processor_id_t processor,
-                             uvm_tracker_t *out_tracker)
-{
-    uvm_processor_mask_t *mask;
-    uvm_va_space_t *va_space = managed_range->va_range.va_space;
-
-    uvm_assert_rwsem_locked_write(&va_space->lock);
-
-    mask = &va_space->unmap_mask;
-
-    uvm_processor_mask_zero(mask);
-    uvm_processor_mask_set(mask, processor);
-
-    return range_unmap_mask(managed_range, mask, out_tracker);
-}
-
-static NV_STATUS range_map_uvm_lite_gpus(uvm_va_range_managed_t *managed_range, uvm_tracker_t *out_tracker)
-{
-    NV_STATUS status = NV_OK;
-    uvm_va_block_t *va_block;
-    uvm_va_block_context_t *va_block_context = uvm_va_space_block_context(managed_range->va_range.va_space, NULL);
-
-    if (uvm_processor_mask_empty(&managed_range->va_range.uvm_lite_gpus))
-        return NV_OK;
-
-
-    for_each_va_block_in_va_range(managed_range, va_block) {
-        // UVM-Lite GPUs always map with RWA
-        uvm_mutex_lock(&va_block->lock);
-        status = UVM_VA_BLOCK_RETRY_LOCKED(va_block, NULL,
-                uvm_va_block_map_mask(va_block,
-                                      va_block_context,
-                                      &managed_range->va_range.uvm_lite_gpus,
-                                      uvm_va_block_region_from_block(va_block),
-                                      NULL,
-                                      UVM_PROT_READ_WRITE_ATOMIC,
-                                      UvmEventMapRemoteCauseCoherence));
-        if (status == NV_OK && out_tracker)
-            status = uvm_tracker_add_tracker(out_tracker, &va_block->tracker);
-
-        uvm_mutex_unlock(&va_block->lock);
-        if (status != NV_OK)
-            break;
-    }
-
-    return status;
-}
-
-// Calculate the mask of GPUs that should follow the UVM-Lite behaviour
-static void calc_uvm_lite_gpus_mask(uvm_va_space_t *va_space,
-                                    uvm_processor_id_t preferred_location,
-                                    const uvm_processor_mask_t *accessed_by_mask,
-                                    uvm_processor_mask_t *uvm_lite_gpus)
-{
-    uvm_gpu_id_t gpu_id;
-
-    uvm_assert_rwsem_locked_write(&va_space->lock);
-
-    // Zero out the mask first
-    uvm_processor_mask_zero(uvm_lite_gpus);
-
-    // If no preferred location is set then there are no GPUs following the UVM-Lite behavior
-    if (UVM_ID_IS_INVALID(preferred_location))
-        return;
-
-    // If the preferred location is a faultable GPU, then no GPUs should follow
-    // the UVM-Lite behaviour.
-    if (UVM_ID_IS_GPU(preferred_location) &&
-        uvm_processor_mask_test(&va_space->faultable_processors, preferred_location)) {
-        return;
-    }
-
-    // Otherwise add all non-faultable GPUs to the UVM-Lite mask that have
-    // accessed by set.
-    for_each_gpu_id_in_mask(gpu_id, accessed_by_mask) {
-        if (!uvm_processor_mask_test(&va_space->faultable_processors, gpu_id))
-            uvm_processor_mask_set(uvm_lite_gpus, gpu_id);
-    }
-
-    // And the preferred location if it's a GPU
-    if (UVM_ID_IS_GPU(preferred_location))
-        uvm_processor_mask_set(uvm_lite_gpus, preferred_location);
-}
-
-// Update the mask of GPUs that follow the UVM-Lite behaviour
-static void range_update_uvm_lite_gpus_mask(uvm_va_range_managed_t *managed_range)
-{
-    calc_uvm_lite_gpus_mask(managed_range->va_range.va_space,
-                            managed_range->policy.preferred_location,
-                            &managed_range->policy.accessed_by,
-                            &managed_range->va_range.uvm_lite_gpus);
-}
-
 NV_STATUS uvm_va_range_set_preferred_location(uvm_va_range_managed_t *managed_range,
                                               uvm_processor_id_t preferred_location,
                                               int preferred_cpu_nid,
@@ -1535,30 +2113,13 @@ NV_STATUS uvm_va_range_set_preferred_location(uvm_va_range_managed_t *managed_ra
                                               uvm_tracker_t *out_tracker)
 {
     NV_STATUS status = NV_OK;
-    uvm_processor_mask_t *all_uvm_lite_gpus = NULL;
-    uvm_processor_mask_t *new_uvm_lite_gpus = NULL;
     uvm_processor_mask_t *set_accessed_by_processors = NULL;
-    uvm_range_group_range_iter_t iter;
-    uvm_range_group_range_t *rgr = NULL;
     uvm_va_space_t *va_space = managed_range->va_range.va_space;
     uvm_va_block_t *va_block;
     uvm_va_block_context_t *va_block_context;
     uvm_va_policy_t *va_range_policy;
-    NvU64 start, end;
 
     uvm_assert_rwsem_locked_write(&va_space->lock);
-
-    all_uvm_lite_gpus = uvm_processor_mask_cache_alloc();
-    if (!all_uvm_lite_gpus) {
-        status = NV_ERR_NO_MEMORY;
-        goto out;
-    }
-
-    new_uvm_lite_gpus = uvm_processor_mask_cache_alloc();
-    if (!new_uvm_lite_gpus) {
-        status = NV_ERR_NO_MEMORY;
-        goto out;
-    }
 
     set_accessed_by_processors = uvm_processor_mask_cache_alloc();
     if (!set_accessed_by_processors) {
@@ -1570,64 +2131,6 @@ NV_STATUS uvm_va_range_set_preferred_location(uvm_va_range_managed_t *managed_ra
     if (uvm_va_policy_preferred_location_equal(va_range_policy, preferred_location, preferred_cpu_nid))
         goto out;
 
-    // Mark all range group ranges within this managed range as migrated since
-    // the preferred location has changed.
-    start = managed_range->va_range.node.start;
-    end = managed_range->va_range.node.end;
-    uvm_range_group_for_each_range_in(rgr, va_space, start, end) {
-        uvm_spin_lock(&rgr->range_group->migrated_ranges_lock);
-        if (list_empty(&rgr->range_group_migrated_list_node))
-            list_move_tail(&rgr->range_group_migrated_list_node, &rgr->range_group->migrated_ranges);
-        uvm_spin_unlock(&rgr->range_group->migrated_ranges_lock);
-    }
-
-    // Calculate the new UVM-Lite GPUs mask, but don't update managed_range
-    // state so that we can keep block_page_check_mappings() happy while
-    // updating the mappings.
-    calc_uvm_lite_gpus_mask(va_space, preferred_location, &va_range_policy->accessed_by, new_uvm_lite_gpus);
-
-    // If the range contains non-migratable range groups, check that new
-    // UVM-Lite GPUs can all map the new preferred location.
-    if (!uvm_range_group_all_migratable(va_space, start, end) &&
-        UVM_ID_IS_VALID(preferred_location) &&
-        !uvm_processor_mask_subset(new_uvm_lite_gpus, &va_space->accessible_from[uvm_id_value(preferred_location)])) {
-        status = NV_ERR_INVALID_DEVICE;
-        goto out;
-    }
-
-    if (UVM_ID_IS_INVALID(preferred_location)) {
-        uvm_range_group_for_each_migratability_in_safe(&iter, va_space, start, end) {
-            if (!iter.migratable) {
-                // Clear the range group assocation for any unmigratable ranges
-                // if there is no preferred location
-                status = uvm_range_group_assign_range(va_space, NULL, iter.start, iter.end);
-                if (status != NV_OK)
-                    goto out;
-            }
-        }
-    }
-
-    // Unmap all old and new UVM-Lite GPUs
-    //  - GPUs that stop being UVM-Lite need to be unmapped so that they don't
-    //    have stale mappings to the old preferred location.
-    //  - GPUs that will continue to be UVM-Lite GPUs or are new UVM-Lite GPUs
-    //    need to be unmapped so that the new preferred location can be mapped.
-    uvm_processor_mask_or(all_uvm_lite_gpus, &managed_range->va_range.uvm_lite_gpus, new_uvm_lite_gpus);
-    status = range_unmap_mask(managed_range, all_uvm_lite_gpus, out_tracker);
-    if (status != NV_OK)
-        goto out;
-
-    // GPUs that stop being UVM-Lite, but are in the accessed_by mask need to
-    // have any possible mappings established.
-    uvm_processor_mask_andnot(set_accessed_by_processors, &managed_range->va_range.uvm_lite_gpus, new_uvm_lite_gpus);
-
-    // A GPU which had been in UVM-Lite mode before must still be in UVM-Lite
-    // mode if it is the new preferred location. Otherwise we'd have to be more
-    // careful below to not establish remote mappings to the new preferred
-    // location.
-    if (UVM_ID_IS_GPU(preferred_location))
-        UVM_ASSERT(!uvm_processor_mask_test(set_accessed_by_processors, preferred_location));
-
     // The old preferred location should establish new remote mappings if it has
     // accessed-by set.
     if (UVM_ID_IS_VALID(va_range_policy->preferred_location))
@@ -1638,7 +2141,6 @@ NV_STATUS uvm_va_range_set_preferred_location(uvm_va_range_managed_t *managed_ra
     // Now update the managed_range state
     va_range_policy->preferred_location = preferred_location;
     va_range_policy->preferred_nid = preferred_cpu_nid;
-    uvm_processor_mask_copy(&managed_range->va_range.uvm_lite_gpus, new_uvm_lite_gpus);
 
     va_block_context = uvm_va_space_block_context(va_space, mm);
 
@@ -1652,8 +2154,7 @@ NV_STATUS uvm_va_range_set_preferred_location(uvm_va_range_managed_t *managed_ra
                 goto out;
         }
 
-        // Also, mark CPU pages as dirty and remove remote mappings from the new
-        // preferred location
+        // Also, remove remote mappings from the new preferred location.
         uvm_mutex_lock(&va_block->lock);
         status = UVM_VA_BLOCK_RETRY_LOCKED(va_block,
                                            NULL,
@@ -1675,15 +2176,8 @@ NV_STATUS uvm_va_range_set_preferred_location(uvm_va_range_managed_t *managed_ra
             goto out;
     }
 
-    // And lastly map all of the current UVM-Lite GPUs to the resident pages on
-    // the new preferred location. Anything that's not resident right now will
-    // get mapped on the next PreventMigration().
-    status = range_map_uvm_lite_gpus(managed_range, out_tracker);
-
 out:
     uvm_processor_mask_cache_free(set_accessed_by_processors);
-    uvm_processor_mask_cache_free(new_uvm_lite_gpus);
-    uvm_processor_mask_cache_free(all_uvm_lite_gpus);
 
     return status;
 }
@@ -1698,57 +2192,15 @@ NV_STATUS uvm_va_range_set_accessed_by(uvm_va_range_managed_t *managed_range,
     uvm_va_space_t *va_space = managed_range->va_range.va_space;
     uvm_va_policy_t *policy = &managed_range->policy;
     uvm_va_block_context_t *va_block_context = uvm_va_space_block_context(va_space, mm);
-    uvm_processor_mask_t *new_uvm_lite_gpus;
-
-    // va_block_context->scratch_processor_mask cannot be used since
-    // range_unmap() calls uvm_va_space_block_context(), which re-
-    // initializes the VA block context structure.
-    new_uvm_lite_gpus = uvm_processor_mask_cache_alloc();
-    if (!new_uvm_lite_gpus)
-        return NV_ERR_NO_MEMORY;
-
-    // If the range belongs to a non-migratable range group and that
-    // processor_id is a non-faultable GPU, check it can map the preferred
-    // location
-    if (!uvm_range_group_all_migratable(va_space,
-                                        managed_range->va_range.node.start,
-                                        managed_range->va_range.node.end) &&
-        UVM_ID_IS_GPU(processor_id) &&
-        !uvm_processor_mask_test(&va_space->faultable_processors, processor_id) &&
-        !uvm_processor_mask_test(&va_space->accessible_from[uvm_id_value(policy->preferred_location)], processor_id)) {
-        status = NV_ERR_INVALID_DEVICE;
-        goto out;
-    }
 
     uvm_processor_mask_set(&policy->accessed_by, processor_id);
-
-    // If a GPU is already a UVM-Lite GPU then there is nothing else to do.
-    if (uvm_processor_mask_test(&managed_range->va_range.uvm_lite_gpus, processor_id))
-        goto out;
-
-    // Calculate the new UVM-Lite GPUs mask, but don't update it in the managed
-    // range yet so that we can keep block_page_check_mappings() happy while
-    // updating the mappings.
-    calc_uvm_lite_gpus_mask(va_space, policy->preferred_location, &policy->accessed_by, new_uvm_lite_gpus);
-
-    if (uvm_processor_mask_test(new_uvm_lite_gpus, processor_id)) {
-        // GPUs that become UVM-Lite GPUs need to unmap everything so that they
-        // can map the preferred location.
-        status = range_unmap(managed_range, processor_id, out_tracker);
-        if (status != NV_OK)
-            goto out;
-    }
-
-    uvm_processor_mask_copy(&managed_range->va_range.uvm_lite_gpus, new_uvm_lite_gpus);
 
     for_each_va_block_in_va_range(managed_range, va_block) {
         status = uvm_va_block_set_accessed_by(va_block, va_block_context, processor_id);
         if (status != NV_OK)
-            goto out;
+            break;
     }
 
-out:
-    uvm_processor_mask_cache_free(new_uvm_lite_gpus);
     return status;
 }
 
@@ -1756,31 +2208,7 @@ void uvm_va_range_unset_accessed_by(uvm_va_range_managed_t *managed_range,
                                     uvm_processor_id_t processor_id,
                                     uvm_tracker_t *out_tracker)
 {
-    uvm_range_group_range_t *rgr = NULL;
-
-    // Mark all range group ranges within this managed range as migrated. We do
-    // this to force uvm_range_group_set_migration_policy to re-check the policy
-    // state since we're changing it here.
-    uvm_range_group_for_each_range_in(rgr,
-                                      managed_range->va_range.va_space,
-                                      managed_range->va_range.node.start,
-                                      managed_range->va_range.node.end) {
-        uvm_spin_lock(&rgr->range_group->migrated_ranges_lock);
-        if (list_empty(&rgr->range_group_migrated_list_node))
-            list_move_tail(&rgr->range_group_migrated_list_node, &rgr->range_group->migrated_ranges);
-        uvm_spin_unlock(&rgr->range_group->migrated_ranges_lock);
-    }
-
     uvm_processor_mask_clear(&managed_range->policy.accessed_by, processor_id);
-
-    // If a UVM-Lite GPU is being removed from the accessed_by mask, it will
-    // also stop being a UVM-Lite GPU unless it's also the preferred location.
-    if (uvm_processor_mask_test(&managed_range->va_range.uvm_lite_gpus, processor_id) &&
-        !uvm_va_policy_preferred_location_equal(&managed_range->policy, processor_id, NUMA_NO_NODE)) {
-        range_unmap(managed_range, processor_id, out_tracker);
-    }
-
-    range_update_uvm_lite_gpus_mask(managed_range);
 }
 
 NV_STATUS uvm_va_range_set_read_duplication(uvm_va_range_managed_t *managed_range, struct mm_struct *mm)
@@ -1816,6 +2244,53 @@ NV_STATUS uvm_va_range_unset_read_duplication(uvm_va_range_managed_t *managed_ra
 
     for_each_va_block_in_va_range(managed_range, va_block) {
         status = uvm_va_block_unset_read_duplication(va_block, va_block_context);
+
+        if (status != NV_OK)
+            return status;
+    }
+
+    return NV_OK;
+}
+
+NV_STATUS uvm_va_range_discard(uvm_va_range_managed_t *managed_range,
+                               uvm_va_block_context_t *va_block_context,
+                               NvU64 start,
+                               NvU64 end,
+                               NvU64 flags)
+{
+    size_t i;
+    const size_t first_block_index = uvm_va_range_block_index(managed_range, start);
+    const size_t last_block_index = uvm_va_range_block_index(managed_range, end);
+    uvm_va_block_region_t covered_region;
+
+    UVM_ASSERT(managed_range);
+    UVM_ASSERT(va_block_context);
+    UVM_ASSERT(start >= managed_range->va_range.node.start);
+    UVM_ASSERT(end <= managed_range->va_range.node.end);
+    uvm_assert_rwsem_locked(&managed_range->va_range.va_space->lock);
+
+    // Iterate over blocks, discarding them if covered by range [start, end]
+    for (i = first_block_index; i <= last_block_index; i++) {
+        NV_STATUS status;
+        uvm_va_block_t *va_block;
+
+        // If the block doesn't exist yet, create it so we can track discarded
+        // pages.
+        status = uvm_va_range_block_create(managed_range, i, &va_block);
+        if (status != NV_OK)
+            return status;
+
+        // Unlike preferred_location which is a policy, hence causing block
+        // splits, discarded status is transient.
+        // As a result, discarded page ranges can span block or cover
+        // partial blocks.
+        covered_region = uvm_va_block_region_from_start_end(va_block,
+                                                            max(start, va_block->start),
+                                                            min(end, va_block->end));
+        uvm_page_mask_init_from_region(&va_block_context->discard.discarded_pages, covered_region, NULL);
+
+        // The minimum discard unit is a va_block
+        status = uvm_va_block_discard(va_block, va_block_context, flags);
 
         if (status != NV_OK)
             return status;
@@ -2024,6 +2499,7 @@ NV_STATUS uvm_test_va_range_info(UVM_TEST_VA_RANGE_INFO_PARAMS *params, struct f
     BUILD_BUG_ON((int)UVM_TEST_VA_RANGE_TYPE_INVALID        != (int)UVM_VA_RANGE_TYPE_INVALID);
     BUILD_BUG_ON((int)UVM_TEST_VA_RANGE_TYPE_MANAGED        != (int)UVM_VA_RANGE_TYPE_MANAGED);
     BUILD_BUG_ON((int)UVM_TEST_VA_RANGE_TYPE_EXTERNAL       != (int)UVM_VA_RANGE_TYPE_EXTERNAL);
+    BUILD_BUG_ON((int)UVM_TEST_VA_RANGE_TYPE_DMA_BUF        != (int)UVM_VA_RANGE_TYPE_DMA_BUF);
     BUILD_BUG_ON((int)UVM_TEST_VA_RANGE_TYPE_CHANNEL        != (int)UVM_VA_RANGE_TYPE_CHANNEL);
     BUILD_BUG_ON((int)UVM_TEST_VA_RANGE_TYPE_SKED_REFLECTED != (int)UVM_VA_RANGE_TYPE_SKED_REFLECTED);
     BUILD_BUG_ON((int)UVM_TEST_VA_RANGE_TYPE_SEMAPHORE_POOL != (int)UVM_VA_RANGE_TYPE_SEMAPHORE_POOL);
@@ -2129,7 +2605,7 @@ NV_STATUS uvm_test_va_range_inject_split_error(UVM_TEST_VA_RANGE_INJECT_SPLIT_ER
         uvm_va_block_t *va_block;
         size_t split_index;
 
-        va_range->inject_split_error = true;
+        managed_range->inject_split_error = true;
 
         split_index = uvm_va_range_block_index(managed_range, params->lookup_address);
         va_block = uvm_va_range_block(managed_range, split_index);

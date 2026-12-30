@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -131,8 +131,8 @@ static NvU64 createTimestampFromTimer(NvU64 timerVal)
     NvU64 timestampMs;
 
     // get all the current time info.
-    timeSinceBootNsec = osGetCurrentTick();           // get the time since boot in ns
-    osGetCurrentTime(&currTimeSec, &currTimeUsec);  // get the current time
+    timeSinceBootNsec = osGetMonotonicTimeNs();           // get the time since boot in ns
+    osGetSystemTime(&currTimeSec, &currTimeUsec);  // get the current time
     timerFreq = osGetTimestampFreq();               // get the ticks/second.
 
     // convert everything to the same base (ms)
@@ -303,6 +303,9 @@ subdeviceCtrlCmdNvdInsertNocatJournalRecord_IMPL
 
     portMemSet(&newEntry, 0, sizeof(newEntry));
 
+    pRecordParams->nocatJournalRecord.source[sizeof(pRecordParams->nocatJournalRecord.source) - 1] = '\0';
+    pRecordParams->nocatJournalRecord.faultingEngine[sizeof(pRecordParams->nocatJournalRecord.faultingEngine) - 1] = '\0';
+
     // fill in the newEntry structure with the data from the insertData.
     newEntry.timestamp          = pRecordParams->nocatJournalRecord.timestamp;
     newEntry.recType            = pRecordParams->nocatJournalRecord.recType;
@@ -320,4 +323,3 @@ subdeviceCtrlCmdNvdInsertNocatJournalRecord_IMPL
 
     return NV_OK;
 }
-

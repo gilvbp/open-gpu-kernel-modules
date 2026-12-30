@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2017-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2017-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -60,6 +60,17 @@
 /* signature must equal valid value */
 #define NV_VGPU_MSG_SIGNATURE_VALID                             0x43505256 /* RW--V */
 
+#define NV_VGPU_MSG_SIGNATURE_VALID_MCTP                        0x4D435450 /* RW--V */
+
+#define NV_VGPU_MSG_MCTP_INDEX_MCTP_MAGIC                        0
+#define NV_VGPU_MSG_MCTP_INDEX_MCTP_PAYLOAD_SIZE                 1
+#define NV_VGPU_MSG_MCTP_INDEX_MCTP_HEADER                       2
+#define NV_VGPU_MSG_MCTP_INDEX_NVDM_HEADER                       3
+#define NV_VGPU_MSG_MCTP_INDEX_NVDM_PAYLOAD_SIZE                 4
+#define NV_VGPU_MSG_MCTP_INDEX_NVDM_RESERVED                     5
+
+#define NV_VGPU_MSG_MCTP_INDEX_COUNT                             6
+
 #include "rpc_global_enums.h"
 
 /* result code */
@@ -112,6 +123,7 @@
 #define NV_VGPU_MSG_RESULT_TIMEOUT                      NV_ERR_TIMEOUT
 #define NV_VGPU_MSG_RESULT_TOO_MANY_PRIMARIES           NV_ERR_TOO_MANY_PRIMARIES
 #define NV_VGPU_MSG_RESULT_IRQ_EDGE_TRIGGERED           NV_ERR_IRQ_EDGE_TRIGGERED
+#define NV_VGPU_MSG_RESULT_NO_MEMORY                    NV_ERR_NO_MEMORY
 #define NV_VGPU_MSG_RESULT_GUEST_HOST_DRIVER_MISMATCH   NV_ERR_LIB_RM_VERSION_MISMATCH
 
 /*
@@ -227,14 +239,14 @@ typedef enum
     NV_RPC_UPDATE_PDE_BAR_INVALID,
 } NV_RPC_UPDATE_PDE_BAR_TYPE;
 
-typedef struct VIRTUAL_DISPLAY_GET_MAX_RESOLUTION_PARAMS 
+typedef struct VIRTUAL_DISPLAY_GET_MAX_RESOLUTION_PARAMS
 {
     NvU32 headIndex;
     NvU32 maxHResolution;
     NvU32 maxVResolution;
 } VIRTUAL_DISPLAY_GET_MAX_RESOLUTION_PARAMS;
 
-typedef struct VIRTUAL_DISPLAY_GET_NUM_HEADS_PARAMS 
+typedef struct VIRTUAL_DISPLAY_GET_NUM_HEADS_PARAMS
 {
     NvU32 numHeads;
     NvU32 maxNumHeads;
@@ -251,8 +263,9 @@ typedef enum
 {
     GPU_RECOVERY_EVENT_TYPE_REFRESH,
     GPU_RECOVERY_EVENT_TYPE_GPU_DRAIN_P2P,
-    GPU_RECOVERY_EVENT_TYPE_SYS_REBOOT,
-    GPU_RECOVERY_EVENT_TYPE_GPU_REBOOT,
+    GPU_RECOVERY_EVENT_TYPE_SYS_OS_REBOOT,
+    GPU_RECOVERY_EVENT_TYPE_SYS_SYSTEM_REBOOT,
+    GPU_RECOVERY_EVENT_TYPE_GPU_BUS_RESET,
 } GPU_RECOVERY_EVENT_TYPE;
 
 

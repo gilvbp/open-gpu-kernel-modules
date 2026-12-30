@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2016-2021 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2016-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -25,6 +25,7 @@
 #include "gpu/gpu.h"
 #include "os/os.h"
 #include "gpu/mem_mgr/mem_scrub.h"
+#include "gpu/mem_mgr/sysmem_scrub.h"
 #include "gpu/mem_mgr/mem_mgr.h"
 #include "gpu/mem_mgr/heap.h"
 #include "gpu/mem_mgr/mem_desc.h"
@@ -48,16 +49,27 @@ memmgrScrubHandlePostSchedulingEnable_GP100
     KernelMIGManager *pKernelMIGManager = GPU_GET_KERNEL_MIG_MANAGER(pGpu);
     NvBool bIsVgpuLegacyPolicy = (pKernelMIGManager != NULL) && kmigmgrUseLegacyVgpuPolicy(pGpu, pKernelMIGManager);
 
+    if (pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_PM_CODEPATH))
+        return NV_OK;
+
+    if (!memmgrIsScrubOnFreeEnabled(pMemoryManager))
+        return NV_OK;
+
     //
     // Disabling scrub on free for SLI, waiting on the bug:1915380
     // Bug: 2997744, skipping the top level scrubber since partitions are not created.
     //
     if (!IsSLIEnabled(pGpu) &&
-         memmgrIsScrubOnFreeEnabled(pMemoryManager) &&
          memmgrIsPmaInitialized(pMemoryManager) &&
          !(bIsMIGEnabled && IS_VIRTUAL(pGpu) && !bIsVgpuLegacyPolicy))
     {
         NV_ASSERT_OK_OR_RETURN(scrubberConstruct(pGpu, pHeap));
+    }
+
+    if (pMemoryManager->bSysmemCompressionSupportDef &&
+        pMemoryManager->pSysmemScrubber == NULL)
+    {
+        NV_ASSERT_OK_OR_RETURN(objCreate(&pMemoryManager->pSysmemScrubber, pMemoryManager, SysmemScrubber, pGpu));
     }
 
     return NV_OK;
@@ -75,11 +87,17 @@ memmgrScrubHandlePreSchedulingDisable_GP100
 )
 {
     Heap             *pHeap               = GPU_GET_HEAP(pGpu);
-    OBJMEMSCRUB      *pMemscrub           = NULL;
     NvBool            bIsMIGEnabled       = IS_MIG_ENABLED(pGpu);
     NvBool            bIsMIGInUse         = IS_MIG_IN_USE(pGpu);
     KernelMIGManager *pKernelMIGManager   = GPU_GET_KERNEL_MIG_MANAGER(pGpu);
     NvBool            bIsVgpuLegacyPolicy = (pKernelMIGManager != NULL) && kmigmgrUseLegacyVgpuPolicy(pGpu, pKernelMIGManager);
+    SysmemScrubber   *pSysmemScrubber           = pMemoryManager->pSysmemScrubber;
+
+    if (!memmgrIsScrubOnFreeEnabled(pMemoryManager))
+        return NV_OK;
+
+    pMemoryManager->pSysmemScrubber = NULL;
+    objDelete(pSysmemScrubber);
 
     if (!pHeap)
         return NV_ERR_GENERIC;
@@ -91,16 +109,12 @@ memmgrScrubHandlePreSchedulingDisable_GP100
     if (bIsMIGInUse && !(IS_VIRTUAL(pGpu) && bIsVgpuLegacyPolicy))
         return NV_WARN_MORE_PROCESSING_REQUIRED;
 
-    pMemscrub = pHeap->pmaObject.pScrubObj;
-
     // Bug: 2997744, skipping the top level scrubber since GPU instances are not created.
     if (!IsSLIEnabled(pGpu) &&
-         memmgrIsScrubOnFreeEnabled(pMemoryManager) &&
          memmgrIsPmaInitialized(pMemoryManager) &&
          !(bIsMIGEnabled && IS_VIRTUAL(pGpu) && !bIsVgpuLegacyPolicy))
     {
-        scrubberDestruct(pGpu, pHeap, pMemscrub);
-        pHeap->pmaObject.pScrubObj = NULL;
+        scrubberDestruct(pGpu, pHeap);
     }
 
     return NV_OK;

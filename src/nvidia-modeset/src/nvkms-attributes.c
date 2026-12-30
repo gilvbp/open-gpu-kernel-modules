@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2013 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2013-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -32,6 +32,7 @@
 #include "nvos.h"
 #include "nvkms-stereo.h"
 #include "nvkms-hdmi.h"
+#include "dp/nvdp-connector.h"
 
 #include <ctrl/ctrl0073/ctrl0073dp.h> // NV0073_CTRL_CMD_DP_GET_LINK_CONFIG_*
 
@@ -64,7 +65,6 @@ static NvBool DpySetBacklightBrightness(NVDpyEvoRec *pDpyEvo, NvS64 brightness)
         return FALSE;
     }
 
-    params.subDeviceInstance = pDispEvo->displayOwner;
     params.displayId = nvDpyEvoGetConnectorId(pDpyEvo);
     params.brightness = brightness;
     params.brightnessType = NV0073_CTRL_SPECIFIC_BACKLIGHT_BRIGHTNESS_TYPE_PERCENT100;
@@ -96,7 +96,6 @@ static NvBool DpyGetBacklightBrightness(const NVDpyEvoRec *pDpyEvo,
     NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
     NvU32 ret;
 
-    params.subDeviceInstance = pDispEvo->displayOwner;
     params.displayId = nvDpyEvoGetConnectorId(pDpyEvo);
     params.brightnessType = NV0073_CTRL_SPECIFIC_BACKLIGHT_BRIGHTNESS_TYPE_PERCENT100;
 
@@ -167,7 +166,6 @@ static NvBool GetScanLine(const NVDpyEvoRec *pDpyEvo, NvS64 *pScanLine)
     head = nvGetPrimaryHwHead(pDispEvo, pDpyEvo->apiHead);
     nvAssert(head != NV_INVALID_HEAD);
 
-    params.subDeviceInstance = pDispEvo->displayOwner;
     params.head = head;
 
     ret = nvRmApiControl(nvEvoGlobal.clientHandle,
@@ -205,14 +203,6 @@ static NvBool GetHwHead(const NVDpyEvoRec *pDpyEvo, NvS64 *pHead)
         nvGetPrimaryHwHead(pDpyEvo->pDispEvo, pDpyEvo->apiHead);
     *pHead = (NvS64)primaryHwHead;
     return TRUE;
-}
-
-static NvBool DitherConfigurationAllowed(const NVDpyEvoRec *pDpyEvo)
-{
-    NVDispEvoPtr pDispEvo = pDpyEvo->pDispEvo;
-    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
-
-    return pDevEvo->hal->caps.supportedDitheringModes != 0;
 }
 
 static void SetDitheringCommon(NVDpyEvoPtr pDpyEvo)
@@ -253,10 +243,6 @@ static void SetDitheringCommon(NVDpyEvoPtr pDpyEvo)
  */
 static NvBool SetDithering(NVDpyEvoRec *pDpyEvo, NvS64 dithering)
 {
-    if (!DitherConfigurationAllowed(pDpyEvo)) {
-        return FALSE;
-    }
-
     switch (dithering) {
     case NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_AUTO:
     case NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_ENABLED:
@@ -275,35 +261,25 @@ static NvBool SetDithering(NVDpyEvoRec *pDpyEvo, NvS64 dithering)
 
 static NvBool GetDithering(const NVDpyEvoRec *pDpyEvo, NvS64 *pDithering)
 {
-    if (!DitherConfigurationAllowed(pDpyEvo)) {
-        return FALSE;
-    }
-
     *pDithering = pDpyEvo->requestedDithering.state;
 
     return TRUE;
 }
 
-static NvBool GetDitheringGenericValidValues(
-    const NVDpyEvoRec *pDpyEvo,
-    struct NvKmsAttributeValidValuesCommonReply *pValidValues)
-{
-    return DitherConfigurationAllowed(pDpyEvo);
-}
+#define NV_SUPPORTED_DITHERING_MODES                                    \
+    ((1 << NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_MODE_AUTO)        | \
+     (1 << NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_MODE_DYNAMIC_2X2) | \
+     (1 << NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_MODE_STATIC_2X2)  | \
+     (1 << NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_MODE_TEMPORAL))
 
 /*!
  * Assigns ditheringMode on all dpys driven by pDpyEvo's head.
  */
 static NvBool SetDitheringMode(NVDpyEvoRec *pDpyEvo, NvS64 ditheringMode)
 {
-    NVDevEvoPtr pDevEvo = pDpyEvo->pDispEvo->pDevEvo;
     NvU32 mask = (1 << ditheringMode);
 
-    if (!DitherConfigurationAllowed(pDpyEvo)) {
-        return FALSE;
-    }
-
-    if (!(mask & pDevEvo->hal->caps.supportedDitheringModes)) {
+    if (!(mask & NV_SUPPORTED_DITHERING_MODES)) {
         return FALSE;
     }
 
@@ -327,10 +303,6 @@ static NvBool SetDitheringMode(NVDpyEvoRec *pDpyEvo, NvS64 ditheringMode)
 static NvBool GetDitheringMode(const NVDpyEvoRec *pDpyEvo,
                                NvS64 *pDitheringMode)
 {
-    if (!DitherConfigurationAllowed(pDpyEvo)) {
-        return FALSE;
-    }
-
     *pDitheringMode = pDpyEvo->requestedDithering.mode;
 
     return TRUE;
@@ -340,17 +312,9 @@ static NvBool GetDitheringModeValidValues(
     const NVDpyEvoRec *pDpyEvo,
     struct NvKmsAttributeValidValuesCommonReply *pValidValues)
 {
-    NVDispEvoPtr pDispEvo = pDpyEvo->pDispEvo;
-    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
-
-    if (!DitherConfigurationAllowed(pDpyEvo)) {
-        return FALSE;
-    }
-
     nvAssert(pValidValues->type == NV_KMS_ATTRIBUTE_TYPE_INTBITS);
 
-    pValidValues->u.bits.ints =
-        pDevEvo->hal->caps.supportedDitheringModes;
+    pValidValues->u.bits.ints = NV_SUPPORTED_DITHERING_MODES;
 
     return TRUE;
 }
@@ -360,14 +324,11 @@ static NvBool GetDitheringModeValidValues(
  */
 static NvBool SetDitheringDepth(NVDpyEvoRec *pDpyEvo, NvS64 ditheringDepth)
 {
-    if (!DitherConfigurationAllowed(pDpyEvo)) {
-        return FALSE;
-    }
-
     switch (ditheringDepth) {
     case NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_DEPTH_AUTO:
     case NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_DEPTH_6_BITS:
     case NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_DEPTH_8_BITS:
+    case NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_DEPTH_10_BITS:
         break;
     default:
         return FALSE;
@@ -383,10 +344,6 @@ static NvBool SetDitheringDepth(NVDpyEvoRec *pDpyEvo, NvS64 ditheringDepth)
 static NvBool GetDitheringDepth(const NVDpyEvoRec *pDpyEvo,
                                 NvS64 *pDitheringDepth)
 {
-    if (!DitherConfigurationAllowed(pDpyEvo)) {
-        return FALSE;
-    }
-
     *pDitheringDepth = pDpyEvo->requestedDithering.depth;
 
     return TRUE;
@@ -395,10 +352,6 @@ static NvBool GetDitheringDepth(const NVDpyEvoRec *pDpyEvo,
 static NvBool GetCurrentDithering(const NVDpyEvoRec *pDpyEvo,
                                   NvS64 *pCurrentDithering)
 {
-    if (!DitherConfigurationAllowed(pDpyEvo)) {
-        return FALSE;
-    }
-
     *pCurrentDithering = pDpyEvo->currentAttributes.dithering.enabled;
 
     return TRUE;
@@ -407,10 +360,6 @@ static NvBool GetCurrentDithering(const NVDpyEvoRec *pDpyEvo,
 static NvBool GetCurrentDitheringMode(const NVDpyEvoRec *pDpyEvo,
                                       NvS64 *pCurrentDitheringMode)
 {
-    if (!DitherConfigurationAllowed(pDpyEvo)) {
-        return FALSE;
-    }
-
     *pCurrentDitheringMode =
         pDpyEvo->currentAttributes.dithering.mode;
 
@@ -420,10 +369,6 @@ static NvBool GetCurrentDitheringMode(const NVDpyEvoRec *pDpyEvo,
 static NvBool GetCurrentDitheringDepth(const NVDpyEvoRec *pDpyEvo,
                                        NvS64 *pCurrentDitheringDepth)
 {
-
-    if (!DitherConfigurationAllowed(pDpyEvo)) {
-        return FALSE;
-    }
 
     *pCurrentDitheringDepth =
         pDpyEvo->currentAttributes.dithering.depth;
@@ -497,102 +442,7 @@ static NvBool GetDigitalVibranceValidValues(
     return TRUE;
 }
 
-static NvBool ImageSharpeningAvailable(const NVDpyEvoRec *pDpyEvo)
-{
-    if (!pDpyEvo->pDispEvo->pDevEvo->hal->caps.supportsImageSharpening) {
-        return FALSE;
-    }
-
-    if (!nvDpyEvoIsActive(pDpyEvo)) {
-        return FALSE;
-    }
-
-    return pDpyEvo->currentAttributes.imageSharpening.available;
-}
-
-/*!
- * Assigns imageSharpening on all dpys driven by pDpyEvo's head.
- */
-static NvBool SetImageSharpening(NVDpyEvoRec *pDpyEvo, NvS64 imageSharpening)
-{
-    NVEvoUpdateState updateState = { };
-    NVDispEvoPtr pDispEvo = pDpyEvo->pDispEvo;
-    NVDispApiHeadStateEvoRec *pApiHeadState;
-    NvU32 head;
-
-    if ((pDpyEvo->apiHead == NV_INVALID_HEAD) ||
-            !ImageSharpeningAvailable(pDpyEvo)) {
-        return FALSE;
-    }
-    pApiHeadState = &pDispEvo->apiHeadState[pDpyEvo->apiHead];
-
-    nvAssert((pApiHeadState->hwHeadsMask) != 0x0 &&
-             (nvDpyIdIsInDpyIdList(pDpyEvo->id, pApiHeadState->activeDpys)));
-
-    imageSharpening = NV_MAX(imageSharpening, NV_EVO_IMAGE_SHARPENING_MIN);
-    imageSharpening = NV_MIN(imageSharpening, NV_EVO_IMAGE_SHARPENING_MAX);
-
-    FOR_EACH_EVO_HW_HEAD_IN_MASK(pApiHeadState->hwHeadsMask, head) {
-        nvSetImageSharpeningEvo(pDispEvo, head, imageSharpening, &updateState);
-    }
-
-    nvEvoUpdateAndKickOff(pDispEvo, FALSE, &updateState,
-                          TRUE /* releaseElv */);
-
-    pApiHeadState->attributes.imageSharpening.value = imageSharpening;
-
-    return TRUE;
-}
-
-static NvBool GetImageSharpening(const NVDpyEvoRec *pDpyEvo,
-                                 NvS64 *pImageSharpening)
-{
-    if (!ImageSharpeningAvailable(pDpyEvo)) {
-        return FALSE;
-    }
-
-    *pImageSharpening = pDpyEvo->currentAttributes.imageSharpening.value;
-
-    return TRUE;
-}
-
-static NvBool GetImageSharpeningValidValues(
-    const NVDpyEvoRec *pDpyEvo,
-    struct NvKmsAttributeValidValuesCommonReply *pValidValues)
-{
-    if (!ImageSharpeningAvailable(pDpyEvo)) {
-        return FALSE;
-    }
-
-    nvAssert(pValidValues->type == NV_KMS_ATTRIBUTE_TYPE_RANGE);
-
-    pValidValues->u.range.min = NV_EVO_IMAGE_SHARPENING_MIN;
-    pValidValues->u.range.max = NV_EVO_IMAGE_SHARPENING_MAX;
-
-    return TRUE;
-}
-
-static NvBool GetImageSharpeningAvailable(const NVDpyEvoRec *pDpyEvo,
-                                          NvS64 *pImageSharpeningAvailable)
-{
-    *pImageSharpeningAvailable = ImageSharpeningAvailable(pDpyEvo);
-
-    return TRUE;
-}
-
-static NvBool GetImageSharpeningDefault(const NVDpyEvoRec *pDpyEvo,
-                                        NvS64 *pImageSharpeningDefault)
-{
-    if (!nvDpyEvoIsActive(pDpyEvo)) {
-        return FALSE;
-    }
-
-    *pImageSharpeningDefault = NV_EVO_IMAGE_SHARPENING_DEFAULT;
-
-    return TRUE;
-}
-
-static NvBool ColorSpaceAndRangeAvailable(const NVDpyEvoRec *pDpyEvo)
+static NvBool ColorFormatAndRangeAvailable(const NVDpyEvoRec *pDpyEvo)
 {
     return ((pDpyEvo->pConnectorEvo->legacyType ==
              NV0073_CTRL_SPECIFIC_DISPLAY_TYPE_DFP) &&
@@ -601,72 +451,70 @@ static NvBool ColorSpaceAndRangeAvailable(const NVDpyEvoRec *pDpyEvo)
 }
 
 /*!
- * Send infoFrame with new color{Space,Range}.
+ * Send infoFrame with new color{Format,Range}.
  */
-static void DpyPostColorSpaceOrRangeSetEvo(NVDpyEvoPtr pDpyEvo)
+static void DpyPostColorFormatOrRangeSetEvo(NVDpyEvoPtr pDpyEvo)
 {
-    enum NvKmsDpyAttributeCurrentColorSpaceValue colorSpace;
+    enum NvKmsDpyAttributeCurrentColorFormatValue colorFormat;
     enum NvKmsDpyAttributeColorBpcValue colorBpc;
     enum NvKmsDpyAttributeColorRangeValue colorRange;
     NVEvoUpdateState updateState = { };
     NVDispEvoRec *pDispEvo = pDpyEvo->pDispEvo;
     NVDispApiHeadStateEvoRec *pApiHeadState;
     NvU32 head;
-    NvBool colorSpaceChanged = FALSE;
+    NvBool colorFormatChanged = FALSE;
     NvBool colorBpcChanged = FALSE;
+    NVDpyAttributeColor tmpDpyColor;
+    NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
+    NvBool flipSynchronizeInfoframes = pDevEvo->supportsFlipSynchronizedInfoframes;
 
     if (pDpyEvo->apiHead == NV_INVALID_HEAD) {
         return;
     }
     pApiHeadState = &pDispEvo->apiHeadState[pDpyEvo->apiHead];
+    tmpDpyColor = pApiHeadState->attributes.color;
 
     nvAssert((pApiHeadState->hwHeadsMask) != 0x0 &&
              (nvDpyIdIsInDpyIdList(pDpyEvo->id, pApiHeadState->activeDpys)));
 
+    nvAssert(pDpyEvo->requestedColorFormat !=
+             NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN);
     /*
-     * Choose current colorSpace and colorRange based on the current mode
-     * timings and the requested color space and range.
+     * Choose current color format and colorRange based on the current mode
+     * timings and the requested color format and range.
+     * Attribute changes are free to adjust the BPC of the current mode to
+     * satisfy the color format requirement. 
      */
-    if (!nvChooseCurrentColorSpaceAndRangeEvo(pDpyEvo,
+    if (!nvChooseCurrentColorFormatAndRangeEvo(pDpyEvo,
                                               pApiHeadState->timings.yuv420Mode,
                                               pApiHeadState->attributes.color.colorimetry,
-                                              pDpyEvo->requestedColorSpace,
+                                              pDpyEvo->requestedColorFormat,
                                               NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN,
                                               pDpyEvo->requestedColorRange,
-                                              &colorSpace,
+                                              &colorFormat,
                                               &colorBpc,
                                               &colorRange)) {
-        nvAssert(!"Failed to choose current color space and color range");
+        nvAssert(!"Failed to choose current color format and color range");
         return;
     }
 
-    colorSpaceChanged = (pApiHeadState->attributes.color.format != colorSpace);
+    colorFormatChanged = (pApiHeadState->attributes.color.format != colorFormat);
     colorBpcChanged = (pApiHeadState->attributes.color.bpc != colorBpc);
 
-    /* For DP, neither color space nor bpc can be changed without a modeset */
-    if (nvConnectorUsesDPLib(pDpyEvo->pConnectorEvo) &&
-        (colorSpaceChanged || colorBpcChanged)) {
+    /* For DP and HDMI FRL, neither color format nor bpc can be changed without a modeset */
+    if ((nvConnectorUsesDPLib(pDpyEvo->pConnectorEvo) ||
+            (pApiHeadState->timings.protocol == NVKMS_PROTOCOL_SOR_HDMI_FRL)) &&
+        (colorFormatChanged || colorBpcChanged)) {
         return;
     }
 
-    /*
-     * Hardware does not support HDMI FRL with YUV422, and it is not possible
-     * to downgrade current color bpc on HDMI FRL at this point.
-     */
-    if ((pApiHeadState->timings.protocol == NVKMS_PROTOCOL_SOR_HDMI_FRL) &&
-            ((colorSpace == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr422) ||
-             (pApiHeadState->attributes.color.bpc > colorBpc))) {
-        return;
-    }
+    tmpDpyColor.format = colorFormat;
+    tmpDpyColor.range = colorRange;
+    tmpDpyColor.bpc = colorBpc;
 
     if (nvDpyIsHdmiEvo(pDpyEvo) &&
-            (colorBpc > pApiHeadState->attributes.color.bpc)) {
-        NVDpyAttributeColor tmpDpyColor = pApiHeadState->attributes.color;
-
-        tmpDpyColor.format = colorSpace;
-        tmpDpyColor.range = colorRange;
-        tmpDpyColor.bpc = colorBpc;
-
+            ((colorBpc > pApiHeadState->attributes.color.bpc) || 
+              colorFormatChanged)) {
         /*
          * For HDMI FRL, downgrade the selected color bpc to the current color
          * bpc so that the current color bpc remains unchanged.
@@ -674,43 +522,35 @@ static void DpyPostColorSpaceOrRangeSetEvo(NVDpyEvoPtr pDpyEvo)
         if (pApiHeadState->timings.protocol == NVKMS_PROTOCOL_SOR_HDMI_FRL) {
             tmpDpyColor.bpc = pApiHeadState->attributes.color.bpc;
         } else {
-            const NvKmsDpyOutputColorFormatInfo colorFormatsInfo =
-                nvDpyGetOutputColorFormatInfo(pDpyEvo);
-
-            while (nvHdmiGetEffectivePixelClockKHz(pDpyEvo,
-                                                   &pApiHeadState->timings,
-                                                   &tmpDpyColor) >
-                       pDpyEvo->maxSingleLinkPixelClockKHz) {
-
-                if(!nvDowngradeColorSpaceAndBpc(pDpyEvo,
-                                                &colorFormatsInfo,
-                                                &tmpDpyColor)) {
-                    return;
-                }
+            if (!nvEvoHdmiTmdsMaxPixelClockCheck(
+                    pDpyEvo,
+                    &pApiHeadState->modeValidationParams,
+                    TRUE /* colorFormatSpecified */,
+                    FALSE /* colorBpcSpecified */,
+                    &tmpDpyColor,
+                    &pApiHeadState->timings,
+                    &dummyInfoString)) {
+                return;
             }
         }
-
-        pApiHeadState->attributes.color.format = tmpDpyColor.format;
-        pApiHeadState->attributes.color.range = tmpDpyColor.range;
-        pApiHeadState->attributes.color.bpc = tmpDpyColor.bpc;
-    } else {
-        pApiHeadState->attributes.color.format = colorSpace;
-        pApiHeadState->attributes.color.range = colorRange;
-        pApiHeadState->attributes.color.bpc = colorBpc;
     }
 
-    /* Update hardware's current colorSpace and colorRange */
+    pApiHeadState->attributes.color.format = tmpDpyColor.format;
+    pApiHeadState->attributes.color.range = tmpDpyColor.range;
+    pApiHeadState->attributes.color.bpc = tmpDpyColor.bpc;
+
+    /* Update hardware's current color format and colorRange */
     FOR_EACH_EVO_HW_HEAD_IN_MASK(pApiHeadState->hwHeadsMask, head) {
         enum nvKmsPixelDepth newPixelDepth =
             nvEvoDpyColorToPixelDepth(&pApiHeadState->attributes.color);
 
-        nvUpdateCurrentHardwareColorSpaceAndRangeEvo(pDispEvo,
+        nvUpdateCurrentHardwareColorFormatAndRangeEvo(pDispEvo,
                                                      head,
                                                      &pApiHeadState->attributes.color,
                                                      &updateState);
 
         if ((newPixelDepth != pDispEvo->headState[head].pixelDepth) ||
-            colorSpaceChanged) {
+            colorFormatChanged) {
             pDispEvo->headState[head].pixelDepth = newPixelDepth;
             nvEvoHeadSetControlOR(pDispEvo,
                                   head,
@@ -719,8 +559,14 @@ static void DpyPostColorSpaceOrRangeSetEvo(NVDpyEvoPtr pDpyEvo)
         }
     }
 
+    nvUpdateCoreFid(
+        pDispEvo,
+        pDpyEvo->apiHead,
+        &updateState
+    );
+
     /* Update InfoFrames as needed. */
-    nvUpdateInfoFrames(pDpyEvo);
+    nvUpdateInfoFrames(pDpyEvo, flipSynchronizeInfoframes);
 
     // Kick off
     nvEvoUpdateAndKickOff(pDispEvo, FALSE, &updateState, TRUE /* releaseElv */);
@@ -728,53 +574,46 @@ static void DpyPostColorSpaceOrRangeSetEvo(NVDpyEvoPtr pDpyEvo)
     // XXX DisplayPort sets color format.
 }
 
-static NvU32 DpyGetValidColorSpaces(const NVDpyEvoRec *pDpyEvo)
+static NvU32 DpyGetValidColorFormats(const NVDpyEvoRec *pDpyEvo)
 {
-    const NVDevEvoRec *pDevEvo = pDpyEvo->pDispEvo->pDevEvo;
-    NvU32 val = (1 << NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_SPACE_RGB);
-
-    if ((nvDpyIsHdmiEvo(pDpyEvo) &&
-            (pDevEvo->caps.hdmiYCbCr422MaxBpc != 0)) ||
-        (nvConnectorUsesDPLib(pDpyEvo->pConnectorEvo) &&
-            (pDevEvo->caps.dpYCbCr422MaxBpc != 0))) {
-        val |= (1 << NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_SPACE_YCbCr422);
-    }
+    NvU32 val = (1 << NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB);
 
     if (nvDpyIsHdmiEvo(pDpyEvo) ||
             nvConnectorUsesDPLib(pDpyEvo->pConnectorEvo)) {
-        val |= (1 << NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_SPACE_YCbCr444);
+        val |= (1 << NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_YCbCr422);
+        val |= (1 << NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_YCbCr444);
     }
 
     return val;
 }
 
-NvBool nvDpyValidateColorSpace(const NVDpyEvoRec *pDpyEvo, NvS64 value)
+NvBool nvDpyValidateColorFormat(const NVDpyEvoRec *pDpyEvo, NvS64 value)
 {
-    NvU32 validMask = DpyGetValidColorSpaces(pDpyEvo);
+    NvU32 validMask = DpyGetValidColorFormats(pDpyEvo);
 
-    if (!ColorSpaceAndRangeAvailable(pDpyEvo) || !(validMask & (1 << value))) {
+    if (!ColorFormatAndRangeAvailable(pDpyEvo) || !(validMask & (1 << value))) {
         return FALSE;
     }
 
     return TRUE;
 }
 
-static NvBool SetRequestedColorSpace(NVDpyEvoRec *pDpyEvo, NvS64 value)
+static NvBool SetRequestedColorFormat(NVDpyEvoRec *pDpyEvo, NvS64 value)
 {
-    if (!nvDpyValidateColorSpace(pDpyEvo, value)) {
+    if (!nvDpyValidateColorFormat(pDpyEvo, value)) {
         return FALSE;
     }
 
-    pDpyEvo->requestedColorSpace = value;
+    pDpyEvo->requestedColorFormat = value;
 
-    DpyPostColorSpaceOrRangeSetEvo(pDpyEvo);
+    DpyPostColorFormatOrRangeSetEvo(pDpyEvo);
 
     return TRUE;
 }
 
-static NvBool GetCurrentColorSpace(const NVDpyEvoRec *pDpyEvo, NvS64 *pValue)
+static NvBool GetCurrentColorFormat(const NVDpyEvoRec *pDpyEvo, NvS64 *pValue)
 {
-    if (!ColorSpaceAndRangeAvailable(pDpyEvo)) {
+    if (!ColorFormatAndRangeAvailable(pDpyEvo)) {
         return FALSE;
     }
 
@@ -783,71 +622,71 @@ static NvBool GetCurrentColorSpace(const NVDpyEvoRec *pDpyEvo, NvS64 *pValue)
     return TRUE;
 }
 
-static NvBool GetRequestedColorSpace(const NVDpyEvoRec *pDpyEvo, NvS64 *pValue)
+static NvBool GetRequestedColorFormat(const NVDpyEvoRec *pDpyEvo, NvS64 *pValue)
 {
-    if (!ColorSpaceAndRangeAvailable(pDpyEvo)) {
+    if (!ColorFormatAndRangeAvailable(pDpyEvo)) {
         return FALSE;
     }
 
-    *pValue = pDpyEvo->requestedColorSpace;
+    *pValue = pDpyEvo->requestedColorFormat;
 
     return TRUE;
 }
 
-static NvBool GetCurrentColorSpaceValidValues(
+static NvBool GetCurrentColorFormatValidValues(
     const NVDpyEvoRec *pDpyEvo,
     struct NvKmsAttributeValidValuesCommonReply *pValidValues)
 {
-    if (!ColorSpaceAndRangeAvailable(pDpyEvo)) {
+    if (!ColorFormatAndRangeAvailable(pDpyEvo)) {
         return FALSE;
     }
 
     nvAssert(pValidValues->type == NV_KMS_ATTRIBUTE_TYPE_INTBITS);
 
-    pValidValues->u.bits.ints = DpyGetValidColorSpaces(pDpyEvo);
+    pValidValues->u.bits.ints = DpyGetValidColorFormats(pDpyEvo);
 
     /*
-     * The current color space may be YUV420 depending on the current mode.
+     * The current color format may be YUV420 depending on the current mode.
      * Rather than determine whether this pDpy is capable of driving any
-     * YUV420 modes, just assume this is always a valid current color space.
+     * YUV420 modes, just assume this is always a valid current color format.
      */
     pValidValues->u.bits.ints |=
-        (1 << NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr420);
+        (1 << NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr420);
 
     return TRUE;
 }
 
-static NvBool GetRequestedColorSpaceValidValues(
+static NvBool GetRequestedColorFormatValidValues(
     const NVDpyEvoRec *pDpyEvo,
     struct NvKmsAttributeValidValuesCommonReply *pValidValues)
 {
-    if (!ColorSpaceAndRangeAvailable(pDpyEvo)) {
+    if (!ColorFormatAndRangeAvailable(pDpyEvo)) {
         return FALSE;
     }
 
     nvAssert(pValidValues->type == NV_KMS_ATTRIBUTE_TYPE_INTBITS);
 
-    pValidValues->u.bits.ints = DpyGetValidColorSpaces(pDpyEvo);
+    pValidValues->u.bits.ints = DpyGetValidColorFormats(pDpyEvo);
 
     return TRUE;
 }
 
 static NvBool SetRequestedColorRange(NVDpyEvoRec *pDpyEvo, NvS64 value)
 {
-    if (!ColorSpaceAndRangeAvailable(pDpyEvo)) {
+    if (!ColorFormatAndRangeAvailable(pDpyEvo)) {
         return FALSE;
     }
 
     pDpyEvo->requestedColorRange = value;
 
-    DpyPostColorSpaceOrRangeSetEvo(pDpyEvo);
+    DpyPostColorFormatOrRangeSetEvo(pDpyEvo);
 
     return TRUE;
 }
 
 static NvBool GetCurrentColorRange(const NVDpyEvoRec *pDpyEvo, NvS64 *pValue)
 {
-    if (!ColorSpaceAndRangeAvailable(pDpyEvo)) {
+    if (!ColorFormatAndRangeAvailable(pDpyEvo)) {
         return FALSE;
     }
 
@@ -858,7 +697,7 @@ static NvBool GetCurrentColorRange(const NVDpyEvoRec *pDpyEvo, NvS64 *pValue)
 
 static NvBool GetRequestedColorRange(const NVDpyEvoRec *pDpyEvo, NvS64 *pValue)
 {
-    if (!ColorSpaceAndRangeAvailable(pDpyEvo)) {
+    if (!ColorFormatAndRangeAvailable(pDpyEvo)) {
         return FALSE;
     }
 
@@ -871,7 +710,7 @@ static NvBool GetColorRangeValidValues(
     const NVDpyEvoRec *pDpyEvo,
     struct NvKmsAttributeValidValuesCommonReply *pValidValues)
 {
-    if (!ColorSpaceAndRangeAvailable(pDpyEvo)) {
+    if (!ColorFormatAndRangeAvailable(pDpyEvo)) {
         return FALSE;
     }
 
@@ -880,7 +719,7 @@ static NvBool GetColorRangeValidValues(
     /*
      * The preferred color range may always select between full or limited
      * range, but the actual resulting color range depends on the current
-     * color space.  Both color ranges are always valid values for both
+     * color format.  Both color ranges are always valid values for both
      * preferred and current color range attributes.
      */
     pValidValues->u.bits.ints = (1 << NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_FULL) |
@@ -903,12 +742,13 @@ static NvBool GetColorBpcValidValues(
 
     /* If new enum values are added, update the u.bits.ints assignment. */
     ct_assert(NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_MAX ==
-                NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10);
+                NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_12);
 
     pValidValues->u.bits.ints =
-        NVBIT(NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_6) |
-        NVBIT(NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8) |
-        NVBIT(NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10);
+        NVBIT(NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_6)  |
+        NVBIT(NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8)  |
+        NVBIT(NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10) |
+        NVBIT(NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_12);
 
     return TRUE;
 }
@@ -1125,6 +965,42 @@ static NvBool GetDisplayportSinkIsAudioCapableValidValues(
     return TRUE;
 }
 
+static NvBool SetDisplayportForceEnableFEC(NVDpyEvoRec *pDpyEvo, NvS64 value)
+{
+    NVConnectorEvoPtr pConnectorEvo = pDpyEvo->pConnectorEvo;
+
+    if (!nvConnectorUsesDPLib(pConnectorEvo)) {
+        return FALSE;
+    }
+
+    return nvDPForceEnableFEC(pConnectorEvo, !!value);
+}
+
+static NvBool GetDisplayportForceEnableFEC(const NVDpyEvoRec *pDpyEvo,
+                                           NvS64 *pValue)
+{
+    NVConnectorEvoPtr pConnectorEvo = pDpyEvo->pConnectorEvo;
+
+    if (!nvConnectorUsesDPLib(pConnectorEvo)) {
+        return FALSE;
+    }
+
+    *pValue = nvDPIsFECForceEnabled(pConnectorEvo);
+
+    return TRUE;
+}
+
+static NvBool GetDisplayportForceEnableFECValidValues(
+    const NVDpyEvoRec *pDpyEvo,
+    struct NvKmsAttributeValidValuesCommonReply *pValidValues)
+{
+    if (!nvConnectorUsesDPLib(pDpyEvo->pConnectorEvo)) {
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
 NvS64 nvRMLaneCountToNvKms(NvU32 rmLaneCount)
 {
     switch (rmLaneCount) {
@@ -1166,7 +1042,7 @@ static NvBool GetStereoEvo(const NVDpyEvoRec *pDpyEvo, NvS64 *pValue)
 
 static NvBool GetVrrMinRefreshRate(const NVDpyEvoRec *pDpyEvo, NvS64 *pValue)
 {
-    NvU32 timeoutMicroseconds;
+    NvU32 minRefreshRate;
     const NVDispEvoRec *pDispEvo = pDpyEvo->pDispEvo;
     NvU32 head;
 
@@ -1176,20 +1052,19 @@ static NvBool GetVrrMinRefreshRate(const NVDpyEvoRec *pDpyEvo, NvS64 *pValue)
 
     head = nvGetPrimaryHwHead(pDispEvo, pDpyEvo->apiHead);
     nvAssert(head != NV_INVALID_HEAD);
-    timeoutMicroseconds =
-        pDispEvo->headState[head].timings.vrr.timeoutMicroseconds;
+    minRefreshRate =
+        pDispEvo->headState[head].timings.vrr.minRefreshRate;
 #if defined(DEBUG)
     {
         NvU32 h;
         FOR_EACH_EVO_HW_HEAD(pDispEvo, pDpyEvo->apiHead, h) {
-            nvAssert(timeoutMicroseconds ==
-                         pDispEvo->headState[h].timings.vrr.timeoutMicroseconds);
+            nvAssert(minRefreshRate ==
+                         pDispEvo->headState[h].timings.vrr.minRefreshRate);
         }
     }
 #endif
 
-    *pValue = timeoutMicroseconds ? (1000000 / timeoutMicroseconds) : 0;
-
+    *pValue = minRefreshRate;
     return TRUE;
 }
 
@@ -1212,8 +1087,8 @@ static NvBool GetVrrMinRefreshRateValidValues(
     pTimings = &pDispEvo->headState[head].timings;
 
     nvGetDpyMinRefreshRateValidValues(pTimings,
-                                      pTimings->vrr.type,
-                                      pTimings->vrr.timeoutMicroseconds,
+                                      pDpyEvo->vrr.type,
+                                      pTimings->vrr.minRefreshRate,
                                       &minMinRefreshRate,
                                       &maxMinRefreshRate);
 #if defined(DEBUG)
@@ -1225,8 +1100,8 @@ static NvBool GetVrrMinRefreshRateValidValues(
             pTimings = &pDispEvo->headState[h].timings;
 
             nvGetDpyMinRefreshRateValidValues(pTimings,
-                                              pTimings->vrr.type,
-                                              pTimings->vrr.timeoutMicroseconds,
+                                              pDpyEvo->vrr.type,
+                                              pTimings->vrr.minRefreshRate,
                                               &tmpMinMinRefreshRate,
                                               &tmpMaxMinRefreshRate);
 
@@ -1286,7 +1161,7 @@ static const struct {
     [NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING] = {
         .set            = SetDithering,
         .get            = GetDithering,
-        .getValidValues = GetDitheringGenericValidValues,
+        .getValidValues = NULL,
         .type           = NV_KMS_ATTRIBUTE_TYPE_INTEGER,
     },
     [NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_MODE] = {
@@ -1298,25 +1173,25 @@ static const struct {
     [NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_DEPTH] = {
         .set            = SetDitheringDepth,
         .get            = GetDitheringDepth,
-        .getValidValues = GetDitheringGenericValidValues,
+        .getValidValues = NULL,
         .type           = NV_KMS_ATTRIBUTE_TYPE_INTEGER,
     },
     [NV_KMS_DPY_ATTRIBUTE_CURRENT_DITHERING] = {
         .set            = NULL,
         .get            = GetCurrentDithering,
-        .getValidValues = GetDitheringGenericValidValues,
+        .getValidValues = NULL,
         .type           = NV_KMS_ATTRIBUTE_TYPE_BOOLEAN,
     },
     [NV_KMS_DPY_ATTRIBUTE_CURRENT_DITHERING_MODE] = {
         .set            = NULL,
         .get            = GetCurrentDitheringMode,
-        .getValidValues = GetDitheringGenericValidValues,
+        .getValidValues = NULL,
         .type           = NV_KMS_ATTRIBUTE_TYPE_INTEGER,
     },
     [NV_KMS_DPY_ATTRIBUTE_CURRENT_DITHERING_DEPTH] = {
         .set            = NULL,
         .get            = GetCurrentDitheringDepth,
-        .getValidValues = GetDitheringGenericValidValues,
+        .getValidValues = NULL,
         .type           = NV_KMS_ATTRIBUTE_TYPE_INTEGER,
     },
     [NV_KMS_DPY_ATTRIBUTE_DIGITAL_VIBRANCE] = {
@@ -1325,34 +1200,16 @@ static const struct {
         .getValidValues = GetDigitalVibranceValidValues,
         .type           = NV_KMS_ATTRIBUTE_TYPE_RANGE,
     },
-    [NV_KMS_DPY_ATTRIBUTE_IMAGE_SHARPENING] = {
-        .set            = SetImageSharpening,
-        .get            = GetImageSharpening,
-        .getValidValues = GetImageSharpeningValidValues,
-        .type           = NV_KMS_ATTRIBUTE_TYPE_RANGE,
-    },
-    [NV_KMS_DPY_ATTRIBUTE_IMAGE_SHARPENING_AVAILABLE] = {
-        .set            = NULL,
-        .get            = GetImageSharpeningAvailable,
-        .getValidValues = NULL,
-        .type           = NV_KMS_ATTRIBUTE_TYPE_BOOLEAN,
-    },
-    [NV_KMS_DPY_ATTRIBUTE_IMAGE_SHARPENING_DEFAULT] = {
-        .set            = NULL,
-        .get            = GetImageSharpeningDefault,
-        .getValidValues = NULL,
-        .type           = NV_KMS_ATTRIBUTE_TYPE_INTEGER,
-    },
-    [NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_SPACE] = {
-        .set            = SetRequestedColorSpace,
-        .get            = GetRequestedColorSpace,
-        .getValidValues = GetRequestedColorSpaceValidValues,
+    [NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT] = {
+        .set            = SetRequestedColorFormat,
+        .get            = GetRequestedColorFormat,
+        .getValidValues = GetRequestedColorFormatValidValues,
         .type           = NV_KMS_ATTRIBUTE_TYPE_INTBITS,
     },
-    [NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE] = {
+    [NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT] = {
         .set            = NULL,
-        .get            = GetCurrentColorSpace,
-        .getValidValues = GetCurrentColorSpaceValidValues,
+        .get            = GetCurrentColorFormat,
+        .getValidValues = GetCurrentColorFormatValidValues,
         .type           = NV_KMS_ATTRIBUTE_TYPE_INTBITS,
     },
     [NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_RANGE] = {
@@ -1413,6 +1270,12 @@ static const struct {
         .set            = NULL,
         .get            = GetDisplayportSinkIsAudioCapable,
         .getValidValues = GetDisplayportSinkIsAudioCapableValidValues,
+        .type           = NV_KMS_ATTRIBUTE_TYPE_BOOLEAN,
+    },
+    [NV_KMS_DPY_ATTRIBUTE_DISPLAYPORT_FORCE_ENABLE_FEC] = {
+        .set            = SetDisplayportForceEnableFEC,
+        .get            = GetDisplayportForceEnableFEC,
+        .getValidValues = GetDisplayportForceEnableFECValidValues,
         .type           = NV_KMS_ATTRIBUTE_TYPE_BOOLEAN,
     },
     [NV_KMS_DPY_ATTRIBUTE_FRAMELOCK_DISPLAY_CONFIG] = {

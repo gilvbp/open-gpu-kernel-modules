@@ -16,7 +16,7 @@
 
 
 #ifdef DEBUG
-char __nvoc_class_id_uniqueness_check__0x0f1350 = 1;
+char __nvoc_class_id_uniqueness_check__0f1350 = 1;
 #endif
 
 extern const struct NVOC_CLASS_DEF __nvoc_class_def_GpuAccounting;
@@ -28,7 +28,7 @@ void __nvoc_init__GpuAccounting(GpuAccounting*);
 void __nvoc_init_funcTable_GpuAccounting(GpuAccounting*);
 NV_STATUS __nvoc_ctor_GpuAccounting(GpuAccounting*);
 void __nvoc_init_dataField_GpuAccounting(GpuAccounting*);
-void __nvoc_dtor_GpuAccounting(GpuAccounting*);
+void __nvoc_dtor_GpuAccounting(Dynamic*);
 
 // Structures used within RTTI (run-time type information)
 extern const struct NVOC_CASTINFO __nvoc_castinfo__GpuAccounting;
@@ -38,26 +38,26 @@ extern const struct NVOC_EXPORT_INFO __nvoc_export_info__GpuAccounting;
 
 // Up-thunk(s) to bridge GpuAccounting methods to ancestors (if any)
 
+// Class-specific details for GpuAccounting
 const struct NVOC_CLASS_DEF __nvoc_class_def_GpuAccounting = 
 {
-    /*classInfo=*/ {
-        /*size=*/               sizeof(GpuAccounting),
-        /*classId=*/            classId(GpuAccounting),
-        /*providerId=*/         &__nvoc_rtti_provider,
+    .classInfo.size =               sizeof(GpuAccounting),
+    .classInfo.classId =            classId(GpuAccounting),
+    .classInfo.visibility =         NVOC_EVENT_VISIBILITY_NONEVENT,
+    .classInfo.providerId =         &__nvoc_rtti_provider,
 #if NV_PRINTF_STRINGS_ALLOWED
-        /*name=*/               "GpuAccounting",
+    .classInfo.name =               "GpuAccounting",
 #endif
-    },
-    /*objCreatefn=*/        (NVOC_DYNAMIC_OBJ_CREATE) &__nvoc_objCreateDynamic_GpuAccounting,
-    /*pCastInfo=*/          &__nvoc_castinfo__GpuAccounting,
-    /*pExportInfo=*/        &__nvoc_export_info__GpuAccounting
+    .objCreatefn =        &__nvoc_objCreateDynamic_GpuAccounting,
+    .pCastInfo =          &__nvoc_castinfo__GpuAccounting,
+    .pExportInfo =        &__nvoc_export_info__GpuAccounting
 };
 
 
 // Metadata with per-class RTTI with ancestor(s)
 static const struct NVOC_METADATA__GpuAccounting __nvoc_metadata__GpuAccounting = {
     .rtti.pClassDef = &__nvoc_class_def_GpuAccounting,    // (gpuacct) this
-    .rtti.dtor      = (NVOC_DYNAMIC_DTOR) &__nvoc_dtor_GpuAccounting,
+    .rtti.dtor      = &__nvoc_dtor_GpuAccounting,
     .rtti.offset    = 0,
     .metadata__Object.rtti.pClassDef = &__nvoc_class_def_Object,    // (obj) super
     .metadata__Object.rtti.dtor      = &__nvoc_destructFromBase,
@@ -76,37 +76,53 @@ const struct NVOC_CASTINFO __nvoc_castinfo__GpuAccounting = {
 
 const struct NVOC_EXPORT_INFO __nvoc_export_info__GpuAccounting = 
 {
-    /*numEntries=*/     0,
-    /*pExportEntries=*/  0
+    .numEntries=     0,
+    .pExportEntries= 0
 };
 
-void __nvoc_dtor_Object(Object*);
-void __nvoc_dtor_GpuAccounting(GpuAccounting *pThis) {
-    __nvoc_gpuacctDestruct(pThis);
-    __nvoc_dtor_Object(&pThis->__nvoc_base_Object);
-    PORT_UNREFERENCED_VARIABLE(pThis);
-}
 
+// Destruct GpuAccounting object.
+void __nvoc_gpuacctDestruct(GpuAccounting*);
+void __nvoc_dtor_Object(Dynamic*);
+void __nvoc_dtor_GpuAccounting(Dynamic* pThis) {
+
+    GpuAccounting *__nvoc_this = (GpuAccounting *) pThis;
+
+// Call destructor.
+    __nvoc_gpuacctDestruct(__nvoc_this);
+
+// Recurse to superclass destructors.
+    __nvoc_dtor_Object((Dynamic *) &__nvoc_this->__nvoc_base_Object);
+
+    PORT_UNREFERENCED_VARIABLE(__nvoc_this);
+}
 void __nvoc_init_dataField_GpuAccounting(GpuAccounting *pThis) {
     PORT_UNREFERENCED_VARIABLE(pThis);
 }
 
-NV_STATUS __nvoc_ctor_Object(Object* );
-NV_STATUS __nvoc_ctor_GpuAccounting(GpuAccounting *pThis) {
-    NV_STATUS status = NV_OK;
-    status = __nvoc_ctor_Object(&pThis->__nvoc_base_Object);
-    if (status != NV_OK) goto __nvoc_ctor_GpuAccounting_fail_Object;
-    __nvoc_init_dataField_GpuAccounting(pThis);
 
-    status = __nvoc_gpuacctConstruct(pThis);
+// Construct GpuAccounting object.
+NV_STATUS __nvoc_ctor_Object(Object *);
+NV_STATUS __nvoc_ctor_GpuAccounting(GpuAccounting *arg_this) {
+    NV_STATUS status = NV_OK;
+
+    // Recurse to ancestor constructor(s).
+    status = __nvoc_ctor_Object(&arg_this->__nvoc_base_Object);
+    if (status != NV_OK) goto __nvoc_ctor_GpuAccounting_fail_Object;
+
+    // Initialize data fields.
+    __nvoc_init_dataField_GpuAccounting(arg_this);
+
+    // Call the constructor for this class.
+    status = __nvoc_gpuacctConstruct(arg_this);
     if (status != NV_OK) goto __nvoc_ctor_GpuAccounting_fail__init;
     goto __nvoc_ctor_GpuAccounting_exit; // Success
 
+    // Unwind on error.
 __nvoc_ctor_GpuAccounting_fail__init:
-    __nvoc_dtor_Object(&pThis->__nvoc_base_Object);
+    __nvoc_dtor_Object((Dynamic *)&arg_this->__nvoc_base_Object);
 __nvoc_ctor_GpuAccounting_fail_Object:
 __nvoc_ctor_GpuAccounting_exit:
-
     return status;
 }
 
@@ -139,66 +155,77 @@ void __nvoc_init__GpuAccounting(GpuAccounting *pThis) {
     __nvoc_init_funcTable_GpuAccounting(pThis);
 }
 
-NV_STATUS __nvoc_objCreate_GpuAccounting(GpuAccounting **ppThis, Dynamic *pParent, NvU32 createFlags)
+NV_STATUS __nvoc_objCreate_GpuAccounting(GpuAccounting **__nvoc_ppThis, Dynamic *__nvoc_pParent, NvU32 __nvoc_createFlags)
 {
-    NV_STATUS status;
-    Object *pParentObj = NULL;
-    GpuAccounting *pThis;
+    NV_STATUS __nvoc_status;
+    Object *__nvoc_pParentObj = NULL;
+    GpuAccounting *__nvoc_pThis;
 
-    // Assign `pThis`, allocating memory unless suppressed by flag.
-    status = __nvoc_handleObjCreateMemAlloc(createFlags, sizeof(GpuAccounting), (void**)&pThis, (void**)ppThis);
-    if (status != NV_OK)
-        return status;
+    // Don't allocate memory if the caller has already done so.
+    if (__nvoc_createFlags & NVOC_OBJ_CREATE_FLAGS_IN_PLACE_CONSTRUCT)
+    {
+        NV_CHECK_OR_RETURN(LEVEL_ERROR, __nvoc_ppThis != NULL && *__nvoc_ppThis != NULL, NV_ERR_INVALID_PARAMETER);
+        __nvoc_pThis = *__nvoc_ppThis;
+    }
+
+    // Allocate memory
+    else
+    {
+        __nvoc_pThis = portMemAllocNonPaged(sizeof(GpuAccounting));
+        NV_CHECK_OR_RETURN(LEVEL_ERROR, __nvoc_pThis != NULL, NV_ERR_NO_MEMORY);
+    }
 
     // Zero is the initial value for everything.
-    portMemSet(pThis, 0, sizeof(GpuAccounting));
+    portMemSet(__nvoc_pThis, 0, sizeof(GpuAccounting));
 
-    pThis->__nvoc_base_Object.createFlags = createFlags;
+    __nvoc_pThis->__nvoc_base_Object.createFlags = __nvoc_createFlags;
 
     // Link the child into the parent if there is one unless flagged not to do so.
-    if (pParent != NULL && !(createFlags & NVOC_OBJ_CREATE_FLAGS_PARENT_HALSPEC_ONLY))
+    if (__nvoc_pParent != NULL && !(__nvoc_createFlags & NVOC_OBJ_CREATE_FLAGS_PARENT_HALSPEC_ONLY))
     {
-        pParentObj = dynamicCast(pParent, Object);
-        objAddChild(pParentObj, &pThis->__nvoc_base_Object);
+        __nvoc_pParentObj = dynamicCast(__nvoc_pParent, Object);
+        objAddChild(__nvoc_pParentObj, &__nvoc_pThis->__nvoc_base_Object);
     }
     else
     {
-        pThis->__nvoc_base_Object.pParent = NULL;
+        __nvoc_pThis->__nvoc_base_Object.pParent = NULL;
     }
 
-    __nvoc_init__GpuAccounting(pThis);
-    status = __nvoc_ctor_GpuAccounting(pThis);
-    if (status != NV_OK) goto __nvoc_objCreate_GpuAccounting_cleanup;
+    // Initialize vtable, RTTI, etc., then call constructor.
+    __nvoc_init__GpuAccounting(__nvoc_pThis);
+    __nvoc_status = __nvoc_ctor_GpuAccounting(__nvoc_pThis);
+    if (__nvoc_status != NV_OK) goto __nvoc_objCreate_GpuAccounting_cleanup;
 
     // Assignment has no effect if NVOC_OBJ_CREATE_FLAGS_IN_PLACE_CONSTRUCT is set.
-    *ppThis = pThis;
+    *__nvoc_ppThis = __nvoc_pThis;
 
+    // Success
     return NV_OK;
 
+    // Do not call destructors here since the constructor already called them.
 __nvoc_objCreate_GpuAccounting_cleanup:
 
     // Unlink the child from the parent if it was linked above.
-    if (pParentObj != NULL)
-        objRemoveChild(pParentObj, &pThis->__nvoc_base_Object);
+    if (__nvoc_pParentObj != NULL)
+        objRemoveChild(__nvoc_pParentObj, &__nvoc_pThis->__nvoc_base_Object);
 
-    // Do not call destructors here since the constructor already called them.
-    if (createFlags & NVOC_OBJ_CREATE_FLAGS_IN_PLACE_CONSTRUCT)
-        portMemSet(pThis, 0, sizeof(GpuAccounting));
+    // Zero out memory that was allocated by caller.
+    if (__nvoc_createFlags & NVOC_OBJ_CREATE_FLAGS_IN_PLACE_CONSTRUCT)
+        portMemSet(__nvoc_pThis, 0, sizeof(GpuAccounting));
+
+    // Free memory allocated by `__nvoc_handleObjCreateMemAlloc`.
     else
     {
-        portMemFree(pThis);
-        *ppThis = NULL;
+        portMemFree(__nvoc_pThis);
+        *__nvoc_ppThis = NULL;
     }
 
-    // coverity[leaked_storage:FALSE]
-    return status;
+    // Failure
+    return __nvoc_status;
 }
 
-NV_STATUS __nvoc_objCreateDynamic_GpuAccounting(GpuAccounting **ppThis, Dynamic *pParent, NvU32 createFlags, va_list args) {
-    NV_STATUS status;
+NV_STATUS __nvoc_objCreateDynamic_GpuAccounting(Dynamic **__nvoc_ppThis, Dynamic *__nvoc_pParent, NvU32 __nvoc_createFlags, va_list __nvoc_args) {
 
-    status = __nvoc_objCreate_GpuAccounting(ppThis, pParent, createFlags);
-
-    return status;
+    return __nvoc_objCreate_GpuAccounting((GpuAccounting **) __nvoc_ppThis, __nvoc_pParent, __nvoc_createFlags);
 }
 

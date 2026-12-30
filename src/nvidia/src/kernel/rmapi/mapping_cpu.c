@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -30,7 +30,6 @@
 #include "gpu/subdevice/generic_engine.h"
 #include "gpu/subdevice/subdevice.h"
 #include "gpu/mem_mgr/mem_mgr.h"
-#include "mem_mgr/fla_mem.h"
 
 #include "class/cl0000.h" // NV01_NULL_OBJECT
 
@@ -105,14 +104,6 @@ rmapiGetEffectiveAddrSpace
     return kbusGetEffectiveAddressSpace_HAL(pGpu, pMemDesc, mapFlags, pAddrSpace);
 }
 
-// Asserts to check caching type matches across sdk and nv_memory_types
-ct_assert(NVOS33_FLAGS_CACHING_TYPE_CACHED        == NV_MEMORY_CACHED);
-ct_assert(NVOS33_FLAGS_CACHING_TYPE_UNCACHED      == NV_MEMORY_UNCACHED);
-ct_assert(NVOS33_FLAGS_CACHING_TYPE_WRITECOMBINED == NV_MEMORY_WRITECOMBINED);
-ct_assert(NVOS33_FLAGS_CACHING_TYPE_WRITEBACK     == NV_MEMORY_WRITEBACK);
-ct_assert(NVOS33_FLAGS_CACHING_TYPE_DEFAULT       == NV_MEMORY_DEFAULT);
-ct_assert(NVOS33_FLAGS_CACHING_TYPE_UNCACHED_WEAK == NV_MEMORY_UNCACHED_WEAK);
-
 //
 // Map memory entry points.
 //
@@ -126,9 +117,14 @@ memMap_IMPL
 )
 {
     OBJGPU *pGpu = NULL;
+    OBJSYS *pSys = SYS_GET_INSTANCE();
     KernelBus *pKernelBus = NULL;
     MemoryManager *pMemoryManager = NULL;
     KernelMemorySystem *pKernelMemorySystem = NULL;
+    NvBool bIsForcePcie = NV_FALSE;
+    NvBool bIsBar0Reflect = NV_FALSE;
+    NvBool bIsBar1Reflect = NV_FALSE;
+    NvBool bMapIoSysmem = NV_FALSE;
     RmClient *pClient;
     RsResourceRef *pContextRef;
     RsResourceRef *pMemoryRef;
@@ -140,7 +136,6 @@ memMap_IMPL
     NV_ADDRESS_SPACE effectiveAddrSpace;
     NvBool bBroadcast;
     NvU64 mapLimit;
-    NvBool bIsSysmem = NV_FALSE;
     NvBool bSkipSizeCheck = (DRF_VAL(OS33, _FLAGS, _SKIP_SIZE_CHECK, pMapParams->flags) ==
                              NVOS33_FLAGS_SKIP_SIZE_CHECK_ENABLE);
 
@@ -167,11 +162,37 @@ memMap_IMPL
     NV_ASSERT_OR_RETURN(pMemoryInfo != NULL, NV_ERR_NOT_SUPPORTED);
     pMemDesc = pMemoryInfo->pMemDesc;
 
-    if ((pMemoryInfo->categoryClassId == NV01_MEMORY_SYSTEM_OS_DESCRIPTOR) &&
-        !(memdescGetAddressSpace(pMemDesc) == ADDR_FBMEM &&
-          RMCFG_FEATURE_PLATFORM_MODS))
+    if ((DRF_VAL(OS33, _FLAGS, _BUS, pMapParams->flags) == NVOS33_FLAGS_BUS_PCIE))
     {
-        return NV_ERR_NOT_SUPPORTED;
+        if(!(pSys->getProperty(pSys, PDB_PROP_SYS_ENABLE_RM_TEST_ONLY_CODE)) && gpuIsSelfHosted(pGpu))
+        {
+            NV_PRINTF(LEVEL_ERROR, "In Selfhosted system Pcie bus path cannot be enabled without enabling RM_TEST_ONLY_CODE\n");
+            return NV_ERR_NOT_SUPPORTED;
+        }
+        bIsForcePcie = NV_TRUE;
+    }
+
+    if (pMemoryInfo->categoryClassId == NV01_MEMORY_SYSTEM_OS_DESCRIPTOR)
+    {
+        NvBool isSupported = NV_FALSE;
+        NV_ADDRESS_SPACE addressSpace = memdescGetAddressSpace(pMemDesc);
+
+        if (memdescGetFlag(pMemDesc, MEMDESC_FLAGS_ALLOW_EXT_SYSMEM_USER_CPU_MAPPING))
+        {
+            isSupported = NV_TRUE;
+        }
+
+        if ((addressSpace == ADDR_FBMEM) && RMCFG_FEATURE_MODS_FEATURES)
+        {
+            isSupported = NV_TRUE;
+        }
+
+        if (!isSupported)
+        {
+            NV_PRINTF(LEVEL_ERROR,
+                "CPU mapping not supported for addressSpace: 0x%x\n", addressSpace);
+            return NV_ERR_NOT_SUPPORTED;
+        }
     }
 
     //
@@ -180,13 +201,14 @@ memMap_IMPL
     // allowed to write it in order to initialize memory allocated within the
     // PROTECTED region.
     //
-    // CPU to directly access protected memory is allowed on MODS
+    // CPU to directly access protected memory is allowed on MODS and for TDISP.
     //
     // The check below is for VPR and should be skipped for Hopper CC
     if ((pGpu != NULL) && !gpuIsCCFeatureEnabled(pGpu))
     {
         if ((pMemoryInfo->Flags & NVOS32_ALLOC_FLAGS_PROTECTED) &&
             (pMapParams->protect != NV_PROTECT_WRITEABLE) &&
+            (!gpuIsTdispFeatureEnabled(pGpu)) &&
             ! RMCFG_FEATURE_PLATFORM_MODS)
         {
             return NV_ERR_NOT_SUPPORTED;
@@ -261,63 +283,100 @@ memMap_IMPL
         effectiveAddrSpace = ADDR_SYSMEM;
     }
 
-    bIsSysmem = (effectiveAddrSpace == ADDR_SYSMEM) || (effectiveAddrSpace == ADDR_EGM);
-
-    if (dynamicCast(pMemoryInfo, FlaMemory) != NULL)
+    //
+    // MEMDESC_FLAGS_MAP_SYSCOH_OVER_BAR1 indicates a special mapping type of HW registers,
+    // so map it as device memory (uncached).
+    //
+    NvU32 cachingType = NV_MEMORY_WRITECOMBINED;
+    if (pMemDesc != NULL && !memdescHasSubDeviceMemDescs(pMemDesc))
     {
-        NV_PRINTF(LEVEL_WARNING, "CPU mapping to FLA memory not allowed\n");
-        return NV_ERR_NOT_SUPPORTED;
+        cachingType = memdescGetFlag(pMemDesc, MEMDESC_FLAGS_MAP_SYSCOH_OVER_BAR1) ?
+                      NV_MEMORY_UNCACHED : NV_MEMORY_WRITECOMBINED;
+
+        bIsBar0Reflect = memdescGetFlag(pMemDesc, MEMDESC_FLAGS_BAR0_REFLECT);
+        bIsBar1Reflect = memdescGetFlag(pMemDesc, MEMDESC_FLAGS_BAR1_REFLECT);
+
+        bMapIoSysmem = bIsBar0Reflect || bIsBar1Reflect;
     }
 
     //
     //  NVLINK2 ATS: Coherent NVLINK mappings may be returned if the client
     //    doesn't specifically request PCI-E and if the surface is pitch.
     //
-    if ((pGpu != NULL) && pGpu->getProperty(pGpu, PDB_PROP_GPU_COHERENT_CPU_MAPPING) &&
-        (memdescGetAddressSpace(pMemDesc) == ADDR_FBMEM))
+    if (bMapIoSysmem || ((pGpu != NULL) && pGpu->getProperty(pGpu, PDB_PROP_GPU_COHERENT_CPU_MAPPING) &&
+        (!bIsForcePcie) && (memdescGetAddressSpace(pMemDesc) == ADDR_FBMEM)))
     {
-        NV_ASSERT(pGpu->getProperty(pGpu, PDB_PROP_GPU_ATS_SUPPORTED));
-        if ((memdescGetPteKind(pMemDesc) ==
+        NV_ASSERT(pGpu->getProperty(pGpu, PDB_PROP_GPU_ATS_SUPPORTED) || bMapIoSysmem);
+        if (bMapIoSysmem || ((memdescGetPteKind(pMemDesc) ==
             memmgrGetHwPteKindFromSwPteKind_HAL(pGpu, pMemoryManager, RM_DEFAULT_PTE_KIND)) && // pitch
-            (!memdescGetFlag(memdescGetMemDescFromGpu(pMemDesc, pGpu), MEMDESC_FLAGS_ENCRYPTED)))
+            (!memdescGetFlag(memdescGetMemDescFromGpu(pMemDesc, pGpu), MEMDESC_FLAGS_ENCRYPTED)) &&
+            (!memdescGetFlag(pMemDesc, MEMDESC_FLAGS_ALLOC_AS_LOCALIZED))))
         {
             if (pMapParams->bKernel)
             {
-                rmStatus = kbusMapCoherentCpuMapping_HAL(pGpu,
-                                                         pKernelBus,
-                                                         pMemDesc,
-                                                         pMapParams->offset,
-                                                         pMapParams->length,
-                                                         pMapParams->protect,
-                                                         pMapParams->ppCpuVirtAddr,
-                                                         &priv);
-                if (rmStatus != NV_OK)
-                    return rmStatus;
+                NV_ASSERT_OR_RETURN(!bMapIoSysmem, NV_ERR_NOT_SUPPORTED);
+                NV_ASSERT_OK_OR_RETURN(kbusMapCoherentCpuMapping_HAL(pGpu,
+                                                                     pKernelBus,
+                                                                     pMemDesc,
+                                                                     pMapParams->offset,
+                                                                     pMapParams->length,
+                                                                     pMapParams->protect,
+                                                                     pMapParams->ppCpuVirtAddr,
+                                                                     &priv));
+                // No memarea support for kernel yet
             }
             else
             {
+                MemoryArea memArea;
+                MemoryRange mapRange = mrangeMake(pMapParams->offset, pMapParams->length);
+                MemoryRange curRange;
+                MemoryIterator iterator;
+                NvU64 baseAddr = 0;
+                cachingType = NV_MEMORY_CACHED;
+                if (bMapIoSysmem)
+                {
+                    cachingType = bIsBar0Reflect ? NV_MEMORY_UNCACHED : NV_MEMORY_WRITECOMBINED;
+                }
+                else
+                {
+                    baseAddr = pKernelMemorySystem->coherentCpuFbBase;
+                }
 
-                //
-                // Allocating mapping for user mode client
-                // NOTE: This function intentionally leaves priv uninitialized.
-                //       It simply copies the busAddress [argument 2] into ppCpuVirtAddr.
-                //       During the FD mapping cleanup for bug 1784955, it is expected that
-                //       this function will transition to storing the mapping parameters onto
-                //       the FD.  Also note: All mapping parameters are ignored (!).
-                //
-                //   TODO: refactor this to either use the new osMapMemoryArea interface or unify with kernel in osMapSystemMemory
+                memArea.numRanges = 0;
 
-                rmStatus = NV_OK;
-                *((NvU64*) pMapParams->ppCpuVirtAddr) = ((NvU64) pKernelMemorySystem->coherentCpuFbBase) +
-                    ((NvU64) memdescGetPhysAddr(pMemDesc, AT_CPU, pMapParams->offset));
+                iterator = memdescIteratorInit(pMemDesc, AT_CPU, mapRange);
+
+                while (memoryIteratorNext(&iterator, &curRange))
+                {
+                    memArea.numRanges++;
+                }
+
+                memArea.pRanges = portMemAllocNonPaged(sizeof(MemoryRange) * memArea.numRanges);
+                NV_CHECK_OR_RETURN(LEVEL_INFO, memArea.pRanges != NULL, NV_ERR_NO_MEMORY);
+
+                memArea.numRanges = 0;
+                iterator = memdescIteratorInit(pMemDesc, AT_CPU, mapRange);
+
+                while (memoryIteratorNext(&iterator, &curRange))
+                {
+                    memArea.pRanges[memArea.numRanges] = curRange;
+                    memArea.pRanges[memArea.numRanges].start += baseAddr;
+                    memArea.numRanges++;
+                }
+
+                // TODO: add an API that takes in an iterator instead of a memArea.
+                rmStatus = osMapPciMemoryAreaUser(pGpu->pOsGpuInfo,
+                                                    memArea,
+                                                    pMapParams->protect,
+                                                    cachingType,
+                                                    pMapParams->ppCpuVirtAddr,
+                                                    &priv);
+
+                // Coherent path doesn't need the memArea stored off for unmap
+                portMemFree(memArea.pRanges);
+                
+                NV_CHECK_OK_OR_RETURN(LEVEL_ERROR, rmStatus);
             }
-
-            NV_PRINTF(LEVEL_INFO,
-                      "NVLINK mapping allocated: AtsBase=0x%llx, _pteArray[0]=0x%llx, mappedCpuAddr=0x%llx, length=%d\n",
-                      (NvU64)pKernelMemorySystem->coherentCpuFbBase,
-                      (NvU64)((NvUPtr)pMemDesc->_pteArray[0]),
-                      (*((NvU64 *)(pMapParams->ppCpuVirtAddr))),
-                      (int)pMapParams->length);
 
             rmStatus = CliUpdateDeviceMemoryMapping(pCpuMapping,
                                                     pMapParams->bKernel,
@@ -338,7 +397,7 @@ memMap_IMPL
             //
             // RM should fail gracefully when clients map FB in the Coherent link path with special KIND.
             // There is no GMMU in the Coherent link path, only regular KIND(GMK) is supported and other special
-            // KIND(s) (like encrypted, compressed etc.) are not supported.
+            // KINDs/attributes (like encrypted, compressed, localized etc.) are not supported.
             //
             NV_PRINTF(LEVEL_ERROR, "Need BAR mapping on coherent link! FAIL!!\n");
             return NV_ERR_NOT_SUPPORTED;
@@ -352,17 +411,6 @@ memMap_IMPL
         NvU64 gpuMapLength = 0;
         MemoryArea memArea;
         NvBool bUseMemArea = NV_FALSE;
-
-        //
-        // MEMDESC_FLAGS_MAP_SYSCOH_OVER_BAR1 indicates a special mapping type of HW registers,
-        // so map it as device memory (uncached).
-        //
-        NvU32 cachingType = NV_MEMORY_WRITECOMBINED;
-        if (pMemDesc != NULL && !memdescHasSubDeviceMemDescs(pMemDesc))
-        {
-            cachingType = memdescGetFlag(pMemDesc, MEMDESC_FLAGS_MAP_SYSCOH_OVER_BAR1) ?
-                          NV_MEMORY_UNCACHED : NV_MEMORY_WRITECOMBINED;
-        }
 
         if (!kbusIsBar1PhysicalModeEnabled(pKernelBus))
         {
@@ -501,7 +549,6 @@ memMap_IMPL
         // direct mapping.
         //
         pMapParams->flags = FLD_SET_DRF(OS33, _FLAGS, _MAPPING, _REFLECTED, pMapParams->flags);
-        pMapParams->flags = FLD_SET_DRF_NUM(OS33, _FLAGS, _CACHING_TYPE, cachingType, pMapParams->flags);
 
         if (rmStatus != NV_OK)
             goto _rmMapMemory_pciFail;
@@ -546,7 +593,7 @@ memMap_IMPL
         }
     }
     else
-    if (bIsSysmem)
+    if (effectiveAddrSpace == ADDR_SYSMEM)
     {
         // A client can specify not to map memory by default when
         // calling into RmAllocMemory. In those cases, we don't have
@@ -652,6 +699,9 @@ memUnmap_IMPL
     OBJGPU             *pGpu                = pCpuMapping->pPrivate->pGpu;
     MEMORY_DESCRIPTOR  *pMemDesc            = pMemory->pMemDesc;
 
+    OBJSYS             *pSys                = SYS_GET_INSTANCE();
+    NvBool              bIsForcePcie        = NV_FALSE;
+    NvBool              bMapIoSysmem        = NV_FALSE;
     KernelBus          *pKernelBus          = NULL;
     MemoryManager      *pMemoryManager      = NULL;
 
@@ -661,17 +711,31 @@ memUnmap_IMPL
         pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
     }
 
+    // Must match the selection made in memMap_IMPL.
+    bMapIoSysmem = memdescGetFlag(pMemDesc, MEMDESC_FLAGS_BAR0_REFLECT) ||
+                   memdescGetFlag(pMemDesc, MEMDESC_FLAGS_BAR1_REFLECT);
+
+    if ((DRF_VAL(OS33, _FLAGS, _BUS, pCpuMapping->flags) == NVOS33_FLAGS_BUS_PCIE))
+    {
+        if(!(pSys->getProperty(pSys, PDB_PROP_SYS_ENABLE_RM_TEST_ONLY_CODE)) && gpuIsSelfHosted(pGpu))
+        {
+            NV_PRINTF(LEVEL_ERROR, "In Selfhosted system Pcie bus path cannot be enabled without enabling RM_TEST_ONLY_CODE\n");
+            return NV_ERR_NOT_SUPPORTED;
+        }
+        bIsForcePcie = NV_TRUE;
+    }
+
     if (FLD_TEST_DRF(OS33, _FLAGS, _OS_DESCRIPTOR, _ENABLE, pCpuMapping->flags))
     {
         // Nothing more to do
     }
-    else if ((pGpu != NULL) && pGpu->getProperty(pGpu, PDB_PROP_GPU_COHERENT_CPU_MAPPING) &&
-             (memdescGetAddressSpace(pMemDesc) == ADDR_FBMEM))
+    else if (bMapIoSysmem || ((pGpu != NULL) && pGpu->getProperty(pGpu, PDB_PROP_GPU_COHERENT_CPU_MAPPING) &&
+                               (!bIsForcePcie) && (memdescGetAddressSpace(pMemDesc) == ADDR_FBMEM)))
     {
-        NV_ASSERT(pGpu->getProperty(pGpu, PDB_PROP_GPU_ATS_SUPPORTED));
-        NV_ASSERT((memdescGetPteKind(pMemDesc) ==
-                   memmgrGetHwPteKindFromSwPteKind_HAL(pGpu, pMemoryManager, RM_DEFAULT_PTE_KIND)) && // pitch
-                  (!memdescGetFlag(pMemDesc, MEMDESC_FLAGS_ENCRYPTED)));
+        NV_ASSERT(pGpu->getProperty(pGpu, PDB_PROP_GPU_ATS_SUPPORTED) || bMapIoSysmem);
+        NV_ASSERT(bMapIoSysmem || ((memdescGetPteKind(pMemDesc) ==
+            memmgrGetHwPteKindFromSwPteKind_HAL(pGpu, pMemoryManager, RM_DEFAULT_PTE_KIND)) && // pitch
+            (!memdescGetFlag(pMemDesc, MEMDESC_FLAGS_ENCRYPTED))));
 
         if (pCpuMapping->pPrivate->bKernel)
         {
@@ -679,10 +743,14 @@ memUnmap_IMPL
                                             pCpuMapping->pLinearAddress,
                                             pCpuMapping->pPrivate->pPriv);
         }
-
-        NV_PRINTF(LEVEL_INFO,
-                  "Unmapping from NVLINK handle = 0x%x, addr= 0x%llx\n",
-                  RES_GET_HANDLE(pMemory), (NvU64)pCpuMapping->pLinearAddress);
+        else
+        {
+            RmUnmapBusAperture(pGpu,
+                               pCpuMapping->pLinearAddress,
+                               pCpuMapping->length,
+                               pCpuMapping->pPrivate->bKernel,
+                               pCpuMapping->pPrivate->pPriv);
+        }
 
         //
         // No BAR aperture mapping to delete.
@@ -691,15 +759,13 @@ memUnmap_IMPL
         //
     }
     // System Memory case
-    else if ((pGpu == NULL) || (((memdescGetAddressSpace(pMemDesc) == ADDR_SYSMEM) ||
-                                  (memdescGetAddressSpace(pMemDesc) == ADDR_EGM)) &&
+    else if ((pGpu == NULL) || ((memdescGetAddressSpace(pMemDesc) == ADDR_SYSMEM) &&
                                  FLD_TEST_DRF(OS33, _FLAGS, _MAPPING, _DIRECT, pCpuMapping->flags)))
     {
         if (FLD_TEST_DRF(OS33, _FLAGS, _MAPPING, _DIRECT, pCpuMapping->flags))
         {
             memdescUnmap(pMemDesc,
                          pCpuMapping->pPrivate->bKernel,
-                         pCpuMapping->processId,
                          pCpuMapping->pLinearAddress,
                          pCpuMapping->pPrivate->pPriv);
         }
@@ -717,8 +783,10 @@ memUnmap_IMPL
         if (!kbusIsBar1PhysicalModeEnabled(pKernelBus))
         {
             {
+                MEMORY_DESCRIPTOR *pMemDesc = memdescGetMemDescFromGpu(pMemory->pMemDesc, pGpu);
+
                 kbusUnmapFbAperture_HAL(pGpu, pKernelBus,
-                                          pMemory->pMemDesc,
+                                          pMemDesc,
                                           pCpuMapping->pPrivate->memArea,
                                           BUS_MAP_FB_FLAGS_MAP_UNICAST);
             }
@@ -1287,6 +1355,17 @@ rmapiUnmapFromCpuWithSecInfo
     {
         rmapiEpilogue(pRmApi, &rmApiContext);
         return NV_OK;
+    }
+
+    //
+    // RTD3 uses RMAPI_GPU_LOCK_INTERNAL without holding the API lock. Correct
+    // the state initialized from that interface before Resource Server handles
+    // the unmap operation.
+    //
+    if (rmapiInRtd3PmPath())
+    {
+        lockInfo.flags |= RM_LOCK_FLAGS_NO_API_LOCK;
+        lockInfo.state &= ~RM_LOCK_STATES_API_LOCK_ACQUIRED;
     }
 
     LOCK_METER_DATA(UNMAPMEM, flags, 0, 0);

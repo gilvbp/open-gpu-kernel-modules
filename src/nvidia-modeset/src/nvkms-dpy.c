@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2005-2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2005-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -22,8 +22,10 @@
  */
 
 #include "dp/nvdp-device.h"
+#include "dp/nvdp-connector.h"
 #include "dp/nvdp-connector-event-sink.h"
 
+#include "nvkms-api-types.h"
 #include "nvkms-evo.h"
 #include "nvkms-dpy.h"
 #include "nvkms-dpy-override.h"
@@ -44,12 +46,30 @@
 #include "timing/dpsdp.h"
 
 #include "displayport/displayport.h"
+#include "timing/nvtiming.h"
 
 #include <ctrl/ctrl0073/ctrl0073dfp.h> // NV0073_CTRL_DFP_FLAGS_*
 #include <ctrl/ctrl0073/ctrl0073dp.h> // NV0073_CTRL_CMD_DP_GET_LINK_CONFIG_*
 
+
+
+#include "ctrl/ctrla083.h" // NVA083_CTRL_CMD_VIRTUAL_DISPLAY_GET_DEFAULT_EDID
+
 #define TMDS_SINGLE_LINK_PCLK_MAX 165000
 #define TMDS_DUAL_LINK_PCLK_MAX 330000
+
+#define EDID_V1_HEADER_LENGTH          0x08
+
+#define EDID_V1_INDEX_VERSION          0x12
+#define EDID_V1_VERSION_NUMBER         0x01
+
+#define DISPLAYID_V2_HEADER_LENGTH     0x04
+
+#define DISPLAYID_V2_VERSION_INDEX     0x00
+#define DISPLAYID_V2_VERSION_NUMBER    0x20
+
+static const NvU8 EDID_V1_HEADER[EDID_V1_HEADER_LENGTH] =
+    { 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00 };
 
 static void DpyGetDynamicDfpProperties(
     NVDpyEvoPtr pDpyEvo,
@@ -75,6 +95,9 @@ static void ClearEdid                     (NVDpyEvoPtr pDpyEvo, const NvBool bSe
 static void ClearCustomEdid               (const NVDpyEvoRec *pDpyEvo);
 static void WriteEdidToResman             (const NVDpyEvoRec *pDpyEvo,
                                            const NVEdidRec *pEdid);
+static NvBool ReadAndValidateNativeDID    (const NVDpyEvoRec *pDpyEvo,
+                                           NVEdidRec *pEdid,
+                                           NVEvoInfoStringPtr pInfoString);
 static void PatchAndParseEdid             (const NVDpyEvoRec *pDpyEvo,
                                            NVEdidPtr pEdid,
                                            NVParsedEdidEvoPtr,
@@ -89,13 +112,19 @@ static void AssignDpyEvoName              (NVDpyEvoPtr pDpyEvo);
 
 static NvBool IsConnectorTMDS             (NVConnectorEvoPtr);
 
-
 static void DpyDisconnectEvo(NVDpyEvoPtr pDpyEvo, const NvBool bSendHdmiCapsToRm)
 {
     NVDispEvoPtr pDispEvo = pDpyEvo->pDispEvo;
 
     pDispEvo->connectedDisplays =
         nvDpyIdListMinusDpyId(pDispEvo->connectedDisplays, pDpyEvo->id);
+
+    /* Report video extcon disconnect for TMDS (HDMI) connectors */
+    nvHdmiReportExtconVideoState(pDpyEvo->pConnectorEvo, FALSE);
+
+    if (nvDpyUsesDPLib(pDpyEvo) && !nvDpyEvoIsDPMST(pDpyEvo)) {
+        nvDPSetClientForcedConnected(pDpyEvo->pConnectorEvo, FALSE);
+    }
 
     ClearEdid(pDpyEvo, bSendHdmiCapsToRm);
 }
@@ -109,6 +138,14 @@ static NvBool DpyConnectEvo(
     pDispEvo->connectedDisplays =
         nvAddDpyIdToDpyIdList(pDpyEvo->id, pDispEvo->connectedDisplays);
 
+    /* Report video extcon connect for TMDS (HDMI) connectors */
+    nvHdmiReportExtconVideoState(pDpyEvo->pConnectorEvo, TRUE);
+
+    if (nvDpyUsesDPLib(pDpyEvo) && !nvDpyEvoIsDPMST(pDpyEvo)) {
+        nvDPSetClientForcedConnected(pDpyEvo->pConnectorEvo,
+                                        pParams->request.forceConnected);
+    }
+
     DpyGetDynamicDfpProperties(pDpyEvo, pParams->request.disableACPIBrightnessHotkeys);
     nvDPGetDpyGUID(pDpyEvo);
 
@@ -119,9 +156,10 @@ static NvBool DpyConnectEvo(
         }
     } else {
         ReadAndApplyEdidEvo(pDpyEvo, pParams);
+        nvHdmiRefreshScdcSrcTestConfig(pDpyEvo);
     }
 
-    nvUpdateInfoFrames(pDpyEvo);
+    nvUpdateInfoFrames(pDpyEvo, FALSE);
 
     return TRUE;
 }
@@ -184,30 +222,63 @@ static void DpyAssignColorSpaceCaps(NVDpyEvoPtr pDpyEvo,
     pDpyEvo->colorSpaceCaps.ycbcr444Capable = ycbr444_cap;
 }
 
+typedef enum {
+    NVKMS_OVERRIDE_NONE,
+    NVKMS_OVERRIDE_EDID,
+    NVKMS_OVERRIDE_NATIVE_DID,    
+} NvKmsMetadataOverrideType;
 
-
-static NvBool GetEdidOverride(
+static NvKmsMetadataOverrideType GetDisplayMetadataOverride(
     const struct NvKmsQueryDpyDynamicDataRequest *pRequest,
     NVEdidRec *pEdid)
 {
     if ((pRequest == NULL) ||
-        !pRequest->overrideEdid ||
+        !pRequest->overrideMetadata ||
         (pRequest->edid.bufferSize == 0) ||
         (pRequest->edid.bufferSize > sizeof(pRequest->edid.buffer))) {
-        return FALSE;
+        return NVKMS_OVERRIDE_NONE;
     }
 
     pEdid->buffer = nvAlloc(pRequest->edid.bufferSize);
 
     if (pEdid->buffer == NULL) {
-        return FALSE;
+        return NVKMS_OVERRIDE_NONE;
     }
 
     nvkms_memcpy(pEdid->buffer, pRequest->edid.buffer, pRequest->edid.bufferSize);
 
     pEdid->length = pRequest->edid.bufferSize;
 
-    return TRUE;
+    // Check for EDID header
+    if (pEdid->length <= EDID_V1_INDEX_VERSION) {
+        goto displayid;
+    }
+
+    if (nvkms_memcmp(&EDID_V1_HEADER, pEdid->buffer, EDID_V1_HEADER_LENGTH)) {
+        goto displayid;
+    }
+
+    if (pEdid->buffer[EDID_V1_INDEX_VERSION] == EDID_V1_VERSION_NUMBER) {
+        return NVKMS_OVERRIDE_EDID;
+    }
+
+displayid:
+    // Check for DisplayID header
+    if (pEdid->length < DISPLAYID_V2_HEADER_LENGTH) {
+        goto fail;
+    }
+
+    if ((pEdid->buffer[DISPLAYID_V2_VERSION_INDEX] & 0xf0) ==
+         DISPLAYID_V2_VERSION_NUMBER) {
+        return NVKMS_OVERRIDE_NATIVE_DID;
+    }
+
+fail:
+    nvFree(pEdid->buffer);
+    pEdid->length = 0;
+    pEdid->buffer = NULL;
+
+    return NVKMS_OVERRIDE_NONE;
 }
 
 /*!
@@ -223,26 +294,48 @@ NvBool nvDpyReadAndParseEdidEvo(
     NVParsedEdidEvoPtr *ppParsedEdid,
     NVEvoInfoStringPtr pInfoString)
 {
-    NvBool ignoreEdid = FALSE;
+    NvBool ignoreMetadata = FALSE;
     NvBool ignoreEdidChecksum = FALSE;
+    NvKmsMetadataOverrideType metadataOverride = NVKMS_OVERRIDE_NONE;
 
     if (pRequest != NULL) {
-        ignoreEdid = pRequest->ignoreEdid;
+        ignoreMetadata = pRequest->ignoreMetadata;
         ignoreEdidChecksum = pRequest->ignoreEdidChecksum;
     }
 
     nvkms_memset(pEdid, 0, sizeof(*pEdid));
 
-    /* Just return an empty EDID if requested. */
-    if (ignoreEdid) {
+    /* Just return empty metadata if requested. */
+    if (ignoreMetadata) {
         return TRUE;
     }
 
-    /* Load any custom EDID, (or see if DP lib has EDID) */
     ClearCustomEdid(pDpyEvo);
 
-    if ((pRequest && GetEdidOverride(pRequest, pEdid)) ||
-        ReadEdidFromDP(pDpyEvo, pEdid)) {
+    /* Load any custom metadata, if available */
+    metadataOverride = GetDisplayMetadataOverride(pRequest, pEdid);
+        
+    /*
+     * This will handle the case where the metadata override contains a
+     * DisplayID blob
+     */
+    if ((metadataOverride != NVKMS_OVERRIDE_EDID) &&
+        ReadAndValidateNativeDID(pDpyEvo, pEdid, pInfoString)) {
+
+        goto patchAndParseEdid;
+    }
+
+    /*
+     * If we failed to validate a native DisplayID override, do not
+     * attempt to read an EDID.
+     */
+    if (metadataOverride == NVKMS_OVERRIDE_NATIVE_DID) {
+        goto fail;
+    }
+
+    /* At this point, we do not have native DisplayID available. */
+
+    if ((metadataOverride == NVKMS_OVERRIDE_EDID) || ReadEdidFromDP(pDpyEvo, pEdid)) {
         /* XXX [VSM] Write, clear and re-read the EDID to/from RM here to make
          * sure RM and X agree on the final EDID bits.  Once RM no longer
          * parses the EDID, we can avoid doing this for DP devices.
@@ -271,6 +364,7 @@ validateEdid:
         goto fail;
     }
 
+patchAndParseEdid:
     *ppParsedEdid = nvCalloc(1, sizeof(**ppParsedEdid));
     if (*ppParsedEdid == NULL) {
         goto fail;
@@ -281,7 +375,6 @@ validateEdid:
     return TRUE;
 
 fail:
-
     /* We failed to read a valid EDID.  Free any EDID buffer allocated above. */
     nvFree(pEdid->buffer);
     pEdid->buffer = NULL;
@@ -298,6 +391,10 @@ static void AssignIsVrHmd(NVDpyEvoRec *pDpyEvo)
     NvU32 ret;
 
     pDpyEvo->isVrHmd = FALSE;
+
+    if (pDevEvo->displaylessHw) {
+        return;
+    }
 
     if (!pDpyEvo->parsedEdid.valid) {
         return;
@@ -361,6 +458,7 @@ static void ApplyNewEdid(
     }
     pDpyEvo->edid.buffer = pEdid->buffer;
     pDpyEvo->edid.length = pEdid->length;
+    pDpyEvo->edid.isNativeDID = pEdid->isNativeDID;
 
     if (pParsedEdid != NULL) {
         nvkms_memcpy(&pDpyEvo->parsedEdid, pParsedEdid,
@@ -388,6 +486,11 @@ static void ApplyNewEdid(
          * Check HDMI VRR capability
          */
         nvDpyUpdateHdmiVRRCaps(pDpyEvo);
+
+        /*
+         * Check HDMI ALLM capability from EDID HF-VSDB
+         */
+        nvDpyUpdateHdmiAllmCaps(pDpyEvo);
     }
 
     if (pDpyEvo->pConnectorEvo->legacyType ==
@@ -418,7 +521,6 @@ static NvBool ReadDSITimingsFromResman(
 
     NVDispEvoPtr pDispEvo = pDpyEvo->pDispEvo;
     NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
-    dsiModeTimingParams.subDeviceInstance = pDispEvo->displayOwner;
 
     /*
      * Currently displayId must be hardcoded to 0 to receive timings from RM.
@@ -457,7 +559,8 @@ static NvBool ReadDSITimingsFromResman(
                        dsiModeTimingParams.vSyncWidth +
                        dsiModeTimingParams.vBackPorch;
 
-    pTimings->pclk = HzToKHz(dsiModeTimingParams.pclkHz) / 10;
+    pTimings->pclk1khz = HzToKHz(dsiModeTimingParams.pclkHz);
+    pTimings->pclk = pTimings->pclk1khz / 10;
 
     // DSI only supports RGB444
     *pBpc = dsiModeTimingParams.bpp / 3;
@@ -549,7 +652,6 @@ static NvBool ReadDPSerializerTimings(
     NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
     NvU32 ret;
 
-    timingParams.subDeviceInstance = pDispEvo->displayOwner;
     timingParams.displayId = nvDpyIdToNvU32(pDpyEvo->pConnectorEvo->displayId);
     timingParams.stream = pDpyEvo->dp.serializerStreamIndex;
 
@@ -589,7 +691,8 @@ static NvBool ReadDPSerializerTimings(
     pTimings->VTotal = timingParams.vActive + timingParams.vFrontPorch +
                        timingParams.vSyncWidth + timingParams.vBackPorch;
 
-    pTimings->pclk = timingParams.pclkKHz / 10;
+    pTimings->pclk1khz = timingParams.pclkKHz;
+    pTimings->pclk = pTimings->pclk1khz / 10;
     pTimings->etc.rrx1k = timingParams.rrx1k;
 
     *pBpc = 0;
@@ -629,7 +732,7 @@ static void ReadAndApplyEdidEvo(
     struct NvKmsQueryDpyDynamicDataParams *pParams)
 {
     const struct NvKmsQueryDpyDynamicDataRequest *pRequest = NULL;
-    NVEdidRec edid = {NULL, 0};
+    NVEdidRec edid = {NULL, 0, FALSE};
     NVParsedEdidEvoPtr pParsedEdid = NULL;
     NVEvoInfoStringRec infoString;
     NvBool readSuccess;
@@ -649,7 +752,7 @@ static void ReadAndApplyEdidEvo(
     if (pParams != NULL) {
         pParams->reply.edid.valid = readSuccess;
     }
-
+    
     if (EdidHasChanged(pDpyEvo, &edid, pParsedEdid)) {
         /*
          * Do not plumb pRequest into ApplyNewEdid().  This helps ensure that
@@ -663,8 +766,120 @@ static void ReadAndApplyEdidEvo(
                      &infoString);
     } else {
         nvFree(edid.buffer);
+
+        if (pDpyEvo->hotplugged) {
+            /*
+             * If the display has an unhandled hotplug, re-probe
+             * the maximum pixel clock. This can change even if the
+             * EDID remains the same if e.g. the display becomes FRL
+             * capable, a passive DP adapter is being used, etc. 
+             * Note that this also takes care of HDMI FRL link re-assessment
+             * on hotplugs.
+             */
+            nvDpyProbeMaxPixelClock(pDpyEvo);
+        } else if (nvDpyIsHdmiEvo(pDpyEvo) &&
+            nvHdmiDpySupportsFrl(pDpyEvo) &&
+            pDpyEvo->hdmi.reassessFrlLinkCaps) {
+            /*
+             * Although there’s no change in EDID and no hotplug, if there was 
+             * still a re-training request, reassess the FRL link.
+             */
+            nvHdmiFrlAssessLink(pDpyEvo);
+        }
     }
+
+    pDpyEvo->hdmi.reassessFrlLinkCaps = FALSE;
+    pDpyEvo->hotplugged = FALSE;
+
     nvFree(pParsedEdid);
+}
+
+typedef enum {
+    NV_EVO_PASSIVE_DP_DONGLE_UNUSED,
+    NV_EVO_PASSIVE_DP_DONGLE_DP2DVI,
+    NV_EVO_PASSIVE_DP_DONGLE_DP2HDMI_TYPE_1,
+    NV_EVO_PASSIVE_DP_DONGLE_DP2HDMI_TYPE_2,
+} NVEvoPassiveDpDongleType;
+
+/*!
+ * Query RM for the passive Displayport dongle type; this can influence
+ * the maximum pixel clock allowed on that display.
+ */
+static NVEvoPassiveDpDongleType
+DpyGetPassiveDpDongleType(const NVDpyEvoRec *pDpyEvo,
+                          NvU32 *passiveDpDongleMaxPclkKHz)
+{
+    NV0073_CTRL_DFP_GET_DISPLAYPORT_DONGLE_INFO_PARAMS params = { 0 };
+    NvU32 ret;
+    NVConnectorEvoPtr pConnectorEvo = pDpyEvo->pConnectorEvo;
+    NVDispEvoPtr pDispEvo = pDpyEvo->pDispEvo;
+    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
+
+    NVEvoPassiveDpDongleType passiveDpDongleType =
+        NV_EVO_PASSIVE_DP_DONGLE_UNUSED;
+
+    // The rmcontrol below fails if we try querying the dongle info on
+    // non-TMDS connectors.
+    if (!IsConnectorTMDS(pConnectorEvo)) {
+        return passiveDpDongleType;
+    }
+
+    params.displayId = nvDpyIdToNvU32(pConnectorEvo->displayId);
+    params.flags = 0;
+
+    ret = nvRmApiControl(nvEvoGlobal.clientHandle,
+                         pDevEvo->displayCommonHandle,
+                         NV0073_CTRL_CMD_DFP_GET_DISPLAYPORT_DONGLE_INFO,
+                         &params, sizeof(params));
+
+    if (ret != NVOS_STATUS_SUCCESS) {
+        nvEvoLogDisp(pDispEvo, EVO_LOG_ERROR,
+                     "Failure reading DP dongle info "
+                     "for display device %s.", pDpyEvo->name);
+        return passiveDpDongleType;
+    }
+
+    if (FLD_TEST_DRF(0073_CTRL_DFP,
+                     _GET_DISPLAYPORT_DONGLE_INFO_FLAGS,
+                     _ATTACHED, _TRUE, params.flags))
+    {
+        if (FLD_TEST_DRF(0073_CTRL_DFP,
+                         _GET_DISPLAYPORT_DONGLE_INFO_FLAGS, _TYPE, _DP2DVI,
+                         params.flags)) {
+
+            passiveDpDongleType = NV_EVO_PASSIVE_DP_DONGLE_DP2DVI;
+
+            if (passiveDpDongleMaxPclkKHz) {
+                *passiveDpDongleMaxPclkKHz = TMDS_SINGLE_LINK_PCLK_MAX;
+            }
+        } else if (FLD_TEST_DRF(0073_CTRL_DFP,
+                                _GET_DISPLAYPORT_DONGLE_INFO_FLAGS, _TYPE, _DP2HDMI,
+                                params.flags)) {
+            if (FLD_TEST_DRF(0073_CTRL_DFP,
+                             _GET_DISPLAYPORT_DONGLE_INFO_FLAGS_DP2TMDS_DONGLE, _TYPE, _1,
+                             params.flags)) {
+
+                passiveDpDongleType = NV_EVO_PASSIVE_DP_DONGLE_DP2HDMI_TYPE_1;
+
+                if (passiveDpDongleMaxPclkKHz) {
+                    *passiveDpDongleMaxPclkKHz = params.maxTmdsClkRateHz / 1000;
+                }
+            } else if (FLD_TEST_DRF(0073_CTRL_DFP,
+                                    _GET_DISPLAYPORT_DONGLE_INFO_FLAGS_DP2TMDS_DONGLE, _TYPE, _2,
+                                    params.flags)) {
+
+                passiveDpDongleType = NV_EVO_PASSIVE_DP_DONGLE_DP2HDMI_TYPE_2;
+
+                if (passiveDpDongleMaxPclkKHz) {
+                    *passiveDpDongleMaxPclkKHz = params.maxTmdsClkRateHz / 1000;
+                }
+            }
+            // For other dongle types: LFH_DVI (DMS59-DVI) and LFH_VGA (DMS59-VGA) breakout dongles,
+            // We consider them as native connection, hence we don't track passiveDpDongleType here
+        }
+    }
+
+    return passiveDpDongleType;
 }
 
 /*!
@@ -687,15 +902,19 @@ void nvDpyProbeMaxPixelClock(NVDpyEvoPtr pDpyEvo)
     NVDispEvoPtr pDispEvo = pDpyEvo->pDispEvo;
     NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
     NVConnectorEvoPtr pConnectorEvo = pDpyEvo->pConnectorEvo;
-    NvU32 displayOwner = pDispEvo->displayOwner;
     NVEvoPassiveDpDongleType passiveDpDongleType;
     NV0073_CTRL_SPECIFIC_GET_PCLK_LIMIT_PARAMS params = { 0 };
     NvU32 passiveDpDongleMaxPclkKHz;
 
+    if (pDevEvo->displaylessHw) {
+        pDpyEvo->maxPixelClockKHz = pDpyEvo->parsedEdid.limits.max_pclk_10khz * 10;
+        pDpyEvo->maxSingleLinkPixelClockKHz = pDpyEvo->maxPixelClockKHz;
+        return;
+    }
+
     /* First, get the RM-reported value. */
 
     params.displayId = nvDpyIdToNvU32(pDpyEvo->pConnectorEvo->displayId);
-    params.subDeviceInstance = pDispEvo->displayOwner;
 
     ret = nvRmApiControl(nvEvoGlobal.clientHandle,
                          pDevEvo->displayCommonHandle,
@@ -738,7 +957,7 @@ void nvDpyProbeMaxPixelClock(NVDpyEvoPtr pDpyEvo)
      */
     if (pDevEvo->gpus != NULL) {
 
-        NVEvoSorCaps *sorCaps = pDevEvo->gpus[displayOwner].capabilities.sor;
+        NVEvoSorCaps *sorCaps = pDevEvo->capabilities.sor;
         NvU32 orIndex = pConnectorEvo->or.primary;
 
         if (NV0073_CTRL_SYSTEM_GET_CAP(pDevEvo->commonCapsBits,
@@ -754,7 +973,8 @@ void nvDpyProbeMaxPixelClock(NVDpyEvoPtr pDpyEvo)
         if (nvDpyIsHdmiEvo(pDpyEvo)) {
             pDpyEvo->maxPixelClockKHz =
                 pDpyEvo->maxSingleLinkPixelClockKHz =
-                sorCaps[orIndex].maxTMDSClkKHz;
+                nvHdmiTmdsGetPixelClockKHz(pDpyEvo,
+                                           sorCaps[orIndex].maxTMDSClkKHz);
 
             nvkms_memset(&pDpyEvo->hdmi.srcCaps, 0, sizeof(pDpyEvo->hdmi.srcCaps));
             nvkms_memset(&pDpyEvo->hdmi.sinkCaps, 0, sizeof(pDpyEvo->hdmi.sinkCaps));
@@ -825,7 +1045,7 @@ void nvDpyProbeMaxPixelClock(NVDpyEvoPtr pDpyEvo)
      * these dongles is in use, and override the limit accordingly.
      */
     passiveDpDongleType =
-        nvDpyGetPassiveDpDongleType(pDpyEvo, &passiveDpDongleMaxPclkKHz);
+        DpyGetPassiveDpDongleType(pDpyEvo, &passiveDpDongleMaxPclkKHz);
 
     if (passiveDpDongleType != NV_EVO_PASSIVE_DP_DONGLE_UNUSED) {
         pDpyEvo->maxPixelClockKHz = NV_MIN(passiveDpDongleMaxPclkKHz,
@@ -897,89 +1117,6 @@ static NvBool IsConnectorTMDS(NVConnectorEvoPtr pConnectorEvo)
              (protocol == NV0073_CTRL_SPECIFIC_OR_PROTOCOL_SOR_SINGLE_TMDS_B) ||
              (protocol == NV0073_CTRL_SPECIFIC_OR_PROTOCOL_SOR_DUAL_TMDS)));
 }
-
-/*!
- * Query RM for the passive Displayport dongle type; this can influence
- * the maximum pixel clock allowed on that display.
- */
-NVEvoPassiveDpDongleType
-nvDpyGetPassiveDpDongleType(const NVDpyEvoRec *pDpyEvo,
-                            NvU32 *passiveDpDongleMaxPclkKHz)
-{
-    NV0073_CTRL_DFP_GET_DISPLAYPORT_DONGLE_INFO_PARAMS params = { 0 };
-    NvU32 ret;
-    NVConnectorEvoPtr pConnectorEvo = pDpyEvo->pConnectorEvo;
-    NVDispEvoPtr pDispEvo = pDpyEvo->pDispEvo;
-    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
-
-    NVEvoPassiveDpDongleType passiveDpDongleType =
-        NV_EVO_PASSIVE_DP_DONGLE_UNUSED;
-
-    // The rmcontrol below fails if we try querying the dongle info on
-    // non-TMDS connectors.
-    if (!IsConnectorTMDS(pConnectorEvo)) {
-        return passiveDpDongleType;
-    }
-
-    params.displayId = nvDpyIdToNvU32(pConnectorEvo->displayId);
-    params.subDeviceInstance = pDispEvo->displayOwner;
-    params.flags = 0;
-
-    ret = nvRmApiControl(nvEvoGlobal.clientHandle,
-                         pDevEvo->displayCommonHandle,
-                         NV0073_CTRL_CMD_DFP_GET_DISPLAYPORT_DONGLE_INFO,
-                         &params, sizeof(params));
-
-    if (ret != NVOS_STATUS_SUCCESS) {
-        nvEvoLogDisp(pDispEvo, EVO_LOG_ERROR,
-                     "Failure reading DP dongle info "
-                     "for display device %s.", pDpyEvo->name);
-        return passiveDpDongleType;
-    }
-
-    if (FLD_TEST_DRF(0073_CTRL_DFP,
-                     _GET_DISPLAYPORT_DONGLE_INFO_FLAGS,
-                     _ATTACHED, _TRUE, params.flags))
-    {
-        if (FLD_TEST_DRF(0073_CTRL_DFP,
-                         _GET_DISPLAYPORT_DONGLE_INFO_FLAGS, _TYPE, _DP2DVI,
-                         params.flags)) {
-
-            passiveDpDongleType = NV_EVO_PASSIVE_DP_DONGLE_DP2DVI;
-
-            if (passiveDpDongleMaxPclkKHz) {
-                *passiveDpDongleMaxPclkKHz = TMDS_SINGLE_LINK_PCLK_MAX;
-            }
-        } else if (FLD_TEST_DRF(0073_CTRL_DFP,
-                                _GET_DISPLAYPORT_DONGLE_INFO_FLAGS, _TYPE, _DP2HDMI,
-                                params.flags)) {
-            if (FLD_TEST_DRF(0073_CTRL_DFP,
-                             _GET_DISPLAYPORT_DONGLE_INFO_FLAGS_DP2TMDS_DONGLE, _TYPE, _1,
-                             params.flags)) {
-
-                passiveDpDongleType = NV_EVO_PASSIVE_DP_DONGLE_DP2HDMI_TYPE_1;
-
-                if (passiveDpDongleMaxPclkKHz) {
-                    *passiveDpDongleMaxPclkKHz = params.maxTmdsClkRateHz / 1000;
-                }
-            } else if (FLD_TEST_DRF(0073_CTRL_DFP,
-                                    _GET_DISPLAYPORT_DONGLE_INFO_FLAGS_DP2TMDS_DONGLE, _TYPE, _2,
-                                    params.flags)) {
-
-                passiveDpDongleType = NV_EVO_PASSIVE_DP_DONGLE_DP2HDMI_TYPE_2;
-
-                if (passiveDpDongleMaxPclkKHz) {
-                    *passiveDpDongleMaxPclkKHz = params.maxTmdsClkRateHz / 1000;
-                }
-            }
-            // For other dongle types: LFH_DVI (DMS59-DVI) and LFH_VGA (DMS59-VGA) breakout dongles,
-            // We consider them as native connection, hence we don't track passiveDpDongleType here
-        }
-    }
-
-    return passiveDpDongleType;
-}
-
 
 /*!
  * Validate an NVKMS client-specified NvKmsModeValidationFrequencyRanges.
@@ -1176,7 +1313,68 @@ static NvBool ReadEdidFromDP(const NVDpyEvoRec *pDpyEvo, NVEdidPtr pEdid)
 
 } // ReadEdidFromDP()
 
+static NvBool DisplaylessReadEdidFromResman(const NVDpyEvoRec *pDpyEvo, NVEdidPtr pEdid,
+                                            NvKmsEdidReadMode readMode)
+{
+    NVA083_CTRL_VIRTUAL_DISPLAY_GET_DEFAULT_EDID_PARAMS getDefaultEdidParams = { 0 };
+    NVDispEvoPtr pDispEvo = pDpyEvo->pDispEvo;
+    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
+    NvBool success = FALSE;
+    NvU32 ret;
 
+    getDefaultEdidParams.pEdidBuffer = NULL;
+    getDefaultEdidParams.edidSize = 0;
+    getDefaultEdidParams.connectorType = 0;
+
+    ret = nvRmApiControl(nvEvoGlobal.clientHandle,
+                     pDevEvo->displaylessHandle,
+                     NVA083_CTRL_CMD_VIRTUAL_DISPLAY_GET_DEFAULT_EDID,
+                     &getDefaultEdidParams, sizeof(getDefaultEdidParams));
+
+    if (ret != NVOS_STATUS_SUCCESS) {
+        nvEvoLogDisp(pDispEvo, EVO_LOG_ERROR,
+            "Failed to fetch default displayless EDID, error %d", ret);
+        goto done;
+    }
+
+    getDefaultEdidParams.pEdidBuffer = nvCalloc(getDefaultEdidParams.edidSize, 1);
+    if (getDefaultEdidParams.pEdidBuffer == NULL) {
+        goto done;
+    }
+
+    ret = nvRmApiControl(nvEvoGlobal.clientHandle,
+                     pDevEvo->displaylessHandle,
+                     NVA083_CTRL_CMD_VIRTUAL_DISPLAY_GET_DEFAULT_EDID,
+                     &getDefaultEdidParams, sizeof(getDefaultEdidParams));
+
+    if (ret != NVOS_STATUS_SUCCESS) {
+        nvEvoLogDisp(pDispEvo, EVO_LOG_ERROR,
+            "Failed to fetch default displayless EDID, error %d", ret);
+        goto done;
+    }
+
+    pEdid->buffer = nvCalloc(getDefaultEdidParams.edidSize, 1);
+    if (pEdid->buffer == NULL) {
+        goto done;
+    }
+
+    nvkms_memcpy(pEdid->buffer, (NvU8 *)getDefaultEdidParams.pEdidBuffer,
+                 getDefaultEdidParams.edidSize);
+    pEdid->length = getDefaultEdidParams.edidSize;
+
+    success = TRUE;
+
+ done:
+
+    nvFree(getDefaultEdidParams.pEdidBuffer);
+
+    if (!success) {
+        nvEvoLogDisp(pDispEvo, EVO_LOG_WARN,
+                     "Unable to read EDID for display device %s",
+                     pDpyEvo->name);
+    }
+    return success;
+}
 
 /*
  * ReadEdidFromResman() - query the EDID for the specified display device
@@ -1192,6 +1390,10 @@ static NvBool ReadEdidFromResman(const NVDpyEvoRec *pDpyEvo, NVEdidPtr pEdid,
     int retryEdidReadCount = 0;
     NvBool success = FALSE;
 
+    if (pDevEvo->displaylessHw) {
+        return DisplaylessReadEdidFromResman(pDpyEvo, pEdid, readMode);
+    }
+
     if (nvDpyEvoIsDPMST(pDpyEvo)) {
         // RM doesn't track this device, so leave the EDID alone.
         return TRUE;
@@ -1204,7 +1406,6 @@ static NvBool ReadEdidFromResman(const NVDpyEvoRec *pDpyEvo, NVEdidPtr pEdid,
 
  query_edid:
 
-    getEdidParams->subDeviceInstance = pDispEvo->displayOwner;
     getEdidParams->displayId = nvDpyEvoGetConnectorId(pDpyEvo);
     getEdidParams->flags = NV0073_CTRL_SPECIFIC_GET_EDID_FLAGS_COPY_CACHE_NO;
 
@@ -1377,6 +1578,14 @@ static NvBool ValidateEdid(const NVDpyEvoRec *pDpyEvo, NVEdidPtr pEdid,
 
     status &= ~(NVT_EDID_VALIDATION_ERR_MASK(NVT_EDID_VALIDATION_ERR_EXT_DTD));
 
+    /*
+     * If the range limits descriptor is bad, there is an error with either the vfreq or hfreq range.
+     * This will be handled either at EDID parse time by NvTiming_CalculateEDIDLimits(), or at mode
+     * validation time given the client does not override the relevant checks. So, we can safely
+     * ignore this error here.
+     */
+    status &= ~(NVT_EDID_VALIDATION_ERR_MASK(NVT_EDID_VALIDATION_ERR_RANGE_LIMIT));
+
     return (status == 0);
 }
 
@@ -1424,6 +1633,11 @@ static void LogEdid(NVDpyEvoPtr pDpyEvo, NVEvoInfoStringPtr pInfoString)
 {
     int k;
     NVParsedEdidEvoPtr pParsedEdid;
+    const char *descriptorName = "EDID";
+
+    if (pDpyEvo->parsedEdid.valid && pDpyEvo->edid.isNativeDID) {
+        descriptorName = "Native DisplayID";
+    }
 
     static const struct {
         NVT_TIMING_TYPE type;
@@ -1530,21 +1744,28 @@ static void LogEdid(NVDpyEvoPtr pDpyEvo, NVEvoInfoStringPtr pInfoString)
 
     nvEvoLogInfoString(pInfoString, "");
     nvEvoLogInfoString(pInfoString,
-                       "--- EDID for %s ---", pDpyEvo->name);
+                       "--- %s for %s ---", descriptorName, pDpyEvo->name);
 
     if (!pDpyEvo->parsedEdid.valid) {
         nvEvoLogInfoString(pInfoString, "");
-        nvEvoLogInfoString(pInfoString, "No EDID Available.");
+        nvEvoLogInfoString(pInfoString, "No %s Available.", descriptorName);
         nvEvoLogInfoString(pInfoString, "");
         goto done;
     }
 
     pParsedEdid = &pDpyEvo->parsedEdid;
 
-    nvEvoLogInfoString(pInfoString,
-                       "EDID Version                 : %d.%d",
-                       pParsedEdid->info.version >> 8,
-                       pParsedEdid->info.version & 0xff);
+    if (!pDpyEvo->edid.isNativeDID) {
+        nvEvoLogInfoString(pInfoString,
+                           "EDID Version                 : %d.%d",
+                           pParsedEdid->info.version >> 8,
+                           pParsedEdid->info.version & 0xff);
+    } else {
+        nvEvoLogInfoString(pInfoString,
+                           "Native DisplayID Version     : %d.%d",
+                           pParsedEdid->info.ext_displayid20.version,
+                           pParsedEdid->info.ext_displayid20.revision);
+    }
 
     nvEvoLogInfoString(pInfoString,
                        "Manufacturer                 : %s",
@@ -1573,26 +1794,31 @@ static void LogEdid(NVDpyEvoPtr pDpyEvo, NVEvoInfoStringPtr pInfoString)
 
     /*
      * despite the name feature_ver_1_3, the below features are
-     * reported on all EDID versions
+     * reported on all EDID versions. These features are not reported
+     * in DisplayID.
      */
-    nvEvoLogInfoString(pInfoString,
-                       "DPMS Capabilities            :%s%s%s",
-                       pParsedEdid->info.u.feature_ver_1_3.support_standby ?
-                       " Standby" : "",
-                       pParsedEdid->info.u.feature_ver_1_3.support_suspend ?
-                       " Suspend" : "",
-                       pParsedEdid->info.u.feature_ver_1_3.support_active_off ?
-                       " Active Off" : "");
+    if (!pDpyEvo->edid.isNativeDID) {
+        nvEvoLogInfoString(pInfoString,
+                           "DPMS Capabilities            :%s%s%s",
+                           pParsedEdid->info.u.feature_ver_1_3.support_standby ?
+                           " Standby" : "",
+                           pParsedEdid->info.u.feature_ver_1_3.support_suspend ?
+                           " Suspend" : "",
+                           pParsedEdid->info.u.feature_ver_1_3.support_active_off ?
+                           " Active Off" : "");
+    }
 
     nvEvoLogInfoString(pInfoString,
                        "Input Type                   : %s",
                        pParsedEdid->info.input.isDigital ?
                        "Digital" : "Analog");
 
-    nvEvoLogInfoString(pInfoString,
-                       "Prefer first detailed timing : %s",
-                       pParsedEdid->info.u.feature_ver_1_3.preferred_timing_is_native ?
-                       "Yes" : "No");
+    if (!pDpyEvo->edid.isNativeDID) {
+        nvEvoLogInfoString(pInfoString,
+                           "Prefer first detailed timing : %s",
+                           pParsedEdid->info.u.feature_ver_1_3.preferred_timing_is_native ?
+                           "Yes" : "No");
+    }
 
     if (pParsedEdid->info.version == NVT_EDID_VER_1_3) {
         nvEvoLogInfoString(pInfoString,
@@ -1602,18 +1828,20 @@ static void LogEdid(NVDpyEvoPtr pDpyEvo, NVEvoInfoStringPtr pInfoString)
     }
 
     if (pParsedEdid->info.version >= NVT_EDID_VER_1_4) {
-        NvBool continuousFrequency = FALSE;
-        if (pParsedEdid->info.input.isDigital) {
-            continuousFrequency =
-                pParsedEdid->info.u.feature_ver_1_4_digital.continuous_frequency;
-        } else {
-            continuousFrequency =
-                pParsedEdid->info.u.feature_ver_1_4_analog.continuous_frequency;
-        }
+        if (!pDpyEvo->edid.isNativeDID) {
+            NvBool continuousFrequency = FALSE;
+            if (pParsedEdid->info.input.isDigital) {
+                continuousFrequency =
+                    pParsedEdid->info.u.feature_ver_1_4_digital.continuous_frequency;
+            } else {
+                continuousFrequency =
+                    pParsedEdid->info.u.feature_ver_1_4_analog.continuous_frequency;
+            }
 
-        nvEvoLogInfoString(pInfoString,
-                           "Supports Continuous Frequency: %s",
-                           continuousFrequency ? "Yes" : "No");
+            nvEvoLogInfoString(pInfoString,
+                               "Supports Continuous Frequency: %s",
+                               continuousFrequency ? "Yes" : "No");
+        }
 
         nvEvoLogInfoString(pInfoString,
                            "EDID 1.4 YCbCr 422 support   : %s",
@@ -1646,7 +1874,7 @@ static void LogEdid(NVDpyEvoPtr pDpyEvo, NVEvoInfoStringPtr pInfoString)
                        NV_VA_DIV_1000_POINT_1(pParsedEdid->limits.max_v_rate_hzx1k));
 
     nvEvoLogInfoString(pInfoString,
-                       "EDID maximum pixel clock     : "
+                       "Maximum pixel clock          : "
                        NV_FMT_DIV_1000_POINT_1 " MHz",
                        NV_VA_DIV_1000_POINT_1(pParsedEdid->limits.max_pclk_10khz * 10));
 
@@ -1949,7 +2177,7 @@ static void LogEdid(NVDpyEvoPtr pDpyEvo, NVEvoInfoStringPtr pInfoString)
 
  done:
     nvEvoLogInfoString(pInfoString,
-                       "--- End of EDID for %s ---", pDpyEvo->name);
+                       "--- End of %s for %s ---", descriptorName, pDpyEvo->name);
     nvEvoLogInfoString(pInfoString, "");
 }
 
@@ -1999,7 +2227,6 @@ static void ClearCustomEdid(const NVDpyEvoRec *pDpyEvo)
         return;
     }
 
-    setEdidParams->subDeviceInstance = pDispEvo->displayOwner;
     setEdidParams->displayId = nvDpyEvoGetConnectorId(pDpyEvo);
     setEdidParams->bufferSize = 0;
 
@@ -2039,7 +2266,6 @@ static void WriteEdidToResman(const NVDpyEvoRec *pDpyEvo,
         goto done;
     }
 
-    setEdidParams->subDeviceInstance = pDispEvo->displayOwner;
     setEdidParams->displayId = nvDpyEvoGetConnectorId(pDpyEvo);
     nvkms_memcpy(&setEdidParams->edidBuffer, pEdid->buffer, pEdid->length);
     setEdidParams->bufferSize = pEdid->length;
@@ -2151,11 +2377,67 @@ static void CreateParsedEdidFromNVT_TIMING(
     pParsedEdid->valid = TRUE;
 }
 
+static NvBool ReadAndValidateNativeDID(
+    const NVDpyEvoRec *pDpyEvo,
+    NVEdidRec *pEdid,
+    NVEvoInfoStringPtr pInfoString
+)
+{
+    NvU32 length;
+    NvU8 *buffer = NULL;
+    NvBool override = (pEdid->length > 0);
+
+    const NVDispEvoPtr pDispEvo = pDpyEvo->pDispEvo;
+
+    if (!override) {
+        if (!nvDpyUsesDPLib(pDpyEvo)) {
+            goto fail;
+        }
+
+        length = nvDPGetDisplayId2xSize(pDpyEvo);
+        if (length == 0) {
+            goto fail;
+        }
+
+        buffer = nvCalloc(length, 1);
+        if (buffer == NULL) {
+            goto fail;
+        }
+
+        if (!nvDPGetDisplayId2x(pDpyEvo, buffer, length)) {
+            nvEvoLogDisp(pDispEvo, EVO_LOG_WARN,
+                         "Failed to read native DisplayID for %s",
+                         pDpyEvo->name);
+            goto fail;
+        }
+    } else {
+        length = pEdid->length;
+        buffer = pEdid->buffer;
+    }
+
+    if (NvTiming_DisplayID2ValidationMask(buffer, NULL, FALSE) != 0) {
+        nvEvoLogInfoString(pInfoString,
+                           "The native DisplayID for display device %s is invalid.",
+                           pDpyEvo->name);
+        goto fail;
+    }
+
+    pEdid->length = length;
+    pEdid->buffer = buffer;
+    pEdid->isNativeDID = TRUE;
+
+    return TRUE;
+fail:
+    if (!override) {
+        nvFree(buffer);
+    }
+    return FALSE;
+}
+
 /*
  * PatchAndParseEdid() - use the nvtiming library to parse the EDID data.  The
  * EDID data provided in the 'pEdid' argument may be patched or modified.
  */
-
 static void PatchAndParseEdid(
     const NVDpyEvoRec *pDpyEvo,
     NVEdidPtr pEdid,
@@ -2172,12 +2454,20 @@ static void PatchAndParseEdid(
 
     nvkms_memset(pParsedEdid, 0, sizeof(*pParsedEdid));
 
-    PrePatchEdid(pDpyEvo, pEdid, pInfoString);
+    if (pEdid->isNativeDID) {
+        status = NvTiming_parseDisplayId20Info(pEdid->buffer, pEdid->length,
+                                               &pParsedEdid->info.ext_displayid20);
+        if (status == NVT_STATUS_SUCCESS) {
+            status = NvTiming_DisplayId20MapToEdidInfo(&pParsedEdid->info.ext_displayid20,
+                                                       &pParsedEdid->info);
+        }
+    } else {
+        PrePatchEdid(pDpyEvo, pEdid, pInfoString);
+        /* parse the majority of information from the EDID */
 
-    /* parse the majority of information from the EDID */
-
-    status = NvTiming_ParseEDIDInfo(pEdid->buffer, pEdid->length,
-                                    &pParsedEdid->info);
+        status = NvTiming_ParseEDIDInfo(pEdid->buffer, pEdid->length,
+                                        &pParsedEdid->info);
+    }
 
     if (status != NVT_STATUS_SUCCESS) {
         return;
@@ -2197,15 +2487,41 @@ static void PatchAndParseEdid(
 
     pParsedEdid->serialNumberString[0] = '\0';
 
-    for (i = 0; i < NVT_EDID_MAX_LONG_DISPLAY_DESCRIPTOR; i++) {
-        if (pParsedEdid->info.ldd[i].tag == NVT_EDID_DISPLAY_DESCRIPTOR_DPSN) {
-            nvkms_strncpy(
-                pParsedEdid->serialNumberString,
-                (const char *)pParsedEdid->info.ldd[i].u.serial_number.str,
-                sizeof(pParsedEdid->serialNumberString));
-            pParsedEdid->serialNumberString[
-                sizeof(pParsedEdid->serialNumberString) - 1] = '\0';
-            break;
+    if (pEdid->isNativeDID) {
+        /* If pParsedEdid was derived from native DisplayID, a
+         * NVT_EDID_DISPLAY_DESCRIPTOR_DPSN LDD block will not be present.
+         * Instead, construct the serial number string from the integral value
+         * in pEdidInfo->serial_number.
+         */
+        NvU32 currByte;
+        NvU32 mask = 0xff;
+        NvU32 shift = 0;
+        pParsedEdid->serialNumberString[10] = '\0';
+
+        for (i = 9; i > 1; i -= 2) {
+            currByte = (pParsedEdid->info.serial_number & mask) >> shift;
+
+            pParsedEdid->serialNumberString[i] = nvHexDigitToChar(currByte & 0xf);
+            pParsedEdid->serialNumberString[i - 1] = nvHexDigitToChar((currByte & 0xf0) >> 4);
+
+            mask <<= 8;
+            shift += 8;
+        }
+
+        pParsedEdid->serialNumberString[0] = '0';
+        pParsedEdid->serialNumberString[1] = 'x';
+    } else {
+        for (i = 0; i < NVT_EDID_MAX_LONG_DISPLAY_DESCRIPTOR; i++) {
+            if (pParsedEdid->info.ldd[i].tag == NVT_EDID_DISPLAY_DESCRIPTOR_DPSN) {
+                ct_assert(sizeof(pParsedEdid->info.ldd[i].u.serial_number.str) <
+                          sizeof(pParsedEdid->serialNumberString));
+                nvkms_memcpy(pParsedEdid->serialNumberString,
+                             pParsedEdid->info.ldd[i].u.serial_number.str,
+                             sizeof(pParsedEdid->info.ldd[i].u.serial_number.str));
+                pParsedEdid->serialNumberString[
+                    sizeof(pParsedEdid->serialNumberString) - 1] = '\0';
+                break;
+            }
         }
     }
 
@@ -2233,20 +2549,22 @@ static void PatchAndParseEdid(
 
     pParsedEdid->valid = TRUE;
 
-    /* resize the EDID buffer, if necessary */
+    if (!pEdid->isNativeDID) {
+        /* resize the EDID buffer, if necessary */
 
-    edidSize = NVT_EDID_ACTUAL_SIZE(&pParsedEdid->info);
+        edidSize = NVT_EDID_ACTUAL_SIZE(&pParsedEdid->info);
 
-    if (edidSize < pEdid->length) {
-        NvU8 *pEdidData = nvAlloc(edidSize);
+        if (edidSize < pEdid->length) {
+            NvU8 *pEdidData = nvAlloc(edidSize);
 
-        if (pEdidData != NULL) {
-            nvkms_memcpy(pEdidData, pEdid->buffer, edidSize);
+            if (pEdidData != NULL) {
+                nvkms_memcpy(pEdidData, pEdid->buffer, edidSize);
 
-            nvFree(pEdid->buffer);
+                nvFree(pEdid->buffer);
 
-            pEdid->buffer = pEdidData;
-            pEdid->length = edidSize;
+                pEdid->buffer = pEdidData;
+                pEdid->length = edidSize;
+            }
         }
     }
 }
@@ -2383,8 +2701,8 @@ NVDpyEvoPtr nvAllocDpyEvo(NVDispEvoPtr pDispEvo,
         pDpyEvo->dp.sinkIsAudioCapable = FALSE;
     }
 
-    pDpyEvo->requestedColorSpace =
-        NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_SPACE_RGB;
+    pDpyEvo->requestedColorFormat =
+        NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB;
     pDpyEvo->requestedColorRange =
         NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_FULL;
 
@@ -2509,22 +2827,120 @@ static void UpdateDpHDRInfoFrame(const NVDispEvoRec *pDispEvo, const NvU32 head)
     const NVDispHeadStateEvoRec *pHeadState =
                                 &pDispEvo->headState[head];
     DPSDP_DESCRIPTOR sdp = { };
-    NvEvoInfoFrameTransmitControl transmitCtrl =
-        NV_EVO_INFOFRAME_TRANSMIT_CONTROL_INIT;
+    NvEvoInfoFrameTransmitControl transmitCtrl;
+    transmitCtrl.frequency =
+        NV_EVO_INFOFRAME_TRANSMIT_FREQUENCY_INIT;
 
     ConstructHdrInfoFrameSdp(pDispEvo, head, &sdp);
 
     switch (pHeadState->hdrInfoFrame.state) {
         case NVKMS_HDR_INFOFRAME_STATE_DISABLED:
-            transmitCtrl = NV_EVO_INFOFRAME_TRANSMIT_CONTROL_SINGLE_FRAME;
+            transmitCtrl.frequency = NV_EVO_INFOFRAME_TRANSMIT_FREQUENCY_SINGLE_FRAME;
             break;
         case NVKMS_HDR_INFOFRAME_STATE_ENABLED:
         case NVKMS_HDR_INFOFRAME_STATE_TRANSITIONING:
-            transmitCtrl = NV_EVO_INFOFRAME_TRANSMIT_CONTROL_EVERY_FRAME;
+            transmitCtrl.frequency = NV_EVO_INFOFRAME_TRANSMIT_FREQUENCY_EVERY_FRAME;
             break;
     }
 
-    pDevEvo->hal->SendDpInfoFrameSdp(pDispEvo, head, transmitCtrl, &sdp);
+    pDevEvo->hal->SendDpInfoFrameSdp(pDispEvo, head, &transmitCtrl, &sdp);
+}
+
+static NvU8 GetVscSdpPixelEncoding(
+    enum NvKmsDpyAttributeCurrentColorFormatValue format)
+{
+    switch (format) {
+        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB:
+            return SDP_VSC_PIX_ENC_RGB;
+        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr444:
+            return SDP_VSC_PIX_ENC_YCBCR444;
+        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr422:
+            return SDP_VSC_PIX_ENC_YCBCR422;
+        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr420:
+            return SDP_VSC_PIX_ENC_YCBCR420;
+        default:
+            nvAssert(!"unrecognized color format");
+            return SDP_VSC_PIX_ENC_RGB;
+    }
+}
+
+static NvU8 GetVscSdpColorimetry(
+    enum NvKmsDpyAttributeCurrentColorFormatValue format,
+    enum NvKmsOutputColorimetry colorimetry,
+    NvBool hdTimings)
+{
+    if (format == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB) {
+        switch (colorimetry) {
+            case NVKMS_OUTPUT_COLORIMETRY_BT2100:
+                return SDP_VSC_COLOR_FMT_RGB_COLORIMETRY_ITU_R_BT2020_RGB;
+            case NVKMS_OUTPUT_COLORIMETRY_BT601:
+            case NVKMS_OUTPUT_COLORIMETRY_BT709:
+            case NVKMS_OUTPUT_COLORIMETRY_DEFAULT:
+                return SDP_VSC_COLOR_FMT_RGB_COLORIMETRY_SRGB;
+        }
+    } else {
+        switch (colorimetry) {
+            case NVKMS_OUTPUT_COLORIMETRY_BT2100:
+                return SDP_VSC_COLOR_FMT_YCBCR_COLORIMETRY_ITU_R_BT2020_YCBCR;
+            case NVKMS_OUTPUT_COLORIMETRY_BT601:
+                return SDP_VSC_COLOR_FMT_YCBCR_COLORIMETRY_ITU_R_BT601;
+            case NVKMS_OUTPUT_COLORIMETRY_BT709:
+                return SDP_VSC_COLOR_FMT_YCBCR_COLORIMETRY_ITU_R_BT709;
+            case NVKMS_OUTPUT_COLORIMETRY_DEFAULT:
+                return hdTimings ?
+                    SDP_VSC_COLOR_FMT_YCBCR_COLORIMETRY_ITU_R_BT709 :
+                    SDP_VSC_COLOR_FMT_YCBCR_COLORIMETRY_ITU_R_BT601;
+        }
+    }
+
+    return SDP_VSC_COLOR_FMT_RGB_COLORIMETRY_SRGB;
+}
+
+static NvU8 GetVscSdpBitDepth(
+    enum NvKmsDpyAttributeCurrentColorFormatValue format,
+    enum NvKmsDpyAttributeColorBpcValue bpc)
+{
+    if (format == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB) {
+        switch (bpc) {
+            case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_12:
+                return SDP_VSC_BIT_DEPTH_RGB_12BPC;
+            case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10:
+                return SDP_VSC_BIT_DEPTH_RGB_10BPC;
+            case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8:
+                return SDP_VSC_BIT_DEPTH_RGB_8BPC;
+            case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_6:
+                return SDP_VSC_BIT_DEPTH_RGB_6BPC;
+            default:
+                nvAssert(!"Invalid bpc value for RGB format");
+                return SDP_VSC_BIT_DEPTH_RGB_8BPC;
+        }
+    } else {
+        switch (bpc) {
+            case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_12:
+                return SDP_VSC_BIT_DEPTH_YCBCR_12BPC;
+            case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10:
+                return SDP_VSC_BIT_DEPTH_YCBCR_10BPC;
+            case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8:
+                return SDP_VSC_BIT_DEPTH_YCBCR_8BPC;
+            default:
+                nvAssert(!"Invalid bpc value for YCbCr format");
+                return SDP_VSC_BIT_DEPTH_YCBCR_8BPC;
+        }
+    }
+}
+
+static NvU8 GetVscSdpDynamicRange(
+    enum NvKmsDpyAttributeColorRangeValue range)
+{
+    switch (range) {
+        case NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_FULL:
+            return SDP_VSC_DYNAMIC_RANGE_VESA;
+        case NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_LIMITED:
+            return SDP_VSC_DYNAMIC_RANGE_CEA;
+        default:
+            nvAssert(!"Invalid colorRange value");
+            return SDP_VSC_DYNAMIC_RANGE_VESA;
+    }
 }
 
 void nvConstructDpVscSdp(const NVDispHeadInfoFrameStateEvoRec *pInfoFrame,
@@ -2533,106 +2949,25 @@ void nvConstructDpVscSdp(const NVDispHeadInfoFrameStateEvoRec *pInfoFrame,
 {
     nvkms_memset(sdp, 0, sizeof(*sdp));
 
-    // Header
-    // Per DP1.3 spec
+    sdp->dataSize = SDP_VSC_VALID_DATA_BYTES_PSR2_COLOR;
+
+    /* Header - Per DP1.3 spec */
     sdp->hb.hb0 = 0;
     sdp->hb.hb1 = SDP_PACKET_TYPE_VSC;
     sdp->hb.revisionNumber = SDP_VSC_REVNUM_STEREO_PSR2_COLOR;
     sdp->hb.numValidDataBytes = SDP_VSC_VALID_DATA_BYTES_PSR2_COLOR;
 
+    /* Data block */
     sdp->db.stereoInterface = 0;
     sdp->db.psrState = 0;
     sdp->db.contentType = SDP_VSC_CONTENT_TYPE_GRAPHICS;
-    switch (pDpyColor->format) {
-        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_RGB:
-            sdp->db.pixEncoding = SDP_VSC_PIX_ENC_RGB;
-            break;
-        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr444:
-            sdp->db.pixEncoding = SDP_VSC_PIX_ENC_YCBCR444;
-            break;
-        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr422:
-            sdp->db.pixEncoding = SDP_VSC_PIX_ENC_YCBCR422;
-            break;
-        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr420:
-            sdp->db.pixEncoding = SDP_VSC_PIX_ENC_YCBCR420;
-            break;
-        default:
-            nvAssert(!"unrecognized color format");
-            break;
-    }
 
-    switch (pDpyColor->format) {
-        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_RGB:
-            switch (pDpyColor->colorimetry) {
-                case NVKMS_OUTPUT_COLORIMETRY_BT2100:
-                    sdp->db.colorimetryFormat =
-                        SDP_VSC_COLOR_FMT_RGB_COLORIMETRY_ITU_R_BT2020_RGB;
-                    break;
-                case NVKMS_OUTPUT_COLORIMETRY_DEFAULT:
-                    sdp->db.colorimetryFormat =
-                        SDP_VSC_COLOR_FMT_RGB_COLORIMETRY_SRGB;
-                    break;
-            }
-
-            switch (pDpyColor->bpc) {
-                case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10:
-                    sdp->db.bitDepth = SDP_VSC_BIT_DEPTH_RGB_10BPC;
-                    break;
-                case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8:
-                    sdp->db.bitDepth = SDP_VSC_BIT_DEPTH_RGB_8BPC;
-                    break;
-                case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_6:
-                    sdp->db.bitDepth = SDP_VSC_BIT_DEPTH_RGB_6BPC;
-                    break;
-                default:
-                    nvAssert(!"Invalid bpc value for RBG format");
-                    break;
-            }
-            break;
-        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr444:
-        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr422:
-        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr420:
-            switch (pDpyColor->colorimetry) {
-                case NVKMS_OUTPUT_COLORIMETRY_BT2100:
-                    sdp->db.colorimetryFormat =
-                        SDP_VSC_COLOR_FMT_YCBCR_COLORIMETRY_ITU_R_BT2020_YCBCR;
-                    break;
-                case NVKMS_OUTPUT_COLORIMETRY_DEFAULT:
-                    sdp->db.colorimetryFormat =
-                        (pInfoFrame->hdTimings ?
-                            SDP_VSC_COLOR_FMT_YCBCR_COLORIMETRY_ITU_R_BT709 :
-                            SDP_VSC_COLOR_FMT_YCBCR_COLORIMETRY_ITU_R_BT601);
-                    break;
-            }
-
-            switch (pDpyColor->bpc) {
-                case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10:
-                    sdp->db.bitDepth = SDP_VSC_BIT_DEPTH_YCBCR_10BPC;
-                    break;
-                case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8:
-                    sdp->db.bitDepth = SDP_VSC_BIT_DEPTH_YCBCR_8BPC;
-                    break;
-                default:
-                    nvAssert(!"Invalid bpc value for YUV color format");
-                    break;
-            }
-            break;
-        default:
-            nvAssert(!"unrecognized color format");
-            break;
-    }
-
-    switch (pDpyColor->range) {
-        case NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_FULL:
-            sdp->db.dynamicRange = SDP_VSC_DYNAMIC_RANGE_VESA;
-            break;
-        case NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_LIMITED:
-            sdp->db.dynamicRange = SDP_VSC_DYNAMIC_RANGE_CEA;
-            break;
-        default:
-            nvAssert(!"Invalid colorRange value");
-            break;
-    }
+    sdp->db.pixEncoding = GetVscSdpPixelEncoding(pDpyColor->format);
+    sdp->db.colorimetryFormat = GetVscSdpColorimetry(pDpyColor->format,
+                                                     pDpyColor->colorimetry,
+                                                     pInfoFrame->hdTimings);
+    sdp->db.bitDepth = GetVscSdpBitDepth(pDpyColor->format, pDpyColor->bpc);
+    sdp->db.dynamicRange = GetVscSdpDynamicRange(pDpyColor->range);
 }
 
 /*
@@ -2645,11 +2980,11 @@ static void UpdateDpVscSdpInfoFrame(
     const NVDpyAttributeColor *pDpyColor,
     const NVDispHeadInfoFrameStateEvoRec *pInfoFrame)
 {
-    const NVDispHeadStateEvoRec *pHeadState =
-                                &pDispEvo->headState[head];
-    NV0073_CTRL_SPECIFIC_SET_OD_PACKET_PARAMS params = { 0 };
-    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
-    NvU32 ret;
+    DPSDP_DESCRIPTOR sdp = { };
+    const NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
+    NvEvoInfoFrameTransmitControl transmitCtrl;
+    transmitCtrl.frequency =
+        NV_EVO_INFOFRAME_TRANSMIT_FREQUENCY_EVERY_FRAME;
 
     /*
      * If the hardware supports the VSC SDP programming using the core
@@ -2659,44 +2994,12 @@ static void UpdateDpVscSdpInfoFrame(
         return;
     }
 
-    params.subDeviceInstance = pDispEvo->displayOwner;
-    params.displayId = pHeadState->activeRmId;
+    ct_assert(sizeof(DPSDP_DESCRIPTOR) >= sizeof(DPSDP_DP_VSC_SDP_DESCRIPTOR));
 
-    if ((pDpyColor->format == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr420) ||
-        (pDpyColor->colorimetry == NVKMS_OUTPUT_COLORIMETRY_BT2100)) {
+    nvConstructDpVscSdp(pInfoFrame, pDpyColor,
+                        (DPSDP_DP_VSC_SDP_DESCRIPTOR *) &sdp);
 
-        // DPSDP_DP_VSC_SDP_DESCRIPTOR has a (dataSize, hb, db) layout, while
-        // NV0073_CTRL_SPECIFIC_SET_OD_PACKET_PARAMS.aPacket needs to contain
-        // (hb, db) without dataSize, so this makes sdp->hb align with aPacket.
-        DPSDP_DP_VSC_SDP_DESCRIPTOR *sdp =
-            (DPSDP_DP_VSC_SDP_DESCRIPTOR *)(params.aPacket -
-            offsetof(DPSDP_DP_VSC_SDP_DESCRIPTOR, hb));
-
-        nvAssert((void *)&sdp->hb == (void *)params.aPacket);
-
-        nvConstructDpVscSdp(pInfoFrame, pDpyColor, sdp);
-
-        params.packetSize = sizeof(sdp->hb) + sdp->hb.numValidDataBytes;
-
-        params.transmitControl =
-            DRF_DEF(0073_CTRL_SPECIFIC, _SET_OD_PACKET_TRANSMIT_CONTROL, _ENABLE, _YES) |
-            DRF_DEF(0073_CTRL_SPECIFIC, _SET_OD_PACKET_TRANSMIT_CONTROL, _OTHER_FRAME, _DISABLE) |
-            DRF_DEF(0073_CTRL_SPECIFIC, _SET_OD_PACKET_TRANSMIT_CONTROL, _SINGLE_FRAME, _DISABLE) |
-            DRF_DEF(0073_CTRL_SPECIFIC, _SET_OD_PACKET_TRANSMIT_CONTROL, _ON_HBLANK, _DISABLE);
-    } else {
-        params.transmitControl =
-            DRF_DEF(0073_CTRL_SPECIFIC, _SET_OD_PACKET_TRANSMIT_CONTROL, _ENABLE, _NO);
-    }
-
-    ret = nvRmApiControl(nvEvoGlobal.clientHandle,
-                         pDevEvo->displayCommonHandle,
-                         NV0073_CTRL_CMD_SPECIFIC_SET_OD_PACKET,
-                         &params,
-                         sizeof(params));
-
-    if (ret != NVOS_STATUS_SUCCESS) {
-        nvAssert(!"NV0073_CTRL_CMD_SPECIFIC_SET_OD_PACKET failed");
-    }
+    pDevEvo->hal->SendDpInfoFrameSdp(pDispEvo, head, &transmitCtrl, &sdp);
 }
 
 static void UpdateDpInfoFrames(const NVDispEvoRec *pDispEvo,
@@ -2720,8 +3023,10 @@ static void SDRTransition(void *dataPtr, NvU32 dataU32)
     NvU32 head;
     NVDpyEvoRec *pDpyEvo = dataPtr;
     NVDispEvoRec *pDispEvo = pDpyEvo->pDispEvo;
+    const NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
     NVDispApiHeadStateEvoRec *pApiHeadState =
         &pDispEvo->apiHeadState[pDpyEvo->apiHead];
+    NvBool flipSynchronizeInfoframes = pDevEvo->supportsFlipSynchronizedInfoframes;
 
     nvCancelSDRTransitionTimer(pDpyEvo);
 
@@ -2735,7 +3040,7 @@ static void SDRTransition(void *dataPtr, NvU32 dataU32)
         pHeadState->hdrInfoFrame.state = NVKMS_HDR_INFOFRAME_STATE_DISABLED;
     }
 
-    nvUpdateInfoFrames(pDpyEvo);
+    nvUpdateInfoFrames(pDpyEvo, flipSynchronizeInfoframes);
 }
 
 static
@@ -2752,12 +3057,14 @@ void ScheduleSDRTransitionTimer(NVDpyEvoRec *pDpyEvo)
                           2000000 /* 2 seconds */);
 }
 
-void nvUpdateInfoFrames(NVDpyEvoRec *pDpyEvo)
+void nvUpdateInfoFrames(NVDpyEvoRec *pDpyEvo, NvBool flipSynchronized)
 {
     NVDispEvoRec *pDispEvo = pDpyEvo->pDispEvo;
-    const NVDispApiHeadStateEvoRec *pApiHeadState;
+    NVDispApiHeadStateEvoRec *pApiHeadState;
     const NVDispHeadStateEvoRec *pHeadState;
     NvU32 head;
+
+    NvEvoInfoFrameTransmitControl transmitCtrl;
 
     if (pDpyEvo->apiHead == NV_INVALID_HEAD) {
         return;
@@ -2779,10 +3086,14 @@ void nvUpdateInfoFrames(NVDpyEvoRec *pDpyEvo)
                            &pApiHeadState->attributes.color,
                            &pApiHeadState->infoFrame);
     } else {
+        transmitCtrl.newFlipSynchronized = flipSynchronized;
+        transmitCtrl.newFid = pApiHeadState->coreFid;
         nvUpdateHdmiInfoFrames(pDispEvo,
                                head,
                                &pApiHeadState->attributes.color,
                                &pApiHeadState->infoFrame,
+                               &pApiHeadState->infoFrame.flipState,
+                               &transmitCtrl,
                                pDpyEvo);
     }
 
@@ -2808,13 +3119,13 @@ void nvUpdateInfoFrames(NVDpyEvoRec *pDpyEvo)
 NvBool nvDpyRequiresDualLinkEvo(const NVDpyEvoRec *pDpyEvo,
                                 const NVHwModeTimingsEvo *pTimings)
 {
-    const NvU32 pixelClock = (pTimings->yuv420Mode == NV_YUV420_MODE_HW) ?
-        (pTimings->pixelClock / 2) : pTimings->pixelClock;
+    const NvU64 pixelClock = (pTimings->yuv420Mode == NV_YUV420_MODE_HW) ?
+        (pTimings->pixelClockHz / 2) : pTimings->pixelClockHz;
 
     // Dual link HDMI is not possible.
     nvAssert(!(nvDpyIsHdmiEvo(pDpyEvo) &&
-               (pixelClock > pDpyEvo->maxSingleLinkPixelClockKHz)));
-    return (pixelClock > pDpyEvo->maxSingleLinkPixelClockKHz);
+               (pixelClock > KHzToHz(pDpyEvo->maxSingleLinkPixelClockKHz))));
+    return (pixelClock > KHzToHz(pDpyEvo->maxSingleLinkPixelClockKHz));
 }
 
 /*!
@@ -2979,7 +3290,7 @@ NvBool nvDpyGetDynamicData(
         if (pDpyOverride->connected && !pRequest->forceDisconnected) {
             /*
              * If display is overridden as connected, treat the request as if it
-             * had both forceConnected and overrideEdid set, unless the request
+             * had both forceConnected and overrideMetadata set, unless the request
              * had forceDisconnected set.
              *
              * If the request already had an EDID override, honor that EDID instead
@@ -2988,13 +3299,13 @@ NvBool nvDpyGetDynamicData(
             NvBool old = pRequest->forceConnected;
             pRequest->forceConnected = TRUE;
 
-            if (!pRequest->overrideEdid) {
+            if (!pRequest->overrideMetadata) {
                 size_t len = nvReadDpyOverrideEdid(pDpyOverride,
                                                    pRequest->edid.buffer,
                                                    ARRAY_LEN(pRequest->edid.buffer));
 
                 if (len != 0) {
-                    pRequest->overrideEdid = TRUE;
+                    pRequest->overrideMetadata = TRUE;
                     pRequest->edid.bufferSize = len;
                 } else {
                     pRequest->forceConnected = old;
@@ -3094,12 +3405,16 @@ NvBool nvDpyGetDynamicData(
      */
     pReply->maxPixelClockKHz = pDpyEvo->maxPixelClockKHz;
 
+    pReply->maxWidthInPixels  = pDispEvo->pDevEvo->caps.maxWidthInPixels;
+    pReply->maxHeightInPixels = pDispEvo->pDevEvo->caps.maxHeight;
+
     pReply->connected =
         nvDpyIdIsInDpyIdList(pDpyEvo->id, pDispEvo->connectedDisplays);
 
     pReply->isVirtualRealityHeadMountedDisplay = pDpyEvo->isVrHmd;
 
     pReply->vrrType = pDpyEvo->vrr.type;
+    pReply->allmCapable = pDpyEvo->allmCapable;
     pReply->supportsHDR = nvDpyIsHDRCapable(pDpyEvo);
 
     pReply->stereo3DVision.supported = pDpyEvo->stereo3DVision.supported;
@@ -3125,6 +3440,7 @@ NvBool nvDpyGetDynamicData(
 
     if (pDpyEvo->edid.length > 0) {
         pReply->edid.bufferSize = pDpyEvo->edid.length;
+        pReply->edid.isNativeDID = pDpyEvo->edid.isNativeDID;
         nvkms_memcpy(pReply->edid.buffer, pDpyEvo->edid.buffer, pDpyEvo->edid.length);
     }
 
@@ -3154,7 +3470,7 @@ void nvDpyUpdateCurrentAttributes(NVDpyEvoRec *pDpyEvo)
         pDpyEvo->currentAttributes.color.format) {
         nvSendDpyAttributeChangedEventEvo(
             pDpyEvo,
-            NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE,
+            NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT,
             newAttributes.color.format);
     }
 
@@ -3188,14 +3504,6 @@ void nvDpyUpdateCurrentAttributes(NVDpyEvoRec *pDpyEvo)
             pDpyEvo,
             NV_KMS_DPY_ATTRIBUTE_CURRENT_DITHERING_MODE,
             newAttributes.dithering.mode);
-    }
-
-    if (newAttributes.imageSharpening.available !=
-        pDpyEvo->currentAttributes.imageSharpening.available) {
-        nvSendDpyAttributeChangedEventEvo(
-            pDpyEvo,
-            NV_KMS_DPY_ATTRIBUTE_IMAGE_SHARPENING_AVAILABLE,
-            newAttributes.imageSharpening.available);
     }
 
     if (newAttributes.digitalSignal !=
@@ -3252,6 +3560,62 @@ NvBool nvDpyIsAdaptiveSyncDefaultlisted(const NVDpyEvoRec *pDpyEvo)
     return params.bDefaultAdaptivesync;
 }
 
+void nvDpyUpdateAdaptiveSyncSdp(const NVDpyEvoRec *pDpyEvo,
+                                const NVHwModeTimingsEvo *pTimings,
+                                const NvBool enable)
+{
+    const NVDispEvoRec *pDispEvo = pDpyEvo->pDispEvo;
+    const NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
+    NvU32 apiHead = pDpyEvo->apiHead;
+    NvU32 head = nvGetPrimaryHwHead(pDispEvo, apiHead);
+
+    DPSDP_DESCRIPTOR sdp = { };
+    NVT_ADAPTIVE_SYNC_SDP_CTRL sdpCtrl = { };
+
+    NvEvoInfoFrameTransmitControl transmitCtrl = { 0 };
+    transmitCtrl.frequency = NV_EVO_INFOFRAME_TRANSMIT_FREQUENCY_EVERY_FRAME;
+
+    if (!pDevEvo->caps.adaptiveSyncSdpSupported) {
+        return;
+    }
+
+    if (!enable) {
+        pDevEvo->hal->DisableAdaptiveSyncSdp(pDispEvo, head);
+        return;
+    }
+
+    sdpCtrl.minVTotal = pTimings->rasterSize.y;
+
+    ct_assert((sizeof(DPSDP_DESCRIPTOR) - 1) >= sizeof(NVT_ADAPTIVE_SYNC_SDP));
+
+    NvTiming_ConstructAdaptiveSyncSDP(&sdpCtrl, (NVT_ADAPTIVE_SYNC_SDP *) &(sdp.hb));
+    sdp.dataSize = NVT_DP_ADAPTIVE_SYNC_SDP_LENGTH;
+
+    pDevEvo->hal->SendDpInfoFrameSdp(pDispEvo, head, &transmitCtrl, &sdp);
+}
+
+/*
+ * GetMaxOutputColorBpc() - Centralized helper to determine max output BPC
+ *
+ * This function considers both the EDID-reported BPC capability and the
+ * module parameter limit to determine the effective maximum output BPC.
+ */
+static enum NvKmsDpyAttributeColorBpcValue GetMaxOutputColorBpc(
+    const NVT_EDID_INFO *pEdidInfo)
+{
+    const NvU32 edidBpc = pEdidInfo->input.u.digital.bpc;
+    const NvU32 moduleParamBpc = nvkms_max_output_color_bpc();
+    const NvU32 maxBpc = NV_MIN(edidBpc, moduleParamBpc);
+
+    if (maxBpc >= 12) {
+        return NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_12;
+    } else if (maxBpc >= 10) {
+        return NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10;
+    } else {
+        return NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8;
+    }
+}
+
 static enum NvKmsDpyAttributeColorBpcValue GetYuv422MaxBpc(
     const NVDpyEvoRec *pDpyEvo)
 {
@@ -3268,18 +3632,22 @@ static enum NvKmsDpyAttributeColorBpcValue GetYuv422MaxBpc(
 
     if (pDpyEvo->parsedEdid.info.version >= NVT_EDID_VER_1_4) {
         if (pDpyEvo->parsedEdid.info.u.feature_ver_1_4_digital.support_ycrcb_422) {
-            if (pDpyEvo->parsedEdid.info.input.u.digital.bpc >= 10) {
-                return NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10;
-            } else if (pDpyEvo->parsedEdid.info.input.u.digital.bpc >= 8) {
-                return NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8;
-            }
+            return GetMaxOutputColorBpc(&pDpyEvo->parsedEdid.info);
         }
     } else {
         nvAssert(!nvConnectorUsesDPLib(pDpyEvo->pConnectorEvo));
 
         if (p861Info->revision >= NVT_CEA861_REV_A &&
                 !!(p861Info->basic_caps & NVT_CEA861_CAP_YCbCr_422)) {
-            return NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10;
+            const NvU32 moduleParamBpc = nvkms_max_output_color_bpc();
+
+            if (moduleParamBpc >= 12) {
+                return NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_12;
+            } else if (moduleParamBpc >= 10) {
+                return NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10;
+            } else {
+                return NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8;
+            }
         }
     }
 
@@ -3335,25 +3703,20 @@ NvKmsDpyOutputColorFormatInfo nvDpyGetOutputColorFormatInfo(
                     NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8;
             }
         } else if (nvConnectorUsesDPLib(pDpyEvo->pConnectorEvo)) {
+            const NVT_EDID_INFO *info = &pDpyEvo->parsedEdid.info;
 
             if (pDpyEvo->parsedEdid.valid &&
-                pDpyEvo->parsedEdid.info.input.isDigital &&
-                pDpyEvo->parsedEdid.info.version >= NVT_EDID_VER_1_4) {
-                if (pDpyEvo->parsedEdid.info.input.u.digital.bpc >= 10) {
-                    colorFormatsInfo.rgb444.maxBpc =
-                        NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10;
-                    colorFormatsInfo.yuv444.maxBpc =
-                        NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10;
-                } else if (pDpyEvo->parsedEdid.info.input.u.digital.bpc < 8) {
+                info->input.isDigital && info->version >= NVT_EDID_VER_1_4) {
+                if (info->input.u.digital.bpc < 8) {
                     colorFormatsInfo.rgb444.maxBpc =
                         NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_6;
                     colorFormatsInfo.yuv444.maxBpc =
                         NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN;
                 } else {
-                    colorFormatsInfo.rgb444.maxBpc =
-                        NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8;
-                    colorFormatsInfo.yuv444.maxBpc =
-                        NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8;
+                    enum NvKmsDpyAttributeColorBpcValue maxBpc =
+                        GetMaxOutputColorBpc(info);
+                    colorFormatsInfo.rgb444.maxBpc = maxBpc;
+                    colorFormatsInfo.yuv444.maxBpc = maxBpc;
                 }
 
                 colorFormatsInfo.rgb444.minBpc =
@@ -3382,19 +3745,64 @@ NvKmsDpyOutputColorFormatInfo nvDpyGetOutputColorFormatInfo(
                 colorFormatsInfo.rgb444.minBpc =
                     NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8;
             }
+
+            if (pDpyEvo->parsedEdid.valid && info->input.isDigital &&
+                (info->input.u.digital.video_interface ==
+                 NVT_EDID_DIGITAL_VIDEO_INTERFACE_STANDARD_HDMI_A_SUPPORTED ||
+                 info->input.u.digital.video_interface ==
+                 NVT_EDID_DIGITAL_VIDEO_INTERFACE_STANDARD_HDMI_B_SUPPORTED)) {
+
+                /*
+                 * Prevent RGB 444 @ 6 BPC on active DP-to-HDMI adapters since
+                 * HDMI does not support RGB 444 @ 6 BPC.
+                 */
+                if (colorFormatsInfo.rgb444.minBpc ==
+                    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_6) {
+                    colorFormatsInfo.rgb444.minBpc =
+                        NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8;
+                }
+
+                // Prevent >=10 BPC on active DP-to-HDMI adapters, if the dc_30_bit is not set
+                if ((info->version < NVT_EDID_VER_1_4 ||
+                     !info->hdmiLlcInfo.dc_30_bit) &&
+                    colorFormatsInfo.rgb444.maxBpc !=
+                    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN) {
+                    colorFormatsInfo.rgb444.maxBpc =
+                        NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8;
+                }
+                if ((info->version < NVT_EDID_VER_1_4 ||
+                     !info->hdmiLlcInfo.dc_30_bit) &&
+                    colorFormatsInfo.yuv444.maxBpc !=
+                    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN) {
+                    colorFormatsInfo.yuv444.maxBpc =
+                        NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8;
+                }
+            }
         } else {
-            colorFormatsInfo.rgb444.maxBpc =
-                nvDpyIsHdmiDepth30Evo(pDpyEvo) ?
-                    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10 :
+            if (nvDpyIsHdmiDepth36Evo(pDpyEvo)) {
+                colorFormatsInfo.rgb444.maxBpc =
+                    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_12;
+            } else if (nvDpyIsHdmiDepth30Evo(pDpyEvo)) {
+                colorFormatsInfo.rgb444.maxBpc =
+                    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10;
+            } else {
+                colorFormatsInfo.rgb444.maxBpc =
                     NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8;
+            }
             colorFormatsInfo.rgb444.minBpc =
                 NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8;
 
             if (nvDpyIsHdmiEvo(pDpyEvo)) {
-                colorFormatsInfo.yuv444.maxBpc =
-                    nvDpyIsHdmiDepth30Evo(pDpyEvo) ?
-                        NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10 :
+                if (nvDpyIsHdmiDepth36Evo(pDpyEvo)) {
+                    colorFormatsInfo.yuv444.maxBpc =
+                        NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_12;
+                } else if (nvDpyIsHdmiDepth30Evo(pDpyEvo)) {
+                    colorFormatsInfo.yuv444.maxBpc =
+                        NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10;
+                } else {
+                    colorFormatsInfo.yuv444.maxBpc =
                         NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8;
+                }
                 colorFormatsInfo.yuv444.minBpc =
                     NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8;
 
@@ -3476,9 +3884,7 @@ NvU32 nvDpyGetPossibleApiHeadsMask(const NVDpyEvoRec *pDpyEvo)
 
 NvBool nvDpyIsHDRCapable(const NVDpyEvoRec *pDpyEvo)
 {
-    const NVDispEvoRec *pDispEvo = pDpyEvo->pDispEvo;
-    const NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
-
+    const NVDevEvoRec *pDevEvo = pDpyEvo->pDispEvo->pDevEvo;
     const NVT_EDID_INFO *pInfo = &pDpyEvo->parsedEdid.info;
     const NVT_HDR_STATIC_METADATA *pHdrInfo =
         &pInfo->hdr_static_metadata_info;
@@ -3488,15 +3894,16 @@ NvBool nvDpyIsHDRCapable(const NVDpyEvoRec *pDpyEvo)
         unsigned int major;
         unsigned int minor;
 
-        if(!pDevEvo->caps.supportsDP13) {
-            return FALSE;
-        }
-
         if (!nvDPDpyGetDpcdRevision(pDpyEvo, &major, &minor)) {
             return FALSE;
         }
 
-        nvAssert(major >= 1);
+        if (major == 0) {
+            nvEvoLogDisp(pDpyEvo->pDispEvo, EVO_LOG_WARN,
+                         "Got unknown DPCD revision %d.%d for %s, HDR may not work",
+                         major, minor, pDpyEvo->name);
+        }
+
         if ((major == 1) && (minor < 3)) {
             return FALSE;
         }
@@ -3509,16 +3916,18 @@ NvBool nvDpyIsHDRCapable(const NVDpyEvoRec *pDpyEvo)
     }
 
     /*
-     * XXX HDR is not supported with HDMI 3D due to both using VSI
-     * infoframes.
+     * When the HAL does not support generic shared infoframes (e.g. on EVO1),
+     * HDR and HDMI3D both share the VSIF slot. Skip HDR if HDMI 3D is supported.
      */
-    if (pInfo->HDMI3DSupported) {
+    if (!pDevEvo->caps.supportsGenericSharedInfoFrames &&
+        pInfo->HDMI3DSupported) {
         return FALSE;
     }
 
-    // Sink should support ST2084 EOTF.
-    if (!pHdrInfo->supported_eotf.smpte_st_2084_eotf) {
-        return FALSE;
+    // Sink should support ST2084 EOTF or HLG
+    if (!(pHdrInfo->supported_eotf.smpte_st_2084_eotf ||
+          pHdrInfo->supported_eotf.hybrid_log_gamma_eotf)) {
+      return FALSE;
     }
 
     /*

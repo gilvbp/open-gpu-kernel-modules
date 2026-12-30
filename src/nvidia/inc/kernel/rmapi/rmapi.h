@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2018-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -39,7 +39,7 @@ typedef struct CALL_CONTEXT CALL_CONTEXT;
 typedef struct MEMORY_DESCRIPTOR MEMORY_DESCRIPTOR;
 typedef struct RS_RES_FREE_PARAMS_INTERNAL RS_RES_FREE_PARAMS_INTERNAL;
 typedef struct RS_LOCK_INFO RS_LOCK_INFO;
-typedef struct NV0000_CTRL_SYSTEM_GET_LOCK_TIMES_PARAMS NV0000_CTRL_SYSTEM_GET_LOCK_TIMES_PARAMS; 
+typedef struct NV0000_CTRL_SYSTEM_GET_LOCK_TIMES_PARAMS NV0000_CTRL_SYSTEM_GET_LOCK_TIMES_PARAMS;
 typedef NvU32 NV_ADDRESS_SPACE;
 
 extern RsServer    g_resServ;
@@ -110,6 +110,13 @@ NvBool rmapiLockIsWriteOwner(void);
  * Retrieve total RM API lock wait and hold times
  */
 void rmapiLockGetTimes(NV0000_CTRL_SYSTEM_GET_LOCK_TIMES_PARAMS *);
+
+/**
+ * Bug 5785851 WAR: emit a no-op KeSetPriorityThread call on the calling thread
+ * to nudge DxgKrnl's DC-mode priority-promotion heuristic. Gated on the
+ * RmWar5785851 regkey; callers scope this to NV2080_CTRL_CMD_FB_GET_MEM_ALIGNMENT.
+ */
+void rmapiDxgkrnlNudge(void);
 
 /**
  * Indicates current thread is in the RTD3 PM path (rm_transition_dynamic_power) which
@@ -249,20 +256,17 @@ struct _RM_API
                                          NvP64 pLinearAddress, NvU32 flags, NvU32 ProcessId, API_SECURITY_INFO *pSecInfo);
 
     // Map dma memory with default security attributes. Provides RM internal implementation for NvRmMapMemoryDma().
-    NV_STATUS (*Map)(struct _RM_API *pRmApi, NvHandle hClient, NvHandle hDevice, NvHandle hMemCtx, NvHandle hMemory,
-                     NvU64 offset, NvU64 length, NvU32 flags, NvU64 *pDmaOffset);
+    NV_STATUS (*Map)(struct _RM_API *pRmApi, NVOS46_PARAMETERS *pParms);
 
     // Map dma memory. Provides RM internal implementation for NvRmMapMemoryDma().
-    NV_STATUS (*MapWithSecInfo)(struct _RM_API *pRmApi, NvHandle hClient, NvHandle hDevice, NvHandle hMemCtx, NvHandle hMemory,
-                                NvU64 offset, NvU64 length, NvU32 flags, NvU64 *pDmaOffset, API_SECURITY_INFO *pSecInfo);
+    NV_STATUS (*MapWithSecInfo)(struct _RM_API *pRmApi, NVOS46_PARAMETERS *pParms, API_SECURITY_INFO *pSecInfo);
 
     // Unmap dma memory with default security attributes
-    NV_STATUS (*Unmap)(struct _RM_API *pRmApi, NvHandle hClient, NvHandle hDevice, NvHandle hMemCtx,
-                       NvU32 flags, NvU64 dmaOffset, NvU64 size);
+    NV_STATUS (*Unmap)(struct _RM_API *pRmApi, NVOS47_PARAMETERS *pParms);
 
     // Unmap dma memory
-    NV_STATUS (*UnmapWithSecInfo)(struct _RM_API *pRmApi, NvHandle hClient, NvHandle hDevice, NvHandle hMemCtx,
-                                  NvU32 flags, NvU64 dmaOffset, NvU64 size, API_SECURITY_INFO *pSecInfo);
+    NV_STATUS (*UnmapWithSecInfo)(struct _RM_API *pRmApi, NVOS47_PARAMETERS *pParms, API_SECURITY_INFO *pSecInfo);
+
 
     API_SECURITY_INFO  defaultSecInfo;
     NvBool             bHasDefaultSecInfo;
@@ -283,6 +287,7 @@ void rmapiSetDelPendingClientResourcesFromGpuMask(NvU32 gpuMask);
 void rmapiDelPendingClients(void);
 void rmapiDelPendingDevices(NvU32 gpuMask);
 void rmapiReportLeakedDevices(NvU32 gpuMask);
+void rmapiReportInternalLeakedDevices(NvU32 gpuMask);
 
 //
 // Given a value, retrieves an array of client handles corresponding to clients
@@ -302,8 +307,6 @@ NV_STATUS rmapiGetEffectiveAddrSpace(OBJGPU *pGpu, MEMORY_DESCRIPTOR *pMemDesc, 
  * Deprecated RM API interfaces. Use RM_API instead.
  */
 NV_STATUS RmUnmapMemoryDma(NvHandle, NvHandle, NvHandle, NvHandle, MEMORY_DESCRIPTOR*, NvU32, NvU64);
-NV_STATUS RmConfigGetEx   (NvHandle, NvHandle, NvU32, NvP64, NvU32, NvBool);
-NV_STATUS RmConfigSetEx   (NvHandle, NvHandle, NvU32, NvP64, NvU32, NvBool);
 
 /**
  * Control cache API.

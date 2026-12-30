@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -71,6 +71,18 @@ dispapiConstruct_IMPL
     status = gpuGetByRef(pResourceRef, &bBcResource, &pGpu);
     if (status != NV_OK)
         return status;
+
+    NV_ASSERT_OR_RETURN(pGpu != NULL, NV_ERR_INVALID_STATE);
+
+    if (pGpu->getProperty(pGpu, PDB_PROP_GPU_TEGRA_SOC_NVDISPLAY) &&
+        pParams->pSecInfo->privLevel < RS_PRIV_LEVEL_USER_ROOT)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+                  "Failure allocating display class 0x%08x: Only root(admin)/kernel clients are allowed\n",
+                  pParams->externalClassId);
+
+        return NV_ERR_INSUFFICIENT_PERMISSIONS;
+    }
 
     // Find class in class db (verifies class is valid for this GPU)
     status = gpuGetClassByClassId(pGpu, pParams->externalClassId, &pClassDescriptor);
@@ -161,14 +173,14 @@ fail:
 }
 
 NV_STATUS
-dispobjConstructHal_IMPL
+nvdispapiConstructHal_IMPL
 (
-    DispObject                   *pDispObject,
+    NvDispApi                    *pNvDispApi,
     CALL_CONTEXT                 *pCallContext,
     RS_RES_ALLOC_PARAMS_INTERNAL *pParams
 )
 {
-    DisplayApi  *pDisplayApi  = staticCast(pDispObject, DisplayApi);
+    DisplayApi  *pDisplayApi  = staticCast(pNvDispApi, DisplayApi);
     Device      *pDevice      = dynamicCast(pCallContext->pResourceRef->pParentRef->pResource, Device);
     GpuResource *pGpuResource = staticCast(pDevice, GpuResource);
     OBJGPU      *pGpu         = pGpuResource->pGpu;
@@ -209,72 +221,23 @@ dispobjConstructHal_IMPL
 }
 
 NV_STATUS
-dispobjConstruct_IMPL
-(
-    DispObject                   *pDispObject,
-    CALL_CONTEXT                 *pCallContext,
-    RS_RES_ALLOC_PARAMS_INTERNAL *pParams
-)
-{
-    pDispObject->rmFreeFlags = NV5070_CTRL_SET_RMFREE_FLAGS_NONE;
-
-    if (pParams->pSecInfo->privLevel < RS_PRIV_LEVEL_USER_ROOT)
-    {
-        NV_PRINTF(LEVEL_ERROR,
-                  "Failure allocating display class 0x%08x: Only root(admin)/kernel clients are allowed\n",
-                  pParams->externalClassId);
-
-        //
-        // GPUSWSEC-1560 introduced a central object privilege check in RS. Please mark derived external classes
-        // of DispObject privileged in their RS_ENTRY. Since DispObject doesn't have an external class of its own
-        // and is used as a base class, leaving this check inline to catch future derivations.
-        //
-        osAssertFailed();
-
-        return NV_ERR_INSUFFICIENT_PERMISSIONS;
-    }
-
-    return dispobjConstructHal_HAL(pDispObject, pCallContext, pParams);
-}
-
-NV_STATUS
-dispobjGetByHandle_IMPL
-(
-    RsClient    *pClient,
-    NvHandle     hDispObject,
-    DispObject **ppDispObject
-)
-{
-    NV_STATUS      status;
-    RsResourceRef *pResourceRef;
-
-    status = clientGetResourceRef(pClient, hDispObject, &pResourceRef);
-    if (status != NV_OK)
-        return status;
-
-    *ppDispObject = dynamicCast(pResourceRef->pResource, DispObject);
-
-    return (*ppDispObject) ? NV_OK : NV_ERR_INVALID_OBJECT_HANDLE;
-}
-
-NV_STATUS
-dispobjGetByDevice_IMPL
+nvdispapiGetByDevice_IMPL
 (
     RsClient    *pClient,
     Device      *pDevice,
-    DispObject **ppDispObject
+    NvDispApi  **ppNvDispApi
 )
 {
     NV_STATUS      status;
     RsResourceRef *pResourceRef;
 
-    status = refFindChildOfType(RES_GET_REF(pDevice), classId(DispObject), NV_FALSE /*bExactMatch*/, &pResourceRef);
+    status = refFindChildOfType(RES_GET_REF(pDevice), classId(NvDispApi), NV_FALSE /*bExactMatch*/, &pResourceRef);
     if (status != NV_OK)
         return status;
 
-    *ppDispObject = dynamicCast(pResourceRef->pResource, DispObject);
+    *ppNvDispApi = dynamicCast(pResourceRef->pResource, NvDispApi);
 
-    return (*ppDispObject) ? NV_OK : NV_ERR_INVALID_OBJECT_HANDLE;
+    return (*ppNvDispApi) ? NV_OK : NV_ERR_INVALID_OBJECT_HANDLE;
 }
 
 //
@@ -434,6 +397,8 @@ dispapiControl_IMPL
     RmCtrlParams     *pRmCtrlParams = pParams->pLegacyParams;
     OBJGPU           *pGpu          = pGpuResource->pGpu;
 
+    NvU32 prevGpuInst = gpumgrSetCurrentGpuInstance(pGpu->gpuInstance);
+
     NV_PRINTF(LEVEL_INFO, "class: 0x%x cmd 0x%x\n",
               RES_GET_EXT_CLASS_ID(pDisplayApi),
               pRmCtrlParams->cmd);
@@ -459,6 +424,8 @@ dispapiControl_IMPL
     {
         bitVectorClrAll(&pIntr->helperEngineMask);
     }
+
+    gpumgrSetCurrentGpuInstance(prevGpuInst);
 
     return status;
 }
@@ -548,9 +515,9 @@ dispcmnGetByDevice_IMPL
  *
  * @param[in] DispObject Pointer
  */
-NvBool dispobjGetRmFreeFlags_IMPL(DispObject *pDispObject)
+NvBool nvdispapiGetRmFreeFlags_IMPL(NvDispApi *pNvDispApi)
 {
-    return !!(pDispObject->rmFreeFlags & NV5070_CTRL_SET_RMFREE_FLAGS_PRESERVE_HW);
+    return !!(pNvDispApi->rmFreeFlags & NV5070_CTRL_SET_RMFREE_FLAGS_PRESERVE_HW);
 }
 
 /**
@@ -560,242 +527,22 @@ NvBool dispobjGetRmFreeFlags_IMPL(DispObject *pDispObject)
  *
  * @return void
  */
-void dispobjClearRmFreeFlags_IMPL(DispObject *pDispObject)
+void nvdispapiClearRmFreeFlags_IMPL(NvDispApi *pNvDispApi)
 {
-    pDispObject->rmFreeFlags  = NV5070_CTRL_SET_RMFREE_FLAGS_NONE;
+    pNvDispApi->rmFreeFlags  = NV5070_CTRL_SET_RMFREE_FLAGS_NONE;
 }
 
 NV_STATUS
 nvdispapiConstruct_IMPL
 (
-    NvDispApi                    *pNvdispApi,
+    NvDispApi                    *pNvDispApi,
     CALL_CONTEXT                 *pCallContext,
     RS_RES_ALLOC_PARAMS_INTERNAL *pParams
 )
 {
-    return NV_OK;
-}
+    pNvDispApi->rmFreeFlags = NV5070_CTRL_SET_RMFREE_FLAGS_NONE;
 
-NV_STATUS
-nvdispapiCtrlCmdSetAccl_IMPL
-(
-    NvDispApi *pNvDispApi,
-    NVC370_CTRL_SET_ACCL_PARAMS *pParams
-)
-{
-    POBJGPU pGpu = DISPAPI_GET_GPU(pNvDispApi);
-    KernelDisplay *pKernelDisplay = GPU_GET_KERNEL_DISPLAY(pGpu);
-    NvHandle hClient = RES_GET_CLIENT_HANDLE(pNvDispApi);
-    DISPCHNCLASS internalChnClass = dispChnClass_Supported;
-    NvU32 accelerators = DISP_ACCL_NONE;
-    NvU32 accelMask = DISP_ACCL_NONE;
-    NV_STATUS status = NV_OK;
-
-    status = kdispGetIntChnClsForHwCls(GPU_GET_KERNEL_DISPLAY(pGpu), pParams->channelClass, &internalChnClass);
-    if (status != NV_OK)
-        return status;
-
-    if (pParams->accelerators & NVC370_CTRL_ACCL_IGNORE_PI)
-        accelerators |= DISP_ACCL_IGNORE_PI;
-    if (pParams->accelerators & NVC370_CTRL_ACCL_SKIP_NOTIF)
-        accelerators |= DISP_ACCL_SKIP_NOTIF;
-    if (pParams->accelerators & NVC370_CTRL_ACCL_SKIP_SEMA)
-        accelerators |= DISP_ACCL_SKIP_SEMA;
-    if (pParams->accelerators & NVC370_CTRL_ACCL_IGNORE_INTERLOCK)
-        accelerators |= DISP_ACCL_IGNORE_INTERLOCK;
-    if (pParams->accelerators & NVC370_CTRL_ACCL_IGNORE_FLIPLOCK)
-        accelerators |= DISP_ACCL_IGNORE_FLIPLOCK;
-    if (pParams->accelerators & NVC370_CTRL_ACCL_TRASH_ONLY)
-        accelerators |= DISP_ACCL_TRASH_ONLY;
-    if (pParams->accelerators & NVC370_CTRL_ACCL_TRASH_AND_ABORT)
-        accelerators |= DISP_ACCL_TRASH_AND_ABORT;
-    if (pParams->accelerators & NVC370_CTRL_ACCL_SKIP_SYNCPOINT)
-        accelerators |= DISP_ACCL_SKIP_SYNCPOINT;
-    if (pParams->accelerators & NVC370_CTRL_ACCL_IGNORE_TIMESTAMP)
-        accelerators |= DISP_ACCL_IGNORE_TIMESTAMP;
-    if (pParams->accelerators & NVC370_CTRL_ACCL_IGNORE_MGI)
-        accelerators |= DISP_ACCL_IGNORE_MGI;
-
-    if (pParams->accelMask & NVC370_CTRL_ACCL_IGNORE_PI)
-        accelMask |= DISP_ACCL_IGNORE_PI;
-    if (pParams->accelMask & NVC370_CTRL_ACCL_SKIP_NOTIF)
-        accelMask |= DISP_ACCL_SKIP_NOTIF;
-    if (pParams->accelMask & NVC370_CTRL_ACCL_SKIP_SEMA)
-        accelMask |= DISP_ACCL_SKIP_SEMA;
-    if (pParams->accelMask & NVC370_CTRL_ACCL_IGNORE_INTERLOCK)
-        accelMask |= DISP_ACCL_IGNORE_INTERLOCK;
-    if (pParams->accelMask & NVC370_CTRL_ACCL_IGNORE_FLIPLOCK)
-        accelMask |= DISP_ACCL_IGNORE_FLIPLOCK;
-    if (pParams->accelMask & NVC370_CTRL_ACCL_TRASH_ONLY)
-        accelMask |= DISP_ACCL_TRASH_ONLY;
-    if (pParams->accelMask & NVC370_CTRL_ACCL_TRASH_AND_ABORT)
-        accelMask |= DISP_ACCL_TRASH_AND_ABORT;
-    if (pParams->accelMask & NVC370_CTRL_ACCL_SKIP_SYNCPOINT)
-        accelMask |= DISP_ACCL_SKIP_SYNCPOINT;
-    if (pParams->accelMask & NVC370_CTRL_ACCL_IGNORE_TIMESTAMP)
-        accelMask |= DISP_ACCL_IGNORE_TIMESTAMP;
-    if (pParams->accelMask & NVC370_CTRL_ACCL_IGNORE_MGI)
-        accelMask |= DISP_ACCL_IGNORE_MGI;
-
-    return kdispSetAccel_HAL(pGpu, pKernelDisplay,
-                            hClient,
-                            internalChnClass,
-                            pParams->channelInstance,
-                            accelerators,
-                            accelMask);
-}
-
-NV_STATUS
-nvdispapiCtrlCmdGetAccl_IMPL
-(
-    NvDispApi *pNvDispApi,
-    NVC370_CTRL_GET_ACCL_PARAMS *pParams
-)
-{
-    POBJGPU pGpu = DISPAPI_GET_GPU(pNvDispApi);
-    NvHandle hClient = RES_GET_CLIENT_HANDLE(pNvDispApi);
-    DISPCHNCLASS internalChnClass = dispChnClass_Supported;
-    NvU32 accelerators = DISP_ACCL_NONE;
-    NV_STATUS status = NV_OK;
-
-    status = kdispGetIntChnClsForHwCls(GPU_GET_KERNEL_DISPLAY(pGpu), pParams->channelClass, &internalChnClass);
-    if (status != NV_OK)
-        return status;
-
-    status = kdispGetAccel_HAL(pGpu, GPU_GET_KERNEL_DISPLAY(pGpu),
-                              hClient,
-                              internalChnClass,
-                              pParams->channelInstance,
-                              &accelerators);
-
-    pParams->accelerators = NVC370_CTRL_ACCL_NONE;
-
-    if (accelerators & DISP_ACCL_IGNORE_PI)
-        pParams->accelerators |= NVC370_CTRL_ACCL_IGNORE_PI;
-    if (accelerators & DISP_ACCL_SKIP_NOTIF)
-        pParams->accelerators |= NVC370_CTRL_ACCL_SKIP_NOTIF;
-    if (accelerators & DISP_ACCL_SKIP_SEMA)
-        pParams->accelerators |= NVC370_CTRL_ACCL_SKIP_SEMA;
-    if (accelerators & DISP_ACCL_IGNORE_INTERLOCK)
-        pParams->accelerators |= NVC370_CTRL_ACCL_IGNORE_INTERLOCK;
-    if (accelerators & DISP_ACCL_IGNORE_FLIPLOCK)
-        pParams->accelerators |= NVC370_CTRL_ACCL_IGNORE_FLIPLOCK;
-    if (accelerators & DISP_ACCL_TRASH_ONLY)
-        pParams->accelerators |= NVC370_CTRL_ACCL_TRASH_ONLY;
-    if (accelerators & DISP_ACCL_TRASH_AND_ABORT)
-        pParams->accelerators |= NVC370_CTRL_ACCL_TRASH_AND_ABORT;
-    if (accelerators & DISP_ACCL_SKIP_SYNCPOINT)
-        pParams->accelerators |= NVC370_CTRL_ACCL_SKIP_SYNCPOINT;
-    if (accelerators & DISP_ACCL_IGNORE_TIMESTAMP)
-        pParams->accelerators |= NVC370_CTRL_ACCL_IGNORE_TIMESTAMP;
-    if (accelerators & DISP_ACCL_IGNORE_MGI)
-        pParams->accelerators |= NVC370_CTRL_ACCL_IGNORE_MGI;
-
-    return status;
-}
-
-NV_STATUS
-nvdispapiCtrlCmdGetChannelInfo_IMPL
-(
-    NvDispApi *pNvDispApi,
-    NVC370_CTRL_CMD_GET_CHANNEL_INFO_PARAMS *pParams
-)
-{
-    POBJGPU pGpu = DISPAPI_GET_GPU(pNvDispApi);
-    DISPCHNSTATE channelState = dispChnState_Supported;
-    DISPCHNCLASS internalChnClass = dispChnClass_Supported;
-    NV_STATUS status = NV_OK;
-    KernelDisplay *pKernelDisplay = GPU_GET_KERNEL_DISPLAY(pGpu);
-
-    status = kdispGetIntChnClsForHwCls(pKernelDisplay, pParams->channelClass, &internalChnClass);
-    if (status != NV_OK)
-    {
-        return status;
-    }
-
-    status = kdispReadChannelState_HAL(pGpu, pKernelDisplay,
-                                      internalChnClass,
-                                      pParams->channelInstance,
-                                      &channelState);
-    if (status != NV_OK)
-    {
-        return status;
-    }
-
-    switch (channelState)
-    {
-        case dispChnState_Idle:
-            pParams->channelState = NVC370_CTRL_GET_CHANNEL_INFO_STATE_IDLE;
-            break;
-
-        case dispChnState_Busy:
-            pParams->channelState = NVC370_CTRL_GET_CHANNEL_INFO_STATE_BUSY;
-            break;
-
-        case dispChnState_Dealloc:
-            pParams->channelState = NVC370_CTRL_GET_CHANNEL_INFO_STATE_DEALLOC;
-            break;
-
-        case dispChnState_DeallocLimbo:
-            pParams->channelState = NVC370_CTRL_GET_CHANNEL_INFO_STATE_DEALLOC_LIMBO;
-            break;
-
-        case dispChnState_Fcodeinit1:
-            pParams->channelState = NVC370_CTRL_GET_CHANNEL_INFO_STATE_EFI_INIT1;
-            break;
-
-        case dispChnState_Fcodeinit2:
-            pParams->channelState = NVC370_CTRL_GET_CHANNEL_INFO_STATE_EFI_INIT2;
-            break;
-
-        case dispChnState_Fcode:
-            pParams->channelState = NVC370_CTRL_GET_CHANNEL_INFO_STATE_EFI_OPERATION;
-            break;
-
-        case dispChnState_Vbiosinit1:
-            pParams->channelState = NVC370_CTRL_GET_CHANNEL_INFO_STATE_VBIOS_INIT1;
-            break;
-
-        case dispChnState_Vbiosinit2:
-            pParams->channelState = NVC370_CTRL_GET_CHANNEL_INFO_STATE_VBIOS_INIT2;
-            break;
-
-        case dispChnState_Vbiosoper:
-            pParams->channelState = NVC370_CTRL_GET_CHANNEL_INFO_STATE_VBIOS_OPERATION;
-            break;
-
-        case dispChnState_Unconnected:
-            pParams->channelState = NVC370_CTRL_GET_CHANNEL_INFO_STATE_UNCONNECTED;
-            break;
-
-        case dispChnState_Initialize1:
-            pParams->channelState = NVC370_CTRL_GET_CHANNEL_INFO_STATE_INIT1;
-            break;
-
-        case dispChnState_Initialize2:
-            pParams->channelState = NVC370_CTRL_GET_CHANNEL_INFO_STATE_INIT2;
-            break;
-
-        case dispChnState_Shutdown1:
-            pParams->channelState = NVC370_CTRL_GET_CHANNEL_INFO_STATE_SHUTDOWN1;
-            break;
-
-        case dispChnState_Shutdown2:
-            pParams->channelState = NVC370_CTRL_GET_CHANNEL_INFO_STATE_SHUTDOWN2;
-            break;
-
-        default:
-            DBG_BREAKPOINT(); // We should never hit this when status is OK
-            status = NV_ERR_INVALID_ARGUMENT;
-            break;
-    }
-
-    status = kdispReadDebugStatus_HAL(pGpu, pKernelDisplay,
-                                     internalChnClass,
-                                     pParams->channelInstance,
-                                     &pParams->IsChannelInDebugMode);
-
-    return status;
+    return nvdispapiConstructHal_HAL(pNvDispApi, pCallContext, pParams);
 }
 
 // ****************************************************************************
@@ -908,4 +655,21 @@ dispapiCtrlCmdEventSetNotification_IMPL
     }
 
     return status;
+}
+
+NV_STATUS dispapiValidateRmctrlPriv_IMPL(OBJGPU *pGpu)
+{
+    RS_PRIV_LEVEL minPrivLevel = RS_PRIV_LEVEL_KERNEL;
+
+    // Demote priv level of certain controls to root for MODS on soc-disp. Bug 5117826
+    if (pGpu->getProperty(pGpu, PDB_PROP_GPU_TEGRA_SOC_NVDISPLAY))
+        minPrivLevel = RS_PRIV_LEVEL_USER_ROOT;
+
+    CALL_CONTEXT *pCallContext = resservGetTlsCallContext();
+    NV_ASSERT_OR_RETURN(pCallContext != NULL, NV_ERR_INVALID_STATE);
+
+    if (pCallContext->secInfo.privLevel < minPrivLevel)
+        return NV_ERR_INSUFFICIENT_PERMISSIONS;
+
+    return NV_OK;
 }

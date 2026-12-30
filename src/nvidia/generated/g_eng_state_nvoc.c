@@ -16,7 +16,7 @@
 
 
 #ifdef DEBUG
-char __nvoc_class_id_uniqueness_check__0x7a7ed6 = 1;
+char __nvoc_class_id_uniqueness_check__7a7ed6 = 1;
 #endif
 
 extern const struct NVOC_CLASS_DEF __nvoc_class_def_OBJENGSTATE;
@@ -28,7 +28,7 @@ void __nvoc_init__OBJENGSTATE(OBJENGSTATE*);
 void __nvoc_init_funcTable_OBJENGSTATE(OBJENGSTATE*);
 NV_STATUS __nvoc_ctor_OBJENGSTATE(OBJENGSTATE*);
 void __nvoc_init_dataField_OBJENGSTATE(OBJENGSTATE*);
-void __nvoc_dtor_OBJENGSTATE(OBJENGSTATE*);
+void __nvoc_dtor_OBJENGSTATE(Dynamic*);
 
 // Structures used within RTTI (run-time type information)
 extern const struct NVOC_CASTINFO __nvoc_castinfo__OBJENGSTATE;
@@ -38,32 +38,34 @@ extern const struct NVOC_EXPORT_INFO __nvoc_export_info__OBJENGSTATE;
 
 // Up-thunk(s) to bridge OBJENGSTATE methods to ancestors (if any)
 
+// Class-specific details for OBJENGSTATE
 const struct NVOC_CLASS_DEF __nvoc_class_def_OBJENGSTATE = 
 {
-    /*classInfo=*/ {
-        /*size=*/               sizeof(OBJENGSTATE),
-        /*classId=*/            classId(OBJENGSTATE),
-        /*providerId=*/         &__nvoc_rtti_provider,
+    .classInfo.size =               sizeof(OBJENGSTATE),
+    .classInfo.classId =            classId(OBJENGSTATE),
+    .classInfo.visibility =         NVOC_EVENT_VISIBILITY_NONEVENT,
+    .classInfo.providerId =         &__nvoc_rtti_provider,
 #if NV_PRINTF_STRINGS_ALLOWED
-        /*name=*/               "OBJENGSTATE",
+    .classInfo.name =               "OBJENGSTATE",
 #endif
-    },
-    /*objCreatefn=*/        (NVOC_DYNAMIC_OBJ_CREATE) &__nvoc_objCreateDynamic_OBJENGSTATE,
-    /*pCastInfo=*/          &__nvoc_castinfo__OBJENGSTATE,
-    /*pExportInfo=*/        &__nvoc_export_info__OBJENGSTATE
+    .objCreatefn =        &__nvoc_objCreateDynamic_OBJENGSTATE,
+    .pCastInfo =          &__nvoc_castinfo__OBJENGSTATE,
+    .pExportInfo =        &__nvoc_export_info__OBJENGSTATE
 };
 
 
 // Metadata with per-class RTTI and vtable with ancestor(s)
 static const struct NVOC_METADATA__OBJENGSTATE __nvoc_metadata__OBJENGSTATE = {
     .rtti.pClassDef = &__nvoc_class_def_OBJENGSTATE,    // (engstate) this
-    .rtti.dtor      = (NVOC_DYNAMIC_DTOR) &__nvoc_dtor_OBJENGSTATE,
+    .rtti.dtor      = &__nvoc_dtor_OBJENGSTATE,
     .rtti.offset    = 0,
     .metadata__Object.rtti.pClassDef = &__nvoc_class_def_Object,    // (obj) super
     .metadata__Object.rtti.dtor      = &__nvoc_destructFromBase,
     .metadata__Object.rtti.offset    = NV_OFFSETOF(OBJENGSTATE, __nvoc_base_Object),
 
     .vtable.__engstateConstructEngine__ = &engstateConstructEngine_IMPL,    // virtual
+    .vtable.__engstateConstructApertures__ = &engstateConstructApertures_IMPL,    // virtual
+    .vtable.__engstateDestructApertures__ = &engstateDestructApertures_IMPL,    // virtual
     .vtable.__engstateInitMissing__ = &engstateInitMissing_IMPL,    // virtual
     .vtable.__engstateStatePreInitLocked__ = &engstateStatePreInitLocked_IMPL,    // virtual
     .vtable.__engstateStatePreInitUnlocked__ = &engstateStatePreInitUnlocked_IMPL,    // virtual
@@ -91,32 +93,47 @@ const struct NVOC_CASTINFO __nvoc_castinfo__OBJENGSTATE = {
 
 const struct NVOC_EXPORT_INFO __nvoc_export_info__OBJENGSTATE = 
 {
-    /*numEntries=*/     0,
-    /*pExportEntries=*/  0
+    .numEntries=     0,
+    .pExportEntries= 0
 };
 
-void __nvoc_dtor_Object(Object*);
-void __nvoc_dtor_OBJENGSTATE(OBJENGSTATE *pThis) {
-    __nvoc_engstateDestruct(pThis);
-    __nvoc_dtor_Object(&pThis->__nvoc_base_Object);
-    PORT_UNREFERENCED_VARIABLE(pThis);
-}
 
+// Destruct OBJENGSTATE object.
+void __nvoc_engstateDestruct(OBJENGSTATE*);
+void __nvoc_dtor_Object(Dynamic*);
+void __nvoc_dtor_OBJENGSTATE(Dynamic* pThis) {
+
+    OBJENGSTATE *__nvoc_this = (OBJENGSTATE *) pThis;
+
+// Call destructor.
+    __nvoc_engstateDestruct(__nvoc_this);
+
+// Recurse to superclass destructors.
+    __nvoc_dtor_Object((Dynamic *) &__nvoc_this->__nvoc_base_Object);
+
+    PORT_UNREFERENCED_VARIABLE(__nvoc_this);
+}
 void __nvoc_init_dataField_OBJENGSTATE(OBJENGSTATE *pThis) {
     PORT_UNREFERENCED_VARIABLE(pThis);
 }
 
-NV_STATUS __nvoc_ctor_Object(Object* );
+
+// Construct OBJENGSTATE object.
+NV_STATUS __nvoc_ctor_Object(Object *);
 NV_STATUS __nvoc_ctor_OBJENGSTATE(OBJENGSTATE *pThis) {
     NV_STATUS status = NV_OK;
+
+    // Recurse to ancestor constructor(s).
     status = __nvoc_ctor_Object(&pThis->__nvoc_base_Object);
     if (status != NV_OK) goto __nvoc_ctor_OBJENGSTATE_fail_Object;
+
+    // Initialize data fields.
     __nvoc_init_dataField_OBJENGSTATE(pThis);
     goto __nvoc_ctor_OBJENGSTATE_exit; // Success
 
+    // Unwind on error.
 __nvoc_ctor_OBJENGSTATE_fail_Object:
 __nvoc_ctor_OBJENGSTATE_exit:
-
     return status;
 }
 
@@ -126,7 +143,7 @@ static void __nvoc_init_funcTable_OBJENGSTATE_1(OBJENGSTATE *pThis) {
 } // End __nvoc_init_funcTable_OBJENGSTATE_1
 
 
-// Initialize vtable(s) for 14 virtual method(s).
+// Initialize vtable(s) for 16 virtual method(s).
 void __nvoc_init_funcTable_OBJENGSTATE(OBJENGSTATE *pThis) {
     __nvoc_init_funcTable_OBJENGSTATE_1(pThis);
 }
@@ -149,66 +166,77 @@ void __nvoc_init__OBJENGSTATE(OBJENGSTATE *pThis) {
     __nvoc_init_funcTable_OBJENGSTATE(pThis);
 }
 
-NV_STATUS __nvoc_objCreate_OBJENGSTATE(OBJENGSTATE **ppThis, Dynamic *pParent, NvU32 createFlags)
+NV_STATUS __nvoc_objCreate_OBJENGSTATE(OBJENGSTATE **__nvoc_ppThis, Dynamic *__nvoc_pParent, NvU32 __nvoc_createFlags)
 {
-    NV_STATUS status;
-    Object *pParentObj = NULL;
-    OBJENGSTATE *pThis;
+    NV_STATUS __nvoc_status;
+    Object *__nvoc_pParentObj = NULL;
+    OBJENGSTATE *__nvoc_pThis;
 
-    // Assign `pThis`, allocating memory unless suppressed by flag.
-    status = __nvoc_handleObjCreateMemAlloc(createFlags, sizeof(OBJENGSTATE), (void**)&pThis, (void**)ppThis);
-    if (status != NV_OK)
-        return status;
+    // Don't allocate memory if the caller has already done so.
+    if (__nvoc_createFlags & NVOC_OBJ_CREATE_FLAGS_IN_PLACE_CONSTRUCT)
+    {
+        NV_CHECK_OR_RETURN(LEVEL_ERROR, __nvoc_ppThis != NULL && *__nvoc_ppThis != NULL, NV_ERR_INVALID_PARAMETER);
+        __nvoc_pThis = *__nvoc_ppThis;
+    }
+
+    // Allocate memory
+    else
+    {
+        __nvoc_pThis = portMemAllocNonPaged(sizeof(OBJENGSTATE));
+        NV_CHECK_OR_RETURN(LEVEL_ERROR, __nvoc_pThis != NULL, NV_ERR_NO_MEMORY);
+    }
 
     // Zero is the initial value for everything.
-    portMemSet(pThis, 0, sizeof(OBJENGSTATE));
+    portMemSet(__nvoc_pThis, 0, sizeof(OBJENGSTATE));
 
-    pThis->__nvoc_base_Object.createFlags = createFlags;
+    __nvoc_pThis->__nvoc_base_Object.createFlags = __nvoc_createFlags;
 
     // Link the child into the parent if there is one unless flagged not to do so.
-    if (pParent != NULL && !(createFlags & NVOC_OBJ_CREATE_FLAGS_PARENT_HALSPEC_ONLY))
+    if (__nvoc_pParent != NULL && !(__nvoc_createFlags & NVOC_OBJ_CREATE_FLAGS_PARENT_HALSPEC_ONLY))
     {
-        pParentObj = dynamicCast(pParent, Object);
-        objAddChild(pParentObj, &pThis->__nvoc_base_Object);
+        __nvoc_pParentObj = dynamicCast(__nvoc_pParent, Object);
+        objAddChild(__nvoc_pParentObj, &__nvoc_pThis->__nvoc_base_Object);
     }
     else
     {
-        pThis->__nvoc_base_Object.pParent = NULL;
+        __nvoc_pThis->__nvoc_base_Object.pParent = NULL;
     }
 
-    __nvoc_init__OBJENGSTATE(pThis);
-    status = __nvoc_ctor_OBJENGSTATE(pThis);
-    if (status != NV_OK) goto __nvoc_objCreate_OBJENGSTATE_cleanup;
+    // Initialize vtable, RTTI, etc., then call constructor.
+    __nvoc_init__OBJENGSTATE(__nvoc_pThis);
+    __nvoc_status = __nvoc_ctor_OBJENGSTATE(__nvoc_pThis);
+    if (__nvoc_status != NV_OK) goto __nvoc_objCreate_OBJENGSTATE_cleanup;
 
     // Assignment has no effect if NVOC_OBJ_CREATE_FLAGS_IN_PLACE_CONSTRUCT is set.
-    *ppThis = pThis;
+    *__nvoc_ppThis = __nvoc_pThis;
 
+    // Success
     return NV_OK;
 
+    // Do not call destructors here since the constructor already called them.
 __nvoc_objCreate_OBJENGSTATE_cleanup:
 
     // Unlink the child from the parent if it was linked above.
-    if (pParentObj != NULL)
-        objRemoveChild(pParentObj, &pThis->__nvoc_base_Object);
+    if (__nvoc_pParentObj != NULL)
+        objRemoveChild(__nvoc_pParentObj, &__nvoc_pThis->__nvoc_base_Object);
 
-    // Do not call destructors here since the constructor already called them.
-    if (createFlags & NVOC_OBJ_CREATE_FLAGS_IN_PLACE_CONSTRUCT)
-        portMemSet(pThis, 0, sizeof(OBJENGSTATE));
+    // Zero out memory that was allocated by caller.
+    if (__nvoc_createFlags & NVOC_OBJ_CREATE_FLAGS_IN_PLACE_CONSTRUCT)
+        portMemSet(__nvoc_pThis, 0, sizeof(OBJENGSTATE));
+
+    // Free memory allocated by `__nvoc_handleObjCreateMemAlloc`.
     else
     {
-        portMemFree(pThis);
-        *ppThis = NULL;
+        portMemFree(__nvoc_pThis);
+        *__nvoc_ppThis = NULL;
     }
 
-    // coverity[leaked_storage:FALSE]
-    return status;
+    // Failure
+    return __nvoc_status;
 }
 
-NV_STATUS __nvoc_objCreateDynamic_OBJENGSTATE(OBJENGSTATE **ppThis, Dynamic *pParent, NvU32 createFlags, va_list args) {
-    NV_STATUS status;
+NV_STATUS __nvoc_objCreateDynamic_OBJENGSTATE(Dynamic **__nvoc_ppThis, Dynamic *__nvoc_pParent, NvU32 __nvoc_createFlags, va_list __nvoc_args) {
 
-    status = __nvoc_objCreate_OBJENGSTATE(ppThis, pParent, createFlags);
-
-    return status;
+    return __nvoc_objCreate_OBJENGSTATE((OBJENGSTATE **) __nvoc_ppThis, __nvoc_pParent, __nvoc_createFlags);
 }
 

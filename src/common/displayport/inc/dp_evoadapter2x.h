@@ -107,7 +107,6 @@ namespace DisplayPort
         bool    bSupportUHBR2_50;               // Support UHBR2.5 for internal testing.
         bool    bSupportUHBR2_70;               // Support UHBR2.7 for internal testing.
         bool    bSupportUHBR5_00;               // Support UHBR5.0 for internal testing.
-        bool    bEnable5147205Fix;              // Enable 5147205 fix.
 
         bool    bConnectorIsUSBTypeC;
         bool    bCableVconnSourceUnknown;
@@ -145,6 +144,8 @@ namespace DisplayPort
         void validateIlrInFallbackMap(LinkRate ilr, bool bUseDP2xChannelCoding);
 
         virtual NvU32 maxLinkRateSupported();
+        using EvoMainLink::setFlushMode;
+        using EvoMainLink::clearFlushMode;
         virtual bool setFlushMode(FlushModePhase phase);
         virtual bool clearFlushMode(FlushModePhase phase, NvU32 attachFailedHeadMask = 0, NvU32 headIndex = 0);
         virtual bool isRgFlushSequenceUsed() {return bUseRgFlushSequence;}
@@ -160,11 +161,7 @@ namespace DisplayPort
             return (gpuUhbrCaps & dfpUhbrCaps);
         }
 
-        virtual bool train(const LinkConfiguration & link, bool force,
-                           LinkTrainingType linkTrainingType,
-                           LinkConfiguration *retLink, bool bSkipLt = false,
-                           bool isPostLtAdjRequestGranted = false,
-                           unsigned phyRepeaterCount = 0);
+        virtual bool train(const LinkTrainParameters &trainParams);
 
         bool trainDP2xChannelCoding(LinkConfiguration & link, bool force,
                                     LinkTrainingType linkTrainingType,
@@ -186,6 +183,7 @@ namespace DisplayPort
             return bCableVconnSourceUnknown;
         }
         virtual void invalidateLinkRatesInFallbackTable(const LinkRate linkRate);
+
         virtual bool getUSBCCableIDInfo(NV0073_CTRL_DP_USBC_CABLEID_INFO *cableIDInfo);
     };
 

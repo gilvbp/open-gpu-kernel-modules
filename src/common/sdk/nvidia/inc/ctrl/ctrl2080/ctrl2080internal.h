@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2020-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2020-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -35,14 +35,19 @@
 #include "ctrl/ctrl2080/ctrl2080base.h"
 
 #include "ctrl/ctrl2080/ctrl2080gpu.h"
-#include "ctrl/ctrl2080/ctrl2080gr.h"        /* Some controls derivative of 2080gr */
-#include "ctrl/ctrl0080/ctrl0080msenc.h"     /* NV0080_CTRL_MSENC_CAPS_TBL_SIZE    */
-#include "ctrl/ctrl0080/ctrl0080bsp.h"       /* NV0080_CTRL_BSP_CAPS_TBL_SIZE      */
-#include "ctrl/ctrl2080/ctrl2080fifo.h"      /* NV2080_CTRL_FIFO_UPDATE_CHANNEL_INFO */
-#include "ctrl/ctrl0073/ctrl0073system.h"    /* NV0073_CTRL_SYSTEM_ACPI_ID_MAP_MAX_DISPLAYS */
+#include "ctrl/ctrl2080/ctrl2080gr.h"               /* Some controls derivative of 2080gr */
+#include "ctrl/ctrl0080/ctrl0080nvenc.h"            /* NV0080_CTRL_NVENC_CAPS_TBL_SIZE    */
+#include "ctrl/ctrl0080/ctrl0080nvdec.h"            /* NV0080_CTRL_NVDEC_CAPS_TBL_SIZE      */
+#include "ctrl/ctrl2080/ctrl2080fifo.h"             /* NV2080_CTRL_FIFO_UPDATE_CHANNEL_INFO */
+#include "ctrl/ctrl2080/ctrl2080mc.h"               /* NV2080_INTR_* */
+#include "ctrl/ctrl0073/ctrl0073system.h"           /* NV0073_CTRL_SYSTEM_ACPI_ID_MAP_MAX_DISPLAYS */
 #include "ctrl/ctrl0000/ctrl0000system.h"
+#include "ctrl/ctrl2080/ctrl2080nvlink_common.h"    /* NV2080_CTRL_NVLINK_LINK_MASK */
+#include "ctrl/ctrl2080/ctrl2080nvlink.h"           /* NV2080_CTRL_NVLINK_GET_SUPPORTED_COUNTERS_PARAMS */
+#include "ctrl/ctrl2080/ctrl2080boardobj.h"
 #include "ctrl/ctrl90f1.h"
 #include "ctrl/ctrl30f1.h"
+
 #include "nvcfg_sdk.h"
 
 /*!
@@ -57,9 +62,6 @@
  *   windowPresentMask
  *     Display IP v03_00 and later.
  *     Mask for the present WINDOWs actually on the current chip.
- *   bFbRemapperEnabled
- *     Display IP v02_01 and later.
- *     Indicates that the display remapper HW exists and is enabled.
  *   numHeads
  *     Display IP v02_01 and later.
  *     Provides the number of heads HW support.
@@ -72,7 +74,6 @@
 typedef struct NV2080_CTRL_INTERNAL_DISPLAY_GET_STATIC_INFO_PARAMS {
     NvU32  feHwSysCap;
     NvU32  windowPresentMask;
-    NvBool bFbRemapperEnabled;
     NvU32  numHeads;
     NvU32  i2cPort;
     NvU32  internalDispActiveMask;
@@ -138,7 +139,26 @@ typedef struct NV2080_CTRL_INTERNAL_MEMSYS_GET_STATIC_CONFIG_PARAMS {
 /*!
  * Retrieve Memory System Static data.
  */
-#define NV2080_CTRL_CMD_INTERNAL_MEMSYS_GET_STATIC_CONFIG        (0x20800a1c) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_MEMSYS_GET_STATIC_CONFIG_PARAMS_MESSAGE_ID" */
+#define NV2080_CTRL_CMD_INTERNAL_MEMSYS_GET_STATIC_CONFIG           (0x20800a1c) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_MEMSYS_GET_STATIC_CONFIG_PARAMS_MESSAGE_ID" */
+
+/*
+ * NV2080_CTRL_CMD_INTERNAL_UVM_GET_ACCESS_CNTR_BUFFER_ENABLED
+ *
+ * This command retrieves whether physical RM allows access counter buffer setup.
+ *
+ * bFbhubAccessCntrRegisterAccessEnabled
+ *   Whether FBHUB access counter register access is enabled.
+ *
+ * Possible status values returned are:
+ *   NV_OK
+ */
+#define NV2080_CTRL_CMD_INTERNAL_UVM_GET_ACCESS_CNTR_BUFFER_ENABLED (0x20800a0f) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_UVM_GET_ACCESS_CNTR_BUFFER_ENABLED_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_INTERNAL_UVM_GET_ACCESS_CNTR_BUFFER_ENABLED_PARAMS_MESSAGE_ID (0xFU)
+
+typedef struct NV2080_CTRL_INTERNAL_UVM_GET_ACCESS_CNTR_BUFFER_ENABLED_PARAMS {
+    NvBool bFbhubAccessCntrRegisterAccessEnabled;
+} NV2080_CTRL_INTERNAL_UVM_GET_ACCESS_CNTR_BUFFER_ENABLED_PARAMS;
 
 /*
  * NV2080_CTRL_CMD_INTERNAL_REGISTER_UVM_ACCESS_CNTR_BUFFER
@@ -219,7 +239,7 @@ typedef NV2080_CTRL_INTERNAL_STATIC_GR_GET_CAPS_PARAMS NV2080_CTRL_INTERNAL_STAT
 
 
 
-#define NV2080_CTRL_INTERNAL_GR_MAX_SM                         240
+#define NV2080_CTRL_INTERNAL_GR_MAX_SM                         512
 
 typedef struct NV2080_CTRL_INTERNAL_STATIC_GR_GLOBAL_SM_ORDER {
     struct {
@@ -228,8 +248,11 @@ typedef struct NV2080_CTRL_INTERNAL_STATIC_GR_GLOBAL_SM_ORDER {
         NvU16 localSmId;
         NvU16 globalTpcId;
         NvU16 virtualGpcId;
+        NvU16 virtualDpcId;
         NvU16 migratableTpcId;
         NvU16 ugpuId;
+        NvU16 physicalCpcId;
+        NvU16 virtualTpcId;
     } globalSmId[NV2080_CTRL_INTERNAL_GR_MAX_SM];
 
     NvU16 numSm;
@@ -249,38 +272,44 @@ typedef struct NV2080_CTRL_INTERNAL_STATIC_GR_GET_GLOBAL_SM_ORDER_PARAMS {
 typedef NV2080_CTRL_INTERNAL_STATIC_GR_GET_GLOBAL_SM_ORDER_PARAMS NV2080_CTRL_INTERNAL_STATIC_KGR_GET_GLOBAL_SM_ORDER_PARAMS;
 
 /*!
- * BSP Static data.
+ * NVDEC Static data.
  */
 
-#define NV2080_CTRL_CMD_INTERNAL_MAX_BSPS 8
+#define NV2080_CTRL_CMD_INTERNAL_MAX_NVDECS 8
+#define NV2080_CTRL_CMD_INTERNAL_MAX_BSPS NV2080_CTRL_CMD_INTERNAL_MAX_NVDECS
 
-typedef struct NV2080_CTRL_INTERNAL_BSP_CAPS {
-    NvU8 capsTbl[NV0080_CTRL_BSP_CAPS_TBL_SIZE];
-} NV2080_CTRL_INTERNAL_BSP_CAPS;
+typedef struct NV2080_CTRL_INTERNAL_NVDEC_CAPS {
+    NvU8 capsTbl[NV0080_CTRL_NVDEC_CAPS_TBL_SIZE];
+} NV2080_CTRL_INTERNAL_NVDEC_CAPS;
+#define NV2080_CTRL_INTERNAL_BSP_CAPS NV2080_CTRL_INTERNAL_NVDEC_CAPS
 
-typedef struct NV2080_CTRL_INTERNAL_BSP_GET_CAPS_PARAMS {
-    NV2080_CTRL_INTERNAL_BSP_CAPS caps[NV2080_CTRL_CMD_INTERNAL_MAX_BSPS];
-    NvBool                        valid[NV2080_CTRL_CMD_INTERNAL_MAX_BSPS];
-} NV2080_CTRL_INTERNAL_BSP_GET_CAPS_PARAMS;
+typedef struct NV2080_CTRL_INTERNAL_NVDEC_GET_CAPS_PARAMS {
+    NV2080_CTRL_INTERNAL_NVDEC_CAPS caps[NV2080_CTRL_CMD_INTERNAL_MAX_NVDECS];
+    NvBool                          valid[NV2080_CTRL_CMD_INTERNAL_MAX_NVDECS];
+} NV2080_CTRL_INTERNAL_NVDEC_GET_CAPS_PARAMS;
+#define NV2080_CTRL_INTERNAL_BSP_GET_CAPS_PARAMS NV2080_CTRL_INTERNAL_NVDEC_GET_CAPS_PARAMS
 
 /*!
- * MSENC Static data.
+ * NVENC Static data.
  */
 
-#define NV2080_CTRL_CMD_INTERNAL_MAX_MSENCS 8
+#define NV2080_CTRL_CMD_INTERNAL_MAX_NVENCS 8
+#define NV2080_CTRL_CMD_INTERNAL_MAX_MSENCS NV2080_CTRL_CMD_INTERNAL_MAX_NVENCS
 
-typedef struct NV2080_CTRL_INTERNAL_MSENC_CAPS {
-    NvU8 capsTbl[NV0080_CTRL_MSENC_CAPS_TBL_SIZE];
-} NV2080_CTRL_INTERNAL_MSENC_CAPS;
+typedef struct NV2080_CTRL_INTERNAL_NVENC_CAPS {
+    NvU8 capsTbl[NV0080_CTRL_NVENC_CAPS_TBL_SIZE];
+} NV2080_CTRL_INTERNAL_NVENC_CAPS;
+#define NV2080_CTRL_INTERNAL_MSENC_CAPS NV2080_CTRL_INTERNAL_NVENC_CAPS
 
-typedef struct NV2080_CTRL_INTERNAL_MSENC_GET_CAPS_PARAMS {
-    NV2080_CTRL_INTERNAL_MSENC_CAPS caps[NV2080_CTRL_CMD_INTERNAL_MAX_MSENCS];
-    NvBool                          valid[NV2080_CTRL_CMD_INTERNAL_MAX_MSENCS];
-} NV2080_CTRL_INTERNAL_MSENC_GET_CAPS_PARAMS;
+typedef struct NV2080_CTRL_INTERNAL_NVENC_GET_CAPS_PARAMS {
+    NV2080_CTRL_INTERNAL_NVENC_CAPS caps[NV2080_CTRL_CMD_INTERNAL_MAX_NVENCS];
+    NvBool                          valid[NV2080_CTRL_CMD_INTERNAL_MAX_NVENCS];
+} NV2080_CTRL_INTERNAL_NVENC_GET_CAPS_PARAMS;
+#define NV2080_CTRL_INTERNAL_MSENC_GET_CAPS_PARAMS NV2080_CTRL_INTERNAL_NVENC_GET_CAPS_PARAMS
 
 
-#define NV2080_CTRL_INTERNAL_GR_MAX_GPC                            12
-#define NV2080_CTRL_INTERNAL_MAX_TPC_PER_GPC_COUNT                 10
+#define NV2080_CTRL_INTERNAL_GR_MAX_GPC                            64
+#define NV2080_CTRL_INTERNAL_MAX_TPC_PER_GPC_COUNT                 32
 
 /*!
  * @ref NV2080_CTRL_CMD_GR_GET_GPC_MASK
@@ -558,31 +587,21 @@ typedef struct NV2080_CTRL_INTERNAL_STATIC_GR_GET_SM_ISSUE_RATE_MODIFIER_PARAMS 
 
 typedef NV2080_CTRL_INTERNAL_STATIC_GR_GET_SM_ISSUE_RATE_MODIFIER_PARAMS NV2080_CTRL_INTERNAL_STATIC_KGR_GET_SM_ISSUE_RATE_MODIFIER_PARAMS;
 
-/*
- * NV2080_CTRL_INTERNAL_GPU_GET_CHIP_INFO_PARAMS
+/**
+ * NV2080_CTRL_CMD_INTERNAL_GPU_SYNC_FABRIC_PROBE_INFO
  *
- * This command obtains information from physical RM for use by CPU-RM.
+ * Sync fabric probe info received from fabric probe response/update with physical gpu fabric probe
+ *
+ * linkMaskToBeReduced
+ *      Bit vector of unused Nvlink links for P2P
  */
+#define NV2080_CTRL_CMD_INTERNAL_GPU_SYNC_FABRIC_PROBE_INFO_PARAMS_MESSAGE_ID (0x36U)
 
-#define NV2080_CTRL_CMD_INTERNAL_GPU_GET_CHIP_INFO      (0x20800a36) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_GPU_GET_CHIP_INFO_PARAMS_MESSAGE_ID" */
+typedef struct NV2080_CTRL_CMD_INTERNAL_GPU_SYNC_FABRIC_PROBE_INFO_PARAMS {
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK linkMaskToBeReduced, 8);
+} NV2080_CTRL_CMD_INTERNAL_GPU_SYNC_FABRIC_PROBE_INFO_PARAMS;
 
-/*
- * Maximum number of register bases to return.
- * These are indexed by NV_REG_BASE_* constants from gpu.h, and this value needs
- * to be updated if NV_REG_BASE_LAST ever goes over it. See the ct_assert() in gpu.h
- */
-#define NV2080_CTRL_INTERNAL_GET_CHIP_INFO_REG_BASE_MAX 16
-#define NV2080_CTRL_INTERNAL_GPU_GET_CHIP_INFO_PARAMS_MESSAGE_ID (0x36U)
-
-typedef struct NV2080_CTRL_INTERNAL_GPU_GET_CHIP_INFO_PARAMS {
-    NvU8   chipSubRev;
-    NvU32  emulationRev1;
-    NvBool isCmpSku;
-    NvU32  pciDeviceId;
-    NvU32  pciSubDeviceId;
-    NvU32  pciRevisionId;
-    NvU32  regBases[NV2080_CTRL_INTERNAL_GET_CHIP_INFO_REG_BASE_MAX];
-} NV2080_CTRL_INTERNAL_GPU_GET_CHIP_INFO_PARAMS;
+#define NV2080_CTRL_CMD_INTERNAL_GPU_SYNC_FABRIC_PROBE_INFO  (0x20800a36) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_INTERFACE_ID << 8) | NV2080_CTRL_CMD_INTERNAL_GPU_SYNC_FABRIC_PROBE_INFO_PARAMS_MESSAGE_ID" */
 
 /**
  * NV2080_CTRL_CMD_INTERNAL_GR_SET_FECS_TRACE_HW_ENABLE
@@ -767,7 +786,7 @@ typedef struct NV2080_CTRL_INTERNAL_GET_DEVICE_INFO_TABLE_PARAMS {
 
 #define NV2080_CTRL_CMD_INTERNAL_GPU_GET_USER_REGISTER_ACCESS_MAP              (0x20800a41) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_GPU_GET_USER_REGISTER_ACCESS_MAP_PARAMS_MESSAGE_ID" */
 
-#define NV2080_CTRL_INTERNAL_GPU_USER_REGISTER_ACCESS_MAP_MAX_COMPRESSED_SIZE  4096
+#define NV2080_CTRL_INTERNAL_GPU_USER_REGISTER_ACCESS_MAP_MAX_COMPRESSED_SIZE  16384
 #define NV2080_CTRL_INTERNAL_GPU_USER_REGISTER_ACCESS_MAP_MAX_PROFILING_RANGES 4096
 
 #define NV2080_CTRL_INTERNAL_GPU_GET_USER_REGISTER_ACCESS_MAP_PARAMS_MESSAGE_ID (0x41U)
@@ -820,22 +839,38 @@ typedef NV2080_CTRL_INTERNAL_MIGMGR_PROMOTE_GPU_INSTANCE_MEM_RANGE_PARAMS NV2080
 
 #define NV2080_CTRL_CMD_INTERNAL_MIGMGR_PROMOTE_GPU_INSTANCE_MEM_RANGE (0x20800a43) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_MIGMGR_PROMOTE_GPU_INSTANCE_MEM_RANGE_PARAMS_MESSAGE_ID" */
 
-
-
-#define NV2080_CTRL_INTERNAL_GR_INIT_BUG4208224_WAR_PARAMS_MESSAGE_ID (0x45U)
-
-typedef struct NV2080_CTRL_INTERNAL_GR_INIT_BUG4208224_WAR_PARAMS {
-    NvBool bTeardown;
-} NV2080_CTRL_INTERNAL_GR_INIT_BUG4208224_WAR_PARAMS;
-
-#define NV2080_CTRL_CMD_INTERNAL_KGR_INIT_BUG4208224_WAR (0x20800a46) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_KGR_INIT_BUG4208224_WAR_PARAMS_MESSAGE_ID" */
-#define NV2080_CTRL_INTERNAL_KGR_INIT_BUG4208224_WAR_PARAMS_MESSAGE_ID (0x46U)
-
-typedef NV2080_CTRL_INTERNAL_GR_INIT_BUG4208224_WAR_PARAMS NV2080_CTRL_INTERNAL_KGR_INIT_BUG4208224_WAR_PARAMS;
-
 typedef struct NV2080_CTRL_INTERNAL_STATIC_GR_PDB_PROPERTIES {
     NvBool bPerSubCtxheaderSupported;
 } NV2080_CTRL_INTERNAL_STATIC_GR_PDB_PROPERTIES;
+
+/*!
+ * NV2080_CTRL_CMD_INTERNAL_GPU_CHECK_CTS_ID_VALID
+ *
+ * This command validates whether a given CTS ID can be used within a GPU Instance by checking
+ * if the required GPCs can be allocated from the GPU Instance.
+ *
+ *   ctsId [in]
+ *     The CTS ID to validate
+ *
+ *   bCheckClientGI [in]
+ *     Validate the CTS ID against the GPU Instance owned by the client.
+ *
+ *   giComputeSize [in]
+ *     The compute size for the GPU Instance, which determines the number of GPCs in the GPU Instance.
+ *
+ *   bCtsIdValid [out]
+ *     Returns whether the CTS ID is valid within the specified GPU Instance.
+ */
+#define NV2080_CTRL_CMD_INTERNAL_GPU_CHECK_CTS_ID_VALID (0x20800a46) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_GPU_CHECK_CTS_ID_VALID_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_INTERNAL_GPU_CHECK_CTS_ID_VALID_PARAMS_MESSAGE_ID (0x46U)
+
+typedef struct NV2080_CTRL_INTERNAL_GPU_CHECK_CTS_ID_VALID_PARAMS {
+    NvU32  ctsId;
+    NvBool bCheckClientGI;
+    NvU32  giComputeSize;
+    NvBool bCtsIdValid;
+} NV2080_CTRL_INTERNAL_GPU_CHECK_CTS_ID_VALID_PARAMS;
 
 #define NV2080_CTRL_INTERNAL_STATIC_GR_GET_PDB_PROPERTIES_PARAMS_MESSAGE_ID (0x47U)
 
@@ -1000,7 +1035,7 @@ typedef struct NV2080_CTRL_INTERNAL_DISPLAY_SETUP_RG_LINE_INTR_PARAMS {
  *
  *   validCTSIdMask [OUT]
  *     # mask of CTS IDs which can be assigned under this profile
- * 
+ *
  *   validGfxCTSIdMask [OUT]
  *     # mask of CTS IDs that contain Gfx capable Grs which can be assigned under this profile
  */
@@ -1358,7 +1393,7 @@ typedef struct NV2080_CTRL_INTERNAL_VMMU_GET_SPA_FOR_GPA_ENTRIES_PARAMS {
  *     Indicates the PushBuffer size requested by client
  *
  *   subDeviceId [IN]
- *     One-hot encoded subDeviceId (i.e. SDM) that will be used to address the channel 
+ *     One-hot encoded subDeviceId (i.e. SDM) that will be used to address the channel
  *     in the pushbuffer stream (via SSDM method)
  */
 #define NV2080_CTRL_CMD_INTERNAL_DISPLAY_CHANNEL_PUSHBUFFER (0x20800a58) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_DISPLAY_CHANNEL_PUSHBUFFER_PARAMS_MESSAGE_ID" */
@@ -1435,35 +1470,16 @@ typedef struct NV2080_CTRL_INTERNAL_FB_GET_HEAP_RESERVATION_SIZE_PARAMS {
  *     Interrupt table for Kernel RM.
  *
  *   subtreeMap [OUT]
- *     Subtree range for each NV2080_INTR_CATEGORY.
+ *     Subtree mask for each NV2080_INTR_CATEGORY.
+ *
+ *   disabledGinMessage [OUT]
+ *     The last implemented CPU interrupt vector (numCpuVectors - 1).
+ *     Used by Kernel RM as an unserviced placeholder vector for preempt
+ *     register writes when a real notification vector is not applicable.
  */
 #define NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE (0x20800a5c) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_INTR_GET_KERNEL_TABLE_PARAMS_MESSAGE_ID" */
 
 #define NV2080_CTRL_INTERNAL_INTR_MAX_TABLE_SIZE       128
-
-/*!
- * Categories of interrupts.
- *
- * Each of these categories get a separate range of interrupt subtrees (top
- * level bits).
- */
-typedef enum NV2080_INTR_CATEGORY {
-    NV2080_INTR_CATEGORY_DEFAULT = 0,
-    NV2080_INTR_CATEGORY_ESCHED_DRIVEN_ENGINE = 1,
-    NV2080_INTR_CATEGORY_ESCHED_DRIVEN_ENGINE_NOTIFICATION = 2,
-    NV2080_INTR_CATEGORY_RUNLIST = 3,
-    NV2080_INTR_CATEGORY_RUNLIST_NOTIFICATION = 4,
-    NV2080_INTR_CATEGORY_UVM_OWNED = 5,
-    NV2080_INTR_CATEGORY_UVM_SHARED = 6,
-    NV2080_INTR_CATEGORY_ENUM_COUNT = 7,
-} NV2080_INTR_CATEGORY;
-
-#define NV2080_INTR_INVALID_SUBTREE NV_U8_MAX
-
-typedef struct NV2080_INTR_CATEGORY_SUBTREE_MAP {
-    NvU8 subtreeStart;
-    NvU8 subtreeEnd;
-} NV2080_INTR_CATEGORY_SUBTREE_MAP;
 
 typedef struct NV2080_CTRL_INTERNAL_INTR_GET_KERNEL_TABLE_ENTRY {
     NvU16 engineIdx;
@@ -1477,7 +1493,8 @@ typedef struct NV2080_CTRL_INTERNAL_INTR_GET_KERNEL_TABLE_ENTRY {
 typedef struct NV2080_CTRL_INTERNAL_INTR_GET_KERNEL_TABLE_PARAMS {
     NvU32                                            tableLen;
     NV2080_CTRL_INTERNAL_INTR_GET_KERNEL_TABLE_ENTRY table[NV2080_CTRL_INTERNAL_INTR_MAX_TABLE_SIZE];
-    NV2080_INTR_CATEGORY_SUBTREE_MAP                 subtreeMap[NV2080_INTR_CATEGORY_ENUM_COUNT];
+    NV_DECLARE_ALIGNED(NV2080_INTR_CATEGORY_SUBTREE_MAP subtreeMap[NV2080_INTR_CATEGORY_ENUM_COUNT], 8);
+    NvU32                                            disabledGinMessage;
 } NV2080_CTRL_INTERNAL_INTR_GET_KERNEL_TABLE_PARAMS;
 
 /* Index to retrieve the needed heap space for specific module */
@@ -1982,8 +1999,8 @@ typedef struct NV2080_CTRL_INTERNAL_PERF_BOOST_CLEAR_PARAMS_3X {
  */
 #define NV2080_CTRL_CMD_INTERNAL_STATIC_GRMGR_GET_SKYLINE_INFO          (0x20800aa2) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_STATIC_GRMGR_GET_SKYLINE_INFO_PARAMS_MESSAGE_ID" */
 
-#define NV2080_CTRL_INTERNAL_GRMGR_SKYLINE_INFO_MAX_SKYLINES            8
-#define NV2080_CTRL_INTERNAL_GRMGR_SKYLINE_INFO_MAX_NON_SINGLETON_VGPCS 12
+#define NV2080_CTRL_INTERNAL_GRMGR_SKYLINE_INFO_MAX_SKYLINES            9
+#define NV2080_CTRL_INTERNAL_GRMGR_SKYLINE_INFO_MAX_NON_SINGLETON_VGPCS 64
 /*!
  * NV2080_CTRL_INTERNAL_GRMGR_SKYLINE_INFO
  * skylineVgpcSize[OUT]
@@ -2170,6 +2187,15 @@ typedef struct NV2080_CTRL_INTERNAL_MEMSYS_L2_INVALIDATE_EVICT_PARAMS {
 #define NV2080_CTRL_CMD_INTERNAL_MEMSYS_FLUSH_L2_ALL_RAMS_AND_CACHES       (0x20800a6d) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_INTERFACE_ID << 8) | 0x6D" */
 
 /*!
+ * NV2080_CTRL_CMD_INTERNAL_MEMSYS_CLEAN_LTC_PROBE_FILTER
+ *
+ * Set the L2 coherence probe filter to CLEAN state.
+ * This evicts all checked-out lines from the probe filter.
+ *
+ */
+#define NV2080_CTRL_CMD_INTERNAL_MEMSYS_CLEAN_LTC_PROBE_FILTER             (0x20800ab0) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_INTERFACE_ID << 8) | 0xB0" */
+
+/*!
  * NV2080_CTRL_CMD_INTERNAL_BIF_GET_STATIC_INFO
  *
  * This command obtains information from physical RM for use by CPU-RM
@@ -2187,6 +2213,13 @@ typedef struct NV2080_CTRL_INTERNAL_BIF_GET_STATIC_INFO_PARAMS {
     NvBool bIsDeviceMultiFunction;
     NvBool bGcxPmuCfgSpaceRestore;
 } NV2080_CTRL_INTERNAL_BIF_GET_STATIC_INFO_PARAMS;
+
+/*!
+ * NV2080_CTRL_CMD_INTERNAL_BIF_GET_DATA
+ *
+ * This command is used to redirect calls to physical RM if the info required by various clients is present in physical RM
+ */
+#define NV2080_CTRL_CMD_INTERNAL_BIF_GET_DATA           (0x20800a00) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_INTERFACE_ID << 8)" */
 
 /*!
  * NV2080_CTRL_CMD_INTERNAL_HSHUB_PEER_CONN_CONFIG
@@ -2282,10 +2315,16 @@ typedef struct NV2080_CTRL_INTERNAL_HSHUB_NEXT_HSHUB_ID_PARAMS {
 /*!
  * NV2080_CTRL_CMD_INTERNAL_HSHUB_EGM_CONFIG
  *
- * Program HSHUB for EGM peer id.
+ * Program HSHUB and configure GSP-RM local EGM state.
  *
  *    egmPeerId[IN]
  *      EGM peer id to program in the HSHUB registers.
+ *    egmPhysAddr[IN]
+ *      Base system physical address of the local EGM region.
+ *    egmSize[IN]
+ *      Size of the local EGM region.
+ *    egmNodeId[IN]
+ *      NUMA node corresponding to the local EGM region.
  *
  * Possible status values returned are:
  *   NV_OK
@@ -2296,6 +2335,9 @@ typedef struct NV2080_CTRL_INTERNAL_HSHUB_NEXT_HSHUB_ID_PARAMS {
 
 typedef struct NV2080_CTRL_INTERNAL_HSHUB_EGM_CONFIG_PARAMS {
     NvU32 egmPeerId;
+    NV_DECLARE_ALIGNED(NvU64 egmPhysAddr, 8);
+    NV_DECLARE_ALIGNED(NvU64 egmSize, 8);
+    NvS32 egmNodeId;
 } NV2080_CTRL_INTERNAL_HSHUB_EGM_CONFIG_PARAMS;
 
 /*
@@ -2324,25 +2366,7 @@ typedef struct NV2080_CTRL_INTERNAL_NVLINK_GET_SET_NVSWITCH_FABRIC_ADDR_PARAMS {
     NV_DECLARE_ALIGNED(NvU64 addr, 8);
 } NV2080_CTRL_INTERNAL_NVLINK_GET_SET_NVSWITCH_FABRIC_ADDR_PARAMS;
 
-#define NV2080_CTRL_CMD_INTERNAL_NVLINK_GET_SET_NVSWITCH_FABRIC_ADDR (0x20800aae) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_NVLINK_GET_SET_NVSWITCH_FABRIC_ADDR_PARAMS_MESSAGE_ID" */
-
-/*!
- * NV2080_CTRL_CMD_INTERNAL_BIF_GET_ASPM_L1_FLAGS
- *
- * This command obtains information from physical RM for use by CPU-RM
- *
- * Data fields ->
- *   bCyaMaskL1
- *   bEnableAspmDtL1
- */
-#define NV2080_CTRL_CMD_INTERNAL_BIF_GET_ASPM_L1_FLAGS               (0x20800ab0) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_BIF_GET_ASPM_L1_FLAGS_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_INTERNAL_BIF_GET_ASPM_L1_FLAGS_PARAMS_MESSAGE_ID (0xb0U)
-
-typedef struct NV2080_CTRL_INTERNAL_BIF_GET_ASPM_L1_FLAGS_PARAMS {
-    NvBool bCyaMaskL1;
-    NvBool bEnableAspmDtL1;
-} NV2080_CTRL_INTERNAL_BIF_GET_ASPM_L1_FLAGS_PARAMS;
+#define NV2080_CTRL_CMD_INTERNAL_NVLINK_GET_SET_NVSWITCH_FABRIC_ADDR                    (0x20800aae) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_NVLINK_GET_SET_NVSWITCH_FABRIC_ADDR_PARAMS_MESSAGE_ID" */
 
 /*!
  * NV2080_CTRL_CMD_INTERNAL_PERF_CF_CONTROLLERS_SET_MAX_VGPU_VM_COUNT
@@ -2566,6 +2590,13 @@ typedef struct NV2080_CTRL_INTERNAL_REMOVE_P2P_CAPS_PARAMS {
  *         P2P Capability is disabled by a regkey.
  *       NV0000_P2P_CAPS_STATUS_NOT_SUPPORTED
  *         P2P Capability is not supported.
+ *   [out] bSkipChipsetCheck
+ *     Indicates if the caller should not check for chipset's P2P capabilities.
+ *   [out] bPcieP2PFuseDisabled
+ *     Indicates PCIe P2P is disabled by GPU fuse.
+ *     This is diagnostic metadata for SLI system-property reporting only;
+ *     p2pReadCapsStatus and p2pWriteCapsStatus remain the source of truth for
+ *     P2P capability decisions.
  *
  * Possible status values returned are:
  *   NV_OK
@@ -2580,6 +2611,8 @@ typedef struct NV2080_CTRL_INTERNAL_GET_PCIE_P2P_CAPS_PARAMS {
     NvBool bCommonPciSwitchFound;
     NvU8   p2pReadCapsStatus;
     NvU8   p2pWriteCapsStatus;
+    NvBool bSkipChipsetCheck;
+    NvBool bPcieP2PFuseDisabled;
 } NV2080_CTRL_INTERNAL_GET_PCIE_P2P_CAPS_PARAMS;
 
 /*!
@@ -2635,7 +2668,7 @@ typedef struct NV2080_CTRL_CMD_INTERNAL_DISPLAY_PRE_UNIX_CONSOLE_PARAMS {
  *   [in] bUseVbios
  *     Primary VGA indication from OS.
  *   [in] bVbiosCallSuccessful
- *     Indicates if vbios invocation was successful or not. 
+ *     Indicates if vbios invocation was successful or not.
  *
  * Possible status values returned are:
  *   NV_OK
@@ -2664,6 +2697,9 @@ typedef struct NV2080_CTRL_CMD_INTERNAL_DISPLAY_POST_UNIX_CONSOLE_PARAMS {
  *  computeSize[OUT]
  *      - NV2080_CTRL_GPU_PARTITION_FLAG_COMPUTE_SIZE_* associated with this profile
  *
+ *  flags[OUT]
+ *      - Bitmap of flags describing the profile NV2080_CTRL_GPU_COMPUTE_PROFILE_FLAG*
+ *
  *  gfxGpcCount[OUT]
  *      - Total Number of GFX Supporting GPCs in this partition
  *
@@ -2678,6 +2714,7 @@ typedef struct NV2080_CTRL_CMD_INTERNAL_DISPLAY_POST_UNIX_CONSOLE_PARAMS {
  */
 typedef struct NV2080_CTRL_INTERNAL_MIGMGR_COMPUTE_PROFILE {
     NvU8  computeSize;
+    NvU16 flags;
     NvU32 gfxGpcCount;
     NvU32 gpcCount;
     NvU32 veidCount;
@@ -2996,9 +3033,11 @@ typedef struct NV2080_CTRL_INTERNAL_MEMMGR_GET_VGPU_CONFIG_HOST_RESERVED_FB_PARA
 #define NV2080_CTRL_INTERNAL_INIT_BRIGHTC_STATE_LOAD_PARAMS_MESSAGE_ID (0xC6U)
 
 typedef struct NV2080_CTRL_INTERNAL_INIT_BRIGHTC_STATE_LOAD_PARAMS {
-    NvU32 status;
-    NvU16 backLightDataSize;
-    NvU8  backLightData[NV2080_CTRL_ACPI_DSM_READ_SIZE];
+    NvU32  status;
+    NvBool bNitsPwmFallbackEnabled;
+    NvU32  edpPwmGenBitCountOverride;
+    NvU16  backLightDataSize;
+    NvU8   backLightData[NV2080_CTRL_ACPI_DSM_READ_SIZE];
 } NV2080_CTRL_INTERNAL_INIT_BRIGHTC_STATE_LOAD_PARAMS;
 
 /*
@@ -3432,14 +3471,14 @@ typedef struct NV2080_CTRL_INTERNAL_FIFO_GET_NUM_SECURE_CHANNELS_PARAMS {
 /*!
  * NV2080_CTRL_CMD_INTERNAL_PERF_PFM_REQ_HNDLR_DEPENDENCY_CHECK
  *
- * This command checks if all the dependant modules to PRH have been initialized. 
+ * This command checks if all the dependant modules to PRH have been initialized.
  *
  * Possible status values returned are:
  *   NV_OK
  *   NV_ERR_INVALID_STATE
  *   NV_ERR_NOT_SUPPORTED
  */
-#define NV2080_CTRL_CMD_INTERNAL_PERF_PFM_REQ_HNDLR_DEPENDENCY_CHECK (0x20800a7a) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_INTERFACE_ID << 8) | 0x7A" */
+#define NV2080_CTRL_CMD_INTERNAL_PERF_PFM_REQ_HNDLR_DEPENDENCY_CHECK (0x20800a45) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_INTERFACE_ID << 8) | 0x45" */
 
 /*
  * NV2080_CTRL_CMD_INTERNAL_BIF_DISABLE_SYSTEM_MEMORY_ACCESS
@@ -3574,7 +3613,7 @@ typedef struct NV2080_CTRL_CMD_INTERNAL_GET_GPU_FABRIC_PROBE_INFO_PARAMS {
 #define NV2080_CTRL_CMD_INTERNAL_START_GPU_FABRIC_PROBE_INFO_PARAMS_MESSAGE_ID (0xF5U)
 
 typedef struct NV2080_CTRL_CMD_INTERNAL_START_GPU_FABRIC_PROBE_INFO_PARAMS {
-    NvU8   bwMode;
+    NvU16  bwMode;
     NvBool bLocalEgmEnabled;
 } NV2080_CTRL_CMD_INTERNAL_START_GPU_FABRIC_PROBE_INFO_PARAMS;
 
@@ -3617,7 +3656,7 @@ typedef struct NV2080_CTRL_CMD_INTERNAL_START_GPU_FABRIC_PROBE_INFO_PARAMS {
 #define NV2080_CTRL_CMD_INTERNAL_RESUME_GPU_FABRIC_PROBE_INFO_PARAMS_MESSAGE_ID (0xF8U)
 
 typedef struct NV2080_CTRL_CMD_INTERNAL_RESUME_GPU_FABRIC_PROBE_INFO_PARAMS {
-    NvU8 bwMode;
+    NvU16 bwMode;
 } NV2080_CTRL_CMD_INTERNAL_RESUME_GPU_FABRIC_PROBE_INFO_PARAMS;
 
 /*!
@@ -3737,7 +3776,7 @@ typedef struct NV2080_CTRL_INTERNAL_CONF_COMPUTE_ROTATE_KEYS_PARAMS {
 /*!
  * NV2080_CTRL_CMD_INTERNAL_CONF_COMPUTE_RC_CHANNELS_FOR_KEY_ROTATION
  *
- * This command RCs all channels that use the given key and have not reported 
+ * This command RCs all channels that use the given key and have not reported
  * idle via NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS_FOR_KEY_ROTATION yet.
  * RM needs to RC such channels before going ahead with key rotation.
  *
@@ -3782,7 +3821,7 @@ typedef struct NV2080_CTRL_CMD_INTERNAL_CONF_COMPUTE_SET_GPU_STATE_PARAMS {
  *    attackerAdvantage [IN]
  *      The minimum and maximum values for attackerAdvantage.
  *      The probability of an attacker successfully guessing the contents of
- *      an encrypted packet go up ("attacker advantage"). 
+ *      an encrypted packet go up ("attacker advantage").
  *
  *    Possible status values returned are:
  *     NV_OK
@@ -4019,7 +4058,7 @@ typedef struct NV2080_CTRL_INTERNAL_INIT_USER_SHARED_DATA_PARAMS {
  * @brief Set mask of data to be polled on physical for RUSD
  *
  * @param[in]  polledDataMask Bitmask of data requested, defined in cl00de
- * @param[in]  pollFrequencyMs Requested polling interval, in ms
+ * @param[in]  pollIntervalMs Requested polling interval, in ms
  *
  * @return NV_OK on success
  * @return NV_ERR_ otherwise
@@ -4028,7 +4067,7 @@ typedef struct NV2080_CTRL_INTERNAL_INIT_USER_SHARED_DATA_PARAMS {
 
 typedef struct NV2080_CTRL_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL_PARAMS {
     NV_DECLARE_ALIGNED(NvU64 polledDataMask, 8);
-    NvU32 pollFrequencyMs;
+    NvU32 pollIntervalMs;
 } NV2080_CTRL_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL_PARAMS;
 #define NV2080_CTRL_CMD_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL (0x20800aff) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL_PARAMS_MESSAGE_ID" */
 
@@ -4045,6 +4084,8 @@ typedef struct NV2080_CTRL_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL_PARAMS {
  *      - size of gsp side logging buffer
  *  bufferWatermark[IN]
  *      - entry threshold for GSP to issue RPC of logged entries to kernel RM
+ *  targetTask[IN]
+ *      - NV_RATS_TARGET_ID to bind the tracing buffer to
  *  flag[IN]
  *      - indicates which operation to perform
  */
@@ -4055,6 +4096,7 @@ typedef struct NV2080_CTRL_CMD_INTERNAL_CONTROL_GSP_TRACE_PARAMS {
     NV_DECLARE_ALIGNED(NvU64 bufferAddr, 8);
     NvU32 bufferSize;
     NvU32 bufferWatermark;
+    NvU16 targetTask;
     NvU8  flag;
 } NV2080_CTRL_CMD_INTERNAL_CONTROL_GSP_TRACE_PARAMS;
 
@@ -4141,6 +4183,29 @@ typedef struct NV2080_CTRL_INTERNAL_NVLINK_POST_FATAL_ERROR_RECOVERY_PARAMS {
 } NV2080_CTRL_INTERNAL_NVLINK_POST_FATAL_ERROR_RECOVERY_PARAMS;
 
 /*!
+ * NV2080_CTRL_CMD_INTERNAL_NVLINK_LFM_RM_ACTION
+ *
+ * This command is used by CPU-RM to notify GSP-RM that a traffic quiesce/resume
+ * action requested by GSP-RM has completed in CPU-RM.
+ *
+ *   action
+ *     NV2080_CTRL_INTERNAL_NVLINK_LFM_RM_ACTION_QUIESCE_TRAFFIC_DONE
+ *     NV2080_CTRL_INTERNAL_NVLINK_LFM_RM_ACTION_RESUME_TRAFFIC_DONE
+ */
+#define NV2080_CTRL_CMD_INTERNAL_NVLINK_LFM_RM_ACTION                  (0x20800af6) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_NVLINK_LFM_RM_ACTION_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_INTERNAL_NVLINK_LFM_RM_ACTION_QUIESCE_TRAFFIC      0U
+#define NV2080_CTRL_INTERNAL_NVLINK_LFM_RM_ACTION_RESUME_TRAFFIC       1U
+#define NV2080_CTRL_INTERNAL_NVLINK_LFM_RM_ACTION_QUIESCE_TRAFFIC_DONE 2U
+#define NV2080_CTRL_INTERNAL_NVLINK_LFM_RM_ACTION_RESUME_TRAFFIC_DONE  3U
+
+#define NV2080_CTRL_INTERNAL_NVLINK_LFM_RM_ACTION_PARAMS_MESSAGE_ID (0xF6U)
+
+typedef struct NV2080_CTRL_INTERNAL_NVLINK_LFM_RM_ACTION_PARAMS {
+    NvU32 action;
+} NV2080_CTRL_INTERNAL_NVLINK_LFM_RM_ACTION_PARAMS;
+
+/*!
  * NV2080_CTRL_CMD_INTERNAL_GPU_GET_GSP_RM_FREE_HEAP
  *
  * @brief To get the free heap size of GSP-RM
@@ -4193,9 +4258,9 @@ typedef struct NV2080_CTRL_INTERNAL_GSYNC_APPLY_STEREO_PIN_ALWAYS_HI_WAR_PARAMS 
 
 /*!
  * NV2080_CTRL_CMD_INTERNAL_HSHUB_GET_MAX_HSHUBS_PER_SHIM
- * 
+ *
  * Returns the maximum number of HSHUBs in a shim instance.
- * 
+ *
  *  maxHshubs[OUT]
  *      The maximum number of HSHUBs in a shim instance.
  *
@@ -4304,6 +4369,7 @@ typedef struct NV2080_CTRL_INTERNAL_NVLINK_ENABLE_NVLINK_PEER_PARAMS {
 #define NV2080_INTERNAL_NVLINK_CORE_LINK_STATE_INITPHASE5               0x1BU
 #define NV2080_INTERNAL_NVLINK_CORE_LINK_STATE_ALI                      0x1CU
 #define NV2080_INTERNAL_NVLINK_CORE_LINK_STATE_ACTIVE_PENDING           0x1DU
+#define NV2080_INTERNAL_NVLINK_CORE_LINK_STATE_PHYSICAL_UP_NO_TRAFFIC   0x1FU
 #define NV2080_INTERNAL_NVLINK_CORE_LINK_STATE_INVALID                  0xFFU
 
 /*
@@ -4519,7 +4585,7 @@ typedef struct NV2080_CTRL_INTERNAL_NVLINK_CALLBACK_SET_RX_SUBLINK_MODE_PARAMS {
 /*
  * Structure to store the GET_RX_SUBLINK_DETECT callback params
  * laneRxdetStatusMask
- *     The output RXDET per-lane status mask 
+ *     The output RXDET per-lane status mask
  */
 typedef struct NV2080_CTRL_INTERNAL_NVLINK_CALLBACK_GET_RX_DETECT_PARAMS {
     NvU32 laneRxdetStatusMask;
@@ -4674,7 +4740,7 @@ typedef struct NV2080_CTRL_INTERNAL_NVLINK_UPDATE_HSHUB_MUX_PARAMS {
 
 typedef struct NV2080_CTRL_INTERNAL_NVLINK_PRE_SETUP_NVLINK_PEER_PARAMS {
     NvU32  peerId;
-    NV_DECLARE_ALIGNED(NvU64 peerLinkMask, 8);
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK peerLinkMask, 8);
     NvBool bEgmPeer;
     NvBool bNvswitchConn;
 } NV2080_CTRL_INTERNAL_NVLINK_PRE_SETUP_NVLINK_PEER_PARAMS;
@@ -4765,7 +4831,7 @@ typedef struct NV2080_CTRL_INTERNAL_NVLINK_REMOVE_NVLINK_MAPPING_PARAMS {
 
 typedef struct NV2080_CTRL_INTERNAL_NVLINK_SAVE_RESTORE_HSHUB_STATE_PARAMS {
     NvBool bSave;
-    NvU32  linkMask;
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK linkMask, 8);
 } NV2080_CTRL_INTERNAL_NVLINK_SAVE_RESTORE_HSHUB_STATE_PARAMS;
 #define NV2080_CTRL_CMD_INTERNAL_NVLINK_SAVE_RESTORE_HSHUB_STATE (0x20800a62U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_NVLINK_SAVE_RESTORE_HSHUB_STATE_PARAMS_MESSAGE_ID" */
 
@@ -4797,7 +4863,7 @@ typedef struct NV2080_CTRL_INTERNAL_NVLINK_PROGRAM_BUFFERREADY_PARAMS {
 /*
  * NV2080_CTRL_CMD_INTERNAL_NVLINK_UPDATE_CURRENT_CONFIG
  *
- * Performs all the necessary actions required to update the current Nvlink configuration 
+ * Performs all the necessary actions required to update the current Nvlink configuration
  *
  * [out] bNvlinkSysmemEnabled
  *     Whether sysmem nvlink support was enabled
@@ -4874,7 +4940,7 @@ typedef struct NV2080_CTRL_INTERNAL_NVLINK_UPDATE_LINK_CONNECTION_PARAMS {
 
 typedef struct NV2080_CTRL_INTERNAL_NVLINK_ENABLE_LINKS_POST_TOPOLOGY_PARAMS {
     NvU32 linkMask;
-    NvU32 initializedLinks;
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK initializedLinks, 8);
 } NV2080_CTRL_INTERNAL_NVLINK_ENABLE_LINKS_POST_TOPOLOGY_PARAMS;
 
 #define NV2080_CTRL_CMD_INTERNAL_NVLINK_ENABLE_LINKS_POST_TOPOLOGY (0x20800a83U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_NVLINK_ENABLE_LINKS_POST_TOPOLOGY_PARAMS_MESSAGE_ID" */
@@ -4896,7 +4962,7 @@ typedef struct NV2080_CTRL_INTERNAL_NVLINK_PRE_LINK_TRAIN_ALI_PARAMS {
 
 #define NV2080_CTRL_CMD_INTERNAL_NVLINK_PRE_LINK_TRAIN_ALI (0x20800a84U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_NVLINK_PRE_LINK_TRAIN_ALI_PARAMS_MESSAGE_ID" */
 
-#define NV2080_CTRL_INTERNAL_NVLINK_MAX_ARR_SIZE           64
+#define NV2080_CTRL_INTERNAL_NVLINK_MAX_ARR_SIZE           128
 
 /*
  * NV2080_CTRL_CMD_INTERNAL_NVLINK_GET_LINK_MASK_POST_RX_DET
@@ -4911,7 +4977,7 @@ typedef struct NV2080_CTRL_INTERNAL_NVLINK_PRE_LINK_TRAIN_ALI_PARAMS {
 #define NV2080_CTRL_INTERNAL_NVLINK_GET_LINK_MASK_POST_RX_DET_PARAMS_MESSAGE_ID (0x85U)
 
 typedef struct NV2080_CTRL_INTERNAL_NVLINK_GET_LINK_MASK_POST_RX_DET_PARAMS {
-    NV_DECLARE_ALIGNED(NvU64 postRxDetLinkMask, 8);
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK postRxDetLinkMask, 8);
     NvU32 laneRxdetStatusMask[NV2080_CTRL_INTERNAL_NVLINK_MAX_ARR_SIZE];
 } NV2080_CTRL_INTERNAL_NVLINK_GET_LINK_MASK_POST_RX_DET_PARAMS;
 
@@ -4920,7 +4986,9 @@ typedef struct NV2080_CTRL_INTERNAL_NVLINK_GET_LINK_MASK_POST_RX_DET_PARAMS {
 /*
  * NV2080_CTRL_CMD_INTERNAL_NVLINK_LINK_TRAIN_ALI
  *
- * [In] linkMask
+ * [In] linkMask (This field will be deprecated in the future, please use links)
+ *     Mask of enabled links to train
+ * [In] links
  *     Mask of enabled links to train
  * [In] bSync
  *     The input sync boolean
@@ -4929,6 +4997,7 @@ typedef struct NV2080_CTRL_INTERNAL_NVLINK_GET_LINK_MASK_POST_RX_DET_PARAMS {
 
 typedef struct NV2080_CTRL_INTERNAL_NVLINK_LINK_TRAIN_ALI_PARAMS {
     NvU32  linkMask;
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK links, 8);
     NvBool bSync;
 } NV2080_CTRL_INTERNAL_NVLINK_LINK_TRAIN_ALI_PARAMS;
 
@@ -4943,6 +5012,7 @@ typedef struct NV2080_CTRL_INTERNAL_NVLINK_DEVICE_LINK_VALUES {
     NvU32  ipVerDlPl;
 } NV2080_CTRL_INTERNAL_NVLINK_DEVICE_LINK_VALUES;
 
+#define NV2080_CTRL_INTERNAL_NVLINK_GET_NVLINK_DEVICE_INFO_INVALID_TIME_MS 0
 /*
  * NV2080_CTRL_CMD_INTERNAL_NVLINK_GET_NVLINK_DEVICE_INFO
  *
@@ -4958,8 +5028,16 @@ typedef struct NV2080_CTRL_INTERNAL_NVLINK_DEVICE_LINK_VALUES {
  *    IP revision of the NVLink HW
  * [Out] maxSupportedLinks
  *    Maximum number of links supported for a given arch
+  * [Out] linksPerSpigot
+ *    Links per spigot
+ * [Out] discoveredNvlpwMask
+ *    Mask of Nvlpws discovered
  * [Out] linkInfo
  *    Per link information
+ * [Out] probeRequestTimeMs
+ *    nominal time needed for a probe request
+ * [Out] linkStateChangeTimeMs
+ *    max amount of time needed for a link to transition states
  */
 
 #define NV2080_CTRL_INTERNAL_NVLINK_GET_NVLINK_DEVICE_INFO_PARAMS_MESSAGE_ID (0x87U)
@@ -4968,9 +5046,13 @@ typedef struct NV2080_CTRL_INTERNAL_NVLINK_GET_NVLINK_DEVICE_INFO_PARAMS {
     NvU32                                          ioctrlMask;
     NvU8                                           ioctrlNumEntries;
     NvU32                                          ioctrlSize;
-    NV_DECLARE_ALIGNED(NvU64 discoveredLinks, 8);
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK discoveredLinks, 8);
     NvU32                                          ipVerNvlink;
     NvU32                                          maxSupportedLinks;
+    NvU32                                          linksPerSpigot;
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK discoveredNvlpwMask, 8);
+    NvU32                                          probeRequestTimeMs;
+    NvU32                                          linkStateChangeTimeMs;
     NV2080_CTRL_INTERNAL_NVLINK_DEVICE_LINK_VALUES linkInfo[NV2080_CTRL_INTERNAL_NVLINK_MAX_ARR_SIZE];
 } NV2080_CTRL_INTERNAL_NVLINK_GET_NVLINK_DEVICE_INFO_PARAMS;
 
@@ -5051,7 +5133,7 @@ typedef struct NV2080_CTRL_INTERNAL_NVLINK_PROGRAM_LINK_SPEED_PARAMS {
 #define NV2080_CTRL_INTERNAL_NVLINK_ARE_LINKS_TRAINED_PARAMS_MESSAGE_ID (0x90U)
 
 typedef struct NV2080_CTRL_INTERNAL_NVLINK_ARE_LINKS_TRAINED_PARAMS {
-    NvU32  linkMask;
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK linkMask, 8);
     NvBool bActiveOnly;
     NvBool bIsLinkActive[NV2080_CTRL_INTERNAL_NVLINK_MAX_ARR_SIZE];
 } NV2080_CTRL_INTERNAL_NVLINK_ARE_LINKS_TRAINED_PARAMS;
@@ -5116,11 +5198,11 @@ typedef struct NV2080_CTRL_INTERNAL_NVLINK_DISABLE_DL_INTERRUPTS_PARAMS {
  * [Out] nvlinkLinkClockKHz
  *     Link clock value in KHz
  * [Out] nvlinkLineRateMbps
- *     Link line rate in Mbps
+ *     Link line rate in Mbps. This is on a per Lane Basis.
  * [Out] nvlinkLinkClockMhz
  *     Link clock in MHz
  * [Out] nvlinkLinkDataRateKiBps
- *     Link Data rate in KiBps
+ *     Link Data rate in KiBps. This is on a per Link Basis.
  * [Out] nvlinkRefClkType
  *     Current Nvlink refclk source
  * [Out] nvlinkReqLinkClockMhz
@@ -5131,6 +5213,8 @@ typedef struct NV2080_CTRL_INTERNAL_NVLINK_DISABLE_DL_INTERRUPTS_PARAMS {
  *     Requested link Max L1 Threshold
  * [Out] nvlinkL1ThresholdUnits
  *     Requested link L1 Threshold Units
+ * [Out] nvlpwIdx
+ *     Nvlpw Index for link
  */
 typedef struct NV2080_CTRL_INTERNAL_NVLINK_GET_LINK_AND_CLOCK_VALUES {
     NvBool bLinkConnectedToSystem;
@@ -5150,6 +5234,7 @@ typedef struct NV2080_CTRL_INTERNAL_NVLINK_GET_LINK_AND_CLOCK_VALUES {
     NvU32  nvlinkMinL1Threshold;
     NvU32  nvlinkMaxL1Threshold;
     NvU32  nvlinkL1ThresholdUnits;
+    NvU32  nvlpwIdx;
 } NV2080_CTRL_INTERNAL_NVLINK_GET_LINK_AND_CLOCK_VALUES;
 
 /*
@@ -5157,6 +5242,8 @@ typedef struct NV2080_CTRL_INTERNAL_NVLINK_GET_LINK_AND_CLOCK_VALUES {
  *
  * [In] linkMask
  *     Mask of enabled links to loop over
+ * [Out] enabledNvlpwMask
+ *     mask of nvlpw indices available
  * [Out] nvlinkRefClkSpeedKHz
  *     Ref clock value n KHz
  * [Out] linkInfo
@@ -5166,6 +5253,8 @@ typedef struct NV2080_CTRL_INTERNAL_NVLINK_GET_LINK_AND_CLOCK_VALUES {
 
 typedef struct NV2080_CTRL_INTERNAL_NVLINK_GET_LINK_AND_CLOCK_INFO_PARAMS {
     NV_DECLARE_ALIGNED(NvU64 linkMask, 8);
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK links, 8);
+    NV_DECLARE_ALIGNED(NvU64 enabledNvlpwMask, 8);
     NvU32                                                 nvlinkRefClkSpeedKHz;
     NvBool                                                bSublinkStateInst; // whether instantaneous sublink state is needed
     NV2080_CTRL_INTERNAL_NVLINK_GET_LINK_AND_CLOCK_VALUES linkInfo[NV2080_CTRL_INTERNAL_NVLINK_MAX_ARR_SIZE];
@@ -5213,6 +5302,23 @@ typedef struct NV2080_CTRL_INTERNAL_NVLINK_PROCESS_FORCED_CONFIGS_PARAMS {
 } NV2080_CTRL_INTERNAL_NVLINK_PROCESS_FORCED_CONFIGS_PARAMS;
 
 #define NV2080_CTRL_CMD_INTERNAL_NVLINK_PROCESS_FORCED_CONFIGS (0x20800a95U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_NVLINK_PROCESS_FORCED_CONFIGS_PARAMS_MESSAGE_ID" */
+
+
+/*
+ * NV2080_CTRL_CMD_INTERNAL_NVLINK_FORCE_DEBUG_STALL_AND_UPDATE_AMAP
+ *
+ * Force debug stall to quiesce incoming nvlink traffic and update the AMAP config
+ *
+ * [In] peerLinkMask
+ *          mask of links to setup AMAP with
+ */
+#define NV2080_CTRL_INTERNAL_NVLINK_FORCE_DEBUG_STALL_AND_UPDATE_AMAP_PARAMS_MESSAGE_ID (0x9CU)
+
+typedef struct NV2080_CTRL_INTERNAL_NVLINK_FORCE_DEBUG_STALL_AND_UPDATE_AMAP_PARAMS {
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK peerLinkMask, 8);
+} NV2080_CTRL_INTERNAL_NVLINK_FORCE_DEBUG_STALL_AND_UPDATE_AMAP_PARAMS;
+
+#define NV2080_CTRL_CMD_INTERNAL_NVLINK_FORCE_DEBUG_STALL_AND_UPDATE_AMAP (0x20800b9cU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_2_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_NVLINK_FORCE_DEBUG_STALL_AND_UPDATE_AMAP_PARAMS_MESSAGE_ID" */
 
 /*
  * NV2080_CTRL_CMD_INTERNAL_NVLINK_SYNC_NVLINK_SHUTDOWN_PROPS
@@ -5281,8 +5387,87 @@ typedef struct NV2080_CTRL_INTERNAL_SEND_CMC_LIBOS_BUFFER_INFO_PARAMS {
     NV_DECLARE_ALIGNED(NvU64 logBufferAddr, 8);
 } NV2080_CTRL_INTERNAL_SEND_CMC_LIBOS_BUFFER_INFO_PARAMS;
 
-#define NV2080_CTRL_CMD_INTERNAL_SEND_CMC_LIBOS_BUFFER_INFO              (0x20800a89U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_SEND_CMC_LIBOS_BUFFER_INFO_PARAMS_MESSAGE_ID" */
+#define NV2080_CTRL_CMD_INTERNAL_SEND_CMC_LIBOS_BUFFER_INFO (0x20800a89U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_SEND_CMC_LIBOS_BUFFER_INFO_PARAMS_MESSAGE_ID" */
 
+#define NV2080_CTRL_INTERNAL_HFRP_INSTANCE_SIZE             5
+
+/*
+ * NV2080_CTRL_CMD_INTERNAL_GPU_GET_HFRP_INFO
+ *
+ * This command retrives HFRP info from physical RM
+ *
+ * [Out] hfrpPrivBase
+ *      HFRP device PRIV base
+ * [Out] hfrpIntrCtrlReg
+ *      HFRP intr control base
+ *
+ */
+#define NV2080_CTRL_INTERNAL_GPU_GET_HFRP_INFO_PARAMS_MESSAGE_ID (0x7AU)
+
+typedef struct NV2080_CTRL_INTERNAL_GPU_GET_HFRP_INFO_PARAMS {
+    NvU32 hfrpPrivBase[NV2080_CTRL_INTERNAL_HFRP_INSTANCE_SIZE];
+    NvU32 hfrpIntrCtrlReg[NV2080_CTRL_INTERNAL_HFRP_INSTANCE_SIZE];
+} NV2080_CTRL_INTERNAL_GPU_GET_HFRP_INFO_PARAMS;
+
+#define NV2080_CTRL_CMD_INTERNAL_GPU_GET_HFRP_INFO (0x20800a7aU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_GPU_GET_HFRP_INFO_PARAMS_MESSAGE_ID" */
+
+/*
+ * NV2080_CTRL_CMD_INTERNAL_SEND_CMC_UMD_API_OP_PARAMS
+ *
+ *  Send UMD API operations to CMC
+ *
+ * [in]  opType
+ *     UMD Task construct/destroy operation to perform on CMC
+ * [in]  flags
+ *     Additional flags depending on the operation type.
+ *     TASK_CONSTRUCT: Flags should be passed from CMC_UMD_API_ALLOCATION_PARAMETERS.
+ *     TASK_DESTROY: Currently unused.
+ * [in]  handle
+ *     Handle of CmcUmdApi object for CMC to identify
+ * [in]  ringBufferSize
+ *     Size of ring buffer in bytes
+ * [in]  ringBufferOffset
+ *     Offset of ring buffer
+ * [in]  userdPa
+ *     PA of USERD memory
+ * [in]  userdVa
+ *     VA of USERD memory
+ * [in] instBlkAddr
+ *     Address of instance block holding VASpace PDB info
+ * [in] instBlkAperture
+ *     Aperture of instance block
+ * [in] usermodeGpuVA
+ *     GPU VA offset of the usermode page
+ * [in] inputWorkSubmitToken
+ *     Work submit token for task
+ * [out] cmcWorkSubmitToken
+ *     WorkSubmitToken generated by CMC for UMD_API object
+ *
+ */
+#define NV2080_CTRL_INTERNAL_SEND_CMC_UMD_API_OP_PARAMS_MESSAGE_ID (0x7CU)
+
+typedef struct NV2080_CTRL_INTERNAL_SEND_CMC_UMD_API_OP_PARAMS {
+    NvU32 opType;
+    NvU32 flags;
+    NvU32 ringBufferSize;
+    NV_DECLARE_ALIGNED(NvU64 ringBufferOffset, 8);
+    NV_DECLARE_ALIGNED(NvU64 userdPa, 8);
+    NV_DECLARE_ALIGNED(NvU64 userdVa, 8);
+    NV_DECLARE_ALIGNED(NvU64 usermodeGpuVa, 8);
+    NV_DECLARE_ALIGNED(NvU64 instBlkAddr, 8);
+    NvU8  instBlkAperture;
+    NvU8  userdAperture;
+    NvU32 inputWorkSubmitToken;
+    NvU32 cmcWorkSubmitToken;
+    NvU32 cmcHandle;
+} NV2080_CTRL_INTERNAL_SEND_CMC_UMD_API_OP_PARAMS;
+
+#define NV2080_INTERNAL_CMC_UMD_API_TASK_CONSTRUCT                       0x0U
+#define NV2080_INTERNAL_CMC_UMD_API_TASK_DESTROY                         0x1U
+#define NV2080_INTERNAL_CMC_UMD_API_TASK_ADD_QUEUE                       0x2U
+
+#define NV2080_CTRL_CMD_INTERNAL_SEND_CMC_UMD_API_OP                     (0x20800a7cU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_SEND_CMC_UMD_API_OP_PARAMS_MESSAGE_ID" */
+#include "ctrl/ctrl2080/ctrl2080fifo.h"             /* NV2080_CTRL_CMD_FIFO_ROTATE_KEYS */
 
 /*
 * NV2080_CTRL_CMD_INTERNAL_NVLINK_REPLAY_SUPPRESSED_ERRORS
@@ -5316,5 +5501,312 @@ typedef struct NV2080_CTRL_INTERNAL_STATIC_GR_GET_SM_ISSUE_RATE_MODIFIER_V2_PARA
 #define NV2080_CTRL_INTERNAL_STATIC_KGR_GET_SM_ISSUE_RATE_MODIFIER_V2_PARAMS_MESSAGE_ID (0x03U)
 
 typedef NV2080_CTRL_INTERNAL_STATIC_GR_GET_SM_ISSUE_RATE_MODIFIER_V2_PARAMS NV2080_CTRL_INTERNAL_STATIC_KGR_GET_SM_ISSUE_RATE_MODIFIER_V2_PARAMS;
+
+
+/*!
+ * @ref NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL
+ *
+ * This command returns the throttle controls for all the GR engines.
+ *
+ */
+
+
+
+
+typedef struct NV2080_CTRL_INTERNAL_STATIC_GR_SM_ISSUE_THROTTLE_CTRL {
+    NvU32                                 smIssueThrottleCtrlListSize;
+    NV2080_CTRL_GR_SM_ISSUE_THROTTLE_CTRL smIssueThrottleCtrlList[NV2080_CTRL_GR_SM_ISSUE_THROTTLE_CTRL_MAX_LIST_SIZE];
+} NV2080_CTRL_INTERNAL_STATIC_GR_SM_ISSUE_THROTTLE_CTRL;
+
+#define NV2080_CTRL_INTERNAL_STATIC_GR_GET_SM_ISSUE_THROTTLE_CTRL_PARAMS_MESSAGE_ID (0x04U)
+
+typedef struct NV2080_CTRL_INTERNAL_STATIC_GR_GET_SM_ISSUE_THROTTLE_CTRL_PARAMS {
+    NV2080_CTRL_INTERNAL_STATIC_GR_SM_ISSUE_THROTTLE_CTRL smIssueThrottleCtrl[NV2080_CTRL_INTERNAL_GR_MAX_ENGINES];
+} NV2080_CTRL_INTERNAL_STATIC_GR_GET_SM_ISSUE_THROTTLE_CTRL_PARAMS;
+
+#define NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_SM_ISSUE_THROTTLE_CTRL (0x20800b05) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_2_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_STATIC_KGR_GET_SM_ISSUE_THROTTLE_CTRL_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_INTERNAL_STATIC_KGR_GET_SM_ISSUE_THROTTLE_CTRL_PARAMS_MESSAGE_ID (0x05U)
+
+typedef NV2080_CTRL_INTERNAL_STATIC_GR_GET_SM_ISSUE_THROTTLE_CTRL_PARAMS NV2080_CTRL_INTERNAL_STATIC_KGR_GET_SM_ISSUE_THROTTLE_CTRL_PARAMS;
+
+/*
+ * NV2080_CTRL_CMD_INTERNAL_FLCN_SET_VIDEO_EVENT_BUFFER_MEMORY
+ *
+ * Set memory for use by the video event buffer
+ *
+ * memDescInfo
+ *  Information to set up memory descriptor on GSP
+ *
+ * engDesc
+ *  Video engdesc to find correct engine
+ *
+ * bEngineFound
+ *  Bool for whether or not the engine is actually assigned to a video object
+ */
+#define NV2080_CTRL_CMD_INTERNAL_FLCN_SET_VIDEO_EVENT_BUFFER_MEMORY (0x20800b11) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_2_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_FLCN_SET_VIDEO_EVENT_BUFFER_MEMORY_PARAMS_MESSAGE_ID" */
+#define NV2080_CTRL_INTERNAL_FLCN_SET_VIDEO_EVENT_BUFFER_MEMORY_PARAMS_MESSAGE_ID (0x11U)
+
+typedef struct NV2080_CTRL_INTERNAL_FLCN_SET_VIDEO_EVENT_BUFFER_MEMORY_PARAMS {
+    NV_DECLARE_ALIGNED(NV2080_CTRL_INTERNAL_MEMDESC_INFO memDescInfo, 8);
+    NvU32  engDesc;
+    NvBool bEngineFound;
+} NV2080_CTRL_INTERNAL_FLCN_SET_VIDEO_EVENT_BUFFER_MEMORY_PARAMS;
+
+/*!
+ * NV2080_CTRL_CMD_INTERNAL_CONF_COMPUTE_ROTATE_PER_CHANNEL_KEY
+ *
+ * This command handles key rotation for a given channel
+ * by deriving new key on GSP and updating the key on relevant LCE.
+ * It also updates IVs for the channels using the key and conditionally re-enables them
+ * and notifies clients of key rotation status at the end.
+ *
+ *      pParams : [IN]
+ *          Rotation related information provided by client for triggering key rotation.
+ *
+ */
+#define NV2080_CTRL_CMD_INTERNAL_CONF_COMPUTE_ROTATE_PER_CHANNEL_KEYS (0x20800b07) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_2_INTERFACE_ID << 8) | NV2080_CTRL_CMD_INTERNAL_CONF_COMPUTE_ROTATE_PER_CHANNEL_KEYS_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_CMD_INTERNAL_CONF_COMPUTE_ROTATE_PER_CHANNEL_KEYS_PARAMS_MESSAGE_ID (0x07U)
+
+typedef NV2080_CTRL_CMD_FIFO_ROTATE_KEYS_PARAMS NV2080_CTRL_CMD_INTERNAL_CONF_COMPUTE_ROTATE_PER_CHANNEL_KEYS_PARAMS;
+
+
+
+/*!
+ * NV2080_CTRL_CMD_INTERNAL_NVLINK_RC_USER_MODE_CHANNELS
+ *
+ * This command is used to perform recovery actions after the fabric has been
+ * idled due to a fatal nvlink error.
+ * This command accepts no parameters.
+ *
+ */
+#define NV2080_CTRL_CMD_INTERNAL_NVLINK_RC_USER_MODE_CHANNELS (0x20800b08) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_2_INTERFACE_ID << 8) | 0x08" */
+
+/*!
+ * NV2080_CTRL_CMD_INTERNAL_NVLINK_RESUME_DISABLE_CHANNELS
+ *
+ * This command is used to resume / disable user mode channels during nvlink
+ * resiliency flows
+ *
+ */
+#define NV2080_CTRL_INTERNAL_NVLINK_RESUME_DISABLE_CHANNELS_PARAMS_MESSAGE_ID (0xADU)
+
+typedef struct NV2080_CTRL_INTERNAL_NVLINK_RESUME_DISABLE_CHANNELS_PARAMS {
+    NvBool bEnable;
+} NV2080_CTRL_INTERNAL_NVLINK_RESUME_DISABLE_CHANNELS_PARAMS;
+#define NV2080_CTRL_CMD_INTERNAL_NVLINK_RESUME_DISABLE_CHANNELS   (0x20800bad) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_2_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_NVLINK_RESUME_DISABLE_CHANNELS_PARAMS_MESSAGE_ID" */
+
+/*
+ * NV2080_CTRL_CMD_INTERNAL_GSYNC_GET_POSSIBLE_REFRESH_RATES
+ *
+ * This command queries physical RM for the answers to
+ * NV30F1_CTRL_GSYNC_GET_POSSIBLE_REFRESH_RATES_PARAMS.
+ *
+ */
+#define NV2080_CTRL_CMD_INTERNAL_GSYNC_GET_POSSIBLE_REFRESH_RATES (0x20800b06) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_2_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_GSYNC_GET_POSSIBLE_REFRESH_RATES_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_INTERNAL_GSYNC_GET_POSSIBLE_REFRESH_RATES_PARAMS_MESSAGE_ID (0x06U)
+
+typedef struct NV2080_CTRL_INTERNAL_GSYNC_GET_POSSIBLE_REFRESH_RATES_PARAMS {
+    NV_DECLARE_ALIGNED(NV30F1_CTRL_GSYNC_GET_POSSIBLE_REFRESH_RATES_PARAMS params, 8);
+} NV2080_CTRL_INTERNAL_GSYNC_GET_POSSIBLE_REFRESH_RATES_PARAMS;
+
+/*
+ * NV2080_CTRL_CMD_INTERNAL_UCODE_INSTRUMENTATION_GET_STATE
+ *
+ * Internal control to get instrumentation state from GSP-RM.
+ *
+ *   ucode                 [in]  Numeric ID of the ucode to query
+ *   gfid                  [in]  GFID for vGPU partitions
+ *   bEnabled              [out] Whether instrumentation is enabled
+ *   bClear                [out] Reserved
+ *   instrumentationType   [in]  Type of instrumentation (SanitizerCoverage or BullseyeCoverage)
+ */
+#define NV2080_CTRL_CMD_INTERNAL_UCODE_INSTRUMENTATION_GET_STATE (0x20800b12) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_2_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_UCODE_INSTRUMENTATION_GET_STATE_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_INTERNAL_UCODE_INSTRUMENTATION_GET_STATE_PARAMS_MESSAGE_ID (0x12U)
+
+typedef struct NV2080_CTRL_INTERNAL_UCODE_INSTRUMENTATION_GET_STATE_PARAMS {
+    NvU32  ucode;
+    NvU32  gfid;
+    NvBool bEnabled;
+    NvBool bClear;
+    NvU32  instrumentationType;
+} NV2080_CTRL_INTERNAL_UCODE_INSTRUMENTATION_GET_STATE_PARAMS;
+
+/*
+ * NV2080_CTRL_CMD_INTERNAL_UCODE_INSTRUMENTATION_SET_STATE
+ *
+ * Internal control to set instrumentation state on GSP-RM.
+ *
+ *   ucode                 [in]  Numeric ID of the ucode to control
+ *   gfid                  [in]  GFID for vGPU partitions
+ *   bEnabled              [in]  Whether to enable instrumentation
+ *   bClear                [in]  Whether to clear existing data
+ *   instrumentationType   [in]  Type of instrumentation (SanitizerCoverage or BullseyeCoverage)
+ */
+#define NV2080_CTRL_CMD_INTERNAL_UCODE_INSTRUMENTATION_SET_STATE (0x20800b13) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_2_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_UCODE_INSTRUMENTATION_SET_STATE_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_INTERNAL_UCODE_INSTRUMENTATION_SET_STATE_PARAMS_MESSAGE_ID (0x13U)
+
+typedef struct NV2080_CTRL_INTERNAL_UCODE_INSTRUMENTATION_SET_STATE_PARAMS {
+    NvU32  ucode;
+    NvU32  gfid;
+    NvBool bEnabled;
+    NvBool bClear;
+    NvU32  instrumentationType;
+} NV2080_CTRL_INTERNAL_UCODE_INSTRUMENTATION_SET_STATE_PARAMS;
+
+/*
+ * NV2080_CTRL_CMD_INTERNAL_UCODE_INSTRUMENTATION_GET_DATA
+ *
+ * Internal control to get instrumentation data from GSP-RM.
+ *
+ *   ucode                 [in]  Numeric ID of the ucode to retrieve data from
+ *   gfid                  [in]  GFID for vGPU partitions
+ *   offset                [in]  Byte offset into coverage data stream
+ *   instrumentationType   [in]  Type of instrumentation (SanitizerCoverage or BullseyeCoverage)
+ *   data                  [out] Buffer containing retrieved coverage data
+ *   dataSize              [out] Number of bytes written to data[] in this call
+ *   bComplete             [out] NV_TRUE when all data has been retrieved
+ */
+#define NV2080_CTRL_INTERNAL_UCODE_INSTRUMENTATION_MAX_DATA_SIZE 65536
+
+#define NV2080_CTRL_CMD_INTERNAL_UCODE_INSTRUMENTATION_GET_DATA  (0x20800b14) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_2_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_UCODE_INSTRUMENTATION_GET_DATA_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_INTERNAL_UCODE_INSTRUMENTATION_GET_DATA_PARAMS_MESSAGE_ID (0x14U)
+
+typedef struct NV2080_CTRL_INTERNAL_UCODE_INSTRUMENTATION_GET_DATA_PARAMS {
+    NvU32  ucode;
+    NvU32  gfid;
+    NvU32  offset;
+    NvU32  instrumentationType;
+    NvU8   data[NV2080_CTRL_INTERNAL_UCODE_INSTRUMENTATION_MAX_DATA_SIZE];
+    NvU32  dataSize;
+    NvBool bComplete;
+} NV2080_CTRL_INTERNAL_UCODE_INSTRUMENTATION_GET_DATA_PARAMS;
+
+/*!
+ * NV2080_CTRL_CMD_INTERNAL_PERF_CLIENT_PERF_MODES_SET_CONTROL
+ *
+ * Internal physical-side handler for setting client perf modes (WPPS).
+ * The kernel-side WppsConfigSession control forwards here after capability
+ * validation.
+ */
+#define NV2080_CTRL_CMD_INTERNAL_PERF_CLIENT_PERF_MODES_SET_CONTROL (0x20800b20) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_2_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_PERF_CLIENT_PERF_MODES_SET_CONTROL_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_INTERNAL_PERF_CLIENT_PERF_MODES_SET_CONTROL_PARAMS_MESSAGE_ID (0x20U)
+
+typedef struct NV2080_CTRL_INTERNAL_PERF_CLIENT_PERF_MODES_SET_CONTROL_PARAMS {
+    NV2080_CTRL_BOARDOBJGRP_MASK_E255 activeModes;
+} NV2080_CTRL_INTERNAL_PERF_CLIENT_PERF_MODES_SET_CONTROL_PARAMS;
+
+/*!
+ * NV2080_CTRL_CMD_INTERNAL_NVLINK_INIT_ALID_AND_PTC
+ *
+ * Initialize the GPU ALID and the Nvlink PTC clock for the GPU
+ *
+ *   gpuAlid                 [in]  ALID of the GPU
+ *   bInitPtc                [in]  Whether or not to initialize the Nvlink PTC clock
+ *   primaryQueryGpuAlid     [in]  ALID of the primary query GPU
+ *   ptcInitStatus           [out] PTC initialization status
+ */
+#define NV2080_CTRL_INTERNAL_PTC_INITIALIZED_STATUS_UNINITIALIZED    0x0U
+#define NV2080_CTRL_INTERNAL_PTC_INITIALIZED_STATUS_INITIALIZED      0x1U
+
+#define NV2080_CTRL_CMD_INTERNAL_NVLINK_INIT_ALID_AND_PTC (0x20800b21) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_2_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_NVLINK_INIT_ALID_AND_PTC_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_INTERNAL_NVLINK_INIT_ALID_AND_PTC_PARAMS_MESSAGE_ID (0x21U)
+
+typedef struct NV2080_CTRL_INTERNAL_NVLINK_INIT_ALID_AND_PTC_PARAMS {
+    NvU32  gpuAlid;
+    NvBool bInitPtc;
+    NvU32  primaryQueryGpuAlid;
+    NvU32  ptcInitStatus;
+} NV2080_CTRL_INTERNAL_NVLINK_INIT_ALID_AND_PTC_PARAMS;
+
+/*!
+ * Per-GPU BIF NVLink traffic state.
+ */
+typedef struct NV2080_CTRL_INTERNAL_BIF_NVLINK_STATE {
+    /*!
+     * Whether trafficEnabledLinks contains valid state.
+     */
+    NvBool bValid;
+    /*!
+     * Links currently enabled to carry traffic. A link may be active or
+     * trained while still being absent from this mask, for example due to RBM.
+     */
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK trafficEnabledLinks, 8);
+} NV2080_CTRL_INTERNAL_BIF_NVLINK_STATE;
+
+/*!
+ * NV2080_CTRL_CMD_INTERNAL_BIF_NVLINK_STATE_SET
+ *
+ * Updates the per-GPU NVLink traffic state.
+ *
+ *   state [IN]
+ *     NVLink state. See @ref NV2080_CTRL_INTERNAL_BIF_NVLINK_STATE for details.
+ */
+#define NV2080_CTRL_CMD_INTERNAL_BIF_NVLINK_STATE_SET (0x20800b23) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_2_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_BIF_NVLINK_STATE_SET_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_INTERNAL_BIF_NVLINK_STATE_SET_PARAMS_MESSAGE_ID (0x23U)
+
+typedef struct NV2080_CTRL_INTERNAL_BIF_NVLINK_STATE_SET_PARAMS {
+    NV_DECLARE_ALIGNED(NV2080_CTRL_INTERNAL_BIF_NVLINK_STATE state, 8);
+} NV2080_CTRL_INTERNAL_BIF_NVLINK_STATE_SET_PARAMS;
+
+/*!
+ * NV2080_CTRL_CMD_INTERNAL_BIF_NVLINK_STATE_GET
+ *
+ * Retrieves the per-GPU NVLink traffic state.
+ *
+ *   state [OUT]
+ *     NVLink state. See @ref NV2080_CTRL_INTERNAL_BIF_NVLINK_STATE for details.
+ */
+#define NV2080_CTRL_CMD_INTERNAL_BIF_NVLINK_STATE_GET (0x20800b24) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_INTERNAL_2_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_BIF_NVLINK_STATE_GET_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_INTERNAL_BIF_NVLINK_STATE_GET_PARAMS_MESSAGE_ID (0x24U)
+
+typedef struct NV2080_CTRL_INTERNAL_BIF_NVLINK_STATE_GET_PARAMS {
+    NV_DECLARE_ALIGNED(NV2080_CTRL_INTERNAL_BIF_NVLINK_STATE state, 8);
+} NV2080_CTRL_INTERNAL_BIF_NVLINK_STATE_GET_PARAMS;
+
+/*
+ * NV2080_CTRL_CMD_INTERNAL_RC_WATCHDOG_SET_TEST_MODE
+ *
+ * Enable/Disable RM test flow for RC watchdog test
+ */
+
+
+#define NV2080_CTRL_INTERNAL_RC_WATCHDOG_SET_TEST_MODE_PARAMS_MESSAGE_ID (0x15U)
+
+typedef struct NV2080_CTRL_INTERNAL_RC_WATCHDOG_SET_TEST_MODE_PARAMS {
+    NvBool bEnable;
+} NV2080_CTRL_INTERNAL_RC_WATCHDOG_SET_TEST_MODE_PARAMS;
+
+#define NV2080_CTRL_CMD_INTERNAL_RC_WATCHDOG_SET_TEST_MODE             (0x20800b15) /* finn: Evaluated from "((FINN_NV20_SUBDEVICE_0_INTERNAL_2_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_RC_WATCHDOG_SET_TEST_MODE_PARAMS_MESSAGE_ID)" */
+
+#define NV2080_CTRL_INTERNAL_NVLINK_FLA_REMAP_TABLE_MAX_REMAP_ENTRIES  4096
+#define NV2080_CTRL_INTERNAL_NVLINK_NODE_REMAP_TABLE_MAX_REMAP_ENTRIES 64
+/*!
+ * NV2080_CTRL_INTERNAL_NVLINK_GET_REMAP_TABLE_DUMP_PARAMS
+ *
+ * linkId [in] : the link to grab remap table entries for
+ */
+#define NV2080_CTRL_INTERNAL_NVLINK_GET_REMAP_TABLE_DUMP_PARAMS_MESSAGE_ID (0xF9U)
+
+typedef struct NV2080_CTRL_INTERNAL_NVLINK_GET_REMAP_TABLE_DUMP_PARAMS {
+    NvU32 linkId;
+    NvU32 networkConfigRegs[11];
+    NvU32 vcToSlMap;
+    NvU32 flaRemapData0[NV2080_CTRL_INTERNAL_NVLINK_FLA_REMAP_TABLE_MAX_REMAP_ENTRIES];
+    NvU32 flaRemapData1[NV2080_CTRL_INTERNAL_NVLINK_FLA_REMAP_TABLE_MAX_REMAP_ENTRIES];
+    NvU32 nodeRemapData0[NV2080_CTRL_INTERNAL_NVLINK_NODE_REMAP_TABLE_MAX_REMAP_ENTRIES];
+    NvU32 nodeRemapData1[NV2080_CTRL_INTERNAL_NVLINK_NODE_REMAP_TABLE_MAX_REMAP_ENTRIES];
+} NV2080_CTRL_INTERNAL_NVLINK_GET_REMAP_TABLE_DUMP_PARAMS;
+
+#define NV2080_CTRL_CMD_INTERNAL_NVLINK_GET_REMAP_TABLE_DUMP (0x208030f9U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_INTERNAL_NVLINK_GET_REMAP_TABLE_DUMP_PARAMS_MESSAGE_ID" */
 
 /* ctrl2080internal_h */

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2020-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2020-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -106,6 +106,8 @@ ct_assert(NV2080_INTERNAL_NVLINK_CORE_LINK_STATE_ALI ==
           NVLINK_LINKSTATE_ALI);
 ct_assert(NV2080_INTERNAL_NVLINK_CORE_LINK_STATE_ACTIVE_PENDING ==
           NVLINK_LINKSTATE_ACTIVE_PENDING);
+ct_assert(NV2080_INTERNAL_NVLINK_CORE_LINK_STATE_PHYSICAL_UP_NO_TRAFFIC ==
+          NVLINK_LINKSTATE_PHYSICAL_UP_NO_TRAFFIC);
 
 /*!
  * Compile time asserts to ensure NV2080_NVLINK_CORE_SUBLINK_STATE_TX* ==
@@ -460,8 +462,10 @@ knvlinkCoreQueueLinkChangeCallback
     // This function will free the argument if it succeeds, hence the need for
     // the work item data wrapper.
     //
-    status = osQueueWorkItem(pGpu, _knvlinkCorePassiveLinkChangeCallback,
-                             pWorkItemData);
+    status = osQueueWorkItem(pGpu,
+                             _knvlinkCorePassiveLinkChangeCallback,
+                             pWorkItemData,
+                             (OsQueueWorkItemFlags){0});
     if (status != NV_OK)
     {
         portMemFree(pWorkItemData);
@@ -514,6 +518,9 @@ knvlinkCoreSetDlLinkModeCallback
     pKernelIoctrl = KNVLINK_LINK_GET_IOCTRL(pKernelNvlink, linkIndex);
 
     if ((pKernelNvlink->ipVerNvlink < NVLINK_VERSION_50) && (pKernelIoctrl == NULL))
+        return 0;
+
+    if ((knvlinkGetSupportedCoreLinkStateMask_HAL(pGpu, pKernelNvlink) & NVBIT32(mode)) == 0x0)
         return 0;
 
     // If link training is disabled through regkey
@@ -1515,6 +1522,7 @@ knvlinkCoreAliTrainingCallback
     OBJGPU          *pGpu        = pNvlinkLink->pGpu;
     KernelNvlink   * pKernelNvlink     = NULL;
     NV_STATUS        status;
+    NVLINK_BIT_VECTOR linkMaskVec;
 
     if (pGpu == NULL)
     {
@@ -1534,7 +1542,9 @@ knvlinkCoreAliTrainingCallback
         goto knvlinkCoreAliTrainingCallback_end;
     }
 
-    status = knvlinkTrainLinksToActiveAli(pGpu, pKernelNvlink, NVBIT(pNvlinkLink->linkId), NV_FALSE);
+    bitVectorClrAll(&linkMaskVec);
+    bitVectorSet(&linkMaskVec, pNvlinkLink->linkId);
+    status = knvlinkTrainLinksToActiveAli(pGpu, pKernelNvlink, &linkMaskVec, NV_FALSE);
 
 knvlinkCoreAliTrainingCallback_end:
     if (status != NV_OK)

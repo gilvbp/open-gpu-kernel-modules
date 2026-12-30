@@ -8,7 +8,7 @@
 # NV_KERNEL_SOURCES : The root of the kernel source tree.
 # NV_KERNEL_OUTPUT : The kernel's output tree.
 # NV_KERNEL_MODULES : A whitespace-separated list of modules to build.
-# ARCH : The target CPU architecture: x86_64|arm64|powerpc
+# ARCH : The target CPU architecture: x86_64|arm64
 #
 # Kbuild provides the variables:
 #
@@ -38,10 +38,37 @@ NV_BUILD_TYPE ?= release
 # just the object files.
 #
 ASSIGN_PER_OBJ_CFLAGS = \
- $(foreach _cflags_variable, \
- $(notdir $(1)) $(1), \
- $(eval $(addprefix CFLAGS_,$(_cflags_variable)) += $(2)))
+ $(foreach _obj, \
+ $(sort $(notdir $(1)) $(1)), \
+ $(eval $(addprefix CFLAGS_,$(_obj)) += $(2)))
 
+#
+# Utility macro ASSIGN_PER_OBJ_CFLAGS_REMOVE: to control CFLAGS on a
+# per-object basis, Kbuild honors the 'CFLAGS_REMOVE_$(object)' variable.
+# E.g., "CFLAGS_REMOVE_nv.o" will remove those CFLAGS from the nv.o compilation
+# unit. It has the same workaround for the change in Kbuild handling of
+# object-specific CFLAGS as described in ASSIGN_PER_OBJ_CFLAGS.
+#
+ASSIGN_PER_OBJ_CFLAGS_REMOVE = \
+ $(foreach _obj, \
+ $(sort $(notdir $(1)) $(1)), \
+ $(eval $(addprefix CFLAGS_REMOVE_,$(_obj)) += $(2)))
+
+#
+# As ASSIGN_PER_OBJ_CFLAGS, just for per-object LDFLAGS.
+#
+ASSIGN_PER_OBJ_LDFLAGS = \
+ $(foreach _obj, \
+ $(sort $(notdir $(1)) $(1)), \
+ $(eval $(addprefix LDFLAGS_,$(_obj)) += $(2)))
+
+#
+# As ASSIGN_PER_OBJ_CFLAGS, just for per-object OBJCOPYFLAGS.
+#
+ASSIGN_PER_OBJ_OBJCOPYFLAGS = \
+ $(foreach _obj, \
+ $(sort $(notdir $(1)) $(1)), \
+ $(eval $(addprefix OBJCOPYFLAGS_,$(_obj)) += $(2)))
 
 #
 # Include the specifics of the individual NVIDIA kernel modules.
@@ -79,10 +106,20 @@ ccflags-y += -I$(src)/common/inc
 ccflags-y += -I$(src)
 ccflags-y += -Wall $(DEFINES) $(INCLUDES) -Wno-cast-qual -Wno-format-extra-args
 ccflags-y += -D__KERNEL__ -DMODULE -DNVRM
-ccflags-y += -DNV_VERSION_STRING=\"575.64\"
+ccflags-y += -DNV_VERSION_STRING=\"620.85.02\"
+
+# Include and link Tegra out-of-tree modules.
+ifneq ($(wildcard /usr/src/nvidia/nvidia-public),)
+ SYSSRCNVOOT ?= /usr/src/nvidia/nvidia-public
+endif
 
 ifneq ($(SYSSRCHOST1X),)
  ccflags-y += -I$(SYSSRCHOST1X)
+endif
+
+ifneq ($(SYSSRCNVOOT),)
+ ccflags-y += -I$(SYSSRCNVOOT)/include
+ KBUILD_EXTRA_SYMBOLS = $(SYSSRCNVOOT)/Module.symvers
 endif
 
 # Some Android kernels prohibit driver use of filesystem functions like
@@ -122,10 +159,6 @@ endif
 
 ifeq ($(ARCH),x86_64)
  ccflags-y += -mno-red-zone -mcmodel=kernel
-endif
-
-ifeq ($(ARCH),powerpc)
- ccflags-y += -mlittle-endian -mno-strict-align
 endif
 
 ccflags-y += -DNV_UVM_ENABLE
@@ -181,6 +214,7 @@ NV_CONFTEST_CFLAGS += $(filter -std=%,$(KBUILD_CFLAGS))
 NV_CONFTEST_CFLAGS += $(call cc-disable-warning,pointer-sign)
 NV_CONFTEST_CFLAGS += $(call cc-option,-fshort-wchar,)
 NV_CONFTEST_CFLAGS += $(call cc-option,-Werror=incompatible-pointer-types,)
+NV_CONFTEST_CFLAGS += $(call cc-option,-fms-extensions,)
 NV_CONFTEST_CFLAGS += -Wno-error
 
 NV_CONFTEST_COMPILE_TEST_HEADERS := $(obj)/conftest/macros.h

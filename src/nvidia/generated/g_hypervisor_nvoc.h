@@ -16,7 +16,7 @@ extern "C" {
 #endif
 
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2014-2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2014-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -55,17 +55,20 @@ extern "C" {
 #include "mem_mgr/mem.h"
 
 /* ------------------------ Forward Declarations ---------------------------- */
-
 struct OBJOS;
 
-#ifndef __NVOC_CLASS_OBJOS_TYPEDEF__
-#define __NVOC_CLASS_OBJOS_TYPEDEF__
-typedef struct OBJOS OBJOS;
-#endif /* __NVOC_CLASS_OBJOS_TYPEDEF__ */
-
 #ifndef __nvoc_class_id_OBJOS
-#define __nvoc_class_id_OBJOS 0xaa1d70
+#define __nvoc_class_id_OBJOS 0xaa1d70u
+typedef struct OBJOS OBJOS;
 #endif /* __nvoc_class_id_OBJOS */
+
+
+struct RmClient;
+
+#ifndef __nvoc_class_id_RmClient
+#define __nvoc_class_id_RmClient 0xb23d83u
+typedef struct RmClient RmClient;
+#endif /* __nvoc_class_id_RmClient */
 
 
 
@@ -102,8 +105,9 @@ struct OBJHYPERVISOR {
     struct Object *__nvoc_pbase_Object;    // obj super
     struct OBJHYPERVISOR *__nvoc_pbase_OBJHYPERVISOR;    // hypervisor
 
-    // 1 PDB property
+    // 2 PDB properties
     NvBool PDB_PROP_HYPERVISOR_DRIVERVM_ENABLED;
+    NvBool PDB_PROP_HYPERVISOR_HYPERV_L1VH_ENABLED;
 
     // Data members
     NvBool bDetected;
@@ -120,13 +124,9 @@ struct NVOC_METADATA__OBJHYPERVISOR {
     const struct NVOC_METADATA__Object metadata__Object;
 };
 
-#ifndef __NVOC_CLASS_OBJHYPERVISOR_TYPEDEF__
-#define __NVOC_CLASS_OBJHYPERVISOR_TYPEDEF__
-typedef struct OBJHYPERVISOR OBJHYPERVISOR;
-#endif /* __NVOC_CLASS_OBJHYPERVISOR_TYPEDEF__ */
-
 #ifndef __nvoc_class_id_OBJHYPERVISOR
-#define __nvoc_class_id_OBJHYPERVISOR 0x33c1ba
+#define __nvoc_class_id_OBJHYPERVISOR 0x33c1bau
+typedef struct OBJHYPERVISOR OBJHYPERVISOR;
 #endif /* __nvoc_class_id_OBJHYPERVISOR */
 
 // Casting support
@@ -145,107 +145,107 @@ extern const struct NVOC_CLASS_DEF __nvoc_class_def_OBJHYPERVISOR;
 // Property macros
 #define PDB_PROP_HYPERVISOR_DRIVERVM_ENABLED_BASE_CAST
 #define PDB_PROP_HYPERVISOR_DRIVERVM_ENABLED_BASE_NAME PDB_PROP_HYPERVISOR_DRIVERVM_ENABLED
+#define PDB_PROP_HYPERVISOR_HYPERV_L1VH_ENABLED_BASE_CAST
+#define PDB_PROP_HYPERVISOR_HYPERV_L1VH_ENABLED_BASE_NAME PDB_PROP_HYPERVISOR_HYPERV_L1VH_ENABLED
 
-NV_STATUS __nvoc_objCreateDynamic_OBJHYPERVISOR(OBJHYPERVISOR**, Dynamic*, NvU32, va_list);
+
+NV_STATUS __nvoc_objCreateDynamic_OBJHYPERVISOR(Dynamic**, Dynamic*, NvU32, va_list);
 
 NV_STATUS __nvoc_objCreate_OBJHYPERVISOR(OBJHYPERVISOR**, Dynamic*, NvU32);
-#define __objCreate_OBJHYPERVISOR(ppNewObj, pParent, createFlags) \
-    __nvoc_objCreate_OBJHYPERVISOR((ppNewObj), staticCast((pParent), Dynamic), (createFlags))
+#define __objCreate_OBJHYPERVISOR(__nvoc_ppNewObj, __nvoc_pParent, __nvoc_createFlags) \
+    __nvoc_objCreate_OBJHYPERVISOR((__nvoc_ppNewObj), staticCast((__nvoc_pParent), Dynamic), (__nvoc_createFlags))
 
 
-// Wrapper macros
-
-// Dispatch functions
-NvBool hypervisorIsVgxHyper_IMPL(void);
-
-
+// Wrapper macros for implementation functions
 #define hypervisorIsVgxHyper() hypervisorIsVgxHyper_IMPL()
-#define hypervisorIsVgxHyper_HAL() hypervisorIsVgxHyper()
 
-NV_STATUS hypervisorInjectInterrupt_IMPL(struct OBJHYPERVISOR *arg1, VGPU_NS_INTR *arg2);
+NvBool hypervisorCheckForObjectAccess_IMPL(struct RmClient *pClient);
+#define hypervisorCheckForObjectAccess(pClient) hypervisorCheckForObjectAccess_IMPL(pClient)
 
-
-#ifdef __nvoc_hypervisor_h_disabled
-static inline NV_STATUS hypervisorInjectInterrupt(struct OBJHYPERVISOR *arg1, VGPU_NS_INTR *arg2) {
-    NV_ASSERT_FAILED_PRECOMP("OBJHYPERVISOR was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_hypervisor_h_disabled
-#define hypervisorInjectInterrupt(arg1, arg2) hypervisorInjectInterrupt_IMPL(arg1, arg2)
-#endif //__nvoc_hypervisor_h_disabled
-
-#define hypervisorInjectInterrupt_HAL(arg1, arg2) hypervisorInjectInterrupt(arg1, arg2)
-
-void hypervisorSetHypervVgpuSupported_IMPL(struct OBJHYPERVISOR *arg1);
-
-
-#ifdef __nvoc_hypervisor_h_disabled
-static inline void hypervisorSetHypervVgpuSupported(struct OBJHYPERVISOR *arg1) {
-    NV_ASSERT_FAILED_PRECOMP("OBJHYPERVISOR was disabled!");
-}
-#else //__nvoc_hypervisor_h_disabled
-#define hypervisorSetHypervVgpuSupported(arg1) hypervisorSetHypervVgpuSupported_IMPL(arg1)
-#endif //__nvoc_hypervisor_h_disabled
-
-#define hypervisorSetHypervVgpuSupported_HAL(arg1) hypervisorSetHypervVgpuSupported(arg1)
-
-NvBool hypervisorCheckForObjectAccess_IMPL(NvHandle hClient);
-
-#define hypervisorCheckForObjectAccess(hClient) hypervisorCheckForObjectAccess_IMPL(hClient)
 NvBool hypervisorIsType_IMPL(HYPERVISOR_TYPE hyperType);
-
 #define hypervisorIsType(hyperType) hypervisorIsType_IMPL(hyperType)
-NV_STATUS hypervisorConstruct_IMPL(struct OBJHYPERVISOR *arg_);
 
-#define __nvoc_hypervisorConstruct(arg_) hypervisorConstruct_IMPL(arg_)
-void hypervisorDestruct_IMPL(struct OBJHYPERVISOR *arg1);
+NV_STATUS hypervisorConstruct_IMPL(struct OBJHYPERVISOR *arg_this);
+#define __nvoc_hypervisorConstruct(arg_this) hypervisorConstruct_IMPL(arg_this)
 
-#define __nvoc_hypervisorDestruct(arg1) hypervisorDestruct_IMPL(arg1)
-NV_STATUS hypervisorDetection_IMPL(struct OBJHYPERVISOR *arg1, struct OBJOS *arg2);
+void hypervisorDestruct_IMPL(struct OBJHYPERVISOR *arg_this);
+#define __nvoc_hypervisorDestruct(arg_this) hypervisorDestruct_IMPL(arg_this)
 
+NV_STATUS hypervisorDetection_IMPL(struct OBJHYPERVISOR *arg_this, struct OBJOS *arg2);
 #ifdef __nvoc_hypervisor_h_disabled
-static inline NV_STATUS hypervisorDetection(struct OBJHYPERVISOR *arg1, struct OBJOS *arg2) {
+static inline NV_STATUS hypervisorDetection(struct OBJHYPERVISOR *arg_this, struct OBJOS *arg2) {
     NV_ASSERT_FAILED_PRECOMP("OBJHYPERVISOR was disabled!");
     return NV_ERR_NOT_SUPPORTED;
 }
-#else //__nvoc_hypervisor_h_disabled
-#define hypervisorDetection(arg1, arg2) hypervisorDetection_IMPL(arg1, arg2)
-#endif //__nvoc_hypervisor_h_disabled
+#else // __nvoc_hypervisor_h_disabled
+#define hypervisorDetection(arg_this, arg2) hypervisorDetection_IMPL(arg_this, arg2)
+#endif // __nvoc_hypervisor_h_disabled
 
-NvBool hypervisorPcieP2pDetection_IMPL(struct OBJHYPERVISOR *arg1, NvU32 arg2);
-
+NvBool hypervisorPcieP2pDetection_IMPL(struct OBJHYPERVISOR *arg_this, NvU32 arg2);
 #ifdef __nvoc_hypervisor_h_disabled
-static inline NvBool hypervisorPcieP2pDetection(struct OBJHYPERVISOR *arg1, NvU32 arg2) {
+static inline NvBool hypervisorPcieP2pDetection(struct OBJHYPERVISOR *arg_this, NvU32 arg2) {
     NV_ASSERT_FAILED_PRECOMP("OBJHYPERVISOR was disabled!");
     return NV_FALSE;
 }
-#else //__nvoc_hypervisor_h_disabled
-#define hypervisorPcieP2pDetection(arg1, arg2) hypervisorPcieP2pDetection_IMPL(arg1, arg2)
-#endif //__nvoc_hypervisor_h_disabled
-
-HYPERVISOR_TYPE hypervisorGetHypervisorType_IMPL(struct OBJHYPERVISOR *arg1);
+#else // __nvoc_hypervisor_h_disabled
+#define hypervisorPcieP2pDetection(arg_this, arg2) hypervisorPcieP2pDetection_IMPL(arg_this, arg2)
+#endif // __nvoc_hypervisor_h_disabled
 
 #ifdef __nvoc_hypervisor_h_disabled
-static inline HYPERVISOR_TYPE hypervisorGetHypervisorType(struct OBJHYPERVISOR *arg1) {
+static inline NV_STATUS hypervisorInjectInterrupt(struct OBJHYPERVISOR *arg_this, VGPU_NS_INTR *arg2) {
     NV_ASSERT_FAILED_PRECOMP("OBJHYPERVISOR was disabled!");
-    HYPERVISOR_TYPE ret;
-    portMemSet(&ret, 0, sizeof(HYPERVISOR_TYPE));
-    return ret;
+    return NV_ERR_NOT_SUPPORTED;
 }
-#else //__nvoc_hypervisor_h_disabled
-#define hypervisorGetHypervisorType(arg1) hypervisorGetHypervisorType_IMPL(arg1)
-#endif //__nvoc_hypervisor_h_disabled
+#else // __nvoc_hypervisor_h_disabled
+#define hypervisorInjectInterrupt(arg_this, arg2) hypervisorInjectInterrupt_IMPL(arg_this, arg2)
+#endif // __nvoc_hypervisor_h_disabled
+
+HYPERVISOR_TYPE hypervisorGetHypervisorType_IMPL(struct OBJHYPERVISOR *arg_this);
+#ifdef __nvoc_hypervisor_h_disabled
+static inline HYPERVISOR_TYPE hypervisorGetHypervisorType(struct OBJHYPERVISOR *arg_this) {
+    NV_ASSERT_FAILED_PRECOMP("OBJHYPERVISOR was disabled!");
+    return 0;
+}
+#else // __nvoc_hypervisor_h_disabled
+#define hypervisorGetHypervisorType(arg_this) hypervisorGetHypervisorType_IMPL(arg_this)
+#endif // __nvoc_hypervisor_h_disabled
 
 void hypervisorSetHypervisorType_IMPL(struct OBJHYPERVISOR *pHypervisor, HYPERVISOR_TYPE type);
-
 #ifdef __nvoc_hypervisor_h_disabled
 static inline void hypervisorSetHypervisorType(struct OBJHYPERVISOR *pHypervisor, HYPERVISOR_TYPE type) {
     NV_ASSERT_FAILED_PRECOMP("OBJHYPERVISOR was disabled!");
 }
-#else //__nvoc_hypervisor_h_disabled
+#else // __nvoc_hypervisor_h_disabled
 #define hypervisorSetHypervisorType(pHypervisor, type) hypervisorSetHypervisorType_IMPL(pHypervisor, type)
-#endif //__nvoc_hypervisor_h_disabled
+#endif // __nvoc_hypervisor_h_disabled
 
+#ifdef __nvoc_hypervisor_h_disabled
+static inline void hypervisorSetHypervVgpuSupported(struct OBJHYPERVISOR *arg_this) {
+    NV_ASSERT_FAILED_PRECOMP("OBJHYPERVISOR was disabled!");
+}
+#else // __nvoc_hypervisor_h_disabled
+#define hypervisorSetHypervVgpuSupported(arg_this) hypervisorSetHypervVgpuSupported_IMPL(arg_this)
+#endif // __nvoc_hypervisor_h_disabled
+
+
+// Wrapper macros for halified functions
+#define hypervisorIsVgxHyper_HAL() hypervisorIsVgxHyper()
+#define hypervisorInjectInterrupt_HAL(arg_this, arg2) hypervisorInjectInterrupt(arg_this, arg2)
+#define hypervisorSetHypervVgpuSupported_HAL(arg_this) hypervisorSetHypervVgpuSupported(arg_this)
+
+// Dispatch functions
+// Virtual method declarations and/or inline definitions
+// Exported method declarations and/or inline definitions
+// HAL method declarations without bodies
+NvBool hypervisorIsVgxHyper_IMPL(void);
+
+NV_STATUS hypervisorInjectInterrupt_IMPL(struct OBJHYPERVISOR *arg_this, VGPU_NS_INTR *arg2);
+
+void hypervisorSetHypervVgpuSupported_IMPL(struct OBJHYPERVISOR *arg_this);
+
+// Inline HAL method definitions
+// Static dispatch method declarations
+// Static inline method definitions
 #undef PRIVATE_FIELD
 
 

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2004-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2004-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -37,6 +37,7 @@
 #include "ctrl/ctrl2080/ctrl2080perf.h" // rmcontrol params (from hal)
 #include "ctrl/ctrl0080/ctrl0080fb.h" // rmcontrol params (from hal)
 #include "ctrl/ctrl0080/ctrl0080dma.h" // rmcontrol params (from hal)
+#include "alloc/alloc_channel.h" // rmalloc params (from hal)
 #include "gpu/gsp/message_queue.h"
 #include "libraries/utils/nvbitvector.h"
 
@@ -50,14 +51,16 @@ TYPEDEF_BITVECTOR(MC_ENGINE_BITVECTOR);
 #include "g_rpc_hal.h" // For RPC_HAL_IFACES
 #include "g_rpc_odb.h" // For RPC_HAL_IFACES
 
-#define RPC_TIMEOUT_GPU_RESET_THRESHOLD 3  // Reset GPU after 3 back to back GSP RPC timeout
 #define RPC_TIMEOUT_PRINT_RATE_SKIP   29 // skip 29 of 30 prints
+
+#define SLOW_RPC_THRESHOLD_US 66000
 
 #define RPC_HISTORY_DEPTH 128
 
 typedef struct RpcHistoryEntry
 {
     NvU32 function;
+    NvU32 sequence;
     NvU64 data[2];
     NvU64 ts_start;
     NvU64 ts_end;
@@ -89,6 +92,11 @@ struct OBJRPC{
     NvU32 rpcHistoryCurrent;
     RpcHistoryEntry rpcEventHistory[RPC_HISTORY_DEPTH];
     NvU32 rpcEventHistoryCurrent;
+
+    /* sequence number for RPC */ 
+    NvU32 sequence;
+    NvU32 *mctpHeader;
+    NvBool bMCTPRpcSupported;
     NvU32 timeoutCount;
     NvBool bQuietPrints;
 
@@ -101,9 +109,18 @@ struct OBJRPC{
 // A message has a fixed-format header and optionally a variable length
 // parameter after the header.
 //
+// NOTE: Macros instead of inline functions so we don't have to pull in the two
+//       generated headers each time this header is included. 
+#define rpcGetVgpuMessageHeader(pRpc) ((rpc_message_header_v*)(pRpc->message_buffer))
+#define rpcGetVgpuMessageData(pRpc)   (rpcGetVgpuMessageHeader(pRpc)->rpc_message_data)
 
-#define vgpu_rpc_message_header_v  ((rpc_message_header_v*)(pRpc->message_buffer))
-#define rpc_message                (vgpu_rpc_message_header_v->rpc_message_data)
+#define rpcGetGmcMessageHeader(pRpc)  ((GMCAPI_HEADER*)(pRpc->message_buffer))
+#define rpcGetGmcMessageData(pRpc)    (rpcGetGmcMessageHeader(pRpc)->data)
+
+#define rpcIsCurrentMessageVgpuStyle(pRpc) \
+    ((rpcGetVgpuMessageHeader(pRpc)->signature == NV_VGPU_MSG_SIGNATURE_VALID) && \
+     (rpcGetVgpuMessageHeader(pRpc)->header_version == 0x03000000))
+
 
 static inline void _objrpcStructureCopyAssignIpVersion(struct OBJRPCSTRUCTURECOPY* pRpcStructureCopy, NvU32 ipVersion)
 {
@@ -149,4 +166,7 @@ OBJRPC *gpuGetRpc(OBJGPU*);
 #define GPU_GET_VGPU_RPC(u)        gpuGetVgpuRpc(u)
 #define GPU_GET_RPC(u)             gpuGetRpc(u)
 
+// The caller must fill the GMC header and request data into pRpc->message_buffer
+// before calling this function (gpuSendGmcRpc_KERNEL does this).
+NV_STATUS rpcGMCControl(OBJGPU *pGpu, OBJRPC *pRpc);
 #endif // _OBJRPC_H_

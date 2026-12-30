@@ -1,5 +1,5 @@
 /*******************************************************************************
-    Copyright (c) 2015-2024 NVIDIA Corporation
+    Copyright (c) 2015-2026 NVIDIA Corporation
 
     Permission is hereby granted, free of charge, to any person obtaining a copy
     of this software and associated documentation files (the "Software"), to
@@ -21,6 +21,7 @@
 
 *******************************************************************************/
 
+#include "uvm_extern_decl.h"
 #include "uvm_linux.h"
 #include "uvm_common.h"
 #include "uvm_api.h"
@@ -43,6 +44,7 @@
 #include "uvm_test_ioctl.h"
 #include "uvm_va_policy.h"
 #include "uvm_conf_computing.h"
+#include "uvm_migrate.h"
 
 typedef enum
 {
@@ -123,6 +125,18 @@ uvm_va_space_t *uvm_va_block_get_va_space(uvm_va_block_t *va_block)
     return va_space;
 }
 
+// Check if the GPU should cache system memory. This depends on whether the GPU
+// supports full coherence and whether it has sticky L2 coherent cache lines.
+// Also, if the module parameter is set, we will cache system memory.
+static bool gpu_should_cache_sysmem(uvm_gpu_t *gpu)
+{
+    if (uvm_parent_gpu_supports_full_coherence(gpu->parent) &&
+        !gpu->parent->sticky_l2_coherent_cache_lines) {
+        return true;
+    }
+    return uvm_exp_gpu_cache_sysmem != 0;
+}
+
 static NvU64 block_gpu_pte_flag_cacheable(uvm_va_block_t *block, uvm_gpu_t *gpu, uvm_processor_id_t resident_id)
 {
     uvm_va_space_t *va_space = uvm_va_block_get_va_space(block);
@@ -134,7 +148,7 @@ static NvU64 block_gpu_pte_flag_cacheable(uvm_va_block_t *block, uvm_gpu_t *gpu,
         return UVM_MMU_PTE_FLAGS_CACHED;
 
     if (UVM_ID_IS_CPU(resident_id))
-        return uvm_exp_gpu_cache_sysmem == 0 ? UVM_MMU_PTE_FLAGS_NONE : UVM_MMU_PTE_FLAGS_CACHED;
+        return gpu_should_cache_sysmem(gpu) ? UVM_MMU_PTE_FLAGS_CACHED : UVM_MMU_PTE_FLAGS_NONE;
 
     UVM_ASSERT(uvm_processor_mask_test(&va_space->can_access[uvm_id_value(gpu->id)], resident_id));
 
@@ -153,16 +167,6 @@ bool uvm_va_space_map_remote_on_eviction(uvm_va_space_t *va_space)
            uvm_va_space_has_access_counter_migrations(va_space);
 }
 
-static const uvm_processor_mask_t *block_get_uvm_lite_gpus(uvm_va_block_t *va_block)
-{
-    // Note that for HMM we always return a pointer to a zero bitmap
-    // (not allocated on the stack) since uvm_lite GPUs are not supported.
-    if (uvm_va_block_is_hmm(va_block))
-        return &g_uvm_processor_mask_empty;
-    else
-        return &va_block->managed_range->va_range.uvm_lite_gpus;
-}
-
 void uvm_va_block_retry_init(uvm_va_block_retry_t *retry)
 {
     if (!retry)
@@ -171,13 +175,6 @@ void uvm_va_block_retry_init(uvm_va_block_retry_t *retry)
     uvm_tracker_init(&retry->tracker);
     INIT_LIST_HEAD(&retry->used_chunks);
     INIT_LIST_HEAD(&retry->free_chunks);
-}
-
-static size_t node_to_index(int nid)
-{
-    UVM_ASSERT(nid != NUMA_NO_NODE);
-    UVM_ASSERT(nid < MAX_NUMNODES);
-    return __nodes_weight(&node_possible_map, nid);
 }
 
 static uvm_va_block_cpu_node_state_t *block_node_state_get(uvm_va_block_t *block, int nid)
@@ -215,11 +212,11 @@ typedef enum
 #define UVM_CPU_CHUNK_STORAGE_MASK 0x1
 
 // The maximum number of slots in the mixed chunk mode (64K + 4K chunks) is
-// MAX_BIG_PAGES_PER_UVM_VA_BLOCK. Any leading/trailing misaligned pages will
+// UVM_BIG_PAGES_PER_UVM_VA_BLOCK. Any leading/trailing misaligned pages will
 // be stored in the first/last entry, respectively.
-#define MAX_BIG_CPU_CHUNK_SLOTS_PER_UVM_VA_BLOCK MAX_BIG_PAGES_PER_UVM_VA_BLOCK
+#define UVM_BIG_CPU_CHUNK_SLOTS_PER_UVM_VA_BLOCK UVM_BIG_PAGES_PER_UVM_VA_BLOCK
 
-#define MAX_SMALL_CHUNKS_PER_BIG_SLOT (UVM_MIN_BIG_PAGE_SIZE / PAGE_SIZE)
+#define UVM_SMALL_CHUNKS_PER_BIG_SLOT (UVM_PAGE_SIZE_64K / PAGE_SIZE)
 
 // This structure is used when a VA block contains 64K or a mix of 64K and 4K
 // CPU chunks.
@@ -230,8 +227,8 @@ typedef enum
 // For 4K CPU chunks, the corresponding bit in big_chunks will be clear and
 // the element in slots will point to an array of 16 uvm_cpu_chunk_t pointers.
 typedef struct {
-    DECLARE_BITMAP(big_chunks, MAX_BIG_CPU_CHUNK_SLOTS_PER_UVM_VA_BLOCK);
-    void *slots[MAX_BIG_CPU_CHUNK_SLOTS_PER_UVM_VA_BLOCK];
+    DECLARE_BITMAP(big_chunks, UVM_BIG_CPU_CHUNK_SLOTS_PER_UVM_VA_BLOCK);
+    void *slots[UVM_BIG_CPU_CHUNK_SLOTS_PER_UVM_VA_BLOCK];
 } uvm_cpu_chunk_storage_mixed_t;
 
 static uvm_va_block_region_t uvm_cpu_chunk_block_region(uvm_va_block_t *va_block,
@@ -281,8 +278,8 @@ static size_t compute_slot_index(uvm_va_block_t *va_block, uvm_page_index_t page
     if (page_index < prefix)
         return 0;
 
-    slot_index = ((page_index - prefix) / MAX_SMALL_CHUNKS_PER_BIG_SLOT) + !!prefix;
-    UVM_ASSERT(slot_index < MAX_BIG_CPU_CHUNK_SLOTS_PER_UVM_VA_BLOCK);
+    slot_index = ((page_index - prefix) / UVM_SMALL_CHUNKS_PER_BIG_SLOT) + !!prefix;
+    UVM_ASSERT(slot_index < UVM_BIG_CPU_CHUNK_SLOTS_PER_UVM_VA_BLOCK);
 
     return slot_index;
 }
@@ -294,7 +291,7 @@ static size_t compute_small_index(uvm_va_block_t *va_block, uvm_page_index_t pag
     if (page_index < prefix)
         return page_index;
 
-    return (page_index - prefix) % MAX_SMALL_CHUNKS_PER_BIG_SLOT;
+    return (page_index - prefix) % UVM_SMALL_CHUNKS_PER_BIG_SLOT;
 }
 
 NV_STATUS uvm_cpu_chunk_insert_in_block(uvm_va_block_t *va_block, uvm_cpu_chunk_t *chunk, uvm_page_index_t page_index)
@@ -347,7 +344,7 @@ NV_STATUS uvm_cpu_chunk_insert_in_block(uvm_va_block_t *va_block, uvm_cpu_chunk_
             chunks = mixed->slots[slot_index];
 
             if (!chunks) {
-                chunks = uvm_kvmalloc_zero(sizeof(*chunks) * MAX_SMALL_CHUNKS_PER_BIG_SLOT);
+                chunks = uvm_kvmalloc_zero(sizeof(*chunks) * UVM_SMALL_CHUNKS_PER_BIG_SLOT);
                 if (!chunks)
                     return NV_ERR_NO_MEMORY;
                 mixed->slots[slot_index] = chunks;
@@ -426,11 +423,13 @@ static uvm_cpu_chunk_t *uvm_cpu_chunk_get_chunk_for_page_resident(uvm_va_block_t
     return chunk;
 }
 
-void uvm_cpu_chunk_remove_from_block(uvm_va_block_t *va_block, int nid, uvm_page_index_t page_index)
+void uvm_cpu_chunk_remove_from_block(uvm_va_block_t *va_block,
+                                     uvm_cpu_chunk_t *chunk,
+                                     int nid,
+                                     uvm_page_index_t page_index)
 {
     uvm_va_block_cpu_node_state_t *node_state = block_node_state_get(va_block, nid);
     uvm_cpu_chunk_storage_mixed_t *mixed;
-    uvm_cpu_chunk_t *chunk = uvm_cpu_chunk_get_chunk_for_page(va_block, nid, page_index);
     uvm_va_block_region_t chunk_region = uvm_cpu_chunk_block_region(va_block, chunk, page_index);
     size_t slot_index;
     uvm_cpu_chunk_t **chunks;
@@ -470,12 +469,12 @@ void uvm_cpu_chunk_remove_from_block(uvm_va_block_t *va_block, int nid, uvm_page
             UVM_ASSERT(chunks[small_index] == chunk);
             chunks[small_index] = NULL;
 
-            for (small_index = 0; small_index < MAX_SMALL_CHUNKS_PER_BIG_SLOT; small_index++) {
+            for (small_index = 0; small_index < UVM_SMALL_CHUNKS_PER_BIG_SLOT; small_index++) {
                 if (chunks[small_index])
                     break;
             }
 
-            if (small_index == MAX_SMALL_CHUNKS_PER_BIG_SLOT) {
+            if (small_index == UVM_SMALL_CHUNKS_PER_BIG_SLOT) {
                 uvm_kvfree(chunks);
                 mixed->slots[slot_index] = NULL;
             }
@@ -765,7 +764,7 @@ static bool block_check_cpu_chunks(uvm_va_block_t *block)
     int nid;
     uvm_page_mask_t *temp_resident_mask;
 
-    temp_resident_mask = kmem_cache_alloc(g_uvm_page_mask_cache, NV_UVM_GFP_FLAGS | __GFP_ZERO);
+    temp_resident_mask = nv_kmem_cache_zalloc(g_uvm_page_mask_cache, NV_UVM_GFP_FLAGS);
 
     for_each_possible_uvm_node(nid) {
         uvm_cpu_chunk_t *chunk;
@@ -827,16 +826,16 @@ void uvm_va_block_retry_deinit(uvm_va_block_retry_t *retry, uvm_va_block_t *va_b
         uvm_pmm_gpu_free(&gpu->pmm, gpu_chunk, NULL);
     }
 
+    // HMM should have already moved allocated GPU chunks to the referenced
+    // state or freed them.
+    if (uvm_va_block_is_hmm(va_block))
+        UVM_ASSERT(list_empty(&retry->used_chunks));
+
     // Unpin all the used chunks now that we are done
     list_for_each_entry_safe(gpu_chunk, next_chunk, &retry->used_chunks, list) {
         list_del_init(&gpu_chunk->list);
         gpu = uvm_gpu_chunk_get_gpu(gpu_chunk);
-        // HMM should have already moved allocated blocks to the referenced
-        // state so any left over were not migrated and should be freed.
-        if (uvm_va_block_is_hmm(va_block))
-            uvm_pmm_gpu_free(&gpu->pmm, gpu_chunk, NULL);
-        else
-            uvm_pmm_gpu_unpin_allocated(&gpu->pmm, gpu_chunk, va_block);
+        uvm_pmm_gpu_unpin_allocated(&gpu->pmm, gpu_chunk, va_block);
     }
 }
 
@@ -1033,7 +1032,7 @@ size_t uvm_va_block_gpu_chunk_index_range(NvU64 start,
     // may have PTEs mapping pages smaller than that).
     UVM_ASSERT(uvm_chunk_find_first_size(chunk_sizes) == PAGE_SIZE);
 
-    // Optimize the ideal Pascal+ case: the whole block is covered by a single
+    // Optimize the ideal Turing+ case: the whole block is covered by a single
     // 2M page.
     if ((chunk_sizes & UVM_CHUNK_SIZE_2M) && size == UVM_CHUNK_SIZE_2M) {
         UVM_ASSERT(IS_ALIGNED(start, UVM_CHUNK_SIZE_2M));
@@ -1067,7 +1066,7 @@ size_t uvm_va_block_gpu_chunk_index_range(NvU64 start,
     // aligned. Skip it and handle that specially after the loop.
     //
     // Note that since we removed 2M already above, this loop will only iterate
-    // once on x86 Pascal+ since only 64K is left.
+    // once on x86 Turing+ since only 64K is left.
     chunk_sizes &= ~PAGE_SIZE;
 
     // This loop calculates the number of chunks between start and addr by
@@ -1158,6 +1157,8 @@ static size_t block_gpu_chunk_index(uvm_va_block_t *block,
         UVM_ASSERT(gpu_state->chunks);
         chunk = gpu_state->chunks[index];
         if (chunk) {
+            UVM_ASSERT(uvm_gpu_chunk_is_user(chunk));
+            UVM_ASSERT(uvm_id_equal(uvm_gpu_id_from_index(chunk->gpu_index), gpu->id));
             UVM_ASSERT(uvm_gpu_chunk_get_size(chunk) == size);
             UVM_ASSERT(chunk->state != UVM_PMM_GPU_CHUNK_STATE_PMA_OWNED);
             UVM_ASSERT(chunk->state != UVM_PMM_GPU_CHUNK_STATE_FREE);
@@ -1329,17 +1330,14 @@ static void cpu_chunk_remove_sysmem_gpu_mapping(uvm_cpu_chunk_t *chunk, uvm_gpu_
     if (gpu_mapping_addr == 0)
         return;
 
-    uvm_pmm_sysmem_mappings_remove_gpu_mapping(&gpu->pmm_reverse_sysmem_mappings, gpu_mapping_addr);
     uvm_cpu_chunk_unmap_gpu(chunk, gpu);
 }
 
-static NV_STATUS cpu_chunk_add_sysmem_gpu_mapping(uvm_cpu_chunk_t *chunk,
-                                                  uvm_va_block_t *block,
-                                                  uvm_page_index_t page_index,
-                                                  uvm_gpu_t *gpu)
+static NV_STATUS cpu_chunk_add_sysmem_gpu_mapping(uvm_cpu_chunk_t *chunk, uvm_va_block_t *block, uvm_gpu_t *gpu)
 {
     NV_STATUS status;
-    uvm_chunk_size_t chunk_size;
+    uvm_va_space_t *va_space = uvm_va_block_get_va_space(block);
+    uvm_parent_gpu_t *routing_gpu;
 
     // When the Confidential Computing feature is enabled the transfers don't
     // use the DMA mapping of CPU chunks (since it's protected memory), but
@@ -1351,18 +1349,19 @@ static NV_STATUS cpu_chunk_add_sysmem_gpu_mapping(uvm_cpu_chunk_t *chunk,
     if (status != NV_OK)
         return status;
 
-    chunk_size = uvm_cpu_chunk_get_size(chunk);
+    routing_gpu = uvm_va_space_get_egm_routing_gpu(va_space, gpu, uvm_cpu_chunk_get_numa_node(chunk));
+    if (routing_gpu) {
+        status = uvm_cpu_chunk_map_gpu_egm(chunk, routing_gpu);
+        if (status != NV_OK)
+            return status;
+    }
 
-    status = uvm_pmm_sysmem_mappings_add_gpu_mapping(&gpu->pmm_reverse_sysmem_mappings,
-                                                     uvm_cpu_chunk_get_gpu_phys_addr(chunk, gpu),
-                                                     uvm_va_block_cpu_page_address(block, page_index),
-                                                     chunk_size,
-                                                     block,
-                                                     UVM_ID_CPU);
-    if (status != NV_OK)
-        uvm_cpu_chunk_unmap_gpu(chunk, gpu);
+    // If this GPU requires physical invalidations for new DMA mappings, tell
+    // the next relevant operation to issue one before accessing the mapping.
+    if (gpu->parent->ats.dma_map_invalidation != UVM_DMA_MAP_INVALIDATION_NONE)
+        uvm_parent_processor_mask_set(&block->needs_phys_invalidate, gpu->parent->id);
 
-    return status;
+    return NV_OK;
 }
 
 static void block_gpu_unmap_phys_all_cpu_pages(uvm_va_block_t *block, uvm_gpu_t *gpu)
@@ -1394,7 +1393,7 @@ static NV_STATUS block_gpu_map_phys_all_cpu_pages(uvm_va_block_t *block, uvm_gpu
                            uvm_id_value(gpu->id),
                            uvm_cpu_chunk_get_gpu_phys_addr(chunk, gpu));
 
-            status = cpu_chunk_add_sysmem_gpu_mapping(chunk, block, page_index, gpu);
+            status = cpu_chunk_add_sysmem_gpu_mapping(chunk, block, gpu);
             if (status != NV_OK)
                 goto error;
         }
@@ -1407,10 +1406,7 @@ error:
     return status;
 }
 
-// Retrieves the gpu_state for the given GPU. The returned pointer is
-// internally managed and will be allocated (and freed) automatically,
-// rather than by the caller.
-static uvm_va_block_gpu_state_t *block_gpu_state_get_alloc(uvm_va_block_t *block, uvm_gpu_t *gpu)
+uvm_va_block_gpu_state_t *uvm_va_block_gpu_state_get_alloc(uvm_va_block_t *block, uvm_gpu_t *gpu)
 {
     NV_STATUS status;
     uvm_va_block_gpu_state_t *gpu_state = uvm_va_block_gpu_state_get(block, gpu->id);
@@ -1442,22 +1438,6 @@ error:
     return NULL;
 }
 
-NV_STATUS uvm_va_block_gpu_state_alloc(uvm_va_block_t *va_block)
-{
-    uvm_va_space_t *va_space = uvm_va_block_get_va_space(va_block);
-    uvm_gpu_id_t gpu_id;
-
-    UVM_ASSERT(uvm_va_block_is_hmm(va_block));
-    uvm_assert_mutex_locked(&va_block->lock);
-
-    for_each_gpu_id_in_mask(gpu_id, &va_space->registered_gpus) {
-        if (!block_gpu_state_get_alloc(va_block, uvm_gpu_get(gpu_id)))
-            return NV_ERR_NO_MEMORY;
-    }
-
-    return NV_OK;
-}
-
 void uvm_va_block_unmap_cpu_chunk_on_gpus(uvm_va_block_t *block,
                                           uvm_cpu_chunk_t *chunk)
 {
@@ -1469,14 +1449,10 @@ void uvm_va_block_unmap_cpu_chunk_on_gpus(uvm_va_block_t *block,
     }
 }
 
-NV_STATUS uvm_va_block_map_cpu_chunk_on_gpus(uvm_va_block_t *block,
-                                             uvm_cpu_chunk_t *chunk,
-                                             uvm_page_index_t page_index)
+NV_STATUS uvm_va_block_map_cpu_chunk_on_gpus(uvm_va_block_t *block, uvm_cpu_chunk_t *chunk)
 {
     NV_STATUS status;
     uvm_gpu_id_t id;
-    uvm_chunk_size_t chunk_size = uvm_cpu_chunk_get_size(chunk);
-    uvm_va_block_region_t chunk_region = uvm_va_block_chunk_region(block, chunk_size, page_index);
 
     // We can't iterate over va_space->registered_gpus because we might be
     // on the eviction path, which does not have the VA space lock held. We have
@@ -1490,7 +1466,7 @@ NV_STATUS uvm_va_block_map_cpu_chunk_on_gpus(uvm_va_block_t *block,
             continue;
 
         gpu = uvm_gpu_get(id);
-        status = cpu_chunk_add_sysmem_gpu_mapping(chunk, block, chunk_region.first, gpu);
+        status = cpu_chunk_add_sysmem_gpu_mapping(chunk, block, gpu);
         if (status != NV_OK)
             goto error;
     }
@@ -1516,7 +1492,7 @@ void uvm_va_block_remove_cpu_chunks(uvm_va_block_t *va_block, uvm_va_block_regio
             uvm_page_mask_region_clear(&va_block->cpu.pte_bits[UVM_PTE_BITS_CPU_READ], chunk_region);
             uvm_page_mask_region_clear(&va_block->cpu.pte_bits[UVM_PTE_BITS_CPU_WRITE], chunk_region);
             uvm_va_block_cpu_clear_resident_region(va_block, nid, chunk_region);
-            uvm_cpu_chunk_remove_from_block(va_block, nid, page_index);
+            uvm_cpu_chunk_remove_from_block(va_block, chunk, nid, page_index);
             uvm_va_block_unmap_cpu_chunk_on_gpus(va_block, chunk);
             uvm_cpu_chunk_free(chunk);
         }
@@ -1527,30 +1503,6 @@ void uvm_va_block_remove_cpu_chunks(uvm_va_block_t *va_block, uvm_va_block_regio
 
     if (uvm_page_mask_empty(uvm_va_block_resident_mask_get(va_block, UVM_ID_CPU, NUMA_NO_NODE)))
         uvm_processor_mask_clear(&va_block->resident, UVM_ID_CPU);
-}
-
-// Mark a CPU page as dirty.
-static void block_mark_cpu_page_dirty(uvm_va_block_t *block, uvm_page_index_t page_index, int nid)
-{
-    uvm_cpu_chunk_t *chunk = uvm_cpu_chunk_get_chunk_for_page(block, nid, page_index);
-    uvm_va_block_region_t chunk_region = uvm_va_block_chunk_region(block, uvm_cpu_chunk_get_size(chunk), page_index);
-    uvm_cpu_chunk_mark_dirty(chunk, page_index - chunk_region.first);
-}
-
-// Mark a CPU page as clean.
-static void block_mark_cpu_page_clean(uvm_va_block_t *block, uvm_page_index_t page_index, int nid)
-{
-    uvm_cpu_chunk_t *chunk = uvm_cpu_chunk_get_chunk_for_page(block, nid, page_index);
-    uvm_va_block_region_t chunk_region = uvm_va_block_chunk_region(block, uvm_cpu_chunk_get_size(chunk), page_index);
-    uvm_cpu_chunk_mark_clean(chunk, page_index - chunk_region.first);
-}
-
-// Check if a CPU page is dirty.
-static bool block_cpu_page_is_dirty(uvm_va_block_t *block, uvm_page_index_t page_index, int nid)
-{
-    uvm_cpu_chunk_t *chunk = uvm_cpu_chunk_get_chunk_for_page(block, nid, page_index);
-    uvm_va_block_region_t chunk_region = uvm_va_block_chunk_region(block, uvm_cpu_chunk_get_size(chunk), page_index);
-    return uvm_cpu_chunk_is_dirty(chunk, page_index - chunk_region.first);
 }
 
 // Allocate a CPU chunk with the given properties. This may involve retrying if
@@ -1608,26 +1560,6 @@ static NV_STATUS block_alloc_cpu_chunk(uvm_va_block_t *block,
 
     if (numa_fallback && status == NV_OK)
         status = NV_WARN_MORE_PROCESSING_REQUIRED;
-
-    return status;
-}
-
-// Same as block_alloc_cpu_chunk() but allocate a chunk suitable for use as
-// a HMM destination page. The main difference is UVM does not own the reference
-// on the struct page backing these chunks.
-static NV_STATUS block_alloc_hmm_cpu_chunk(uvm_va_block_t *block,
-                                           uvm_chunk_sizes_mask_t cpu_allocation_sizes,
-                                           uvm_cpu_chunk_alloc_flags_t flags,
-                                           int nid,
-                                           uvm_cpu_chunk_t **chunk)
-{
-    NV_STATUS status;
-
-    UVM_ASSERT(uvm_va_block_is_hmm(block));
-
-    status = block_alloc_cpu_chunk(block, cpu_allocation_sizes, flags, nid, chunk);
-    if (status == NV_OK)
-        (*chunk)->type = UVM_CPU_CHUNK_TYPE_HMM;
 
     return status;
 }
@@ -1720,7 +1652,7 @@ static NV_STATUS block_populate_overlapping_cpu_chunks(uvm_va_block_t *block,
     }
 
     if (split_size > UVM_PAGE_SIZE_4K) {
-        small_chunks = uvm_kvmalloc_zero(MAX_SMALL_CHUNKS_PER_BIG_SLOT * sizeof(*small_chunks));
+        small_chunks = uvm_kvmalloc_zero(UVM_SMALL_CHUNKS_PER_BIG_SLOT * sizeof(*small_chunks));
         if (!small_chunks) {
             uvm_kvfree(split_chunks);
             uvm_cpu_chunk_free(chunk);
@@ -1757,7 +1689,7 @@ static NV_STATUS block_populate_overlapping_cpu_chunks(uvm_va_block_t *block,
             // before mapping.
             chunk_ptr = split_chunks[i];
             split_chunks[i] = NULL;
-            status = uvm_va_block_map_cpu_chunk_on_gpus(block, chunk_ptr, running_page_index);
+            status = uvm_va_block_map_cpu_chunk_on_gpus(block, chunk_ptr);
             if (status != NV_OK)
                 goto done;
         }
@@ -1782,7 +1714,7 @@ static NV_STATUS block_populate_overlapping_cpu_chunks(uvm_va_block_t *block,
             if (status != NV_OK)
                 goto done;
 
-            for (j = 0; j < MAX_SMALL_CHUNKS_PER_BIG_SLOT; j++) {
+            for (j = 0; j < UVM_SMALL_CHUNKS_PER_BIG_SLOT; j++) {
                 size_t chunk_num_pages = uvm_cpu_chunk_num_pages(small_chunks[j]);
 
                 if (uvm_page_mask_test(node_pages_mask, running_page_index)) {
@@ -1794,7 +1726,7 @@ static NV_STATUS block_populate_overlapping_cpu_chunks(uvm_va_block_t *block,
                     // before mapping.
                     chunk_ptr = small_chunks[j];
                     small_chunks[j] = NULL;
-                    status = uvm_va_block_map_cpu_chunk_on_gpus(block, chunk_ptr, running_page_index);
+                    status = uvm_va_block_map_cpu_chunk_on_gpus(block, chunk_ptr);
                     if (status != NV_OK)
                         goto done;
                 }
@@ -1811,7 +1743,7 @@ done:
     if (status != NV_OK) {
         // First, free any small chunks that have not been inserted.
         if (small_chunks) {
-            for (i = 0; i < MAX_SMALL_CHUNKS_PER_BIG_SLOT; i++)
+            for (i = 0; i < UVM_SMALL_CHUNKS_PER_BIG_SLOT; i++)
                 uvm_cpu_chunk_free(small_chunks[i]);
         }
 
@@ -1861,9 +1793,9 @@ static NV_STATUS block_add_cpu_chunk(uvm_va_block_t *block,
         if (status != NV_OK)
             goto out;
 
-        status = uvm_va_block_map_cpu_chunk_on_gpus(block, chunk, page_index);
+        status = uvm_va_block_map_cpu_chunk_on_gpus(block, chunk);
         if (status != NV_OK) {
-            uvm_cpu_chunk_remove_from_block(block, uvm_cpu_chunk_get_numa_node(chunk), page_index);
+            uvm_cpu_chunk_remove_from_block(block, chunk, uvm_cpu_chunk_get_numa_node(chunk), page_index);
             goto out;
         }
     }
@@ -1885,10 +1817,9 @@ out:
 // is required for IOMMU support. Skipped on GPUs without access to CPU memory.
 // e.g., this happens when the Confidential Computing Feature is enabled.
 static NV_STATUS block_populate_pages_cpu(uvm_va_block_t *block,
-                                          uvm_page_mask_t *populate_page_mask,
+                                          const uvm_page_mask_t *populate_page_mask,
                                           uvm_va_block_region_t populate_region,
-                                          uvm_va_block_context_t *block_context,
-                                          bool staged)
+                                          uvm_va_block_context_t *block_context)
 {
     NV_STATUS status = NV_OK;
     uvm_cpu_chunk_t *chunk;
@@ -1939,13 +1870,14 @@ static NV_STATUS block_populate_pages_cpu(uvm_va_block_t *block,
     for_each_id_in_mask(id, &block->resident)
         uvm_page_mask_or(resident_mask, resident_mask, uvm_va_block_resident_mask_get(block, id, NUMA_NO_NODE));
 
-    // If the VA space has a UVM-Lite GPU registered, only PAGE_SIZE allocations
-    // should be used in order to avoid extra copies due to dirty compound
-    // pages. HMM va_blocks also require PAGE_SIZE allocations.
+    // The resident page mask is used to determine whether to zero the CPU
+    // pages. Therefore, we have to remove the discarded pages from it.
+    uvm_page_mask_andnot(resident_mask, resident_mask, &block_context->discard.discarded_pages);
+
+    // HMM va_blocks require PAGE_SIZE allocations.
     // TODO: Bug 3368756: add support for HMM transparent huge page (THP)
     // migrations.
-
-    if (!uvm_processor_mask_empty(&va_space->non_faultable_processors) || uvm_va_block_is_hmm(block))
+    if (uvm_va_block_is_hmm(block))
         cpu_allocation_sizes = PAGE_SIZE;
 
     if (block_context->mm && !uvm_va_block_is_hmm(block))
@@ -1982,13 +1914,7 @@ static NV_STATUS block_populate_pages_cpu(uvm_va_block_t *block,
         if (!uvm_page_mask_region_full(resident_mask, region))
             chunk_alloc_flags |= UVM_CPU_CHUNK_ALLOC_FLAGS_ZERO;
 
-        // Management of a page used for a staged migration is never handed off
-        // to the kernel and is really just a driver managed page. Therefore
-        // don't allocate a HMM chunk in this case.
-        if (uvm_va_block_is_hmm(block) && !staged)
-            status = block_alloc_hmm_cpu_chunk(block, allocation_sizes, chunk_alloc_flags, preferred_nid, &chunk);
-        else
-            status = block_alloc_cpu_chunk(block, allocation_sizes, chunk_alloc_flags, preferred_nid, &chunk);
+        status = block_alloc_cpu_chunk(block, allocation_sizes, chunk_alloc_flags, preferred_nid, &chunk);
 
         if (status == NV_WARN_MORE_PROCESSING_REQUIRED) {
             alloc_flags &= ~UVM_CPU_CHUNK_ALLOC_FLAGS_STRICT;
@@ -1999,7 +1925,8 @@ static NV_STATUS block_populate_pages_cpu(uvm_va_block_t *block,
             return status;
         }
 
-        // A smaller chunk than the maximum size may have been allocated, update the region accordingly.
+        // A smaller chunk than the maximum size may have been allocated,
+        // update the region accordingly.
         region = uvm_va_block_chunk_region(block, uvm_cpu_chunk_get_size(chunk), page_index);
         status = block_add_cpu_chunk(block, node_pages_mask, chunk, region);
         if (status != NV_OK)
@@ -2007,50 +1934,14 @@ static NV_STATUS block_populate_pages_cpu(uvm_va_block_t *block,
 
         // Skip iterating over all pages covered by the allocated chunk.
         page_index = region.outer - 1;
-
-#if UVM_IS_CONFIG_HMM()
-        if (uvm_va_block_is_hmm(block) && block_context)
-            block_context->hmm.dst_pfns[page_index] = migrate_pfn(page_to_pfn(chunk->page));
-#endif
     }
 
     return NV_OK;
 }
 
-// Note this clears the block_context caller_page_mask.
 NV_STATUS uvm_va_block_populate_page_cpu(uvm_va_block_t *va_block, uvm_page_index_t page_index, uvm_va_block_context_t *block_context)
 {
-    uvm_page_mask_t *page_mask = &block_context->caller_page_mask;
-    NV_STATUS status = NV_OK;
-
-    uvm_page_mask_zero(page_mask);
-    uvm_page_mask_set(page_mask, page_index);
-
-    if (uvm_va_block_is_hmm(va_block)) {
-        const uvm_va_policy_t *policy;
-        uvm_va_block_region_t region;
-        uvm_va_policy_node_t *node;
-
-        uvm_for_each_va_policy_in(policy, va_block, va_block->start, va_block->end, node, region) {
-            status = block_populate_pages_cpu(va_block,
-                                              page_mask,
-                                              region,
-                                              block_context,
-                                              false);
-
-            if (status != NV_OK)
-                break;
-        }
-    }
-    else {
-        status = block_populate_pages_cpu(va_block,
-                                          page_mask,
-                                          uvm_va_block_region_from_block(va_block),
-                                          block_context,
-                                          false);
-    }
-
-    return status;
+    return block_populate_pages_cpu(va_block, NULL, uvm_va_block_region_for_page(page_index), block_context);
 }
 
 // Try allocating a chunk. If eviction was required,
@@ -2166,18 +2057,10 @@ static bool block_gpu_supports_2m(uvm_va_block_t *block, uvm_gpu_t *gpu)
     return uvm_mmu_page_size_supported(&gpu_va_space->page_tables, UVM_PAGE_SIZE_2M);
 }
 
-NvU64 uvm_va_block_gpu_big_page_size(uvm_va_block_t *va_block, uvm_gpu_t *gpu)
+static uvm_va_block_region_t range_big_page_region_all(NvU64 start, NvU64 end)
 {
-    uvm_gpu_va_space_t *gpu_va_space;
-
-    gpu_va_space = uvm_va_block_get_gpu_va_space(va_block, gpu);
-    return gpu_va_space->page_tables.big_page_size;
-}
-
-static uvm_va_block_region_t range_big_page_region_all(NvU64 start, NvU64 end, NvU64 big_page_size)
-{
-    NvU64 first_addr = UVM_ALIGN_UP(start, big_page_size);
-    NvU64 outer_addr = UVM_ALIGN_DOWN(end + 1, big_page_size);
+    NvU64 first_addr = UVM_ALIGN_UP(start, UVM_BIG_PAGE_SIZE);
+    NvU64 outer_addr = UVM_ALIGN_DOWN(end + 1, UVM_BIG_PAGE_SIZE);
 
     // The range must fit within a VA block
     UVM_ASSERT(UVM_VA_BLOCK_ALIGN_DOWN(start) == UVM_VA_BLOCK_ALIGN_DOWN(end));
@@ -2188,20 +2071,18 @@ static uvm_va_block_region_t range_big_page_region_all(NvU64 start, NvU64 end, N
     return uvm_va_block_region((first_addr - start) / PAGE_SIZE, (outer_addr - start) / PAGE_SIZE);
 }
 
-static size_t range_num_big_pages(NvU64 start, NvU64 end, NvU64 big_page_size)
+static size_t range_num_big_pages(NvU64 start, NvU64 end)
 {
-    uvm_va_block_region_t region = range_big_page_region_all(start, end, big_page_size);
-    return (size_t)uvm_div_pow2_64(uvm_va_block_region_size(region), big_page_size);
+    uvm_va_block_region_t region = range_big_page_region_all(start, end);
+    return (size_t)uvm_div_pow2_64(uvm_va_block_region_size(region), UVM_BIG_PAGE_SIZE);
 }
 
-uvm_va_block_region_t uvm_va_block_big_page_region_all(uvm_va_block_t *va_block, NvU64 big_page_size)
+uvm_va_block_region_t uvm_va_block_big_page_region_all(uvm_va_block_t *va_block)
 {
-    return range_big_page_region_all(va_block->start, va_block->end, big_page_size);
+    return range_big_page_region_all(va_block->start, va_block->end);
 }
 
-uvm_va_block_region_t uvm_va_block_big_page_region_subset(uvm_va_block_t *va_block,
-                                                          uvm_va_block_region_t region,
-                                                          NvU64 big_page_size)
+uvm_va_block_region_t uvm_va_block_big_page_region_subset(uvm_va_block_t *va_block, uvm_va_block_region_t region)
 {
     NvU64 start = uvm_va_block_region_start(va_block, region);
     NvU64 end = uvm_va_block_region_end(va_block, region);
@@ -2210,7 +2091,7 @@ uvm_va_block_region_t uvm_va_block_big_page_region_subset(uvm_va_block_t *va_blo
     UVM_ASSERT(start < va_block->end);
     UVM_ASSERT(end <= va_block->end);
 
-    big_region = range_big_page_region_all(start, end, big_page_size);
+    big_region = range_big_page_region_all(start, end);
     if (big_region.outer) {
         big_region.first += region.first;
         big_region.outer += region.first;
@@ -2219,49 +2100,49 @@ uvm_va_block_region_t uvm_va_block_big_page_region_subset(uvm_va_block_t *va_blo
     return big_region;
 }
 
-size_t uvm_va_block_num_big_pages(uvm_va_block_t *va_block, NvU64 big_page_size)
+size_t uvm_va_block_num_big_pages(uvm_va_block_t *va_block)
 {
-    return range_num_big_pages(va_block->start, va_block->end, big_page_size);
+    return range_num_big_pages(va_block->start, va_block->end);
 }
 
-NvU64 uvm_va_block_big_page_addr(uvm_va_block_t *va_block, size_t big_page_index, NvU64 big_page_size)
+NvU64 uvm_va_block_big_page_addr(uvm_va_block_t *va_block, size_t big_page_index)
 {
-    NvU64 addr = UVM_ALIGN_UP(va_block->start, big_page_size) + (big_page_index * big_page_size);
+    NvU64 addr = UVM_ALIGN_UP(va_block->start, UVM_BIG_PAGE_SIZE) + (big_page_index * UVM_BIG_PAGE_SIZE);
     UVM_ASSERT(addr >= va_block->start);
     UVM_ASSERT(addr < va_block->end);
     return addr;
 }
 
-uvm_va_block_region_t uvm_va_block_big_page_region(uvm_va_block_t *va_block, size_t big_page_index, NvU64 big_page_size)
+uvm_va_block_region_t uvm_va_block_big_page_region(uvm_va_block_t *va_block, size_t big_page_index)
 {
-    NvU64 page_addr = uvm_va_block_big_page_addr(va_block, big_page_index, big_page_size);
+    NvU64 page_addr = uvm_va_block_big_page_addr(va_block, big_page_index);
 
     // Assume that we don't have to handle multiple big PTEs per system page.
     // It's not terribly difficult to implement, but we don't currently have a
     // use case.
-    UVM_ASSERT(big_page_size >= PAGE_SIZE);
+    BUILD_BUG_ON(UVM_BIG_PAGE_SIZE < PAGE_SIZE);
 
-    return uvm_va_block_region_from_start_size(va_block, page_addr, big_page_size);
+    return uvm_va_block_region_from_start_size(va_block, page_addr, UVM_BIG_PAGE_SIZE);
 }
 
 // Returns the big page index (the bit index within
 // uvm_va_block_gpu_state_t::big_ptes) corresponding to page_index. If
 // page_index cannot be covered by a big PTE due to alignment or block size,
-// MAX_BIG_PAGES_PER_UVM_VA_BLOCK is returned.
-size_t uvm_va_block_big_page_index(uvm_va_block_t *va_block, uvm_page_index_t page_index, NvU64 big_page_size)
+// UVM_BIG_PAGES_PER_UVM_VA_BLOCK is returned.
+size_t uvm_va_block_big_page_index(uvm_va_block_t *va_block, uvm_page_index_t page_index)
 {
-    uvm_va_block_region_t big_region_all = uvm_va_block_big_page_region_all(va_block, big_page_size);
+    uvm_va_block_region_t big_region_all = uvm_va_block_big_page_region_all(va_block);
     size_t big_index;
 
     // Note that this condition also handles the case of having no big pages in
     // the block, in which case .first >= .outer.
     if (page_index < big_region_all.first || page_index >= big_region_all.outer)
-        return MAX_BIG_PAGES_PER_UVM_VA_BLOCK;
+        return UVM_BIG_PAGES_PER_UVM_VA_BLOCK;
 
-    big_index = (size_t)uvm_div_pow2_64((page_index - big_region_all.first) * PAGE_SIZE, big_page_size);
+    big_index = (size_t)uvm_div_pow2_64((page_index - big_region_all.first) * PAGE_SIZE, UVM_BIG_PAGE_SIZE);
 
-    UVM_ASSERT(uvm_va_block_big_page_addr(va_block, big_index, big_page_size) >= va_block->start);
-    UVM_ASSERT(uvm_va_block_big_page_addr(va_block, big_index, big_page_size) + big_page_size <= va_block->end + 1);
+    UVM_ASSERT(uvm_va_block_big_page_addr(va_block, big_index) >= va_block->start);
+    UVM_ASSERT(uvm_va_block_big_page_addr(va_block, big_index) + UVM_BIG_PAGE_SIZE <= va_block->end + 1);
 
     return big_index;
 }
@@ -2273,12 +2154,11 @@ static void uvm_page_mask_init_from_big_ptes(uvm_va_block_t *block,
 {
     uvm_va_block_region_t big_region;
     size_t big_page_index;
-    NvU64 big_page_size = uvm_va_block_gpu_big_page_size(block, gpu);
 
     uvm_page_mask_zero(mask_out);
 
-    for_each_set_bit(big_page_index, big_ptes_in, MAX_BIG_PAGES_PER_UVM_VA_BLOCK) {
-        big_region = uvm_va_block_big_page_region(block, big_page_index, big_page_size);
+    for_each_set_bit(big_page_index, big_ptes_in, UVM_BIG_PAGES_PER_UVM_VA_BLOCK) {
+        big_region = uvm_va_block_big_page_region(block, big_page_index);
         uvm_page_mask_region_fill(mask_out, big_region);
     }
 }
@@ -2300,7 +2180,7 @@ NvU64 uvm_va_block_page_size_cpu(uvm_va_block_t *va_block, uvm_page_index_t page
 NvU64 uvm_va_block_page_size_gpu(uvm_va_block_t *va_block, uvm_gpu_id_t gpu_id, uvm_page_index_t page_index)
 {
     uvm_va_block_gpu_state_t *gpu_state = uvm_va_block_gpu_state_get(va_block, gpu_id);
-    size_t big_page_size, big_page_index;
+    size_t big_page_index;
 
     if (!gpu_state)
         return 0;
@@ -2313,10 +2193,9 @@ NvU64 uvm_va_block_page_size_gpu(uvm_va_block_t *va_block, uvm_gpu_id_t gpu_id, 
     if (gpu_state->pte_is_2m)
         return UVM_PAGE_SIZE_2M;
 
-    big_page_size = uvm_va_block_gpu_big_page_size(va_block, uvm_gpu_get(gpu_id));
-    big_page_index = uvm_va_block_big_page_index(va_block, page_index, big_page_size);
-    if (big_page_index != MAX_BIG_PAGES_PER_UVM_VA_BLOCK && test_bit(big_page_index, gpu_state->big_ptes))
-        return big_page_size;
+    big_page_index = uvm_va_block_big_page_index(va_block, page_index);
+    if (big_page_index != UVM_BIG_PAGES_PER_UVM_VA_BLOCK && test_bit(big_page_index, gpu_state->big_ptes))
+        return UVM_BIG_PAGE_SIZE;
 
     return UVM_PAGE_SIZE_4K;
 }
@@ -2439,7 +2318,7 @@ static uvm_page_mask_t *block_resident_mask_get_alloc(uvm_va_block_t *block, uvm
     if (UVM_ID_IS_CPU(processor))
         return uvm_va_block_resident_mask_get(block, processor, nid);
 
-    gpu_state = block_gpu_state_get_alloc(block, uvm_gpu_get(processor));
+    gpu_state = uvm_va_block_gpu_state_get_alloc(block, uvm_gpu_get(processor));
     if (!gpu_state)
         return NULL;
 
@@ -2479,9 +2358,15 @@ void uvm_va_block_unmapped_pages_get(uvm_va_block_t *va_block,
         return;
     }
 
+    uvm_page_mask_zero(out_mask);
     uvm_page_mask_region_fill(out_mask, region);
 
-    for_each_id_in_mask(id, &va_block->mapped) {
+    // UVM-HMM doesn't always know when CPU pages are mapped or not since there
+    // is no notification when CPU page tables are upgraded. If the page is
+    // resident, assume the CPU has some mapping.
+    uvm_page_mask_andnot(out_mask, out_mask, uvm_va_block_resident_mask_get(va_block, UVM_ID_CPU, NUMA_NO_NODE));
+
+    for_each_gpu_id_in_mask(id, &va_block->mapped) {
         uvm_page_mask_andnot(out_mask, out_mask, uvm_va_block_map_mask_get(va_block, id));
     }
 }
@@ -2684,7 +2569,7 @@ uvm_processor_id_t uvm_va_block_page_get_closest_resident(uvm_va_block_t *va_blo
 
 // We don't track the specific aperture of each mapped page. Instead, we assume
 // that each virtual mapping from a given processor always targets the closest
-// processor on which that page is resident (with special rules for UVM-Lite).
+// processor on which that page is resident.
 //
 // This function verifies that assumption: before a page becomes resident on a
 // new location, assert that no processor has a valid mapping to a farther
@@ -2697,12 +2582,8 @@ static bool block_check_resident_proximity(uvm_va_block_t *block,
     uvm_processor_id_t mapped_id, closest_id;
     uvm_va_space_t *va_space = uvm_va_block_get_va_space(block);
     uvm_processor_mask_t *resident_procs = &block_context->scratch_processor_mask;
-    const uvm_processor_mask_t *uvm_lite_gpus = block_get_uvm_lite_gpus(block);
 
     for_each_id_in_mask(mapped_id, &block->mapped) {
-        if (uvm_processor_mask_test(uvm_lite_gpus, mapped_id))
-            continue;
-
         if (!uvm_page_mask_test(uvm_va_block_map_mask_get(block, mapped_id), page_index))
             continue;
 
@@ -2724,10 +2605,6 @@ static uvm_processor_id_t block_gpu_get_processor_to_map(uvm_va_block_t *block,
                                                          uvm_page_index_t page_index)
 {
     uvm_processor_id_t dest_id;
-
-    // UVM-Lite GPUs can only map pages on the preferred location
-    if (uvm_processor_mask_test(block_get_uvm_lite_gpus(block), gpu->id))
-        return block->managed_range->policy.preferred_location;
 
     // Otherwise we always map the closest resident processor
     dest_id = uvm_va_block_page_get_closest_resident(block, block_context, page_index, gpu->id);
@@ -2834,7 +2711,7 @@ static bool block_check_egm_peer(uvm_va_space_t *va_space, uvm_gpu_t *gpu, int n
     uvm_egm_numa_node_info_t *remote_node_info;
     uvm_parent_gpu_t *parent_gpu;
 
-    if (!uvm_aperture_is_peer(phys_addr.aperture))
+    if (!uvm_aperture_is_egm(phys_addr.aperture))
         return true;
 
     remote_node_info = uvm_va_space_get_egm_numa_node_info(va_space, nid);
@@ -2842,10 +2719,10 @@ static bool block_check_egm_peer(uvm_va_space_t *va_space, uvm_gpu_t *gpu, int n
     for_each_parent_gpu_in_mask(parent_gpu, &remote_node_info->parent_gpus) {
         NvU64 page_addr = phys_addr.address;
 
-        UVM_ASSERT(parent_gpu->egm.enabled);
-        page_addr += parent_gpu->egm.base_address;
+        UVM_ASSERT(uvm_parent_gpu_egm_enabled(parent_gpu));
+        page_addr += uvm_parent_gpu_egm_iova_address(parent_gpu);
         if (parent_gpu->nvswitch_info.is_nvswitch_connected && gpu->parent != parent_gpu)
-            page_addr -= parent_gpu->nvswitch_info.egm_fabric_memory_window_start;
+            page_addr -= uvm_parent_gpu_egm_fabric_address(parent_gpu);
 
         if (page_addr >= remote_node_info->node_start && page_addr < remote_node_info->node_end &&
             remote_node_info->routing_table[uvm_parent_id_gpu_index(gpu->parent->id)] == parent_gpu) {
@@ -2866,7 +2743,6 @@ static NV_STATUS block_zero_new_gpu_chunk(uvm_va_block_t *block,
                                           uvm_va_block_region_t chunk_region,
                                           uvm_tracker_t *tracker)
 {
-    uvm_va_block_gpu_state_t *gpu_state;
     NV_STATUS status;
     uvm_gpu_address_t memset_addr_base, memset_addr;
     uvm_push_t push;
@@ -2879,7 +2755,6 @@ static NV_STATUS block_zero_new_gpu_chunk(uvm_va_block_t *block,
     if (chunk->is_zero)
         return NV_OK;
 
-    gpu_state = uvm_va_block_gpu_state_get(block, gpu->id);
     zero_mask = kmem_cache_alloc(g_uvm_page_mask_cache, NV_UVM_GFP_FLAGS);
 
     if (!zero_mask)
@@ -2908,6 +2783,9 @@ static NV_STATUS block_zero_new_gpu_chunk(uvm_va_block_t *block,
     uvm_page_mask_zero(zero_mask);
     for_each_id_in_mask(id, &block->resident)
         uvm_page_mask_or(zero_mask, zero_mask, uvm_va_block_resident_mask_get(block, id, NUMA_NO_NODE));
+
+    // Remove discarded pages as they need to be zero'ed.
+    uvm_page_mask_andnot(zero_mask, zero_mask, &block->discarded_pages);
 
     // If all pages in the chunk are resident somewhere, we don't need to clear
     // anything. Just make sure the chunk is tracked properly.
@@ -2977,7 +2855,7 @@ static NV_STATUS block_populate_gpu_chunk(uvm_va_block_t *block,
                                           size_t chunk_index,
                                           uvm_va_block_region_t chunk_region)
 {
-    uvm_va_block_gpu_state_t *gpu_state = block_gpu_state_get_alloc(block, gpu);
+    uvm_va_block_gpu_state_t *gpu_state = uvm_va_block_gpu_state_get_alloc(block, gpu);
     uvm_gpu_chunk_t *chunk = NULL;
     uvm_chunk_size_t chunk_size = uvm_va_block_region_size(chunk_region);
     uvm_va_block_test_t *block_test = uvm_va_block_get_test(block);
@@ -2991,10 +2869,22 @@ static NV_STATUS block_populate_gpu_chunk(uvm_va_block_t *block,
     UVM_ASSERT(chunk_size & gpu->parent->mmu_user_chunk_sizes);
 
     // We zero chunks as necessary at initial population, so if the chunk is
-    // already populated we're done. See the comment in
-    // block_zero_new_gpu_chunk.
-    if (gpu_state->chunks[chunk_index])
+    // already populated we're done, unless the va_block was discarded. And we
+    // prefer to do some extra zeroing, if in doubt.
+    if (gpu_state->chunks[chunk_index]) {
+        // If the block was discarded with its GPU chunk available,
+        // the driver might still skip zeroing if either condition meets:
+        //   1. It was zeroed by RM and never modified
+        //   2. It was fully resident on the processor at some point.
+        //   3. There are no discarded pages in the region covered by the chunk
+        if (!gpu_state->chunks[chunk_index]->is_zero &&
+            !uvm_processor_mask_test(&block->ever_fully_resident, gpu->id) &&
+            !uvm_page_mask_region_empty(&block->discarded_pages, chunk_region)) {
+            return block_zero_new_gpu_chunk(block, gpu, gpu_state->chunks[chunk_index], chunk_region, &retry->tracker);
+        }
+
         return NV_OK;
+    }
 
     UVM_ASSERT(uvm_page_mask_region_empty(&gpu_state->resident, chunk_region));
 
@@ -3008,18 +2898,14 @@ static NV_STATUS block_populate_gpu_chunk(uvm_va_block_t *block,
     if (status != NV_OK)
         goto chunk_free;
 
+    // An allocation retry might cause another thread to call UvmDiscard when it
+    // drops the block lock. As a result, inconsistent residency bits would
+    // trigger redundant zeroing of the chunk. Current implementation chooses
+    // to do the redundant zeroing as for better performance tradeoffs
+    // (tracking to avoid this case could cost more) and security.
     status = block_zero_new_gpu_chunk(block, gpu, chunk, chunk_region, &retry->tracker);
     if (status != NV_OK)
         goto chunk_unmap;
-
-    // It is safe to modify the page index field without holding any PMM locks
-    // because the chunk is pinned, which means that none of the other fields in
-    // the bitmap can change.
-    chunk->va_block_page_index = chunk_region.first;
-
-    // va_block_page_index is a bitfield of size PAGE_SHIFT. Make sure at
-    // compile-time that it can store VA Block page indexes.
-    BUILD_BUG_ON(PAGES_PER_UVM_VA_BLOCK >= PAGE_SIZE);
 
     if (block_test && block_test->inject_populate_error) {
         block_test->inject_populate_error = false;
@@ -3031,8 +2917,15 @@ static NV_STATUS block_populate_gpu_chunk(uvm_va_block_t *block,
     }
 
     // Record the used chunk so that it can be unpinned at the end of the whole
-    // operation.
+    // operation. HMM chunks are unpinned after a successful migration.
     block_retry_add_used_chunk(retry, chunk);
+
+    chunk->va_block = block;
+    chunk->va_space = uvm_va_block_get_va_space(block);
+    chunk->va_block_page_index = chunk_region.first;
+    if (uvm_va_block_is_hmm(block))
+        UVM_ASSERT(chunk_index == chunk_region.first);
+
     gpu_state->chunks[chunk_index] = chunk;
 
     return NV_OK;
@@ -3049,12 +2942,13 @@ chunk_free:
 }
 
 // Populate all chunks which cover the given region and page mask.
-static NV_STATUS block_populate_pages_gpu(uvm_va_block_t *block,
+NV_STATUS uvm_va_block_populate_pages_gpu(uvm_va_block_t *block,
                                           uvm_va_block_retry_t *retry,
-                                          uvm_gpu_t *gpu,
+                                          uvm_gpu_id_t gpu_id,
                                           uvm_va_block_region_t region,
                                           const uvm_page_mask_t *populate_mask)
 {
+    uvm_gpu_t *gpu = uvm_gpu_get(gpu_id);
     uvm_va_block_region_t chunk_region, check_region;
     size_t chunk_index;
     uvm_page_index_t page_index;
@@ -3101,7 +2995,8 @@ static NV_STATUS block_populate_pages(uvm_va_block_t *block,
                                       uvm_va_block_context_t *block_context,
                                       uvm_processor_id_t dest_id,
                                       uvm_va_block_region_t region,
-                                      const uvm_page_mask_t *page_mask)
+                                      const uvm_page_mask_t *page_mask,
+                                      uvm_va_block_p2p_mode_t p2p_mode)
 {
     NV_STATUS status;
     const uvm_page_mask_t *resident_mask = block_resident_mask_get_alloc(block,
@@ -3111,6 +3006,8 @@ static NV_STATUS block_populate_pages(uvm_va_block_t *block,
     uvm_page_mask_t *pages_staged = &block_context->make_resident.pages_staged;
     uvm_page_mask_t *cpu_populate_mask;
     uvm_memcg_context_t memcg_context;
+    static const uvm_processor_mask_t empty_mask = {};
+    const bool is_p2p_enabled = p2p_mode == UVM_VA_BLOCK_P2P_ENABLED;
 
     if (!resident_mask)
         return NV_ERR_NO_MEMORY;
@@ -3131,7 +3028,7 @@ static NV_STATUS block_populate_pages(uvm_va_block_t *block,
         if (!tmp_processor_mask)
             return NV_ERR_NO_MEMORY;
 
-        status = block_populate_pages_gpu(block, retry, uvm_gpu_get(dest_id), region, populate_page_mask);
+        status = uvm_va_block_populate_pages_gpu(block, retry, dest_id, region, populate_page_mask);
         if (status != NV_OK) {
             uvm_processor_mask_cache_free(tmp_processor_mask);
             return status;
@@ -3141,10 +3038,11 @@ static NV_STATUS block_populate_pages(uvm_va_block_t *block,
 
         // Get the mask of all processors that have resident pages from which
         // the destination cannot copy directly.
-        can_copy_from_processors = block_get_can_copy_from_mask(block, dest_id);
+        // If p2p is suspended, use an empty mask.
+        can_copy_from_processors = is_p2p_enabled ? block_get_can_copy_from_mask(block, dest_id) : &empty_mask;
         if (!uvm_processor_mask_andnot(tmp_processor_mask, &block->resident, can_copy_from_processors)) {
             uvm_processor_mask_cache_free(tmp_processor_mask);
-            return status;
+            return NV_OK;
         }
 
         // Compute the pages that will be staged through the CPU by:
@@ -3167,6 +3065,9 @@ static NV_STATUS block_populate_pages(uvm_va_block_t *block,
 
         //   3. Removing any pages not in the populate mask.
         uvm_page_mask_region_clear_outside(pages_staged, region);
+        //   4. Removing any discarded pages
+        uvm_page_mask_andnot(pages_staged, pages_staged, &block->discarded_pages);
+
         cpu_populate_mask = pages_staged;
 
         uvm_processor_mask_cache_free(tmp_processor_mask);
@@ -3176,7 +3077,7 @@ static NV_STATUS block_populate_pages(uvm_va_block_t *block,
     }
 
     uvm_memcg_context_start(&memcg_context, block_context->mm);
-    status = block_populate_pages_cpu(block, cpu_populate_mask, region, block_context, UVM_ID_IS_GPU(dest_id));
+    status = block_populate_pages_cpu(block, cpu_populate_mask, region, block_context);
     uvm_memcg_context_end(&memcg_context);
     return status;
 }
@@ -3216,6 +3117,54 @@ typedef enum {
     REMOTE_EGM_NOT_ALLOWED = 1,
 } remote_egm_mode_t;
 
+static uvm_gpu_phys_address_t block_phys_egm_address(uvm_va_block_t *block,
+                                                     uvm_gpu_t *local_gpu,
+                                                     uvm_parent_gpu_t *routing_gpu,
+                                                     uvm_cpu_chunk_t *chunk,
+                                                     uvm_page_index_t page_index)
+{
+    uvm_aperture_t aperture;
+    uvm_parent_gpu_t *local_parent_gpu = local_gpu->parent;
+    NvU64 phys_addr;
+
+    UVM_ASSERT(uvm_parent_gpu_egm_enabled(routing_gpu));
+
+    aperture = uvm_gpu_egm_peer_aperture(local_parent_gpu, routing_gpu);
+    if (uvm_parent_gpu_egm_is_legacy(local_parent_gpu)) {
+        struct page *page = uvm_cpu_chunk_get_cpu_page(block, chunk, page_index);
+
+        phys_addr = page_to_phys(page);
+
+        // Remote EGM routing is based on both the EGM base address and EGM
+        // fabric memory window.
+        if (routing_gpu->nvswitch_info.is_nvswitch_connected && routing_gpu != local_parent_gpu)
+            phys_addr += uvm_parent_gpu_egm_fabric_address(routing_gpu);
+
+        phys_addr -= uvm_parent_gpu_egm_iova_address(routing_gpu);
+    }
+    else {
+        uvm_va_block_region_t chunk_region;
+
+        phys_addr = uvm_cpu_chunk_get_gpu_egm_phys_addr(chunk, routing_gpu);
+
+        // If there is no EGM mapping, the remote IOVA mapping has not been
+        // created either. In this case, the access will take the C2C path.
+        if (!phys_addr) {
+            aperture = UVM_APERTURE_SYS;
+            phys_addr = uvm_cpu_chunk_get_gpu_phys_addr(chunk, local_gpu);
+            UVM_ASSERT(phys_addr != 0);
+        }
+        else {
+            phys_addr += uvm_parent_gpu_egm_fabric_address(routing_gpu);
+        }
+
+        chunk_region = uvm_va_block_chunk_region(block, uvm_cpu_chunk_get_size(chunk), page_index);
+        phys_addr += (page_index - chunk_region.first) * PAGE_SIZE;
+    }
+
+    return uvm_gpu_phys_address(aperture, phys_addr);
+}
+
 // Get the physical GPU address of a block's page from the POV of the specified
 // GPU. This is the address that should be used for making PTEs for the
 // specified GPU.
@@ -3234,24 +3183,21 @@ static uvm_gpu_phys_address_t block_phys_page_address(uvm_va_block_t *block,
     if (UVM_ID_IS_CPU(block_page.processor)) {
         uvm_cpu_chunk_t *chunk = uvm_cpu_chunk_get_chunk_for_page(block, block_page.nid, block_page.page_index);
         uvm_va_block_region_t chunk_region;
-        NvU64 phys_addr;
+
+        // Sysmem uses coherent SYS aperture
         uvm_aperture_t aperture = UVM_APERTURE_SYS;
         uvm_va_space_t *va_space = uvm_va_block_get_va_space(block);
         uvm_parent_gpu_t *routing_gpu = uvm_va_space_get_egm_routing_gpu(va_space, gpu, block_page.nid);
+        phys_addr_t phys_addr;
 
         if (routing_gpu && (allow_remote_egm || routing_gpu == gpu->parent)) {
-            struct page *page = uvm_cpu_chunk_get_cpu_page(block, chunk, block_page.page_index);
+            uvm_gpu_phys_address_t gpu_address;
 
-            phys_addr = page_to_phys(page);
-            aperture = uvm_gpu_egm_peer_aperture(gpu->parent, routing_gpu);
+            gpu_address = block_phys_egm_address(block, gpu, routing_gpu, chunk, block_page.page_index);
+            if (uvm_aperture_is_egm(gpu_address.aperture))
+                uvm_page_mask_set(&accessing_gpu_state->egm_pages, block_page.page_index);
 
-            // Remote EGM routing is based on both the EGM base address and EGM
-            // fabric memory window.
-            if (routing_gpu->nvswitch_info.is_nvswitch_connected && routing_gpu != gpu->parent)
-                phys_addr += routing_gpu->nvswitch_info.egm_fabric_memory_window_start;
-
-            uvm_page_mask_set(&accessing_gpu_state->egm_pages, block_page.page_index);
-            return uvm_gpu_phys_address(aperture, phys_addr - routing_gpu->egm.base_address);
+            return gpu_address;
         }
 
         // The page should be mapped for physical access already as we do that
@@ -3260,7 +3206,6 @@ static uvm_gpu_phys_address_t block_phys_page_address(uvm_va_block_t *block,
         chunk_region = uvm_va_block_chunk_region(block, uvm_cpu_chunk_get_size(chunk), block_page.page_index);
         UVM_ASSERT(phys_addr != 0);
         phys_addr += (block_page.page_index - chunk_region.first) * PAGE_SIZE;
-
         return uvm_gpu_phys_address(aperture, phys_addr);
     }
 
@@ -3312,7 +3257,7 @@ static uvm_gpu_address_t block_phys_page_copy_address(uvm_va_block_t *block,
         //                    systems
         uvm_gpu_phys_address_t phys_addr = block_phys_page_address(block, block_page, gpu, REMOTE_EGM_NOT_ALLOWED);
 
-        if (uvm_aperture_is_peer(phys_addr.aperture)) {
+        if (uvm_aperture_is_egm(phys_addr.aperture)) {
             UVM_ASSERT(block_check_egm_peer(uvm_va_block_get_va_space(block), gpu, block_page.nid, phys_addr));
             return uvm_gpu_address_from_phys(phys_addr);
         }
@@ -3334,27 +3279,15 @@ static uvm_gpu_address_t block_phys_page_copy_address(uvm_va_block_t *block,
     return copy_addr;
 }
 
-uvm_gpu_phys_address_t uvm_va_block_res_phys_page_address(uvm_va_block_t *va_block,
-                                                          uvm_page_index_t page_index,
-                                                          uvm_processor_id_t residency,
-                                                          uvm_gpu_t *gpu)
+// Issue a GPU TLB physical invalidate if required by the architecture and there
+// are un-flushed mappings in the block. Since this operation clears the pending
+// flag in the block, the caller must either add this push to the block tracker
+// or wait for the push.
+static void block_tlb_invalidate_phys(uvm_va_block_t *block, uvm_push_t *push)
 {
-    int nid = NUMA_NO_NODE;
-
-    uvm_assert_mutex_locked(&va_block->lock);
-    if (UVM_ID_IS_CPU(residency)) {
-        nid = block_get_page_node_residency(va_block, page_index);
-        UVM_ASSERT(nid != NUMA_NO_NODE);
-    }
-
-    return block_phys_page_address(va_block, block_phys_page(residency, nid, page_index), gpu, REMOTE_EGM_ALLOWED);
-}
-
-uvm_gpu_phys_address_t uvm_va_block_gpu_phys_page_address(uvm_va_block_t *va_block,
-                                                          uvm_page_index_t page_index,
-                                                          uvm_gpu_t *gpu)
-{
-    return uvm_va_block_res_phys_page_address(va_block, page_index, gpu->id, gpu);
+    uvm_parent_gpu_t *parent = uvm_push_get_gpu(push)->parent;
+    if (uvm_parent_processor_mask_test_and_clear(&block->needs_phys_invalidate, parent->id))
+        uvm_hal_tlb_invalidate_phys(push, parent->ats.dma_map_invalidation);
 }
 
 typedef struct
@@ -3385,17 +3318,15 @@ typedef struct
     bool copy_pushed;
 } block_copy_state_t;
 
-// Begin a push appropriate for copying data from src_id processor to dst_id processor.
-// One of src_id and dst_id needs to be a GPU.
-static NV_STATUS block_copy_begin_push(uvm_va_block_t *va_block,
-                                       block_copy_state_t *copy_state,
-                                       uvm_tracker_t *tracker,
-                                       uvm_push_t *push)
+// Begin a push appropriate for copying data from src_id processor to dst_id
+// processor, acquiring the block tracker first. One of src_id and dst_id needs
+// to be a GPU.
+static NV_STATUS block_copy_begin_push(uvm_va_block_t *va_block, block_copy_state_t *copy_state, uvm_push_t *push)
 {
     uvm_gpu_t *gpu;
     NV_STATUS status;
     uvm_channel_type_t channel_type;
-    uvm_tracker_t *tracker_ptr = tracker;
+    uvm_tracker_t *tracker_ptr = &va_block->tracker;
     uvm_processor_id_t dst_id = copy_state->dst.id;
     uvm_processor_id_t src_id = copy_state->src.id;
     uvm_tracker_t local_tracker = UVM_TRACKER_INIT();
@@ -3444,105 +3375,70 @@ static NV_STATUS block_copy_begin_push(uvm_va_block_t *va_block,
                    uvm_processor_get_name(src_id));
 
     if (channel_type == UVM_CHANNEL_TYPE_GPU_TO_GPU) {
-        uvm_gpu_t *dst_gpu = uvm_gpu_get(dst_id);
-        return uvm_push_begin_acquire_gpu_to_gpu(gpu->channel_manager,
-                                                 dst_gpu,
-                                                 tracker,
-                                                 push,
-                                                 "Copy from %s to %s for block [0x%llx, 0x%llx]",
-                                                 uvm_processor_get_name(src_id),
-                                                 uvm_processor_get_name(dst_id),
-                                                 va_block->start,
-                                                 va_block->end);
+        status = uvm_push_begin_acquire_gpu_to_gpu(gpu->channel_manager,
+                                                   uvm_gpu_get(dst_id),
+                                                   tracker_ptr,
+                                                   push,
+                                                   "Copy from %s to %s for block [0x%llx, 0x%llx]",
+                                                   uvm_processor_get_name(src_id),
+                                                   uvm_processor_get_name(dst_id),
+                                                   va_block->start,
+                                                   va_block->end);
     }
-
-    if (g_uvm_global.conf_computing_enabled) {
-        // When Confidential Computing is enabled, additional dependencies
-        // apply to the input tracker as well as the dma_buffer tracker.
-        // * In the CPU to GPU case, because UVM performs CPU side
-        //   crypto-operations first before the GPU copy, we both need to
-        //   ensure that the dma_buffer and the input tracker are completed.
-        // * In the GPU to CPU case, the GPU copy happens first, but the same
-        //   principles apply. Hence, UVM acquires the input tracker and the
-        //   dma buffer.
-        status = uvm_tracker_overwrite_safe(&local_tracker, tracker);
-        if (status != NV_OK)
-            goto error;
-
-        UVM_ASSERT(copy_state->dma_buffer == NULL);
-        status = uvm_conf_computing_dma_buffer_alloc(&gpu->conf_computing.dma_buffer_pool,
-                                                     &copy_state->dma_buffer,
-                                                     &local_tracker);
-
-        if (status != NV_OK)
-            goto error;
-
-        if (channel_type == UVM_CHANNEL_TYPE_CPU_TO_GPU) {
-            status = uvm_tracker_wait(&local_tracker);
+    else {
+        if (g_uvm_global.conf_computing_enabled) {
+            // When Confidential Computing is enabled, additional dependencies
+            // apply to the block tracker as well as the dma_buffer tracker.
+            // * In the CPU to GPU case, because UVM performs CPU side
+            //   crypto-operations first before the GPU copy, we both need to
+            //   ensure that the dma_buffer and the block tracker are completed.
+            // * In the GPU to CPU case, the GPU copy happens first, but the
+            //   same principles apply. Hence, UVM acquires the block tracker
+            //   and the dma buffer.
+            status = uvm_tracker_overwrite_safe(&local_tracker, &va_block->tracker);
             if (status != NV_OK)
-                goto error;
+                goto out;
+
+            UVM_ASSERT(copy_state->dma_buffer == NULL);
+            status = uvm_conf_computing_dma_buffer_alloc(&gpu->conf_computing.dma_buffer_pool,
+                                                         &copy_state->dma_buffer,
+                                                         &local_tracker);
+
+            if (status != NV_OK)
+                goto out;
+
+            if (channel_type == UVM_CHANNEL_TYPE_CPU_TO_GPU) {
+                status = uvm_tracker_wait(&local_tracker);
+                if (status != NV_OK)
+                    goto out;
+            }
+
+            tracker_ptr = &local_tracker;
         }
 
-        tracker_ptr = &local_tracker;
+        status = uvm_push_begin_acquire(gpu->channel_manager,
+                                        channel_type,
+                                        tracker_ptr,
+                                        push,
+                                        "Copy from %s to %s for block [0x%llx, 0x%llx]",
+                                        uvm_processor_get_name(src_id),
+                                        uvm_processor_get_name(dst_id),
+                                        va_block->start,
+                                        va_block->end);
     }
 
-    status = uvm_push_begin_acquire(gpu->channel_manager,
-                                    channel_type,
-                                    tracker_ptr,
-                                    push,
-                                    "Copy from %s to %s for block [0x%llx, 0x%llx]",
-                                    uvm_processor_get_name(src_id),
-                                    uvm_processor_get_name(dst_id),
-                                    va_block->start,
-                                    va_block->end);
+    // We only really need to issue this invalidate when the copy uses DMA
+    // mappings, but it can be a little tricky to identify that because we may
+    // wish to allow GPU -> GPU copies through the SYS aperture in the future.
+    // In any case, the invalidate is only issued if there have been un-flushed
+    // DMA mappings created since the last time we checked.
+    if (status == NV_OK)
+        block_tlb_invalidate_phys(va_block, push);
 
-error:
+out:
     // Caller is responsible for freeing the DMA buffer on error
     uvm_tracker_deinit(&local_tracker);
     return status;
-}
-
-// A page is clean iff...
-// the destination is equal to the preferred location
-// the source is the CPU and
-// the destination is not the CPU
-// the destination does not support faults/eviction and
-// the CPU page is not dirty
-static bool block_page_is_clean(uvm_va_block_t *block,
-                                uvm_processor_id_t dst_id,
-                                int dst_nid,
-                                uvm_processor_id_t src_id,
-                                int src_nid,
-                                uvm_page_index_t page_index)
-{
-    return !uvm_va_block_is_hmm(block) &&
-           uvm_va_policy_preferred_location_equal(&block->managed_range->policy, dst_id, dst_nid) &&
-           UVM_ID_IS_CPU(src_id) &&
-           !UVM_ID_IS_CPU(dst_id) &&
-           !uvm_gpu_get(dst_id)->parent->isr.replayable_faults.handling &&
-           !block_cpu_page_is_dirty(block, page_index, src_nid);
-}
-
-// When the destination is the CPU...
-// if the source is the preferred location and NUMA node id, mark as clean
-// otherwise, mark as dirty
-static void block_update_page_dirty_state(uvm_va_block_t *block,
-                                          uvm_processor_id_t dst_id,
-                                          int dst_nid,
-                                          uvm_processor_id_t src_id,
-                                          int src_nid,
-                                          uvm_page_index_t page_index)
-{
-    uvm_va_policy_t *policy;
-
-    if (UVM_ID_IS_GPU(dst_id))
-        return;
-
-    policy = &block->managed_range->policy;
-    if (uvm_va_policy_preferred_location_equal(policy, src_id, src_nid))
-        block_mark_cpu_page_clean(block, page_index, dst_nid);
-    else
-        block_mark_cpu_page_dirty(block, page_index, dst_nid);
 }
 
 static void block_mark_memory_used(uvm_va_block_t *block, uvm_processor_id_t id)
@@ -3554,12 +3450,9 @@ static void block_mark_memory_used(uvm_va_block_t *block, uvm_processor_id_t id)
 
     gpu = uvm_gpu_get(id);
 
-    // If the block is of the max size and the GPU supports eviction, mark the
-    // root chunk as used in PMM.
+    // If the block is of the max size, mark the root chunk as used in PMM.
     // HMM always allocates PAGE_SIZE GPU chunks so skip HMM va_blocks.
-    if (!uvm_va_block_is_hmm(block) &&
-        uvm_va_block_size(block) == UVM_CHUNK_SIZE_MAX &&
-        uvm_parent_gpu_supports_eviction(gpu->parent)) {
+    if (!uvm_va_block_is_hmm(block) && uvm_va_block_size(block) == UVM_CHUNK_SIZE_MAX) {
         // The chunk has to be there if this GPU is resident
         UVM_ASSERT(uvm_processor_mask_test(&block->resident, id));
         uvm_pmm_gpu_mark_root_chunk_used(&gpu->pmm, uvm_va_block_gpu_state_get(block, gpu->id)->chunks[0]);
@@ -3590,11 +3483,9 @@ static void block_clear_resident_processor(uvm_va_block_t *block, uvm_processor_
 
     gpu = uvm_gpu_get(id);
 
-    // If the block is of the max size and the GPU supports eviction, mark the
-    // root chunk as unused in PMM.
-    if (!uvm_va_block_is_hmm(block) &&
-        uvm_va_block_size(block) == UVM_CHUNK_SIZE_MAX &&
-        uvm_parent_gpu_supports_eviction(gpu->parent)) {
+    // If the block is of the max size, mark the root chunk as unused in PMM.
+    // HMM always allocates PAGE_SIZE GPU chunks so skip HMM va_blocks.
+    if (!uvm_va_block_is_hmm(block) && uvm_va_block_size(block) == UVM_CHUNK_SIZE_MAX) {
         // The chunk may not be there any more when residency is cleared.
         uvm_va_block_gpu_state_t *gpu_state = uvm_va_block_gpu_state_get(block, gpu->id);
         if (gpu_state && gpu_state->chunks[0])
@@ -3860,6 +3751,12 @@ static NV_STATUS conf_computing_copy_pages_finish(uvm_va_block_t *block,
     return NV_OK;
 }
 
+static bool is_cc_sysmem_copy(block_copy_state_t *copy_state)
+{
+    return g_uvm_global.conf_computing_enabled &&
+           (UVM_ID_IS_CPU(copy_state->src.id) || UVM_ID_IS_CPU(copy_state->dst.id));
+}
+
 static void block_copy_push(uvm_va_block_t *block,
                             block_copy_state_t *copy_state,
                             uvm_va_block_region_t region,
@@ -3878,7 +3775,7 @@ static void block_copy_push(uvm_va_block_t *block,
 
     uvm_push_set_flag(push, UVM_PUSH_FLAG_NEXT_MEMBAR_NONE);
 
-    if (g_uvm_global.conf_computing_enabled) {
+    if (is_cc_sysmem_copy(copy_state)) {
         if (UVM_ID_IS_CPU(copy_state->src.id))
             conf_computing_block_copy_push_cpu_to_gpu(block, copy_state, region, push);
         else
@@ -3908,14 +3805,15 @@ static NV_STATUS block_copy_end_push(uvm_va_block_t *block,
     //       at that point.
     uvm_push_end(push);
 
-    if ((push_status == NV_OK) && g_uvm_global.conf_computing_enabled)
+    if ((push_status == NV_OK) && is_cc_sysmem_copy(copy_state))
         push_status = conf_computing_copy_pages_finish(block, copy_state, push);
 
     tracker_status = uvm_tracker_add_push_safe(copy_tracker, push);
     if (push_status == NV_OK)
         push_status = tracker_status;
 
-    if (g_uvm_global.conf_computing_enabled) {
+    // Cleanup DMA buffer for CPU-GPU CC copy
+    if (is_cc_sysmem_copy(copy_state)) {
         uvm_tracker_t local_tracker = UVM_TRACKER_INIT();
 
         uvm_tracker_overwrite_with_push(&local_tracker, push);
@@ -3976,11 +3874,8 @@ static NV_STATUS block_copy_pages(uvm_va_block_t *va_block,
             void *dst_addr = kmap(dst_page);
 
             memcpy(dst_addr, src_addr, PAGE_SIZE);
-            kunmap(src_addr);
-            kunmap(dst_addr);
-
-            if (block_cpu_page_is_dirty(va_block, page_index, copy_state->src.nid))
-                block_mark_cpu_page_dirty(va_block, page_index, copy_state->dst.nid);
+            kunmap(src_page);
+            kunmap(dst_page);
         }
     }
     else {
@@ -4012,7 +3907,7 @@ static NV_STATUS zero_destination_mem_if_needed(uvm_va_block_t *block,
          (uvm_parent_gpu_peer_link_type(src_gpu->parent, dst_gpu->parent) < UVM_GPU_LINK_NVLINK_5)) &&
         uvm_gpu_get_injected_nvlink_error(src_gpu) == NV_OK)
         return NV_OK;
-        
+
     for_each_va_block_page_in_region_mask(page_index, copy_mask, region) {
         block_phys_page_t dst_phys_page = block_phys_page(dst_id, NUMA_NO_NODE, page_index);
         uvm_gpu_chunk_t *dst_chunk = block_phys_page_chunk(block, dst_phys_page, NULL);
@@ -4087,15 +3982,12 @@ static NV_STATUS block_copy_resident_pages_between(uvm_va_block_t *block,
     uvm_page_index_t page_index;
     uvm_page_index_t contig_start_index = region.outer;
     uvm_page_index_t last_index = region.outer;
-    uvm_range_group_range_t *rgr = NULL;
-    bool rgr_has_changed = false;
     uvm_make_resident_cause_t cause = block_context->make_resident.cause;
     uvm_make_resident_cause_t contig_cause = cause;
     const bool may_prefetch = (cause == UVM_MAKE_RESIDENT_CAUSE_REPLAYABLE_FAULT ||
                                cause == UVM_MAKE_RESIDENT_CAUSE_NON_REPLAYABLE_FAULT ||
                                cause == UVM_MAKE_RESIDENT_CAUSE_ACCESS_COUNTER) && !!prefetch_page_mask;
     block_copy_state_t copy_state = {0};
-    uvm_va_range_managed_t *managed_range = block->managed_range;
     uvm_va_space_t *va_space = uvm_va_block_get_va_space(block);
     uvm_va_block_region_t contig_region = {0};
     NvU64 cpu_migration_begin_timestamp = 0;
@@ -4128,17 +4020,6 @@ static NV_STATUS block_copy_resident_pages_between(uvm_va_block_t *block,
     if (status != NV_OK)
         return status;
 
-
-    // uvm_range_group_range_iter_first should only be called when the va_space
-    // lock is held, which is always the case unless an eviction is taking
-    // place.
-    if (cause != UVM_MAKE_RESIDENT_CAUSE_EVICTION) {
-        rgr = uvm_range_group_range_iter_first(va_space,
-                                               uvm_va_block_region_start(block, region),
-                                               uvm_va_block_region_end(block, region));
-        rgr_has_changed = true;
-    }
-
     // TODO: Bug 3745051: This function is complicated and needs refactoring
     for_each_va_block_page_in_region_mask(page_index, copy_mask, region) {
         NvU64 page_start = uvm_va_block_cpu_page_address(block, page_index);
@@ -4149,46 +4030,6 @@ static NV_STATUS block_copy_resident_pages_between(uvm_va_block_t *block,
         UVM_ASSERT(block_check_resident_proximity(block, block_context, page_index, dst_id));
         UVM_ASSERT(block_processor_page_is_populated(block, dst_id, page_index));
 
-        // If we're not evicting and we're migrating away from the preferred
-        // location, then we should add the range group range to the list of
-        // migrated ranges in the range group. It's safe to skip this because
-        // the use of range_group's migrated_ranges list is a UVM-Lite
-        // optimization - eviction is not supported on UVM-Lite GPUs.
-        if (cause != UVM_MAKE_RESIDENT_CAUSE_EVICTION && !uvm_va_block_is_hmm(block) &&
-            uvm_va_policy_preferred_location_equal(&managed_range->policy, src_id, src_nid)) {
-            // rgr_has_changed is used to minimize the number of times the
-            // migrated_ranges_lock is taken. It is set to false when the range
-            // group range pointed by rgr is added to the migrated_ranges list,
-            // and it is just set back to true when we move to a different
-            // range group range.
-
-            // The current page could be after the end of rgr. Iterate over the
-            // range group ranges until rgr's end location is greater than or
-            // equal to the current page.
-            while (rgr && rgr->node.end < page_start) {
-                rgr = uvm_range_group_range_iter_next(va_space, rgr, uvm_va_block_region_end(block, region));
-                rgr_has_changed = true;
-            }
-
-            // Check whether the current page lies within rgr. A single page
-            // must entirely reside within a range group range. Since we've
-            // incremented rgr until its end is higher than page_start, we now
-            // check if page_start lies within rgr.
-            if (rgr && rgr_has_changed && page_start >= rgr->node.start && page_start <= rgr->node.end) {
-                uvm_spin_lock(&rgr->range_group->migrated_ranges_lock);
-                if (list_empty(&rgr->range_group_migrated_list_node))
-                    list_move_tail(&rgr->range_group_migrated_list_node, &rgr->range_group->migrated_ranges);
-                uvm_spin_unlock(&rgr->range_group->migrated_ranges_lock);
-
-                rgr_has_changed = false;
-            }
-        }
-
-        // No need to copy pages that haven't changed.  Just clear residency
-        // information
-        if (block_page_is_clean(block, dst_id, copy_state.dst.nid, src_id, copy_state.src.nid, page_index))
-            continue;
-
         if (last_index == region.outer) {
             // Record all processors involved in the copy.
             uvm_processor_mask_set(&block_context->make_resident.all_involved_processors, dst_id);
@@ -4197,7 +4038,7 @@ static NV_STATUS block_copy_resident_pages_between(uvm_va_block_t *block,
 
         if (block_copy_should_use_push(block, &copy_state)) {
             if (!copying_gpu) {
-                status = block_copy_begin_push(block, &copy_state, &block->tracker, &push);
+                status = block_copy_begin_push(block, &copy_state, &push);
                 if (status != NV_OK)
                     break;
 
@@ -4206,7 +4047,7 @@ static NV_STATUS block_copy_resident_pages_between(uvm_va_block_t *block,
 
                 // Ensure that there is GPU state that can be used for CPU-to-CPU copies
                 if (UVM_ID_IS_CPU(dst_id) && uvm_id_equal(src_id, dst_id)) {
-                    uvm_va_block_gpu_state_t *gpu_state = block_gpu_state_get_alloc(block, copying_gpu);
+                    uvm_va_block_gpu_state_t *gpu_state = uvm_va_block_gpu_state_get_alloc(block, copying_gpu);
                     if (!gpu_state) {
                         status = NV_ERR_NO_MEMORY;
                         break;
@@ -4220,14 +4061,15 @@ static NV_STATUS block_copy_resident_pages_between(uvm_va_block_t *block,
                 // receive the "main" cause for the migration (it mainly checks
                 // if we are in the eviction path). Therefore, we pass cause
                 // instead of contig_cause.
-                uvm_tools_record_block_migration_begin(block,
-                                                       &push,
-                                                       dst_id,
-                                                       copy_state.dst.nid,
-                                                       src_id,
-                                                       copy_state.src.nid,
-                                                       page_start,
-                                                       cause);
+                uvm_tools_record_migration_begin(va_space,
+                                                 &push,
+                                                 dst_id,
+                                                 copy_state.dst.nid,
+                                                 src_id,
+                                                 copy_state.src.nid,
+                                                 page_start,
+                                                 cause,
+                                                 UVM_API_RANGE_TYPE_MANAGED);
             }
         }
         else {
@@ -4235,9 +4077,6 @@ static NV_STATUS block_copy_resident_pages_between(uvm_va_block_t *block,
             // migration here. This will be reported in the migration event.
             cpu_migration_begin_timestamp = NV_GETTIME();
         }
-
-        if (!uvm_va_block_is_hmm(block))
-            block_update_page_dirty_state(block, dst_id, copy_state.dst.nid, src_id, copy_state.src.nid, page_index);
 
         if (last_index == region.outer) {
             bool can_cache_src_phys_addr = copy_state.src.is_block_contig;
@@ -4296,6 +4135,7 @@ static NV_STATUS block_copy_resident_pages_between(uvm_va_block_t *block,
                                                 uvm_va_block_region_start(block, contig_region),
                                                 uvm_va_block_region_size(contig_region),
                                                 transfer_mode,
+                                                block_context->make_resident.access_counters_buffer_index,
                                                 contig_cause,
                                                 &block_context->make_resident);
             }
@@ -4308,6 +4148,7 @@ static NV_STATUS block_copy_resident_pages_between(uvm_va_block_t *block,
                                                     uvm_va_block_region_size(contig_region),
                                                     cpu_migration_begin_timestamp,
                                                     transfer_mode,
+                                                    block_context->make_resident.access_counters_buffer_index,
                                                     contig_cause,
                                                     &block_context->make_resident);
             }
@@ -4343,6 +4184,7 @@ static NV_STATUS block_copy_resident_pages_between(uvm_va_block_t *block,
                                             uvm_va_block_region_start(block, contig_region),
                                             uvm_va_block_region_size(contig_region),
                                             transfer_mode,
+                                            block_context->make_resident.access_counters_buffer_index,
                                             contig_cause,
                                             &block_context->make_resident);
         }
@@ -4355,6 +4197,7 @@ static NV_STATUS block_copy_resident_pages_between(uvm_va_block_t *block,
                                                 uvm_va_block_region_size(contig_region),
                                                 cpu_migration_begin_timestamp,
                                                 transfer_mode,
+                                                block_context->make_resident.access_counters_buffer_index,
                                                 contig_cause,
                                                 &block_context->make_resident);
         }
@@ -4633,11 +4476,25 @@ static void block_select_cpu_node_pages(uvm_va_block_t *block,
     uvm_page_mask_t *node_mask;
     int nid;
 
-    if (uvm_page_mask_empty(page_mask))
+    uvm_page_mask_init_from_region(scratch_page_mask, region, page_mask);
+
+    // Here, we update CPU node tracking state based on which NUMA is used as
+    // the destination for migration to the CPU.
+    // Pages from the input page mask (page_mask) are set in the node tracking
+    // state based on where they have been populated. This information is later
+    // used to correctly set page residency..
+    //
+    // The input page mask is the set of pages that are being migrated. It does
+    // not include discarded pages. However, discarded pages need to be set in
+    // the node tracking data so their residency can be correctly updated.
+    //
+    // To do this, discarded pages are included in scratch_page_mask.
+    uvm_page_mask_or(scratch_page_mask, scratch_page_mask, &block_context->discard.discarded_pages);
+
+    if (uvm_page_mask_empty(scratch_page_mask))
         return;
 
     block_context->scratch_node_mask = node_possible_map;
-    uvm_page_mask_init_from_region(scratch_page_mask, region, page_mask);
 
     for_each_closest_uvm_node(nid,
                               uvm_va_block_context_get_node(block, region, block_context),
@@ -4663,7 +4520,8 @@ static NV_STATUS block_copy_resident_pages(uvm_va_block_t *block,
                                            uvm_va_block_region_t region,
                                            const uvm_page_mask_t *page_mask,
                                            const uvm_page_mask_t *prefetch_page_mask,
-                                           uvm_va_block_transfer_mode_t transfer_mode)
+                                           uvm_va_block_transfer_mode_t transfer_mode,
+                                           uvm_va_block_p2p_mode_t p2p_mode)
 {
     NV_STATUS status = NV_OK;
     NV_STATUS tracker_status;
@@ -4689,8 +4547,26 @@ static NV_STATUS block_copy_resident_pages(uvm_va_block_t *block,
     else
         uvm_page_mask_complement(copy_page_mask, resident_mask);
 
-    missing_pages_count = uvm_page_mask_region_weight(copy_page_mask, region);
+    // copy_page_mask now includes only pages that are not resident on the
+    // destination and will be copied.
+    // Now, remove all of the discarded pages which don't need to be copied.
+    // However, we have to also add those to the migrated_pages mask later.
+    uvm_page_mask_and(&block_context->discard.scratch_page_mask,
+                      copy_page_mask,
+                      &block_context->discard.discarded_pages);
+    uvm_page_mask_andnot(copy_page_mask, copy_page_mask, &block_context->discard.scratch_page_mask);
 
+    if (UVM_ID_IS_GPU(dst_id))
+        cpu_page_mask = pages_staged;
+    else
+        cpu_page_mask = copy_page_mask;
+
+    // CPU NUMA node selection is done even if the copy_page_mask is empty so
+    // discarded pages can be accounted for
+    // (see comment in block_select_cpu_node_pages()).
+    block_select_cpu_node_pages(block, block_context, cpu_page_mask, region);
+
+    missing_pages_count = uvm_page_mask_region_weight(copy_page_mask, region);
     if (missing_pages_count == 0)
         goto out;
 
@@ -4707,21 +4583,17 @@ static NV_STATUS block_copy_resident_pages(uvm_va_block_t *block,
 
     uvm_processor_mask_zero(src_processor_mask);
 
-    if (UVM_ID_IS_GPU(dst_id)) {
+    if (UVM_ID_IS_GPU(dst_id) && (p2p_mode == UVM_VA_BLOCK_P2P_ENABLED)) {
+
         // If the destination is a GPU, first copy everything from processors
         // with copy access supported. Notably this will copy pages from the CPU
         // as well even if later some extra copies from CPU are required for
         // staged copies.
+        // If p2p is not enabled, keep the mask empty and let all copies be
+        // staged in sysmem.
         uvm_processor_mask_and(src_processor_mask, block_get_can_copy_from_mask(block, dst_id), &block->resident);
         uvm_processor_mask_clear(src_processor_mask, dst_id);
-
-        cpu_page_mask = pages_staged;
     }
-    else {
-        cpu_page_mask = copy_page_mask;
-    }
-
-    block_select_cpu_node_pages(block, block_context, cpu_page_mask, region);
 
     if (UVM_ID_IS_GPU(dst_id)) {
         status = block_copy_resident_pages_mask(block,
@@ -4836,6 +4708,9 @@ static NV_STATUS block_copy_resident_pages(uvm_va_block_t *block,
     UVM_ASSERT(pages_copied == pages_copied_to_cpu);
 
 out:
+    // Add the discarded pages to the migrated pages.
+    uvm_page_mask_or(migrated_pages, migrated_pages, &block_context->discard.scratch_page_mask);
+
     // Add everything from the local tracker to the block's tracker.
     // Notably this is also needed for handling
     // block_copy_resident_pages_between() failures in the first loop.
@@ -4845,7 +4720,6 @@ out:
 
     return status == NV_OK ? tracker_status : status;
 }
-
 
 // Cleanup chunks that were pinned (e.g. to move data residency) but are no
 // longer needed (e.g. the copy to move data residency failed)
@@ -4867,6 +4741,7 @@ static void block_cleanup_temp_pinned_gpu_chunks(uvm_va_block_t *va_block, uvm_g
         // block_populate_pages above. Release them since the copy
         // failed and they won't be mapped to userspace.
         if (chunk && chunk->state == UVM_PMM_GPU_CHUNK_STATE_TEMP_PINNED) {
+            list_del_init(&chunk->list);
             uvm_mmu_chunk_unmap(chunk, &va_block->tracker);
             uvm_pmm_gpu_free(&gpu->pmm, chunk, &va_block->tracker);
             gpu_state->chunks[i] = NULL;
@@ -4887,6 +4762,7 @@ NV_STATUS uvm_va_block_make_resident_copy(uvm_va_block_t *va_block,
     uvm_processor_mask_t *unmap_processor_mask;
     uvm_page_mask_t *unmap_page_mask = &va_block_context->make_resident.page_mask;
     uvm_page_mask_t *resident_mask;
+    uvm_va_block_p2p_mode_t p2p_mode = UVM_VA_BLOCK_P2P_ENABLED;
 
     va_block_context->make_resident.dest_id = dest_id;
     va_block_context->make_resident.cause = cause;
@@ -4913,9 +4789,8 @@ NV_STATUS uvm_va_block_make_resident_copy(uvm_va_block_t *va_block,
         goto out;
     }
 
-    // Unmap all mapped processors except for UVM-Lite GPUs as their mappings
-    // are largely persistent.
-    uvm_processor_mask_andnot(unmap_processor_mask, &va_block->mapped, block_get_uvm_lite_gpus(va_block));
+    // Unmap all mapped processors
+    uvm_processor_mask_copy(unmap_processor_mask, &va_block->mapped);
 
     if (page_mask)
         uvm_page_mask_andnot(unmap_page_mask, page_mask, resident_mask);
@@ -4949,7 +4824,15 @@ NV_STATUS uvm_va_block_make_resident_copy(uvm_va_block_t *va_block,
     // va_block_context->make_resident.page_mask.
     unmap_page_mask = NULL;
 
-    status = block_populate_pages(va_block, va_block_retry, va_block_context, dest_id, region, page_mask);
+    // Set the subset of pages that are to be copied but are discarded.
+    uvm_page_mask_init_from_region(&va_block_context->discard.scratch_page_mask, region, page_mask);
+    uvm_page_mask_and(&va_block_context->discard.discarded_pages,
+                      &va_block_context->discard.scratch_page_mask,
+                      &va_block->discarded_pages);
+
+retry_no_p2p:
+
+    status = block_populate_pages(va_block, va_block_retry, va_block_context, dest_id, region, page_mask, p2p_mode);
     if (status != NV_OK)
         goto out;
 
@@ -4959,9 +4842,17 @@ NV_STATUS uvm_va_block_make_resident_copy(uvm_va_block_t *va_block,
                                        region,
                                        page_mask,
                                        prefetch_page_mask,
-                                       UVM_VA_BLOCK_TRANSFER_MODE_MOVE);
+                                       UVM_VA_BLOCK_TRANSFER_MODE_MOVE,
+                                       p2p_mode);
 
-    if (status != NV_OK) {
+    if (UVM_ID_IS_GPU(dest_id) && status == NV_ERR_BUSY_RETRY && p2p_mode == UVM_VA_BLOCK_P2P_ENABLED) {
+        p2p_mode = UVM_VA_BLOCK_P2P_DISABLED;
+
+        goto retry_no_p2p;
+    }
+
+    // HMM does its own clean up.
+    if (status != NV_OK && !uvm_va_block_is_hmm(va_block)) {
         if (UVM_ID_IS_GPU(dest_id))
             block_cleanup_temp_pinned_gpu_chunks(va_block, dest_id);
 
@@ -5012,8 +4903,7 @@ static void block_make_resident_update_state(uvm_va_block_t *va_block,
                      &va_block_context->make_resident.pages_changed_residency,
                      copy_mask);
 
-    // Any move operation implies that mappings have been removed from all
-    // non-UVM-Lite GPUs.
+    // Any move operation implies that mappings have been removed from all GPUs.
     if (!uvm_va_block_is_hmm(va_block))
         uvm_page_mask_andnot(&va_block->maybe_mapped_pages, &va_block->maybe_mapped_pages, copy_mask);
 
@@ -5052,6 +4942,15 @@ void uvm_va_block_make_resident_finish(uvm_va_block_t *va_block,
     if (page_mask)
         uvm_page_mask_and(migrated_pages, migrated_pages, page_mask);
 
+    // Revoke discard status of all pages that were migrated.
+    // Status is revoked only if the migration was a result of an API call.
+    if (va_block_context->make_resident.cause == UVM_MAKE_RESIDENT_CAUSE_API_MIGRATE ||
+        va_block_context->make_resident.cause == UVM_MAKE_RESIDENT_CAUSE_API_TOOLS) {
+        uvm_page_mask_andnot(&va_block->discarded_pages,
+                             &va_block->discarded_pages,
+                             &va_block_context->discard.discarded_pages);
+    }
+
     if (!uvm_page_mask_empty(migrated_pages)) {
         // The migrated pages are now resident on the destination.
         block_make_resident_update_state(va_block,
@@ -5077,6 +4976,9 @@ void uvm_va_block_make_resident_finish(uvm_va_block_t *va_block,
     // empty).
     if (uvm_processor_mask_test(&va_block->resident, dst_id))
         block_mark_memory_used(va_block, dst_id);
+
+    if (UVM_ID_IS_GPU(dst_id) && uvm_page_mask_full(uvm_va_block_resident_mask_get(va_block, dst_id, NUMA_NO_NODE)))
+        uvm_processor_mask_set(&va_block->ever_fully_resident, dst_id);
 
     // Check state of all chunks after residency change.
     // TODO: Bug 4207783: Check both CPU and GPU chunks.
@@ -5133,7 +5035,7 @@ static NV_STATUS block_prep_read_duplicate_mapping(uvm_va_block_t *va_block,
         return NV_ERR_NO_MEMORY;
 
     // Unmap everybody except revoke_id
-    uvm_processor_mask_andnot(unmap_processor_mask, &va_block->mapped, block_get_uvm_lite_gpus(va_block));
+    uvm_processor_mask_copy(unmap_processor_mask, &va_block->mapped);
     uvm_processor_mask_clear(unmap_processor_mask, revoke_id);
 
     for_each_id_in_mask(unmap_id, unmap_processor_mask) {
@@ -5178,6 +5080,7 @@ NV_STATUS uvm_va_block_make_resident_read_duplicate(uvm_va_block_t *va_block,
     uvm_page_mask_t *scratch_residency_mask;
     uvm_page_mask_t *resident_mask;
     uvm_page_mask_t *preprocess_page_mask = &va_block_context->make_resident.page_mask;
+    uvm_va_block_p2p_mode_t p2p_mode = UVM_VA_BLOCK_P2P_ENABLED;
 
     // TODO: Bug 3660922: need to implement HMM read duplication support.
     UVM_ASSERT(!uvm_va_block_is_hmm(va_block));
@@ -5223,6 +5126,12 @@ NV_STATUS uvm_va_block_make_resident_read_duplicate(uvm_va_block_t *va_block,
             block_unmap_cpu(va_block, va_block_context, region, preprocess_page_mask);
     }
 
+    // Set the subset of pages that are to be copied but are discarded.
+    uvm_page_mask_init_from_region(&va_block_context->discard.scratch_page_mask, region, page_mask);
+    uvm_page_mask_and(&va_block_context->discard.discarded_pages,
+                      &va_block_context->discard.scratch_page_mask,
+                      &va_block->discarded_pages);
+
     // For pages that are entering read-duplication we need to unmap remote
     // mappings and revoke RW and higher access permissions.
     //
@@ -5252,7 +5161,9 @@ NV_STATUS uvm_va_block_make_resident_read_duplicate(uvm_va_block_t *va_block,
             goto out;
     }
 
-    status = block_populate_pages(va_block, va_block_retry, va_block_context, dest_id, region, page_mask);
+retry_no_p2p:
+
+    status = block_populate_pages(va_block, va_block_retry, va_block_context, dest_id, region, page_mask, p2p_mode);
     if (status != NV_OK)
         goto out;
 
@@ -5262,7 +5173,15 @@ NV_STATUS uvm_va_block_make_resident_read_duplicate(uvm_va_block_t *va_block,
                                        region,
                                        page_mask,
                                        prefetch_page_mask,
-                                       UVM_VA_BLOCK_TRANSFER_MODE_COPY);
+                                       UVM_VA_BLOCK_TRANSFER_MODE_COPY,
+                                       p2p_mode);
+
+    if (UVM_ID_IS_GPU(dest_id) && status == NV_ERR_BUSY_RETRY && p2p_mode == UVM_VA_BLOCK_P2P_ENABLED) {
+        p2p_mode = UVM_VA_BLOCK_P2P_DISABLED;
+
+        goto retry_no_p2p;
+    }
+
     if (status != NV_OK)
         goto out;
 
@@ -5322,6 +5241,9 @@ NV_STATUS uvm_va_block_make_resident_read_duplicate(uvm_va_block_t *va_block,
     // empty).
     if (uvm_processor_mask_test(&va_block->resident, dest_id))
         block_mark_memory_used(va_block, dest_id);
+
+    if (UVM_ID_IS_GPU(dest_id) && uvm_page_mask_full(uvm_va_block_resident_mask_get(va_block, dest_id, NUMA_NO_NODE)))
+        uvm_processor_mask_set(&va_block->ever_fully_resident, dest_id);
 
     // Check state of all chunks after residency change.
     // TODO: Bug 4207783: Check both CPU and GPU chunks.
@@ -5463,7 +5385,6 @@ static bool block_check_gpu_chunks(uvm_va_block_t *block, uvm_gpu_id_t id)
             }
 
             UVM_ASSERT(chunk->va_block == block);
-            UVM_ASSERT(chunk->va_block_page_index == page_index);
         }
 
         page_index += chunk_size / PAGE_SIZE;
@@ -5489,8 +5410,6 @@ typedef struct
     uvm_processor_mask_t atomic_mappings;
     uvm_processor_mask_t write_mappings;
     uvm_processor_mask_t read_mappings;
-    uvm_processor_mask_t lite_read_mappings;
-    uvm_processor_mask_t lite_atomic_mappings;
     uvm_processor_mask_t remaining_mappings;
     uvm_processor_mask_t temp_mappings;
     uvm_processor_mask_t resident_processors;
@@ -5506,19 +5425,13 @@ static bool block_check_mappings_page(uvm_va_block_t *block,
                                       uvm_page_index_t page_index)
 {
     uvm_processor_mask_t *atomic_mappings, *write_mappings, *read_mappings;
-    uvm_processor_mask_t *lite_read_mappings, *lite_atomic_mappings;
     uvm_processor_mask_t *remaining_mappings, *temp_mappings;
     uvm_processor_mask_t *resident_processors;
     uvm_processor_mask_t *native_atomics, *non_native_atomics;
     uvm_processor_mask_t *residency_accessible_from;
     uvm_processor_mask_t *residency_has_native_atomics;
     uvm_processor_id_t residency, id;
-    uvm_va_range_managed_t *managed_range = block->managed_range;
     uvm_va_space_t *va_space = uvm_va_block_get_va_space(block);
-    uvm_processor_id_t preferred_location = managed_range ?
-                                            managed_range->policy.preferred_location :
-                                            UVM_ID_INVALID;
-    const uvm_processor_mask_t *uvm_lite_gpus = block_get_uvm_lite_gpus(block);
     mapping_masks_t *mapping_masks = uvm_kvmalloc(sizeof(*mapping_masks));
 
     // Since all subsequent checks are skipped if mapping_masks allocation
@@ -5558,9 +5471,7 @@ static bool block_check_mappings_page(uvm_va_block_t *block,
         uvm_processor_mask_andnot(remaining_mappings, remaining_mappings, temp_mappings);
     }
 
-    // Any remaining mappings point to non-resident locations, so they must be
-    // UVM-Lite mappings.
-    UVM_ASSERT(uvm_processor_mask_subset(remaining_mappings, uvm_lite_gpus));
+    UVM_ASSERT(uvm_processor_mask_empty(remaining_mappings));
 
     residency = uvm_processor_mask_find_first_id(resident_processors);
 
@@ -5575,10 +5486,9 @@ static bool block_check_mappings_page(uvm_va_block_t *block,
     // If the page is not resident, there should be no valid mappings
     UVM_ASSERT_MSG(uvm_processor_mask_get_count(resident_processors) > 0 ||
                    uvm_processor_mask_get_count(read_mappings) == 0,
-                   "Resident: 0x%lx - Mappings R: 0x%lx W: 0x%lx A: 0x%lx - SWA: 0x%lx - RD: 0x%lx\n",
+                   "Resident: 0x%lx - Mappings R: 0x%lx W: 0x%lx A: 0x%lx - RD: 0x%lx\n",
                    *resident_processors->bitmap,
                    *read_mappings->bitmap, *write_mappings->bitmap, *atomic_mappings->bitmap,
-                   *va_space->system_wide_atomics_enabled_processors.bitmap,
                    *block->read_duplicated_pages.bitmap);
 
     // Test read_duplicated_pages mask
@@ -5586,48 +5496,14 @@ static bool block_check_mappings_page(uvm_va_block_t *block,
                     uvm_processor_mask_get_count(resident_processors) <= 1) ||
                    (uvm_page_mask_test(&block->read_duplicated_pages, page_index) &&
                     uvm_processor_mask_get_count(resident_processors) >= 1),
-                   "Resident: 0x%lx - Mappings R: 0x%lx W: 0x%lx A: 0x%lx - SWA: 0x%lx - RD: 0x%lx\n",
+                   "Resident: 0x%lx - Mappings R: 0x%lx W: 0x%lx A: 0x%lx - RD: 0x%lx\n",
                    *resident_processors->bitmap,
                    *read_mappings->bitmap,
                    *write_mappings->bitmap,
                    *atomic_mappings->bitmap,
-                   *va_space->system_wide_atomics_enabled_processors.bitmap,
                    *block->read_duplicated_pages.bitmap);
 
-    if (!uvm_processor_mask_empty(uvm_lite_gpus))
-        UVM_ASSERT(UVM_ID_IS_VALID(preferred_location));
-
-    lite_read_mappings = &mapping_masks->lite_read_mappings;
-    lite_atomic_mappings = &mapping_masks->lite_atomic_mappings;
-
-    // UVM-Lite checks. Since the range group is made non-migratable before the
-    // actual migrations for that range group happen, we can only make those
-    // checks which are valid on both migratable and non-migratable range
-    // groups.
-    uvm_processor_mask_and(lite_read_mappings, read_mappings, uvm_lite_gpus);
-    uvm_processor_mask_and(lite_atomic_mappings, atomic_mappings, uvm_lite_gpus);
-
-    // Any mapping from a UVM-Lite GPU must be atomic...
-    UVM_ASSERT(uvm_processor_mask_equal(lite_read_mappings, lite_atomic_mappings));
-
-    // ... and must have access to preferred_location
-    if (UVM_ID_IS_VALID(preferred_location)) {
-        const uvm_processor_mask_t *preferred_location_accessible_from;
-
-        preferred_location_accessible_from = &va_space->accessible_from[uvm_id_value(preferred_location)];
-        UVM_ASSERT(uvm_processor_mask_subset(lite_atomic_mappings, preferred_location_accessible_from));
-    }
-
-    for_each_id_in_mask(id, lite_atomic_mappings)
-        UVM_ASSERT(uvm_processor_mask_test(&va_space->can_access[uvm_id_value(id)], preferred_location));
-
-    // Exclude uvm_lite_gpus from mappings' masks after UVM-Lite tests
-    uvm_processor_mask_andnot(read_mappings, read_mappings, uvm_lite_gpus);
-    uvm_processor_mask_andnot(write_mappings, write_mappings, uvm_lite_gpus);
-    uvm_processor_mask_andnot(atomic_mappings, atomic_mappings, uvm_lite_gpus);
-
-    // Pages set to zero in maybe_mapped_pages must not be mapped on any
-    // non-UVM-Lite GPU
+    // Pages set to zero in maybe_mapped_pages must not be mapped on any GPU
     if (!uvm_va_block_is_hmm(block) && !uvm_page_mask_test(&block->maybe_mapped_pages, page_index)) {
         UVM_ASSERT_MSG(uvm_processor_mask_get_count(read_mappings) == 0,
                        "Resident: 0x%lx - Mappings Block: 0x%lx / Page R: 0x%lx W: 0x%lx A: 0x%lx\n",
@@ -5636,21 +5512,15 @@ static bool block_check_mappings_page(uvm_va_block_t *block,
                        *read_mappings->bitmap, *write_mappings->bitmap, *atomic_mappings->bitmap);
     }
 
-    // atomic mappings from GPUs with disabled system-wide atomics are treated
-    // as write mappings. Therefore, we remove them from the atomic mappings
-    // mask
-    uvm_processor_mask_and(atomic_mappings, atomic_mappings, &va_space->system_wide_atomics_enabled_processors);
-
     if (!uvm_processor_mask_empty(read_mappings)) {
         // Read-duplicate: if a page is resident in multiple locations, it
         // must be resident locally on each mapped processor.
         if (uvm_processor_mask_get_count(resident_processors) > 1) {
             UVM_ASSERT_MSG(uvm_processor_mask_subset(read_mappings, resident_processors),
                            "Read-duplicate copies from remote processors\n"
-                           "Resident: 0x%lx - Mappings R: 0x%lx W: 0x%lx A: 0x%lx - SWA: 0x%lx - RD: 0x%lx\n",
+                           "Resident: 0x%lx - Mappings R: 0x%lx W: 0x%lx A: 0x%lx - RD: 0x%lx\n",
                            *resident_processors->bitmap,
                            *read_mappings->bitmap, *write_mappings->bitmap, *atomic_mappings->bitmap,
-                           *va_space->system_wide_atomics_enabled_processors.bitmap,
                            *block->read_duplicated_pages.bitmap);
         }
         else {
@@ -5659,15 +5529,14 @@ static bool block_check_mappings_page(uvm_va_block_t *block,
             UVM_ASSERT_MSG(uvm_processor_mask_subset(read_mappings, residency_accessible_from),
                            "Not all processors have access to %s\n"
                            "Resident: 0x%lx - Mappings R: 0x%lx W: 0x%lx A: 0x%lx -"
-                           "Access: 0x%lx - Native Atomics: 0x%lx - SWA: 0x%lx\n",
+                           "Access: 0x%lx - Native Atomics: 0x%lx\n",
                            uvm_processor_get_name(residency),
                            *resident_processors->bitmap,
                            *read_mappings->bitmap,
                            *write_mappings->bitmap,
                            *atomic_mappings->bitmap,
                            *residency_accessible_from->bitmap,
-                           *residency_has_native_atomics->bitmap,
-                           *va_space->system_wide_atomics_enabled_processors.bitmap);
+                           *residency_has_native_atomics->bitmap);
             for_each_id_in_mask(id, read_mappings) {
                 UVM_ASSERT(uvm_processor_mask_test(&va_space->can_access[uvm_id_value(id)], residency));
             }
@@ -5679,12 +5548,11 @@ static bool block_check_mappings_page(uvm_va_block_t *block,
     if (!uvm_processor_mask_empty(write_mappings)) {
         UVM_ASSERT_MSG(uvm_processor_mask_get_count(resident_processors) == 1,
                        "Too many resident copies for pages with write_mappings\n"
-                       "Resident: 0x%lx - Mappings R: 0x%lx W: 0x%lx A: 0x%lx - SWA: 0x%lx - RD: 0x%lx\n",
+                       "Resident: 0x%lx - Mappings R: 0x%lx W: 0x%lx A: 0x%lx - RD: 0x%lx\n",
                        *resident_processors->bitmap,
                        *read_mappings->bitmap,
                        *write_mappings->bitmap,
                        *atomic_mappings->bitmap,
-                       *va_space->system_wide_atomics_enabled_processors.bitmap,
                        *block->read_duplicated_pages.bitmap);
     }
 
@@ -5696,35 +5564,31 @@ static bool block_check_mappings_page(uvm_va_block_t *block,
 
         if (uvm_processor_mask_empty(native_atomics)) {
             // No other faultable processor should be able to write
-            uvm_processor_mask_and(write_mappings, write_mappings, &va_space->faultable_processors);
-
             UVM_ASSERT_MSG(uvm_processor_mask_get_count(write_mappings) == 1,
                            "Too many write mappings to %s from processors with non-native atomics\n"
                            "Resident: 0x%lx - Mappings R: 0x%lx W: 0x%lx A: 0x%lx -"
-                           "Access: 0x%lx - Native Atomics: 0x%lx - SWA: 0x%lx\n",
+                           "Access: 0x%lx - Native Atomics: 0x%lx\n",
                            uvm_processor_get_name(residency),
                            *resident_processors->bitmap,
                            *read_mappings->bitmap,
                            *write_mappings->bitmap,
                            *atomic_mappings->bitmap,
                            *residency_accessible_from->bitmap,
-                           *residency_has_native_atomics->bitmap,
-                           *va_space->system_wide_atomics_enabled_processors.bitmap);
+                           *residency_has_native_atomics->bitmap);
 
             // Only one processor outside of the native group can have atomics
             // enabled
             UVM_ASSERT_MSG(uvm_processor_mask_get_count(atomic_mappings) == 1,
                            "Too many atomics mappings to %s from processors with non-native atomics\n"
                            "Resident: 0x%lx - Mappings R: 0x%lx W: 0x%lx A: 0x%lx -"
-                           "Access: 0x%lx - Native Atomics: 0x%lx - SWA: 0x%lx\n",
+                           "Access: 0x%lx - Native Atomics: 0x%lx\n",
                            uvm_processor_get_name(residency),
                            *resident_processors->bitmap,
                            *read_mappings->bitmap,
                            *write_mappings->bitmap,
                            *atomic_mappings->bitmap,
                            *residency_accessible_from->bitmap,
-                           *residency_has_native_atomics->bitmap,
-                           *va_space->system_wide_atomics_enabled_processors.bitmap);
+                           *residency_has_native_atomics->bitmap);
         }
         else {
 
@@ -5738,15 +5602,14 @@ static bool block_check_mappings_page(uvm_va_block_t *block,
             UVM_ASSERT_MSG(uvm_processor_mask_empty(non_native_atomics),
                            "atomic mappings to %s from processors native and non-native\n"
                            "Resident: 0x%lx - Mappings R: 0x%lx W: 0x%lx A: 0x%lx -"
-                           "Access: 0x%lx - Native Atomics: 0x%lx - SWA: 0x%lx\n",
+                           "Access: 0x%lx - Native Atomics: 0x%lx\n",
                            uvm_processor_get_name(residency),
                            *resident_processors->bitmap,
                            *read_mappings->bitmap,
                            *write_mappings->bitmap,
                            *atomic_mappings->bitmap,
                            *residency_accessible_from->bitmap,
-                           *residency_has_native_atomics->bitmap,
-                           *va_space->system_wide_atomics_enabled_processors.bitmap);
+                           *residency_has_native_atomics->bitmap);
         }
     }
 
@@ -5761,7 +5624,6 @@ static bool block_check_mappings_ptes(uvm_va_block_t *block, uvm_va_block_contex
     uvm_pte_bits_gpu_t pte_bit;
     uvm_processor_id_t resident_id;
     uvm_prot_t prot;
-    NvU64 big_page_size;
     size_t num_big_pages, big_page_index;
     uvm_va_block_region_t big_region, chunk_region;
     uvm_gpu_chunk_t *chunk;
@@ -5781,8 +5643,7 @@ static bool block_check_mappings_ptes(uvm_va_block_t *block, uvm_va_block_contex
         return true;
     }
 
-    big_page_size = uvm_va_block_gpu_big_page_size(block, gpu);
-    num_big_pages = uvm_va_block_num_big_pages(block, big_page_size);
+    num_big_pages = uvm_va_block_num_big_pages(block);
 
     if (block_gpu_supports_2m(block, gpu)) {
         if (gpu_state->page_table_range_big.table || gpu_state->page_table_range_4k.table) {
@@ -5811,14 +5672,13 @@ static bool block_check_mappings_ptes(uvm_va_block_t *block, uvm_va_block_contex
     if (gpu_state->pte_is_2m) {
         UVM_ASSERT(block_gpu_supports_2m(block, gpu));
         UVM_ASSERT(gpu_state->page_table_range_2m.table);
-        UVM_ASSERT(bitmap_empty(gpu_state->big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK));
-        UVM_ASSERT(!gpu_state->force_4k_ptes);
+        UVM_ASSERT(bitmap_empty(gpu_state->big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK));
 
         // GPU architectures which support 2M pages only support 64K as the big
         // page size. All of the 2M code assumes that
-        // MAX_BIG_PAGES_PER_UVM_VA_BLOCK covers a 2M PTE exactly (bitmap_full,
+        // UVM_BIG_PAGES_PER_UVM_VA_BLOCK covers a 2M PTE exactly (bitmap_full,
         // bitmap_complement, etc).
-        BUILD_BUG_ON((UVM_PAGE_SIZE_2M / UVM_PAGE_SIZE_64K) != MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+        BUILD_BUG_ON((UVM_PAGE_SIZE_2M / UVM_PAGE_SIZE_64K) != UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
 
         prot = block_page_prot_gpu(block, gpu, 0);
 
@@ -5862,14 +5722,13 @@ static bool block_check_mappings_ptes(uvm_va_block_t *block, uvm_va_block_contex
             }
         }
     }
-    else if (!bitmap_empty(gpu_state->big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK)) {
+    else if (!bitmap_empty(gpu_state->big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK)) {
         UVM_ASSERT(gpu_state->page_table_range_big.table);
-        UVM_ASSERT(!gpu_state->force_4k_ptes);
         UVM_ASSERT(num_big_pages > 0);
         UVM_ASSERT(gpu_state->initialized_big);
 
         for (big_page_index = 0; big_page_index < num_big_pages; big_page_index++) {
-            big_region = uvm_va_block_big_page_region(block, big_page_index, big_page_size);
+            big_region = uvm_va_block_big_page_region(block, big_page_index);
 
             if (!test_bit(big_page_index, gpu_state->big_ptes)) {
                 // If there are valid mappings but this isn't a big PTE, the
@@ -5893,14 +5752,9 @@ static bool block_check_mappings_ptes(uvm_va_block_t *block, uvm_va_block_contex
                 resident_id = block_gpu_get_processor_to_map(block, block_context, gpu, big_region.first);
 
                 // The mapped processor should be fully resident and physically-
-                // contiguous. Exception: UVM-Lite GPUs always map the preferred
-                // location even if the memory is resident elsewhere. Skip the
-                // residency check but still verify contiguity.
-                if (!uvm_processor_mask_test(block_get_uvm_lite_gpus(block), gpu->id)) {
-                    UVM_ASSERT(
-                        uvm_page_mask_region_full(uvm_va_block_resident_mask_get(block, resident_id, NUMA_NO_NODE),
-                                                  big_region));
-                }
+                // contiguous.
+                UVM_ASSERT(uvm_page_mask_region_full(uvm_va_block_resident_mask_get(block, resident_id, NUMA_NO_NODE),
+                                                     big_region));
 
                 if (UVM_ID_IS_CPU(resident_id)) {
                     int resident_nid = block_get_page_node_residency(block, big_region.first);
@@ -5910,7 +5764,6 @@ static bool block_check_mappings_ptes(uvm_va_block_t *block, uvm_va_block_contex
                     UVM_ASSERT(resident_nid != NUMA_NO_NODE);
                     UVM_ASSERT(uvm_page_mask_region_full(&node_state->allocated, big_region));
                     chunk = uvm_cpu_chunk_get_chunk_for_page(block, resident_nid, big_region.first);
-                    UVM_ASSERT(gpu->parent->can_map_sysmem_with_large_pages);
                     UVM_ASSERT(uvm_cpu_chunk_get_size(chunk) >= uvm_va_block_region_size(big_region));
                     UVM_ASSERT(uvm_page_mask_region_full(&node_state->resident, big_region));
                 }
@@ -5933,6 +5786,13 @@ static bool block_check_mappings(uvm_va_block_t *block, uvm_va_block_context_t *
 {
     uvm_page_index_t page_index;
     uvm_processor_id_t id;
+
+    // HMM va_blocks may not always pass these checks. This is because CPU
+    // mapping information in particular is unreliable as the OS kernel, not
+    // UVM, is in control of CPU mappings and does not always inform UVM when
+    // they change.
+    if (uvm_va_block_is_hmm(block))
+        return true;
 
     // Verify the master masks, since block_check_mappings_page relies on them
     for_each_id(id) {
@@ -5966,7 +5826,8 @@ static bool block_check_mappings(uvm_va_block_t *block, uvm_va_block_context_t *
 
     // Check that every page has coherent mappings
     for_each_va_block_page(page_index, block)
-        block_check_mappings_page(block, block_context, page_index);
+        if (!block_check_mappings_page(block, block_context, page_index))
+            return false;
 
     for_each_gpu_id(id) {
         if (uvm_va_block_gpu_state_get(block, id)) {
@@ -5997,13 +5858,6 @@ static void block_unmap_cpu(uvm_va_block_t *block,
         (unmap_pages && !uvm_page_mask_intersects(unmap_pages, &block->cpu.pte_bits[UVM_PTE_BITS_CPU_READ])))
         return;
 
-    // We can't actually unmap HMM ranges from the CPU here.
-    // Unmapping happens as part of migrate_vma_setup().
-    if (uvm_va_block_is_hmm(block)) {
-        UVM_ASSERT(!uvm_va_block_is_hmm(block));
-        return;
-    }
-
     num_mapped_processors = uvm_processor_mask_get_count(&block->mapped);
 
     // If we are unmapping a page which we are tracking due to CPU faults with
@@ -6017,9 +5871,13 @@ static void block_unmap_cpu(uvm_va_block_t *block,
         if (!block_has_valid_mapping_cpu(block, subregion))
             continue;
 
-        unmap_mapping_range(va_space->mapping,
-                            uvm_va_block_region_start(block, subregion),
-                            uvm_va_block_region_size(subregion), 1);
+        // We can't actually unmap HMM ranges from the CPU here. Unmapping
+        // happens as part of migrate_vma_setup(), but we need to record the
+        // updated CPU mapping information in the va_block.
+        if (!uvm_va_block_is_hmm(block))
+            unmap_mapping_range(va_space->mapping,
+                                uvm_va_block_region_start(block, subregion),
+                                uvm_va_block_region_size(subregion), 1);
 
         for (pte_bit = 0; pte_bit < UVM_PTE_BITS_CPU_MAX; pte_bit++)
             uvm_page_mask_region_clear(&block->cpu.pte_bits[pte_bit], subregion);
@@ -6041,7 +5899,8 @@ static void block_unmap_cpu(uvm_va_block_t *block,
         uvm_processor_mask_clear(&block->mapped, UVM_ID_CPU);
     }
 
-    UVM_ASSERT(block_check_mappings(block, block_context));
+    if (!uvm_va_block_is_hmm(block))
+        UVM_ASSERT(block_check_mappings(block, block_context));
 }
 
 // Given a mask of mapped pages, returns true if any of the pages in the mask
@@ -6058,17 +5917,6 @@ static bool block_has_remote_mapping_gpu(uvm_va_block_t *block,
 
     // The caller must ensure that all pages of the input mask are really mapped
     UVM_ASSERT(uvm_page_mask_subset(mapped_pages, &gpu_state->pte_bits[UVM_PTE_BITS_GPU_READ]));
-
-    // UVM-Lite GPUs map the preferred location if it's accessible, regardless
-    // of the resident location.
-    if (uvm_processor_mask_test(block_get_uvm_lite_gpus(block), gpu_id)) {
-        if (uvm_page_mask_empty(mapped_pages))
-            return false;
-
-        return !uvm_va_policy_preferred_location_equal(&block->managed_range->policy,
-                                                       gpu_id,
-                                                       NUMA_NO_NODE);
-    }
 
     // Remote pages are pages which are mapped but not resident locally
     return uvm_page_mask_andnot(scratch_page_mask, mapped_pages, &gpu_state->resident);
@@ -6151,10 +5999,6 @@ static void block_gpu_pte_write_4k(uvm_va_block_t *block,
         if (UVM_ID_IS_CPU(resident_id)) {
             nid = block_get_page_node_residency(block, page_index);
             UVM_ASSERT(nid != NUMA_NO_NODE);
-
-            // Assume that this mapping will be used to write to the page
-            if (new_prot > UVM_PROT_READ_ONLY && !uvm_va_block_is_hmm(block))
-                block_mark_cpu_page_dirty(block, page_index, nid);
         }
 
         if (page_index >= contig_region.outer || nid != contig_nid) {
@@ -6218,13 +6062,12 @@ static void block_gpu_pte_big_split_write_4k(uvm_va_block_t *block,
     size_t big_page_index;
     uvm_processor_id_t curr_resident_id;
     uvm_prot_t curr_prot;
-    NvU64 big_page_size = uvm_va_block_gpu_big_page_size(block, gpu);
 
     if (UVM_ID_IS_INVALID(resident_id))
         UVM_ASSERT(new_prot == UVM_PROT_NONE);
 
-    for_each_set_bit(big_page_index, big_ptes_covered, MAX_BIG_PAGES_PER_UVM_VA_BLOCK) {
-        big_region = uvm_va_block_big_page_region(block, big_page_index, big_page_size);
+    for_each_set_bit(big_page_index, big_ptes_covered, UVM_BIG_PAGES_PER_UVM_VA_BLOCK) {
+        big_region = uvm_va_block_big_page_region(block, big_page_index);
 
         curr_prot = block_page_prot_gpu(block, gpu, big_region.first);
 
@@ -6300,18 +6143,17 @@ static void block_gpu_pte_clear_big(uvm_va_block_t *block,
 {
     uvm_va_block_gpu_state_t *gpu_state = uvm_va_block_gpu_state_get(block, gpu->id);
     uvm_gpu_va_space_t *gpu_va_space = uvm_va_block_get_gpu_va_space(block, gpu);
-    NvU64 big_page_size = gpu_va_space->page_tables.big_page_size;
     uvm_gpu_phys_address_t pte_addr;
-    NvU32 pte_size = uvm_mmu_pte_size(&gpu_va_space->page_tables, big_page_size);
+    NvU32 pte_size = uvm_mmu_pte_size(&gpu_va_space->page_tables, UVM_BIG_PAGE_SIZE);
     size_t big_page_index;
-    DECLARE_BITMAP(big_ptes_to_clear, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+    DECLARE_BITMAP(big_ptes_to_clear, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
 
     if (big_ptes_mask)
-        bitmap_copy(big_ptes_to_clear, big_ptes_mask, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+        bitmap_copy(big_ptes_to_clear, big_ptes_mask, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
     else
-        bitmap_set(big_ptes_to_clear, 0, uvm_va_block_num_big_pages(block, big_page_size));
+        bitmap_set(big_ptes_to_clear, 0, uvm_va_block_num_big_pages(block));
 
-    for_each_set_bit(big_page_index, big_ptes_to_clear, MAX_BIG_PAGES_PER_UVM_VA_BLOCK) {
+    for_each_set_bit(big_page_index, big_ptes_to_clear, UVM_BIG_PAGES_PER_UVM_VA_BLOCK) {
         pte_addr = uvm_page_table_range_entry_address(&gpu_va_space->page_tables,
                                                       &gpu_state->page_table_range_big,
                                                       big_page_index);
@@ -6319,9 +6161,9 @@ static void block_gpu_pte_clear_big(uvm_va_block_t *block,
 
         if (tlb_batch) {
             uvm_tlb_batch_invalidate(tlb_batch,
-                                     uvm_va_block_big_page_addr(block, big_page_index, big_page_size),
-                                     big_page_size,
-                                     big_page_size,
+                                     uvm_va_block_big_page_addr(block, big_page_index),
+                                     UVM_BIG_PAGE_SIZE,
+                                     UVM_BIG_PAGE_SIZE,
                                      UVM_MEMBAR_NONE);
         }
     }
@@ -6346,8 +6188,7 @@ static void block_gpu_pte_write_big(uvm_va_block_t *block,
     uvm_va_block_gpu_state_t *gpu_state = uvm_va_block_gpu_state_get(block, gpu->id);
     uvm_gpu_va_space_t *gpu_va_space = uvm_va_block_get_gpu_va_space(block, gpu);
     uvm_page_tree_t *tree = &gpu_va_space->page_tables;
-    NvU64 big_page_size = tree->big_page_size;
-    NvU32 pte_size = uvm_mmu_pte_size(tree, big_page_size);
+    NvU32 pte_size = uvm_mmu_pte_size(tree, UVM_BIG_PAGE_SIZE);
     size_t big_page_index;
     uvm_va_block_region_t contig_region = {0};
     uvm_gpu_phys_address_t contig_addr = {0};
@@ -6359,30 +6200,19 @@ static void block_gpu_pte_write_big(uvm_va_block_t *block,
     UVM_ASSERT(UVM_ID_IS_VALID(resident_id));
     UVM_ASSERT(big_ptes_mask);
 
-    if (!bitmap_empty(big_ptes_mask, MAX_BIG_PAGES_PER_UVM_VA_BLOCK)) {
-        UVM_ASSERT(uvm_va_block_num_big_pages(block, big_page_size) > 0);
-
-        if (!gpu->parent->can_map_sysmem_with_large_pages)
-            UVM_ASSERT(UVM_ID_IS_GPU(resident_id));
+    if (!bitmap_empty(big_ptes_mask, UVM_BIG_PAGES_PER_UVM_VA_BLOCK)) {
+        UVM_ASSERT(uvm_va_block_num_big_pages(block) > 0);
     }
 
-    for_each_set_bit(big_page_index, big_ptes_mask, MAX_BIG_PAGES_PER_UVM_VA_BLOCK) {
+    for_each_set_bit(big_page_index, big_ptes_mask, UVM_BIG_PAGES_PER_UVM_VA_BLOCK) {
         NvU64 pte_val;
         uvm_gpu_phys_address_t pte_addr;
-        uvm_va_block_region_t big_region = uvm_va_block_big_page_region(block, big_page_index, big_page_size);
+        uvm_va_block_region_t big_region = uvm_va_block_big_page_region(block, big_page_index);
         int nid = NUMA_NO_NODE;
 
         if (UVM_ID_IS_CPU(resident_id)) {
             nid = block_get_page_node_residency(block, big_region.first);
             UVM_ASSERT(nid != NUMA_NO_NODE);
-
-            // Assume that this mapping will be used to write to the page
-            if (new_prot > UVM_PROT_READ_ONLY && !uvm_va_block_is_hmm(block)) {
-                uvm_page_index_t page_index;
-
-                for_each_va_block_page_in_region(page_index, big_region)
-                    block_mark_cpu_page_dirty(block, page_index, nid);
-            }
         }
 
         if (big_region.first >= contig_region.outer || nid != contig_nid) {
@@ -6404,8 +6234,8 @@ static void block_gpu_pte_write_big(uvm_va_block_t *block,
         if (tlb_batch) {
             uvm_tlb_batch_invalidate(tlb_batch,
                                      uvm_va_block_region_start(block, big_region),
-                                     big_page_size,
-                                     big_page_size,
+                                     UVM_BIG_PAGE_SIZE,
+                                     UVM_BIG_PAGE_SIZE,
                                      UVM_MEMBAR_NONE);
         }
     }
@@ -6427,13 +6257,12 @@ static void block_gpu_pte_merge_big_and_end(uvm_va_block_t *block,
 {
     uvm_va_block_gpu_state_t *gpu_state = uvm_va_block_gpu_state_get(block, gpu->id);
     uvm_page_tree_t *tree = &uvm_va_block_get_gpu_va_space(block, gpu)->page_tables;
-    NvU64 big_page_size = tree->big_page_size;
-    NvU64 unmapped_pte_val = tree->hal->unmapped_pte(big_page_size);
+    NvU64 unmapped_pte_val = tree->hal->unmapped_pte();
     size_t big_page_index;
-    DECLARE_BITMAP(dummy_big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+    DECLARE_BITMAP(dummy_big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
 
-    UVM_ASSERT(!bitmap_empty(big_ptes_to_merge, MAX_BIG_PAGES_PER_UVM_VA_BLOCK));
-    UVM_ASSERT(!bitmap_and(dummy_big_ptes, gpu_state->big_ptes, big_ptes_to_merge, MAX_BIG_PAGES_PER_UVM_VA_BLOCK));
+    UVM_ASSERT(!bitmap_empty(big_ptes_to_merge, UVM_BIG_PAGES_PER_UVM_VA_BLOCK));
+    UVM_ASSERT(!bitmap_and(dummy_big_ptes, gpu_state->big_ptes, big_ptes_to_merge, UVM_BIG_PAGES_PER_UVM_VA_BLOCK));
 
     // We can be called with the 4k PTEs in two cases:
     // 1) 4k PTEs allocated. In this case the 4k PTEs are currently active.
@@ -6456,11 +6285,11 @@ static void block_gpu_pte_merge_big_and_end(uvm_va_block_t *block,
     // Now invalidate the big PTEs we just wrote as well as all 4ks under them.
     // Subsequent MMU fills will stop at the now-unmapped big PTEs, so we only
     // need to invalidate the 4k PTEs without actually writing them.
-    for_each_set_bit(big_page_index, big_ptes_to_merge, MAX_BIG_PAGES_PER_UVM_VA_BLOCK) {
+    for_each_set_bit(big_page_index, big_ptes_to_merge, UVM_BIG_PAGES_PER_UVM_VA_BLOCK) {
         uvm_tlb_batch_invalidate(tlb_batch,
-                                 uvm_va_block_big_page_addr(block, big_page_index, big_page_size),
-                                 big_page_size,
-                                 big_page_size | UVM_PAGE_SIZE_4K,
+                                 uvm_va_block_big_page_addr(block, big_page_index),
+                                 UVM_BIG_PAGE_SIZE,
+                                 UVM_BIG_PAGE_SIZE | UVM_PAGE_SIZE_4K,
                                  UVM_MEMBAR_NONE);
     }
 
@@ -6479,7 +6308,7 @@ static void block_gpu_pte_merge_big_and_end(uvm_va_block_t *block,
         block_gpu_pte_clear_4k(block,
                                gpu,
                                &block_context->scratch_page_mask,
-                               tree->hal->poisoned_pte(),
+                               tree->hal->poisoned_pte(tree),
                                pte_batch,
                                NULL);
         uvm_pte_batch_end(pte_batch);
@@ -6538,8 +6367,6 @@ static void block_gpu_pte_write_2m(uvm_va_block_t *block,
     if (UVM_ID_IS_CPU(resident_id)) {
         nid = block_get_page_node_residency(block, 0);
         UVM_ASSERT(nid != NUMA_NO_NODE);
-        if (!uvm_va_block_is_hmm(block))
-            block_mark_cpu_page_dirty(block, 0, nid);
     }
 
     page_addr = block_phys_page_address(block, block_phys_page(resident_id, nid, 0), gpu, REMOTE_EGM_ALLOWED);
@@ -6683,7 +6510,7 @@ static void block_gpu_pte_merge_2m(uvm_va_block_t *block,
     // not covered by a big pte. However, any such invalidate will require
     // enough 4k invalidates to force the TLB batching to invalidate everything
     // anyway, so just do the simpler thing.
-    if (!bitmap_full(gpu_state->big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK))
+    if (!bitmap_full(gpu_state->big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK))
         tlb_inval_sizes |= UVM_PAGE_SIZE_4K;
 
     uvm_tlb_batch_begin(tree, tlb_batch);
@@ -6701,7 +6528,7 @@ static void block_gpu_pte_merge_2m(uvm_va_block_t *block,
             block_gpu_pte_clear_big(block,
                                     gpu,
                                     NULL,
-                                    tree->hal->poisoned_pte(),
+                                    tree->hal->poisoned_pte(tree),
                                     pte_batch,
                                     NULL);
         }
@@ -6710,7 +6537,7 @@ static void block_gpu_pte_merge_2m(uvm_va_block_t *block,
             block_gpu_pte_clear_4k(block,
                                    gpu,
                                    NULL,
-                                   tree->hal->poisoned_pte(),
+                                   tree->hal->poisoned_pte(tree),
                                    pte_batch,
                                    NULL);
         }
@@ -6761,7 +6588,7 @@ static void block_gpu_map_to_2m(uvm_va_block_t *block,
         block_gpu_pte_merge_2m(block, block_context, gpu, push, UVM_MEMBAR_NONE);
 
         gpu_state->pte_is_2m = true;
-        bitmap_zero(gpu_state->big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+        bitmap_zero(gpu_state->big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
     }
 
     // Write the new permissions
@@ -6805,14 +6632,14 @@ static void block_gpu_map_split_2m(uvm_va_block_t *block,
     uvm_tlb_batch_t *tlb_batch = &block_context->mapping.tlb_batch;
     uvm_prot_t curr_prot = block_page_prot_gpu(block, gpu, 0);
     uvm_membar_t tlb_membar;
-    DECLARE_BITMAP(big_ptes_split, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
-    DECLARE_BITMAP(big_ptes_inherit, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
-    DECLARE_BITMAP(big_ptes_new_prot, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+    DECLARE_BITMAP(big_ptes_split, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
+    DECLARE_BITMAP(big_ptes_inherit, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
+    DECLARE_BITMAP(big_ptes_new_prot, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
 
     UVM_ASSERT(gpu_state->pte_is_2m);
 
     if (!gpu_state->page_table_range_4k.table)
-        UVM_ASSERT(bitmap_full(new_pte_state->big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK));
+        UVM_ASSERT(bitmap_full(new_pte_state->big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK));
 
     uvm_pte_batch_begin(push, pte_batch);
 
@@ -6828,7 +6655,7 @@ static void block_gpu_map_split_2m(uvm_va_block_t *block,
     //    b) 4k PTEs which get new_prot under the split big PTEs
 
     // Compute the big PTEs which will need to be split to 4k, if any.
-    bitmap_complement(big_ptes_split, new_pte_state->big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+    bitmap_complement(big_ptes_split, new_pte_state->big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
 
     if (gpu_state->page_table_range_big.table) {
         // Case 1: Write the big PTEs which will inherit the 2M permissions, if
@@ -6837,13 +6664,13 @@ static void block_gpu_map_split_2m(uvm_va_block_t *block,
         bitmap_andnot(big_ptes_inherit,
                       new_pte_state->big_ptes,
                       new_pte_state->big_ptes_covered,
-                      MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+                      UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
 
         if (curr_prot == UVM_PROT_NONE) {
             block_gpu_pte_clear_big(block,
                                     gpu,
                                     big_ptes_inherit,
-                                    tree->hal->unmapped_pte(UVM_PAGE_SIZE_64K),
+                                    tree->hal->unmapped_pte(),
                                     pte_batch,
                                     NULL);
         }
@@ -6855,7 +6682,7 @@ static void block_gpu_map_split_2m(uvm_va_block_t *block,
         bitmap_and(big_ptes_new_prot,
                    new_pte_state->big_ptes,
                    new_pte_state->big_ptes_covered,
-                   MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+                   UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
         block_gpu_pte_write_big(block, gpu, resident_id, new_prot, big_ptes_new_prot, pte_batch, NULL);
 
         // Case 3: Write the big PTEs which cover 4k PTEs
@@ -6865,7 +6692,7 @@ static void block_gpu_map_split_2m(uvm_va_block_t *block,
         gpu_state->initialized_big = true;
     }
     else {
-        UVM_ASSERT(bitmap_empty(new_pte_state->big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK));
+        UVM_ASSERT(bitmap_empty(new_pte_state->big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK));
     }
 
     // Cases 3a and 3b: Write all 4k PTEs under all now-split big PTEs
@@ -6884,7 +6711,7 @@ static void block_gpu_map_split_2m(uvm_va_block_t *block,
     block_gpu_pte_finish_split_2m(block, gpu, push, pte_batch, tlb_batch, tlb_membar);
 
     gpu_state->pte_is_2m = false;
-    bitmap_copy(gpu_state->big_ptes, new_pte_state->big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+    bitmap_copy(gpu_state->big_ptes, new_pte_state->big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
 }
 
 // Split the existing 2M PTE into big and 4k PTEs. No permissions are changed.
@@ -6902,19 +6729,19 @@ static void block_gpu_split_2m(uvm_va_block_t *block,
     uvm_pte_batch_t *pte_batch = &block_context->mapping.pte_batch;
     uvm_tlb_batch_t *tlb_batch = &block_context->mapping.tlb_batch;
     uvm_prot_t curr_prot = block_page_prot_gpu(block, gpu, 0);
-    DECLARE_BITMAP(new_big_ptes_local, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
-    DECLARE_BITMAP(big_ptes_split, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+    DECLARE_BITMAP(new_big_ptes_local, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
+    DECLARE_BITMAP(big_ptes_split, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
     NvU64 unmapped_pte_val;
     uvm_processor_id_t curr_residency;
 
     UVM_ASSERT(gpu_state->pte_is_2m);
 
     if (new_big_ptes)
-        bitmap_copy(new_big_ptes_local, new_big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+        bitmap_copy(new_big_ptes_local, new_big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
     else
-        bitmap_zero(new_big_ptes_local, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+        bitmap_zero(new_big_ptes_local, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
 
-    if (!bitmap_empty(new_big_ptes_local, MAX_BIG_PAGES_PER_UVM_VA_BLOCK))
+    if (!bitmap_empty(new_big_ptes_local, UVM_BIG_PAGES_PER_UVM_VA_BLOCK))
         UVM_ASSERT(gpu_state->page_table_range_big.table);
 
     // We're splitting from 2M to big only, so we'll be writing all big PTEs
@@ -6927,7 +6754,7 @@ static void block_gpu_split_2m(uvm_va_block_t *block,
     //    a) 4k PTEs inherit curr_prot under the split big PTEs
 
     // big_ptes_split will cover the 4k regions
-    bitmap_complement(big_ptes_split, new_big_ptes_local, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+    bitmap_complement(big_ptes_split, new_big_ptes_local, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
     uvm_page_mask_init_from_big_ptes(block, gpu, &block_context->mapping.big_split_page_mask, big_ptes_split);
 
     uvm_pte_batch_begin(push, pte_batch);
@@ -6937,7 +6764,7 @@ static void block_gpu_split_2m(uvm_va_block_t *block,
     // when writing those levels.
 
     if (curr_prot == UVM_PROT_NONE) {
-        unmapped_pte_val = tree->hal->unmapped_pte(tree->big_page_size);
+        unmapped_pte_val = tree->hal->unmapped_pte();
 
         // Case 2a: Clear the 4k PTEs under big_ptes_split
         block_gpu_pte_clear_4k(block, gpu, &block_context->mapping.big_split_page_mask, 0, pte_batch, NULL);
@@ -6971,7 +6798,7 @@ static void block_gpu_split_2m(uvm_va_block_t *block,
     block_gpu_pte_finish_split_2m(block, gpu, push, pte_batch, tlb_batch, UVM_MEMBAR_NONE);
 
     gpu_state->pte_is_2m = false;
-    bitmap_copy(gpu_state->big_ptes, new_big_ptes_local, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+    bitmap_copy(gpu_state->big_ptes, new_big_ptes_local, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
 }
 
 // Split the big PTEs in big_ptes_to_split into 4k PTEs. No permissions are
@@ -6988,16 +6815,15 @@ static void block_gpu_split_big(uvm_va_block_t *block,
     uvm_page_tree_t *tree = &uvm_va_block_get_gpu_va_space(block, gpu)->page_tables;
     uvm_pte_batch_t *pte_batch = &block_context->mapping.pte_batch;
     uvm_tlb_batch_t *tlb_batch = &block_context->mapping.tlb_batch;
-    NvU64 big_page_size = tree->big_page_size;
     uvm_va_block_region_t big_region;
     uvm_processor_id_t resident_id;
     size_t big_page_index;
     uvm_prot_t curr_prot;
-    DECLARE_BITMAP(big_ptes_valid, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+    DECLARE_BITMAP(big_ptes_valid, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
 
     UVM_ASSERT(!gpu_state->pte_is_2m);
-    UVM_ASSERT(bitmap_subset(big_ptes_to_split, gpu_state->big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK));
-    UVM_ASSERT(!bitmap_empty(big_ptes_to_split, MAX_BIG_PAGES_PER_UVM_VA_BLOCK));
+    UVM_ASSERT(bitmap_subset(big_ptes_to_split, gpu_state->big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK));
+    UVM_ASSERT(!bitmap_empty(big_ptes_to_split, UVM_BIG_PAGES_PER_UVM_VA_BLOCK));
 
     uvm_pte_batch_begin(push, pte_batch);
     uvm_tlb_batch_begin(tree, tlb_batch);
@@ -7005,9 +6831,9 @@ static void block_gpu_split_big(uvm_va_block_t *block,
     // Write all 4k PTEs under all big PTEs which are being split. We'll make
     // the big PTEs inactive below after flushing these writes. No TLB
     // invalidate is needed since the big PTE is active.
-    bitmap_zero(big_ptes_valid, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
-    for_each_set_bit(big_page_index, big_ptes_to_split, MAX_BIG_PAGES_PER_UVM_VA_BLOCK) {
-        big_region = uvm_va_block_big_page_region(block, big_page_index, big_page_size);
+    bitmap_zero(big_ptes_valid, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
+    for_each_set_bit(big_page_index, big_ptes_to_split, UVM_BIG_PAGES_PER_UVM_VA_BLOCK) {
+        big_region = uvm_va_block_big_page_region(block, big_page_index);
         curr_prot = block_page_prot_gpu(block, gpu, big_region.first);
 
         uvm_page_mask_zero(&block_context->mapping.big_split_page_mask);
@@ -7034,7 +6860,12 @@ static void block_gpu_split_big(uvm_va_block_t *block,
     // directly transition from a valid big PTE to valid lower PTEs, because
     // that could cause the GPU TLBs to cache the same VA in different cache
     // lines. That could cause memory ordering to not be maintained.
-    block_gpu_pte_clear_big(block, gpu, big_ptes_valid, tree->hal->unmapped_pte(big_page_size), pte_batch, tlb_batch);
+    block_gpu_pte_clear_big(block,
+                            gpu,
+                            big_ptes_valid,
+                            tree->hal->unmapped_pte(),
+                            pte_batch,
+                            tlb_batch);
 
     // End the batches. We have to commit the membars and TLB invalidates
     // before we finish splitting formerly-big PTEs. No membar is necessary
@@ -7058,7 +6889,7 @@ static void block_gpu_split_big(uvm_va_block_t *block,
 
     uvm_tlb_batch_end(tlb_batch, push, UVM_MEMBAR_NONE);
 
-    bitmap_andnot(gpu_state->big_ptes, gpu_state->big_ptes, big_ptes_to_split, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+    bitmap_andnot(gpu_state->big_ptes, gpu_state->big_ptes, big_ptes_to_split, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
 }
 
 // Changes permissions on some pre-existing mix of big and 4k PTEs into some
@@ -7084,13 +6915,12 @@ static void block_gpu_map_big_and_4k(uvm_va_block_t *block,
     uvm_va_block_new_pte_state_t *new_pte_state = &block_context->mapping.new_pte_state;
     uvm_pte_batch_t *pte_batch = &block_context->mapping.pte_batch;
     uvm_tlb_batch_t *tlb_batch = &block_context->mapping.tlb_batch;
-    DECLARE_BITMAP(big_ptes_split, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
-    DECLARE_BITMAP(big_ptes_before_or_after, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
-    DECLARE_BITMAP(big_ptes_merge, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
-    DECLARE_BITMAP(big_ptes_mask, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+    DECLARE_BITMAP(big_ptes_split, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
+    DECLARE_BITMAP(big_ptes_before_or_after, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
+    DECLARE_BITMAP(big_ptes_merge, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
+    DECLARE_BITMAP(big_ptes_mask, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
     uvm_va_block_region_t big_region;
     size_t big_page_index;
-    NvU64 big_page_size = tree->big_page_size;
     uvm_membar_t tlb_membar = block_pte_op_membar(pte_op, gpu, resident_id);
 
     UVM_ASSERT(!gpu_state->pte_is_2m);
@@ -7112,7 +6942,7 @@ static void block_gpu_map_big_and_4k(uvm_va_block_t *block,
     // writes. No TLB invalidate is needed since the big PTE is active.
     //
     // Mask computation: big_before && !big_after
-    bitmap_andnot(big_ptes_split, gpu_state->big_ptes, new_pte_state->big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+    bitmap_andnot(big_ptes_split, gpu_state->big_ptes, new_pte_state->big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
 
     block_gpu_pte_big_split_write_4k(block,
                                      block_context,
@@ -7127,7 +6957,7 @@ static void block_gpu_map_big_and_4k(uvm_va_block_t *block,
     // remain uncovered after the operation.
     //
     // Mask computation: !big_before && !big_after
-    bitmap_or(big_ptes_before_or_after, gpu_state->big_ptes, new_pte_state->big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+    bitmap_or(big_ptes_before_or_after, gpu_state->big_ptes, new_pte_state->big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
     uvm_page_mask_init_from_big_ptes(block, gpu, &block_context->scratch_page_mask, big_ptes_before_or_after);
     if (uvm_page_mask_andnot(&block_context->scratch_page_mask, pages_to_write, &block_context->scratch_page_mask)) {
         block_gpu_pte_write_4k(block,
@@ -7152,8 +6982,8 @@ static void block_gpu_map_big_and_4k(uvm_va_block_t *block,
         //       attempt to merge all uncovered big PTE regions when first
         //       allocating the big table. That's probably not worth doing.
         UVM_ASSERT(gpu_state->page_table_range_4k.table);
-        UVM_ASSERT(bitmap_empty(gpu_state->big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK));
-        bitmap_complement(big_ptes_mask, new_pte_state->big_ptes, uvm_va_block_num_big_pages(block, big_page_size));
+        UVM_ASSERT(bitmap_empty(gpu_state->big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK));
+        bitmap_complement(big_ptes_mask, new_pte_state->big_ptes, uvm_va_block_num_big_pages(block));
         block_gpu_pte_clear_big(block, gpu, big_ptes_mask, 0, pte_batch, tlb_batch);
         gpu_state->initialized_big = true;
     }
@@ -7163,21 +6993,26 @@ static void block_gpu_map_big_and_4k(uvm_va_block_t *block,
     // valid lower PTEs, because that could cause the GPU TLBs to cache the same
     // VA in different cache lines. That could cause memory ordering to not be
     // maintained.
-    bitmap_zero(big_ptes_mask, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
-    for_each_set_bit(big_page_index, big_ptes_split, MAX_BIG_PAGES_PER_UVM_VA_BLOCK) {
-        big_region = uvm_va_block_big_page_region(block, big_page_index, big_page_size);
+    bitmap_zero(big_ptes_mask, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
+    for_each_set_bit(big_page_index, big_ptes_split, UVM_BIG_PAGES_PER_UVM_VA_BLOCK) {
+        big_region = uvm_va_block_big_page_region(block, big_page_index);
         if (uvm_page_mask_test(&gpu_state->pte_bits[UVM_PTE_BITS_GPU_READ], big_region.first))
             __set_bit(big_page_index, big_ptes_mask);
     }
 
-    block_gpu_pte_clear_big(block, gpu, big_ptes_mask, tree->hal->unmapped_pte(big_page_size), pte_batch, tlb_batch);
+    block_gpu_pte_clear_big(block,
+                            gpu,
+                            big_ptes_mask,
+                            tree->hal->unmapped_pte(),
+                            pte_batch,
+                            tlb_batch);
 
     // Case 3: Write the currently-big PTEs which remain big PTEs, and are
     // wholly changing permissions.
     //
     // Mask computation: big_before && big_after && covered
-    bitmap_and(big_ptes_mask, gpu_state->big_ptes, new_pte_state->big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
-    if (bitmap_and(big_ptes_mask, big_ptes_mask, new_pte_state->big_ptes_covered, MAX_BIG_PAGES_PER_UVM_VA_BLOCK))
+    bitmap_and(big_ptes_mask, gpu_state->big_ptes, new_pte_state->big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
+    if (bitmap_and(big_ptes_mask, big_ptes_mask, new_pte_state->big_ptes_covered, UVM_BIG_PAGES_PER_UVM_VA_BLOCK))
         block_gpu_pte_write_big(block, gpu, resident_id, new_prot, big_ptes_mask, pte_batch, tlb_batch);
 
     // Case 2 (step 1): Merge the new big PTEs and end the batches, now that
@@ -7186,7 +7021,7 @@ static void block_gpu_map_big_and_4k(uvm_va_block_t *block,
     // block_gpu_compute_new_pte_state).
     //
     // Mask computation: !big_before && big_after
-    if (bitmap_andnot(big_ptes_merge, new_pte_state->big_ptes, gpu_state->big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK)) {
+    if (bitmap_andnot(big_ptes_merge, new_pte_state->big_ptes, gpu_state->big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK)) {
         // This writes the newly-big PTEs to unmapped and ends the PTE and TLB
         // batches.
         block_gpu_pte_merge_big_and_end(block,
@@ -7200,7 +7035,7 @@ static void block_gpu_map_big_and_4k(uvm_va_block_t *block,
 
         // Remove uncovered big PTEs. We needed to merge them to unmapped above,
         // but they shouldn't get new_prot below.
-        bitmap_and(big_ptes_merge, big_ptes_merge, new_pte_state->big_ptes_covered, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+        bitmap_and(big_ptes_merge, big_ptes_merge, new_pte_state->big_ptes_covered, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
     }
     else {
         // End the batches. We have to commit the membars and TLB invalidates
@@ -7209,8 +7044,8 @@ static void block_gpu_map_big_and_4k(uvm_va_block_t *block,
         uvm_tlb_batch_end(tlb_batch, push, tlb_membar);
     }
 
-    if (!bitmap_empty(big_ptes_split, MAX_BIG_PAGES_PER_UVM_VA_BLOCK) ||
-        !bitmap_empty(big_ptes_merge, MAX_BIG_PAGES_PER_UVM_VA_BLOCK) ||
+    if (!bitmap_empty(big_ptes_split, UVM_BIG_PAGES_PER_UVM_VA_BLOCK) ||
+        !bitmap_empty(big_ptes_merge, UVM_BIG_PAGES_PER_UVM_VA_BLOCK) ||
         block_gpu_needs_to_activate_table(block, gpu)) {
 
         uvm_pte_batch_begin(push, pte_batch);
@@ -7236,7 +7071,7 @@ static void block_gpu_map_big_and_4k(uvm_va_block_t *block,
     }
 
     // Update gpu_state
-    bitmap_copy(gpu_state->big_ptes, new_pte_state->big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+    bitmap_copy(gpu_state->big_ptes, new_pte_state->big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
 }
 
 // Unmap all PTEs for {block, gpu}. If the 2M entry is currently a PDE, it is
@@ -7268,7 +7103,7 @@ static void block_gpu_unmap_to_2m(uvm_va_block_t *block,
         block_gpu_pte_merge_2m(block, block_context, gpu, push, tlb_membar);
 
         gpu_state->pte_is_2m = true;
-        bitmap_zero(gpu_state->big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+        bitmap_zero(gpu_state->big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
     }
 }
 
@@ -7295,9 +7130,9 @@ static void block_gpu_unmap_split_2m(uvm_va_block_t *block,
     uvm_tlb_batch_t *tlb_batch = &block_context->mapping.tlb_batch;
     uvm_prot_t curr_prot = block_page_prot_gpu(block, gpu, 0);
     uvm_processor_id_t resident_id;
-    DECLARE_BITMAP(big_ptes_split, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
-    DECLARE_BITMAP(big_ptes_inherit, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
-    DECLARE_BITMAP(big_ptes_new_prot, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+    DECLARE_BITMAP(big_ptes_split, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
+    DECLARE_BITMAP(big_ptes_inherit, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
+    DECLARE_BITMAP(big_ptes_new_prot, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
 
     UVM_ASSERT(gpu_state->pte_is_2m);
 
@@ -7317,7 +7152,7 @@ static void block_gpu_unmap_split_2m(uvm_va_block_t *block,
     //    b) 4k PTEs which get unmapped under the split big PTEs
 
     // Compute the big PTEs which will need to be split to 4k, if any.
-    bitmap_complement(big_ptes_split, new_pte_state->big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+    bitmap_complement(big_ptes_split, new_pte_state->big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
 
     if (gpu_state->page_table_range_big.table) {
         // Case 1: Write the big PTEs which will inherit the 2M permissions, if
@@ -7326,7 +7161,7 @@ static void block_gpu_unmap_split_2m(uvm_va_block_t *block,
         bitmap_andnot(big_ptes_inherit,
                       new_pte_state->big_ptes,
                       new_pte_state->big_ptes_covered,
-                      MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+                      UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
 
         block_gpu_pte_write_big(block, gpu, resident_id, curr_prot, big_ptes_inherit, pte_batch, NULL);
 
@@ -7335,12 +7170,12 @@ static void block_gpu_unmap_split_2m(uvm_va_block_t *block,
         bitmap_and(big_ptes_new_prot,
                    new_pte_state->big_ptes,
                    new_pte_state->big_ptes_covered,
-                   MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+                   UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
 
         block_gpu_pte_clear_big(block,
                                 gpu,
                                 big_ptes_new_prot,
-                                tree->hal->unmapped_pte(UVM_PAGE_SIZE_64K),
+                                tree->hal->unmapped_pte(),
                                 pte_batch,
                                 NULL);
 
@@ -7351,8 +7186,8 @@ static void block_gpu_unmap_split_2m(uvm_va_block_t *block,
         gpu_state->initialized_big = true;
     }
     else {
-        UVM_ASSERT(bitmap_empty(new_pte_state->big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK));
-        UVM_ASSERT(bitmap_full(new_pte_state->big_ptes_covered, MAX_BIG_PAGES_PER_UVM_VA_BLOCK));
+        UVM_ASSERT(bitmap_empty(new_pte_state->big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK));
+        UVM_ASSERT(bitmap_full(new_pte_state->big_ptes_covered, UVM_BIG_PAGES_PER_UVM_VA_BLOCK));
     }
 
     // Cases 3a and 3b: Write all 4k PTEs under all now-split big PTEs
@@ -7370,7 +7205,7 @@ static void block_gpu_unmap_split_2m(uvm_va_block_t *block,
     block_gpu_pte_finish_split_2m(block, gpu, push, pte_batch, tlb_batch, tlb_membar);
 
     gpu_state->pte_is_2m = false;
-    bitmap_copy(gpu_state->big_ptes, new_pte_state->big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+    bitmap_copy(gpu_state->big_ptes, new_pte_state->big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
 }
 
 // Unmap some pre-existing mix of big and 4k PTEs into some other mix of big
@@ -7389,11 +7224,10 @@ static void block_gpu_unmap_big_and_4k(uvm_va_block_t *block,
     uvm_va_block_new_pte_state_t *new_pte_state = &block_context->mapping.new_pte_state;
     uvm_pte_batch_t *pte_batch = &block_context->mapping.pte_batch;
     uvm_tlb_batch_t *tlb_batch = &block_context->mapping.tlb_batch;
-    DECLARE_BITMAP(big_ptes_split, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
-    DECLARE_BITMAP(big_ptes_before_or_after, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
-    DECLARE_BITMAP(big_ptes_mask, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
-    NvU64 big_page_size = tree->big_page_size;
-    NvU64 unmapped_pte_val = tree->hal->unmapped_pte(big_page_size);
+    DECLARE_BITMAP(big_ptes_split, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
+    DECLARE_BITMAP(big_ptes_before_or_after, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
+    DECLARE_BITMAP(big_ptes_mask, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
+    NvU64 unmapped_pte_val = tree->hal->unmapped_pte();
 
     UVM_ASSERT(!gpu_state->pte_is_2m);
 
@@ -7414,7 +7248,7 @@ static void block_gpu_unmap_big_and_4k(uvm_va_block_t *block,
     // writes. No TLB invalidate is needed since the big PTE is active.
     //
     // Mask computation: big_before && !big_after
-    bitmap_andnot(big_ptes_split, gpu_state->big_ptes, new_pte_state->big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+    bitmap_andnot(big_ptes_split, gpu_state->big_ptes, new_pte_state->big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
 
     block_gpu_pte_big_split_write_4k(block,
                                      block_context,
@@ -7429,7 +7263,7 @@ static void block_gpu_unmap_big_and_4k(uvm_va_block_t *block,
     // remain uncovered after the unmap.
     //
     // Mask computation: !big_before && !big_after
-    bitmap_or(big_ptes_before_or_after, gpu_state->big_ptes, new_pte_state->big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+    bitmap_or(big_ptes_before_or_after, gpu_state->big_ptes, new_pte_state->big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
     uvm_page_mask_init_from_big_ptes(block, gpu, &block_context->scratch_page_mask, big_ptes_before_or_after);
     if (uvm_page_mask_andnot(&block_context->scratch_page_mask, pages_to_unmap, &block_context->scratch_page_mask))
         block_gpu_pte_clear_4k(block, gpu, &block_context->scratch_page_mask, 0, pte_batch, tlb_batch);
@@ -7447,8 +7281,8 @@ static void block_gpu_unmap_big_and_4k(uvm_va_block_t *block,
         //       attempt to merge all uncovered big PTE regions when first
         //       allocating the big table. That's probably not worth doing.
         UVM_ASSERT(gpu_state->page_table_range_4k.table);
-        UVM_ASSERT(bitmap_empty(gpu_state->big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK));
-        bitmap_complement(big_ptes_mask, new_pte_state->big_ptes, uvm_va_block_num_big_pages(block, big_page_size));
+        UVM_ASSERT(bitmap_empty(gpu_state->big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK));
+        bitmap_complement(big_ptes_mask, new_pte_state->big_ptes, uvm_va_block_num_big_pages(block));
         block_gpu_pte_clear_big(block, gpu, big_ptes_mask, 0, pte_batch, tlb_batch);
         gpu_state->initialized_big = true;
     }
@@ -7462,16 +7296,16 @@ static void block_gpu_unmap_big_and_4k(uvm_va_block_t *block,
     //
     // Mask computation: (big_before && big_after && covered) ||
     //                   (big_before && !big_after)
-    bitmap_and(big_ptes_mask, gpu_state->big_ptes, new_pte_state->big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
-    bitmap_and(big_ptes_mask, big_ptes_mask, new_pte_state->big_ptes_covered, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
-    bitmap_or(big_ptes_mask, big_ptes_mask, big_ptes_split, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+    bitmap_and(big_ptes_mask, gpu_state->big_ptes, new_pte_state->big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
+    bitmap_and(big_ptes_mask, big_ptes_mask, new_pte_state->big_ptes_covered, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
+    bitmap_or(big_ptes_mask, big_ptes_mask, big_ptes_split, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
     block_gpu_pte_clear_big(block, gpu, big_ptes_mask, unmapped_pte_val, pte_batch, tlb_batch);
 
     // Case 2: Merge the new big PTEs and end the batches, now that we've done
     // all of the independent PTE writes we can.
     //
     // Mask computation: !big_before && big_after
-    if (bitmap_andnot(big_ptes_mask, new_pte_state->big_ptes, gpu_state->big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK)) {
+    if (bitmap_andnot(big_ptes_mask, new_pte_state->big_ptes, gpu_state->big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK)) {
         // This writes the newly-big PTEs to unmapped and ends the PTE and TLB
         // batches.
         block_gpu_pte_merge_big_and_end(block,
@@ -7490,7 +7324,7 @@ static void block_gpu_unmap_big_and_4k(uvm_va_block_t *block,
         uvm_tlb_batch_end(tlb_batch, push, tlb_membar);
     }
 
-    if (!bitmap_empty(big_ptes_split, MAX_BIG_PAGES_PER_UVM_VA_BLOCK) ||
+    if (!bitmap_empty(big_ptes_split, UVM_BIG_PAGES_PER_UVM_VA_BLOCK) ||
         block_gpu_needs_to_activate_table(block, gpu)) {
         uvm_pte_batch_begin(push, pte_batch);
         uvm_tlb_batch_begin(tree, tlb_batch);
@@ -7511,7 +7345,7 @@ static void block_gpu_unmap_big_and_4k(uvm_va_block_t *block,
     }
 
     // Update gpu_state
-    bitmap_copy(gpu_state->big_ptes, new_pte_state->big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+    bitmap_copy(gpu_state->big_ptes, new_pte_state->big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
 }
 
 // When PTE state is about to change (for example due to a map/unmap/revoke
@@ -7538,19 +7372,15 @@ static void block_gpu_compute_new_pte_state(uvm_va_block_t *block,
 {
     uvm_va_block_gpu_state_t *gpu_state = uvm_va_block_gpu_state_get(block, gpu->id);
     uvm_va_block_region_t big_region_all, big_page_region, region;
-    NvU64 big_page_size;
     uvm_page_index_t page_index;
     size_t big_page_index;
-    DECLARE_BITMAP(big_ptes_not_covered, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+    DECLARE_BITMAP(big_ptes_not_covered, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
     bool can_make_new_big_ptes;
 
     memset(new_pte_state, 0, sizeof(*new_pte_state));
     new_pte_state->needs_4k = true;
 
     // TODO: Bug 1676485: Force a specific page size for perf testing
-
-    if (gpu_state->force_4k_ptes)
-        return;
 
     // Limit HMM GPU allocations to PAGE_SIZE since migrate_vma_*(),
     // hmm_range_fault(), and make_device_exclusive_range() don't handle folios
@@ -7577,18 +7407,13 @@ static void block_gpu_compute_new_pte_state(uvm_va_block_t *block,
     // Find big PTEs with matching attributes
 
     // Can this block fit any big pages?
-    big_page_size = uvm_va_block_gpu_big_page_size(block, gpu);
-    big_region_all = uvm_va_block_big_page_region_all(block, big_page_size);
+    big_region_all = uvm_va_block_big_page_region_all(block);
     if (big_region_all.first >= big_region_all.outer)
         return;
 
     new_pte_state->needs_4k = false;
 
     can_make_new_big_ptes = true;
-
-    // Big pages can be used when mapping sysmem if the GPU supports it (Pascal+).
-    if (UVM_ID_IS_CPU(resident_id) && !gpu->parent->can_map_sysmem_with_large_pages)
-        can_make_new_big_ptes = false;
 
     // We must not fail during teardown: unmap (resident_id == UVM_ID_INVALID)
     // with no splits required. That means we should avoid allocating PTEs
@@ -7613,8 +7438,8 @@ static void block_gpu_compute_new_pte_state(uvm_va_block_t *block,
             chunk = uvm_cpu_chunk_get_chunk_for_page(block, nid, page_index);
         }
 
-        big_page_index = uvm_va_block_big_page_index(block, page_index, big_page_size);
-        big_page_region = uvm_va_block_big_page_region(block, big_page_index, big_page_size);
+        big_page_index = uvm_va_block_big_page_index(block, page_index);
+        big_page_region = uvm_va_block_big_page_region(block, big_page_index);
 
         __set_bit(big_page_index, new_pte_state->big_ptes_covered);
 
@@ -7624,7 +7449,7 @@ static void block_gpu_compute_new_pte_state(uvm_va_block_t *block,
         if (can_make_new_big_ptes &&
             uvm_page_mask_region_full(page_mask_after, big_page_region) &&
             (!UVM_ID_IS_CPU(resident_id) ||
-             (uvm_cpu_chunk_get_size(chunk) >= big_page_size &&
+             (uvm_cpu_chunk_get_size(chunk) >= UVM_BIG_PAGE_SIZE &&
               uvm_va_block_cpu_is_region_resident_on(block, nid, big_page_region))))
             __set_bit(big_page_index, new_pte_state->big_ptes);
 
@@ -7662,14 +7487,14 @@ static void block_gpu_compute_new_pte_state(uvm_va_block_t *block,
         // allocated the 2M table yet, it will start as a 2M PTE until the lower
         // levels are allocated, so it's the same split case regardless of
         // whether this operation will need to retry a later allocation.
-        bitmap_complement(big_ptes_not_covered, new_pte_state->big_ptes_covered, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+        bitmap_complement(big_ptes_not_covered, new_pte_state->big_ptes_covered, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
     }
     else if (!gpu_state->page_table_range_4k.table && !new_pte_state->needs_4k) {
         // If we don't have 4k PTEs and we won't be allocating them for this
         // operation, all of our PTEs need to be big.
-        UVM_ASSERT(!bitmap_empty(new_pte_state->big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK));
-        bitmap_zero(big_ptes_not_covered, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
-        bitmap_set(big_ptes_not_covered, 0, uvm_va_block_num_big_pages(block, big_page_size));
+        UVM_ASSERT(!bitmap_empty(new_pte_state->big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK));
+        bitmap_zero(big_ptes_not_covered, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
+        bitmap_set(big_ptes_not_covered, 0, uvm_va_block_num_big_pages(block));
     }
     else {
         // Otherwise, add in all of the currently-big PTEs which are unchanging.
@@ -7678,10 +7503,10 @@ static void block_gpu_compute_new_pte_state(uvm_va_block_t *block,
         bitmap_andnot(big_ptes_not_covered,
                       gpu_state->big_ptes,
                       new_pte_state->big_ptes_covered,
-                      MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+                      UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
     }
 
-    bitmap_or(new_pte_state->big_ptes, new_pte_state->big_ptes, big_ptes_not_covered, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+    bitmap_or(new_pte_state->big_ptes, new_pte_state->big_ptes, big_ptes_not_covered, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
 }
 
 // Wrapper around uvm_page_tree_get_ptes() and uvm_page_tree_alloc_table() that
@@ -7720,7 +7545,7 @@ static NV_STATUS block_alloc_pt_range_with_retry(uvm_va_block_t *va_block,
         status = NV_ERR_NO_MEMORY;
     }
     else if (use_alloc_table) {
-        // Pascal+: 4k/64k tables under a 2M entry
+        // Turing+: 4k/64k tables under a 2M entry
         UVM_ASSERT(gpu_state->page_table_range_2m.table);
         status = uvm_page_tree_alloc_table(page_tables,
                                            page_size,
@@ -7729,7 +7554,7 @@ static NV_STATUS block_alloc_pt_range_with_retry(uvm_va_block_t *va_block,
                                            page_table_range);
     }
     else {
-        // 4k/big tables on pre-Pascal, and the 2M entry on Pascal+
+        // 2M entry on Turing+
         status = uvm_page_tree_get_ptes(page_tables,
                                         page_size,
                                         start,
@@ -7849,8 +7674,8 @@ static NV_STATUS block_alloc_ptes_with_retry(uvm_va_block_t *va_block,
             UVM_ASSERT(!gpu_state->page_table_range_4k.table);
         }
         else if (page_size != UVM_PAGE_SIZE_4K) {
-            UVM_ASSERT(uvm_va_block_num_big_pages(va_block, uvm_va_block_gpu_big_page_size(va_block, gpu)) > 0);
-            UVM_ASSERT(bitmap_empty(gpu_state->big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK));
+            UVM_ASSERT(uvm_va_block_num_big_pages(va_block) > 0);
+            UVM_ASSERT(bitmap_empty(gpu_state->big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK));
         }
 
         status = block_alloc_pt_range_with_retry(va_block, gpu, page_size, range, pending_tracker);
@@ -7878,13 +7703,13 @@ static NV_STATUS block_alloc_ptes_new_state(uvm_va_block_t *va_block,
         page_sizes |= UVM_PAGE_SIZE_2M;
     }
     else {
-        if (!bitmap_empty(new_pte_state->big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK))
-            page_sizes |= uvm_va_block_gpu_big_page_size(va_block, gpu);
+        if (!bitmap_empty(new_pte_state->big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK))
+            page_sizes |= UVM_BIG_PAGE_SIZE;
 
         if (new_pte_state->needs_4k)
             page_sizes |= UVM_PAGE_SIZE_4K;
         else
-            UVM_ASSERT(!bitmap_empty(new_pte_state->big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK));
+            UVM_ASSERT(!bitmap_empty(new_pte_state->big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK));
     }
 
     return block_alloc_ptes_with_retry(va_block, gpu, page_sizes, pending_tracker);
@@ -7905,7 +7730,6 @@ static NV_STATUS block_pre_populate_pde1_gpu(uvm_va_block_t *block,
                                              uvm_tracker_t *pending_tracker)
 {
     NvU64 page_sizes;
-    NvU64 big_page_size;
     uvm_gpu_t *gpu;
     uvm_va_block_gpu_state_t *gpu_state;
 
@@ -7915,9 +7739,8 @@ static NV_STATUS block_pre_populate_pde1_gpu(uvm_va_block_t *block,
     UVM_ASSERT(uvm_gpu_va_space_state(gpu_va_space) == UVM_GPU_VA_SPACE_STATE_ACTIVE);
 
     gpu = gpu_va_space->gpu;
-    big_page_size = gpu_va_space->page_tables.big_page_size;
 
-    gpu_state = block_gpu_state_get_alloc(block, gpu);
+    gpu_state = uvm_va_block_gpu_state_get_alloc(block, gpu);
     if (!gpu_state)
         return NV_ERR_NO_MEMORY;
 
@@ -7925,8 +7748,8 @@ static NV_STATUS block_pre_populate_pde1_gpu(uvm_va_block_t *block,
     // requires less memory
     if (block_gpu_supports_2m(block, gpu))
         page_sizes = UVM_PAGE_SIZE_2M;
-    else if (uvm_va_block_num_big_pages(block, big_page_size) > 0)
-        page_sizes = big_page_size;
+    else if (uvm_va_block_num_big_pages(block) > 0)
+        page_sizes = UVM_BIG_PAGE_SIZE;
     else
         page_sizes = UVM_PAGE_SIZE_4K;
 
@@ -7940,7 +7763,7 @@ static NV_STATUS block_pre_populate_pde1_all_gpus(uvm_va_block_t *block, uvm_tra
 
     // Pre-populate PDEs down to PDE1 for all GPU VA spaces on ATS systems. See
     // comments in block_pre_populate_pde1_gpu.
-    if (g_uvm_global.ats.enabled && !block->cpu.ever_mapped) {
+    if (g_uvm_global.ats.enabled && !block->cpu.ever_mapped && !uvm_va_block_is_hmm(block)) {
         uvm_gpu_va_space_t *gpu_va_space;
 
         for_each_gpu_va_space(gpu_va_space, va_space) {
@@ -7973,7 +7796,6 @@ static NV_STATUS block_unmap_gpu(uvm_va_block_t *block,
     NV_STATUS status;
     uvm_va_block_new_pte_state_t *new_pte_state = &block_context->mapping.new_pte_state;
     bool mask_empty;
-    uvm_processor_mask_t *non_uvm_lite_gpus = &block_context->mapping.non_uvm_lite_gpus;
 
     // We have to check gpu_state before looking at any VA space state like our
     // gpu_va_space, because we could be on the eviction path where we don't
@@ -8035,17 +7857,13 @@ static NV_STATUS block_unmap_gpu(uvm_va_block_t *block,
 
     uvm_push_end(&push);
 
-    if (!uvm_processor_mask_test(block_get_uvm_lite_gpus(block), gpu->id)) {
+    UVM_ASSERT(uvm_processor_mask_test(&block->mapped, gpu->id));
 
-        uvm_processor_mask_andnot(non_uvm_lite_gpus, &block->mapped, block_get_uvm_lite_gpus(block));
-
-        UVM_ASSERT(uvm_processor_mask_test(non_uvm_lite_gpus, gpu->id));
-
-        // If the GPU is the only non-UVM-Lite processor with mappings, we can
-        // safely mark pages as fully unmapped
-        if (uvm_processor_mask_get_count(non_uvm_lite_gpus) == 1 && !uvm_va_block_is_hmm(block))
-            uvm_page_mask_andnot(&block->maybe_mapped_pages, &block->maybe_mapped_pages, pages_to_unmap);
-    }
+    // If the GPU is the only processor with mappings, we can safely mark pages
+    // as fully unmapped. For HMM, the CPU can map pages without notifying UVM
+    // so exclude them.
+    if (uvm_processor_mask_get_count(&block->mapped) == 1 && !uvm_va_block_is_hmm(block))
+        uvm_page_mask_andnot(&block->maybe_mapped_pages, &block->maybe_mapped_pages, pages_to_unmap);
 
     // Clear block PTE state
     for (pte_bit = 0; pte_bit < UVM_PTE_BITS_GPU_MAX; pte_bit++) {
@@ -8083,6 +7901,25 @@ NV_STATUS uvm_va_block_unmap(uvm_va_block_t *va_block,
     return block_unmap_gpu(va_block, va_block_context, uvm_gpu_get(id), region_page_mask, out_tracker);
 }
 
+void uvm_va_block_unmap_egm(uvm_va_block_t *va_block, uvm_parent_gpu_t *gpu)
+{
+    int nid;
+
+    uvm_mutex_lock(&va_block->lock);
+
+    for_each_possible_uvm_node (nid) {
+        uvm_cpu_chunk_t *chunk;
+        uvm_page_index_t page_index;
+
+        for_each_cpu_chunk_in_block (chunk, page_index, va_block, nid) {
+            if (nid == gpu->closest_cpu_numa_node)
+                uvm_cpu_chunk_unmap_gpu_egm(chunk, gpu);
+        }
+    }
+
+    uvm_mutex_unlock(&va_block->lock);
+}
+
 // This function essentially works as a wrapper around vm_insert_page (hence
 // the similar function prototype). This is needed since vm_insert_page
 // doesn't take permissions as input, but uses vma->vm_page_prot instead.
@@ -8100,6 +7937,7 @@ static NV_STATUS uvm_cpu_insert_page(struct vm_area_struct *vma,
     unsigned long target_flags;
     pgprot_t target_pgprot;
     int ret;
+    NV_STATUS status;
 
     UVM_ASSERT(vma);
     UVM_ASSERT(vma->vm_private_data);
@@ -8127,8 +7965,19 @@ static NV_STATUS uvm_cpu_insert_page(struct vm_area_struct *vma,
         uvm_downgrade_write(&vma_wrapper->lock);
     }
 
+    // CDMM pages require an extra ref, before vm_insert_page() can be called.
+    // This ref needs to be dropped right after, because vm_insert_page() takes
+    // its own reference to the page. This entire workflow is different from NUMA
+    // systems, where the allocator holds the reference.
+    //
+    // Only acquire a reference if the page is a ZONE_DEVICE coherent page
+    status = uvm_devmem_get_page_ref_if_device_coherent(page);
+    if (status != NV_OK)
+        return status;
+
     ret = vm_insert_page(vma, addr, page);
     uvm_up_read(&vma_wrapper->lock);
+    uvm_devmem_put_page_ref_if_device_coherent(page);
     if (ret) {
         UVM_ASSERT_MSG(ret == -ENOMEM, "ret: %d\n", ret);
         return errno_to_nv_status(ret);
@@ -8186,7 +8035,11 @@ static struct page *block_page_get(uvm_va_block_t *block, block_phys_page_t bloc
 
         UVM_ASSERT(gpu);
         UVM_ASSERT(uvm_id_equal(gpu->id, block_page.processor));
-        UVM_ASSERT(gpu->mem_info.numa.enabled);
+        // A struct page is present for CDMM with devmem present or NUMA mode. If CDMM
+        // is enabled without devmem present, then we do not enable accessible_from
+        // or can_access relations between the CPU and GPU and block_page_get() should
+        // not be called in that case.
+        UVM_ASSERT(gpu->mem_info.numa.enabled || uvm_devmem_cdmm_present(gpu->parent));
         page = uvm_gpu_chunk_to_page(&gpu->pmm, chunk) + chunk_offset / PAGE_SIZE;
     }
 
@@ -8262,18 +8115,6 @@ static NV_STATUS block_map_cpu_page_to(uvm_va_block_t *block,
     UVM_ASSERT(managed_range);
 
     if (UVM_ID_IS_CPU(resident_id)) {
-        if (UVM_ID_IS_CPU(managed_range->policy.preferred_location)) {
-            // Add the page's range group range to the range group's migrated list.
-            uvm_range_group_range_t *rgr = uvm_range_group_range_find(va_space,
-                                                                      uvm_va_block_cpu_page_address(block, page_index));
-            if (rgr != NULL) {
-                uvm_spin_lock(&rgr->range_group->migrated_ranges_lock);
-                if (list_empty(&rgr->range_group_migrated_list_node))
-                    list_move_tail(&rgr->range_group_migrated_list_node, &rgr->range_group->migrated_ranges);
-                uvm_spin_unlock(&rgr->range_group->migrated_ranges_lock);
-            }
-        }
-
         nid = block_get_page_node_residency(block, page_index);
         UVM_ASSERT(nid != NUMA_NO_NODE);
     }
@@ -8431,13 +8272,13 @@ static NV_STATUS block_map_gpu_to(uvm_va_block_t *va_block,
     uvm_va_block_new_pte_state_t *new_pte_state = &block_context->mapping.new_pte_state;
     block_pte_op_t pte_op;
 
+    // Don't create GMMU mappings if the GPU supports ATS. We assume the caller
+    // will create CPU mappings which the GPU will then look up with ATS HW.
+    if (gpu->parent->ats_supported && uvm_va_block_is_hmm(va_block))
+        return NV_OK;
+
     UVM_ASSERT(map_page_mask);
     UVM_ASSERT(uvm_processor_mask_test(&va_space->accessible_from[uvm_id_value(resident_id)], gpu->id));
-
-    if (uvm_processor_mask_test(block_get_uvm_lite_gpus(va_block), gpu->id)) {
-        uvm_va_policy_t *policy = &va_block->managed_range->policy;
-        UVM_ASSERT(uvm_va_policy_preferred_location_equal(policy, resident_id, policy->preferred_nid));
-    }
 
     UVM_ASSERT(!uvm_page_mask_and(&block_context->scratch_page_mask,
                                   map_page_mask,
@@ -8482,6 +8323,13 @@ static NV_STATUS block_map_gpu_to(uvm_va_block_t *va_block,
     if (status != NV_OK)
         return status;
 
+    // The physical invalidate is only needed when dealing with DMA mappings, so
+    // if we're mapping pages on any GPU in the same parent we can skip it. See
+    // the comment on this call in block_copy_begin_push() for why we issue this
+    // even for peer GPUs.
+    if (UVM_ID_IS_CPU(resident_id) || !uvm_parent_id_equal(uvm_parent_gpu_id_from_gpu_id(resident_id), gpu->parent->id))
+        block_tlb_invalidate_phys(va_block, &push);
+
     pte_op = BLOCK_PTE_OP_MAP;
     if (new_pte_state->pte_is_2m) {
         // We're either modifying permissions of a pre-existing 2M PTE, or all
@@ -8524,10 +8372,20 @@ static NV_STATUS block_map_gpu_to(uvm_va_block_t *va_block,
 
     uvm_processor_mask_set(&va_block->mapped, gpu->id);
 
-    // If we are mapping a UVM-Lite GPU or HMM va_block, do not update
-    // maybe_mapped_pages.
-    if (!uvm_processor_mask_test(block_get_uvm_lite_gpus(va_block), gpu->id) &&
-        !uvm_va_block_is_hmm(va_block))
+    if (uvm_page_mask_and(&block_context->discard.scratch_page_mask, &va_block->discarded_pages, pages_to_map) &&
+        !uvm_va_block_is_hmm(va_block) &&
+        uvm_va_block_size(va_block) == UVM_CHUNK_SIZE_MAX) {
+        uvm_va_block_gpu_state_t *gpu_state = uvm_va_block_gpu_state_get(va_block, gpu->id);
+
+        if (gpu_state && gpu_state->chunks[0]) {
+            // Integrated GPUs do not have vidmem.
+            UVM_ASSERT(!gpu->parent->is_integrated_gpu);
+            uvm_pmm_gpu_mark_root_chunk_discarded(&gpu->pmm, gpu_state->chunks[0]);
+        }
+    }
+
+    // If we are mapping a HMM va_block, do not update maybe_mapped_pages.
+    if (!uvm_va_block_is_hmm(va_block))
         uvm_page_mask_or(&va_block->maybe_mapped_pages, &va_block->maybe_mapped_pages, pages_to_map);
 
     // Remove all pages resident on this processor from the input mask, which
@@ -8551,20 +8409,10 @@ static void map_get_allowed_destinations(uvm_va_block_t *block,
 
     *allowed_nid_mask = node_possible_map;
 
-    if (uvm_processor_mask_test(block_get_uvm_lite_gpus(block), id)) {
-        // UVM-Lite can only map resident pages on the preferred location
-        uvm_processor_mask_zero(allowed_mask);
-        uvm_processor_mask_set(allowed_mask, policy->preferred_location);
-        if (UVM_ID_IS_CPU(policy->preferred_location) &&
-            !uvm_va_policy_preferred_location_equal(policy, UVM_ID_CPU, NUMA_NO_NODE)) {
-            nodes_clear(*allowed_nid_mask);
-            node_set(policy->preferred_nid, *allowed_nid_mask);
-        }
-    }
-    else if ((uvm_va_policy_is_read_duplicate(policy, va_space) ||
-              (uvm_id_equal(policy->preferred_location, id) &&
-               !is_uvm_fault_force_sysmem_set() &&
-               !uvm_hmm_must_use_sysmem(block, va_block_context->hmm.vma))) &&
+    if ((uvm_va_policy_is_read_duplicate(policy) ||
+         (uvm_id_equal(policy->preferred_location, id) &&
+          !is_uvm_fault_force_sysmem_set() &&
+          !uvm_hmm_must_use_sysmem(block, va_block_context->hmm.vma))) &&
              uvm_processor_has_memory(id)) {
         // When operating under read-duplication we should only map the local
         // processor to cause fault-and-duplicate of remote pages.
@@ -8610,6 +8458,9 @@ NV_STATUS uvm_va_block_map(uvm_va_block_t *va_block,
     UVM_ASSERT(new_prot < UVM_PROT_MAX);
     uvm_assert_mutex_locked(&va_block->lock);
 
+    if (g_uvm_global.ats.enabled && uvm_va_space_ats_unset(va_space) && !g_uvm_global.cdmm_enabled)
+        uvm_va_space_ats_set(va_space, UVM_ATS_VA_SPACE_ATS_SUPPORTED);
+
     // Mapping is not supported on the eviction path that doesn't hold the VA
     // space lock.
     uvm_assert_rwsem_locked(&va_space->lock);
@@ -8630,12 +8481,12 @@ NV_STATUS uvm_va_block_map(uvm_va_block_t *va_block,
 
         gpu = uvm_gpu_get(id);
 
-        // Although this GPU UUID is registered in the VA space, it might not have a
-        // GPU VA space registered.
+        // Although this GPU UUID is registered in the VA space, it might not
+        // have a GPU VA space registered.
         if (!uvm_gpu_va_space_get(va_space, gpu))
             return NV_OK;
 
-        gpu_state = block_gpu_state_get_alloc(va_block, gpu);
+        gpu_state = uvm_va_block_gpu_state_get_alloc(va_block, gpu);
         if (!gpu_state)
             return NV_ERR_NO_MEMORY;
 
@@ -8715,6 +8566,87 @@ NV_STATUS uvm_va_block_map(uvm_va_block_t *va_block,
 
     uvm_processor_mask_cache_free(allowed_destinations);
     uvm_kvfree(allowed_nid_destinations);
+
+    return status;
+}
+
+NV_STATUS uvm_va_block_map_egm(uvm_va_block_t *va_block, uvm_parent_gpu_t *gpu)
+{
+    int nid;
+    NV_STATUS status = NV_OK;
+
+    uvm_mutex_lock(&va_block->lock);
+
+    // A future optimization would be to go through all peer GPUs and check if
+    // there are any existing mappings to SYSMEM pages on the NUMA node
+    // connected to this GPU.
+    // If so, unmap them and remap them as EGM mappings.
+    // TODO: 6211372: Unmap/remap existing SYSMEM mappings.
+    for_each_possible_uvm_node (nid) {
+        uvm_cpu_chunk_t *chunk;
+        uvm_page_index_t page_index;
+
+        for_each_cpu_chunk_in_block (chunk, page_index, va_block, nid) {
+            if (nid == gpu->closest_cpu_numa_node) {
+                status = uvm_cpu_chunk_map_gpu_egm(chunk, gpu);
+                if (status != NV_OK)
+                    goto done;
+            }
+        }
+    }
+
+done:
+    uvm_mutex_unlock(&va_block->lock);
+    return status;
+}
+
+NV_STATUS uvm_va_block_migrate_map_mapped_pages(uvm_va_block_t *va_block,
+                                                uvm_va_block_retry_t *va_block_retry,
+                                                uvm_va_block_context_t *va_block_context,
+                                                uvm_va_block_region_t region,
+                                                uvm_processor_id_t dest_id,
+                                                UvmEventMapRemoteCause cause)
+{
+    uvm_prot_t prot;
+    uvm_page_index_t page_index;
+    NV_STATUS status = NV_OK;
+    const uvm_page_mask_t *pages_mapped_on_destination = uvm_va_block_map_mask_get(va_block, dest_id);
+
+    for (prot = UVM_PROT_READ_ONLY; prot <= UVM_PROT_READ_WRITE_ATOMIC; ++prot)
+        va_block_context->mask_by_prot[prot - 1].count = 0;
+
+    // Only map those pages that are not already mapped on destination
+    for_each_va_block_unset_page_in_region_mask (page_index, pages_mapped_on_destination, region) {
+        prot = uvm_va_block_page_compute_highest_permission(va_block, va_block_context, dest_id, page_index);
+        if (prot == UVM_PROT_NONE)
+            continue;
+
+        if (va_block_context->mask_by_prot[prot - 1].count++ == 0)
+            uvm_page_mask_zero(&va_block_context->mask_by_prot[prot - 1].page_mask);
+
+        uvm_page_mask_set(&va_block_context->mask_by_prot[prot - 1].page_mask, page_index);
+    }
+
+    for (prot = UVM_PROT_READ_ONLY; prot <= UVM_PROT_READ_WRITE_ATOMIC; ++prot) {
+        if (va_block_context->mask_by_prot[prot - 1].count == 0)
+            continue;
+
+        // We pass UvmEventMapRemoteCauseInvalid since the destination processor
+        // of a migration will never be mapped remotely
+        status = uvm_va_block_map(va_block,
+                                  va_block_context,
+                                  dest_id,
+                                  region,
+                                  &va_block_context->mask_by_prot[prot - 1].page_mask,
+                                  prot,
+                                  cause,
+                                  &va_block->tracker);
+        if (status != NV_OK)
+            break;
+
+        // Whoever added the other mapping(s) should have already added
+        // SetAccessedBy processors
+    }
 
     return status;
 }
@@ -8940,10 +8872,6 @@ NV_STATUS uvm_va_block_revoke_prot(uvm_va_block_t *va_block,
     }
 
     gpu = uvm_gpu_get(id);
-
-    // UVM-Lite GPUs should never have access revoked
-    UVM_ASSERT_MSG(!uvm_processor_mask_test(block_get_uvm_lite_gpus(va_block), gpu->id),
-                   "GPU %s\n", uvm_gpu_name(gpu));
 
     // Return early if there are no mappings for the GPU present in the block
     if (!uvm_processor_mask_test(&va_block->mapped, gpu->id))
@@ -9190,7 +9118,7 @@ NV_STATUS uvm_va_block_add_gpu_va_space(uvm_va_block_t *va_block, uvm_gpu_va_spa
 {
     uvm_assert_mutex_locked(&va_block->lock);
 
-    if (!gpu_va_space->ats.enabled || !va_block->cpu.ever_mapped)
+    if (!gpu_va_space->ats.enabled || !va_block->cpu.ever_mapped || uvm_va_block_is_hmm(va_block))
         return NV_OK;
 
     // Pre-populate PDEs down to PDE1 for all GPU VA spaces on ATS systems. See
@@ -9229,7 +9157,7 @@ void uvm_va_block_remove_gpu_va_space(uvm_va_block_t *va_block,
 
     // Reset the page tables if other allocations could reuse them
     if (!block_gpu_supports_2m(va_block, gpu) &&
-        !bitmap_empty(gpu_state->big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK)) {
+        !bitmap_empty(gpu_state->big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK)) {
 
         status = uvm_push_begin_acquire(gpu->channel_manager,
                                         UVM_CHANNEL_TYPE_MEMOPS,
@@ -9284,7 +9212,7 @@ void uvm_va_block_remove_gpu_va_space(uvm_va_block_t *va_block,
     gpu_state->initialized_big = false;
     gpu_state->activated_big = false;
     gpu_state->activated_4k = false;
-    bitmap_zero(gpu_state->big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+    bitmap_zero(gpu_state->big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
 
     UVM_ASSERT(block_check_mappings(va_block, block_context));
 }
@@ -9324,7 +9252,8 @@ static void block_unmap_gpu_egm_mappings(uvm_va_block_t *va_block,
     uvm_va_block_context_t *block_context = uvm_va_space_block_context(va_space, NULL);
     uvm_va_block_gpu_state_t *gpu_state0 = uvm_va_block_gpu_state_get(va_block, gpu0->id);
 
-    if (gpu1->parent->egm.enabled && uvm_va_space_single_gpu_in_parent(va_space, gpu1->parent) && gpu_state0) {
+    if (uvm_parent_gpu_egm_enabled(gpu1->parent) && uvm_va_space_single_gpu_in_parent(va_space, gpu1->parent) &&
+        gpu_state0) {
         uvm_page_mask_t *unmap_page_mask = &block_context->caller_page_mask;
         const uvm_page_mask_t *resident0 = uvm_va_block_resident_mask_get(va_block, gpu0->id, NUMA_NO_NODE);
         const uvm_page_mask_t *resident1 = uvm_va_block_resident_mask_get(va_block,
@@ -9341,6 +9270,11 @@ static void block_unmap_gpu_egm_mappings(uvm_va_block_t *va_block,
                                nvstatusToString(status),
                                uvm_gpu_name(gpu0));
             }
+
+            uvm_page_mask_andnot(&gpu_state0->egm_pages, &gpu_state0->egm_pages, unmap_page_mask);
+
+            // Unlike legacy EGM, we have to destory all CPU chunk remote EGM
+            // mappings since the routing GPU is going away.
         }
     }
 }
@@ -9404,40 +9338,6 @@ void uvm_va_block_disable_peer(uvm_va_block_t *va_block, uvm_gpu_t *gpu0, uvm_gp
     status = uvm_tracker_wait_deinit(&tracker);
     if (status != NV_OK)
         UVM_ASSERT(status == uvm_global_get_status());
-}
-
-void uvm_va_block_unmap_preferred_location_uvm_lite(uvm_va_block_t *va_block, uvm_gpu_t *gpu)
-{
-    NV_STATUS status;
-    uvm_va_range_managed_t *managed_range = va_block->managed_range;
-    uvm_va_space_t *va_space = uvm_va_block_get_va_space(va_block);
-    uvm_va_block_context_t *block_context = uvm_va_space_block_context(va_space, NULL);
-    uvm_va_block_region_t region = uvm_va_block_region_from_block(va_block);
-
-    uvm_assert_mutex_locked(&va_block->lock);
-    UVM_ASSERT(uvm_processor_mask_test(&managed_range->va_range.uvm_lite_gpus, gpu->id));
-
-    // If the GPU doesn't have GPU state then nothing could be mapped.
-    if (!uvm_va_block_gpu_state_get(va_block, gpu->id))
-        return;
-
-    // In UVM-Lite mode, mappings to the preferred location are not tracked
-    // directly, so just unmap the whole block.
-    status = uvm_va_block_unmap(va_block, block_context, gpu->id, region, NULL, &va_block->tracker);
-    if (status != NV_OK) {
-        // Unmapping the whole block should not cause page splits so any failure
-        // should be the result of a system-fatal error.
-        UVM_ASSERT_MSG(status == uvm_global_get_status(),
-                       "Unmapping failed: %s, GPU %s\n",
-                       nvstatusToString(status), uvm_gpu_name(gpu));
-    }
-
-    status = uvm_tracker_wait(&va_block->tracker);
-    if (status != NV_OK) {
-        UVM_ASSERT_MSG(status == uvm_global_get_status(),
-                       "Unmapping failed: %s, GPU %s\n",
-                       nvstatusToString(status), uvm_gpu_name(gpu));
-    }
 }
 
 // Evict pages from the GPU by moving each resident region to the CPU
@@ -9542,20 +9442,6 @@ void uvm_va_block_unregister_gpu(uvm_va_block_t *va_block, uvm_gpu_t *gpu, struc
     uvm_mutex_unlock(&va_block->lock);
 }
 
-static void block_mark_region_cpu_dirty(uvm_va_block_t *va_block, uvm_va_block_region_t region)
-{
-    uvm_page_index_t page_index;
-    uvm_page_mask_t *resident_mask;
-
-    uvm_assert_mutex_locked(&va_block->lock);
-    resident_mask = uvm_va_block_resident_mask_get(va_block, UVM_ID_CPU, NUMA_NO_NODE);
-    for_each_va_block_page_in_region_mask(page_index, resident_mask, region) {
-        int nid = block_get_page_node_residency(va_block, page_index);
-        UVM_ASSERT(nid != NUMA_NO_NODE);
-        block_mark_cpu_page_dirty(va_block, page_index, nid);
-    }
-}
-
 // Tears down everything within the block, but doesn't free the block itself.
 // Note that when uvm_va_block_kill is called, this is called twice: once for
 // the initial kill itself, then again when the block's ref count is eventually
@@ -9628,13 +9514,7 @@ static void block_kill(uvm_va_block_t *block)
         uvm_va_block_cpu_node_state_t *node_state = block_node_state_get(block, nid);
 
         for_each_cpu_chunk_in_block_safe(chunk, page_index, next_page_index, block, nid) {
-            // be conservative.
-            // Tell the OS we wrote to the page because we sometimes clear the dirty
-            // bit after writing to it. HMM dirty flags are managed by the kernel.
-            if (!uvm_va_block_is_hmm(block))
-                uvm_cpu_chunk_mark_dirty(chunk, 0);
-
-            uvm_cpu_chunk_remove_from_block(block, nid, page_index);
+            uvm_cpu_chunk_remove_from_block(block, chunk, nid, page_index);
             uvm_cpu_chunk_free(chunk);
         }
 
@@ -9698,13 +9578,12 @@ void uvm_va_block_kill(uvm_va_block_t *va_block)
 static void block_gpu_release_region(uvm_va_block_t *va_block,
                                      uvm_gpu_id_t gpu_id,
                                      uvm_va_block_gpu_state_t *gpu_state,
-                                     uvm_page_mask_t *page_mask,
                                      uvm_va_block_region_t region)
 {
     uvm_page_index_t page_index;
     uvm_gpu_t *gpu = uvm_gpu_get(gpu_id);
 
-    for_each_va_block_page_in_region_mask(page_index, page_mask, region) {
+    for_each_va_block_page_in_region(page_index, region) {
         size_t chunk_index = block_gpu_chunk_index(va_block, gpu, page_index, NULL);
         uvm_gpu_chunk_t *gpu_chunk = gpu_state->chunks[chunk_index];
 
@@ -9749,7 +9628,7 @@ void uvm_va_block_munmap_region(uvm_va_block_t *va_block,
             uvm_processor_mask_clear(&va_block->evicted_gpus, gpu_id);
 
         if (gpu_state->chunks) {
-            block_gpu_release_region(va_block, gpu_id, gpu_state, NULL, region);
+            block_gpu_release_region(va_block, gpu_id, gpu_state, region);
 
             // TODO: bug 3660922: Need to update the read duplicated pages mask
             // when read duplication is supported for HMM.
@@ -9769,9 +9648,8 @@ static NV_STATUS block_split_presplit_ptes_gpu(uvm_va_block_t *existing, uvm_va_
     uvm_va_block_gpu_state_t *existing_gpu_state = uvm_va_block_gpu_state_get(existing, gpu->id);
     uvm_va_space_t *va_space = uvm_va_block_get_va_space(existing);
     uvm_va_block_context_t *block_context = uvm_va_space_block_context(va_space, NULL);
-    NvU64 big_page_size = uvm_va_block_gpu_big_page_size(existing, gpu);
     NvU64 alloc_sizes;
-    DECLARE_BITMAP(new_big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+    DECLARE_BITMAP(new_big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
     uvm_page_index_t new_start_page_index = uvm_va_block_cpu_page_index(existing, new->start);
     size_t big_page_index;
     uvm_push_t push;
@@ -9786,13 +9664,13 @@ static NV_STATUS block_split_presplit_ptes_gpu(uvm_va_block_t *existing, uvm_va_
             !existing_gpu_state->page_table_range_4k.table)
             return NV_OK;
 
-        alloc_sizes = big_page_size;
-        bitmap_fill(new_big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+        alloc_sizes = UVM_BIG_PAGE_SIZE;
+        bitmap_fill(new_big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
 
-        if (!IS_ALIGNED(new->start, big_page_size)) {
+        if (!IS_ALIGNED(new->start, UVM_BIG_PAGE_SIZE)) {
             alloc_sizes |= UVM_PAGE_SIZE_4K;
 
-            big_page_index = uvm_va_block_big_page_index(existing, new_start_page_index, big_page_size);
+            big_page_index = uvm_va_block_big_page_index(existing, new_start_page_index);
             __clear_bit(big_page_index, new_big_ptes);
         }
 
@@ -9813,13 +9691,13 @@ static NV_STATUS block_split_presplit_ptes_gpu(uvm_va_block_t *existing, uvm_va_
         block_gpu_split_2m(existing, block_context, gpu, new_big_ptes, &push);
     }
     else {
-        big_page_index = uvm_va_block_big_page_index(existing, new_start_page_index, big_page_size);
+        big_page_index = uvm_va_block_big_page_index(existing, new_start_page_index);
 
         // If the split point is on a big page boundary, or if the split point
         // is not currently covered by a big PTE, we don't have to split
         // anything.
-        if (IS_ALIGNED(new->start, big_page_size) ||
-            big_page_index == MAX_BIG_PAGES_PER_UVM_VA_BLOCK ||
+        if (IS_ALIGNED(new->start, UVM_BIG_PAGE_SIZE) ||
+            big_page_index == UVM_BIG_PAGES_PER_UVM_VA_BLOCK ||
             !test_bit(big_page_index, existing_gpu_state->big_ptes))
             return NV_OK;
 
@@ -9827,7 +9705,7 @@ static NV_STATUS block_split_presplit_ptes_gpu(uvm_va_block_t *existing, uvm_va_
         if (status != NV_OK)
             return status;
 
-        bitmap_zero(new_big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+        bitmap_zero(new_big_ptes, UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
         __set_bit(big_page_index, new_big_ptes);
 
         status = uvm_push_begin_acquire(gpu->channel_manager,
@@ -10017,7 +9895,7 @@ static NV_STATUS block_split_cpu_chunk_to_64k(uvm_va_block_t *block, int nid)
         return status;
     }
 
-    bitmap_fill(mixed->big_chunks, MAX_BIG_CPU_CHUNK_SLOTS_PER_UVM_VA_BLOCK);
+    bitmap_fill(mixed->big_chunks, UVM_BIG_CPU_CHUNK_SLOTS_PER_UVM_VA_BLOCK);
     node_state->chunks = (unsigned long)mixed | UVM_CPU_CHUNK_STORAGE_MIXED;
 
     return status;
@@ -10038,7 +9916,7 @@ static NV_STATUS block_split_cpu_chunk_to_4k(uvm_va_block_t *block, uvm_page_ind
 
     mixed = uvm_cpu_storage_get_ptr(node_state);
     slot_index = compute_slot_index(block, page_index);
-    small_chunks = uvm_kvmalloc_zero(sizeof(*small_chunks) * MAX_SMALL_CHUNKS_PER_BIG_SLOT);
+    small_chunks = uvm_kvmalloc_zero(sizeof(*small_chunks) * UVM_SMALL_CHUNKS_PER_BIG_SLOT);
     if (!small_chunks)
         return NV_ERR_NO_MEMORY;
 
@@ -10059,15 +9937,7 @@ static NV_STATUS block_split_cpu_chunk_one(uvm_va_block_t *block, uvm_page_index
     uvm_cpu_chunk_t *chunk = uvm_cpu_chunk_get_chunk_for_page(block, nid, page_index);
     uvm_chunk_size_t chunk_size = uvm_cpu_chunk_get_size(chunk);
     uvm_chunk_size_t new_size;
-    uvm_gpu_t *gpu;
-    NvU64 gpu_mapping_addr;
-    uvm_processor_mask_t *gpu_split_mask;
-    uvm_gpu_id_t id;
     NV_STATUS status;
-
-    gpu_split_mask = uvm_processor_mask_cache_alloc();
-    if (!gpu_split_mask)
-        return NV_ERR_NO_MEMORY;
 
     if (chunk_size == UVM_CHUNK_SIZE_2M)
         new_size = UVM_CHUNK_SIZE_64K;
@@ -10076,44 +9946,10 @@ static NV_STATUS block_split_cpu_chunk_one(uvm_va_block_t *block, uvm_page_index
 
     UVM_ASSERT(IS_ALIGNED(chunk_size, new_size));
 
-    uvm_processor_mask_zero(gpu_split_mask);
-    for_each_gpu_id(id) {
-        if (!uvm_va_block_gpu_state_get(block, id))
-            continue;
-
-        gpu = uvm_gpu_get(id);
-
-        // If the parent chunk has not been mapped, there is nothing to split.
-        gpu_mapping_addr = uvm_cpu_chunk_get_gpu_phys_addr(chunk, gpu);
-        if (gpu_mapping_addr == 0)
-            continue;
-
-        status = uvm_pmm_sysmem_mappings_split_gpu_mappings(&gpu->pmm_reverse_sysmem_mappings,
-                                                            gpu_mapping_addr,
-                                                            new_size);
-        if (status != NV_OK)
-            goto merge;
-
-        uvm_processor_mask_set(gpu_split_mask, id);
-    }
-
     if (new_size == UVM_CHUNK_SIZE_64K)
         status = block_split_cpu_chunk_to_64k(block, nid);
     else
         status = block_split_cpu_chunk_to_4k(block, page_index, nid);
-
-    if (status != NV_OK) {
-merge:
-        for_each_gpu_id_in_mask(id, gpu_split_mask) {
-            gpu = uvm_gpu_get(id);
-            gpu_mapping_addr = uvm_cpu_chunk_get_gpu_phys_addr(chunk, gpu);
-            uvm_pmm_sysmem_mappings_merge_gpu_mappings(&gpu->pmm_reverse_sysmem_mappings,
-                                                       gpu_mapping_addr,
-                                                       chunk_size);
-        }
-    }
-
-    uvm_processor_mask_cache_free(gpu_split_mask);
 
     return status;
 }
@@ -10141,11 +9977,11 @@ static NV_STATUS block_prealloc_cpu_chunk_storage(uvm_va_block_t *existing, uvm_
 
     slot_offset = compute_slot_index(existing, uvm_va_block_cpu_page_index(existing, new->start));
     existing_slot = slot_offset;
-    for_each_clear_bit_from(existing_slot, existing_mixed->big_chunks, MAX_BIG_CPU_CHUNK_SLOTS_PER_UVM_VA_BLOCK) {
+    for_each_clear_bit_from(existing_slot, existing_mixed->big_chunks, UVM_BIG_CPU_CHUNK_SLOTS_PER_UVM_VA_BLOCK) {
         size_t new_slot = existing_slot - slot_offset;
 
         if (existing_mixed->slots[existing_slot]) {
-            uvm_cpu_chunk_t **small_chunks = uvm_kvmalloc_zero(sizeof(*small_chunks) * MAX_SMALL_CHUNKS_PER_BIG_SLOT);
+            uvm_cpu_chunk_t **small_chunks = uvm_kvmalloc_zero(sizeof(*small_chunks) * UVM_SMALL_CHUNKS_PER_BIG_SLOT);
 
             if (!small_chunks) {
                 status = NV_ERR_NO_MEMORY;
@@ -10180,7 +10016,7 @@ static void block_free_cpu_chunk_storage(uvm_va_block_t *block, int nid)
 
         UVM_ASSERT(uvm_cpu_storage_get_type(node_state) == UVM_CPU_CHUNK_STORAGE_MIXED);
         mixed = uvm_cpu_storage_get_ptr(node_state);
-        for (slot_index = 0; slot_index < MAX_BIG_CPU_CHUNK_SLOTS_PER_UVM_VA_BLOCK; slot_index++)
+        for (slot_index = 0; slot_index < UVM_BIG_CPU_CHUNK_SLOTS_PER_UVM_VA_BLOCK; slot_index++)
             uvm_kvfree(mixed->slots[slot_index]);
 
         uvm_kvfree(mixed);
@@ -10259,7 +10095,7 @@ static void block_merge_cpu_chunks_to_2m(uvm_va_block_t *block, uvm_page_index_t
     uvm_cpu_chunk_t *merged_chunk;
 
     UVM_ASSERT(uvm_cpu_storage_get_type(node_state) == UVM_CPU_CHUNK_STORAGE_MIXED);
-    UVM_ASSERT(bitmap_full(mixed->big_chunks, MAX_BIG_CPU_CHUNK_SLOTS_PER_UVM_VA_BLOCK));
+    UVM_ASSERT(bitmap_full(mixed->big_chunks, UVM_BIG_CPU_CHUNK_SLOTS_PER_UVM_VA_BLOCK));
 
     merged_chunk = uvm_cpu_chunk_merge(big_chunks);
     node_state->chunks = (unsigned long)merged_chunk | UVM_CPU_CHUNK_STORAGE_CHUNK;
@@ -10269,7 +10105,6 @@ static void block_merge_cpu_chunks_to_2m(uvm_va_block_t *block, uvm_page_index_t
 static void block_merge_cpu_chunks_one(uvm_va_block_t *block, uvm_page_index_t page_index, int nid)
 {
     uvm_cpu_chunk_t *chunk = uvm_cpu_chunk_get_chunk_for_page(block, nid, page_index);
-    uvm_gpu_id_t id;
 
     if (!chunk)
         return;
@@ -10280,25 +10115,6 @@ static void block_merge_cpu_chunks_one(uvm_va_block_t *block, uvm_page_index_t p
     else {
         UVM_ASSERT(uvm_cpu_chunk_get_size(chunk) == UVM_CHUNK_SIZE_64K);
         block_merge_cpu_chunks_to_2m(block, page_index, nid);
-    }
-
-    chunk = uvm_cpu_chunk_get_chunk_for_page(block, nid, page_index);
-
-    for_each_gpu_id(id) {
-        NvU64 gpu_mapping_addr;
-        uvm_gpu_t *gpu;
-
-        if (!uvm_va_block_gpu_state_get(block, id))
-            continue;
-
-        gpu = uvm_gpu_get(id);
-        gpu_mapping_addr = uvm_cpu_chunk_get_gpu_phys_addr(chunk, gpu);
-        if (gpu_mapping_addr == 0)
-            continue;
-
-        uvm_pmm_sysmem_mappings_merge_gpu_mappings(&gpu->pmm_reverse_sysmem_mappings,
-                                                   gpu_mapping_addr,
-                                                   uvm_cpu_chunk_get_size(chunk));
     }
 }
 
@@ -10382,7 +10198,7 @@ static NV_STATUS block_split_preallocate_no_retry(uvm_va_block_t *existing, uvm_
         if (status != NV_OK)
             goto error;
 
-        if (!block_gpu_state_get_alloc(new, gpu)) {
+        if (!uvm_va_block_gpu_state_get_alloc(new, gpu)) {
             status = NV_ERR_NO_MEMORY;
             goto error;
         }
@@ -10392,8 +10208,8 @@ static NV_STATUS block_split_preallocate_no_retry(uvm_va_block_t *existing, uvm_
     if (block_test && block_test->inject_split_error) {
         block_test->inject_split_error = false;
         if (!uvm_va_block_is_hmm(existing)) {
-            UVM_ASSERT(existing->managed_range->va_range.inject_split_error);
-            existing->managed_range->va_range.inject_split_error = false;
+            UVM_ASSERT(existing->managed_range->inject_split_error);
+            existing->managed_range->inject_split_error = false;
         }
         status = NV_ERR_NO_MEMORY;
         goto error;
@@ -10556,7 +10372,7 @@ static void block_split_cpu(uvm_va_block_t *existing, uvm_va_block_t *new)
             uvm_page_index_t new_chunk_page_index;
             NV_STATUS status;
 
-            uvm_cpu_chunk_remove_from_block(existing, nid, page_index);
+            uvm_cpu_chunk_remove_from_block(existing, chunk, nid, page_index);
 
             // The chunk has to be adjusted for the new block before inserting it.
             new_chunk_page_index = page_index - split_page_index;
@@ -10687,11 +10503,6 @@ static void block_copy_split_gpu_chunks(uvm_va_block_t *existing, uvm_va_block_t
         if (new_gpu_state->chunks[i]) {
             UVM_ASSERT(new_gpu_state->chunks[i]->va_block == existing);
             new_gpu_state->chunks[i]->va_block = new;
-
-            // Adjust the page_index within the VA block for the new subchunks in
-            // the new VA block
-            UVM_ASSERT(new_gpu_state->chunks[i]->va_block_page_index >= split_page_index);
-            new_gpu_state->chunks[i]->va_block_page_index -= split_page_index;
         }
     }
 
@@ -10717,9 +10528,6 @@ static void block_split_gpu(uvm_va_block_t *existing, uvm_va_block_t *new, uvm_g
     size_t new_pages = uvm_va_block_num_cpu_pages(new);
     size_t existing_pages, existing_pages_4k, existing_pages_big, new_pages_big;
     uvm_pte_bits_gpu_t pte_bit;
-    uvm_cpu_chunk_t *cpu_chunk;
-    uvm_page_index_t page_index;
-    int nid;
 
     if (!existing_gpu_state)
         return;
@@ -10727,19 +10535,9 @@ static void block_split_gpu(uvm_va_block_t *existing, uvm_va_block_t *new, uvm_g
     gpu = uvm_gpu_get(gpu_id);
     UVM_ASSERT(new_gpu_state);
 
-    new_gpu_state->force_4k_ptes = existing_gpu_state->force_4k_ptes;
-
     UVM_ASSERT(PAGE_ALIGNED(new->start));
     UVM_ASSERT(PAGE_ALIGNED(existing->start));
     existing_pages = (new->start - existing->start) / PAGE_SIZE;
-
-    for_each_possible_uvm_node(nid) {
-        for_each_cpu_chunk_in_block(cpu_chunk, page_index, new, nid) {
-            uvm_pmm_sysmem_mappings_reparent_gpu_mapping(&gpu->pmm_reverse_sysmem_mappings,
-                                                         uvm_cpu_chunk_get_gpu_phys_addr(cpu_chunk, gpu),
-                                                         new);
-        }
-    }
 
     block_copy_split_gpu_chunks(existing, new, gpu);
 
@@ -10749,21 +10547,21 @@ static void block_split_gpu(uvm_va_block_t *existing, uvm_va_block_t *new, uvm_g
                           new_pages);
 
     for (pte_bit = 0; pte_bit < UVM_PTE_BITS_GPU_MAX; pte_bit++) {
-        block_split_page_mask(&existing_gpu_state->pte_bits[pte_bit], existing_pages,
-                              &new_gpu_state->pte_bits[pte_bit], new_pages);
+        block_split_page_mask(&existing_gpu_state->pte_bits[pte_bit],
+                              existing_pages,
+                              &new_gpu_state->pte_bits[pte_bit],
+                              new_pages);
     }
 
     // Adjust page table ranges.
     gpu_va_space = uvm_gpu_va_space_get(va_space, gpu);
     if (gpu_va_space) {
         if (existing_gpu_state->page_table_range_big.table) {
-            NvU64 big_page_size = uvm_va_block_gpu_big_page_size(existing, gpu);
-
             // existing's end has not been adjusted yet
-            existing_pages_big = range_num_big_pages(existing->start, new->start - 1, big_page_size);
+            existing_pages_big = range_num_big_pages(existing->start, new->start - 1);
 
             // Take references on all big pages covered by new
-            new_pages_big = uvm_va_block_num_big_pages(new, big_page_size);
+            new_pages_big = uvm_va_block_num_big_pages(new);
             if (new_pages_big) {
                 uvm_page_table_range_get_upper(&gpu_va_space->page_tables,
                                                &existing_gpu_state->page_table_range_big,
@@ -10775,8 +10573,8 @@ static void block_split_gpu(uvm_va_block_t *existing, uvm_va_block_t *new, uvm_g
                 // Get the top N bits from existing's mask to handle that.
                 bitmap_shift_right(new_gpu_state->big_ptes,
                                    existing_gpu_state->big_ptes,
-                                   uvm_va_block_num_big_pages(existing, big_page_size) - new_pages_big,
-                                   MAX_BIG_PAGES_PER_UVM_VA_BLOCK);
+                                   uvm_va_block_num_big_pages(existing) - new_pages_big,
+                                   UVM_BIG_PAGES_PER_UVM_VA_BLOCK);
 
                 new_gpu_state->initialized_big = existing_gpu_state->initialized_big;
             }
@@ -10796,7 +10594,7 @@ static void block_split_gpu(uvm_va_block_t *existing, uvm_va_block_t *new, uvm_g
 
             bitmap_clear(existing_gpu_state->big_ptes,
                          existing_pages_big,
-                         MAX_BIG_PAGES_PER_UVM_VA_BLOCK - existing_pages_big);
+                         UVM_BIG_PAGES_PER_UVM_VA_BLOCK - existing_pages_big);
         }
 
         if (existing_gpu_state->page_table_range_4k.table) {
@@ -10952,6 +10750,11 @@ NV_STATUS uvm_va_block_split_locked(uvm_va_block_t *existing_va_block,
                           uvm_va_block_num_cpu_pages(existing_va_block),
                           &new_block->read_duplicated_pages,
                           uvm_va_block_num_cpu_pages(new_block));
+    block_split_page_mask(&existing_va_block->discarded_pages,
+                          uvm_va_block_num_cpu_pages(existing_va_block),
+                          &new_block->discarded_pages,
+                          uvm_va_block_num_cpu_pages(new_block));
+    uvm_processor_mask_copy(&new_block->ever_fully_resident, &existing_va_block->ever_fully_resident);
 
     if (!uvm_va_block_is_hmm(existing_va_block)) {
         block_split_page_mask(&existing_va_block->maybe_mapped_pages,
@@ -10992,11 +10795,7 @@ out:
 static bool block_region_might_read_duplicate(uvm_va_block_t *va_block,
                                               uvm_va_block_region_t region)
 {
-    uvm_va_space_t *va_space = uvm_va_block_get_va_space(va_block);
     uvm_va_range_managed_t *managed_range = va_block->managed_range;
-
-    if (!uvm_va_space_can_read_duplicate(va_space, NULL))
-        return false;
 
     // TODO: Bug 3660922: need to implement HMM read duplication support.
     if (uvm_va_block_is_hmm(va_block) ||
@@ -11051,8 +10850,6 @@ static uvm_prot_t compute_new_permission(uvm_va_block_t *va_block,
 
         // Only check if there are no faultable processors in the revoke
         // processors mask.
-        uvm_processor_mask_and(revoke_processors, revoke_processors, &va_space->faultable_processors);
-
         if (uvm_processor_mask_empty(revoke_processors))
             new_prot = UVM_PROT_READ_WRITE;
     }
@@ -11060,6 +10857,16 @@ static uvm_prot_t compute_new_permission(uvm_va_block_t *va_block,
     if (logical_prot == UVM_PROT_READ_WRITE_ATOMIC && new_prot == UVM_PROT_READ_WRITE) {
         if (uvm_processor_mask_test(&va_space->has_native_atomics[uvm_id_value(new_residency)], fault_processor_id))
             new_prot = UVM_PROT_READ_WRITE_ATOMIC;
+    }
+
+    // The logic above could set new_prot to a protection higher than
+    // UVM_PROT_READ_ONLY even if the access type is a read.
+    //
+    // However, discarded pages are only mapped as RO on read faults.
+    if (access_type <= UVM_FAULT_ACCESS_TYPE_READ &&
+        new_prot > UVM_PROT_READ_ONLY &&
+        uvm_page_mask_test(&va_block->discarded_pages, page_index)) {
+        new_prot = UVM_PROT_READ_ONLY;
     }
 
     return new_prot;
@@ -11131,16 +10938,6 @@ static NV_STATUS do_block_add_mappings_after_migration(uvm_va_block_t *va_block,
     // Map the rest of processors
     for_each_id_in_mask(map_processor_id, map_processors_local) {
         UvmEventMapRemoteCause cause = UvmEventMapRemoteCausePolicy;
-        uvm_prot_t final_map_prot;
-        bool map_processor_has_enabled_system_wide_atomics =
-            uvm_processor_mask_test(&va_space->system_wide_atomics_enabled_processors, map_processor_id);
-
-        // Write mappings from processors with disabled system-wide atomics are
-        // treated like atomics
-        if (new_map_prot == UVM_PROT_READ_WRITE && !map_processor_has_enabled_system_wide_atomics)
-            final_map_prot = UVM_PROT_READ_WRITE_ATOMIC;
-        else
-            final_map_prot = new_map_prot;
 
         if (thrashing_processors && uvm_processor_mask_test(thrashing_processors, map_processor_id))
             cause = UvmEventMapRemoteCauseThrashing;
@@ -11150,7 +10947,7 @@ static NV_STATUS do_block_add_mappings_after_migration(uvm_va_block_t *va_block,
                                   map_processor_id,
                                   region,
                                   map_page_mask,
-                                  final_map_prot,
+                                  new_map_prot,
                                   cause,
                                   tracker);
         if (status != NV_OK)
@@ -11174,8 +10971,6 @@ NV_STATUS uvm_va_block_add_mappings_after_migration(uvm_va_block_t *va_block,
 {
     NV_STATUS tracker_status, status = NV_OK;
     uvm_processor_mask_t *map_other_processors = NULL;
-    uvm_processor_mask_t *map_uvm_lite_gpus = NULL;
-    uvm_processor_id_t map_processor_id;
     uvm_va_space_t *va_space = uvm_va_block_get_va_space(va_block);
     const uvm_page_mask_t *final_page_mask = map_page_mask;
     uvm_tracker_t local_tracker = UVM_TRACKER_INIT();
@@ -11190,16 +10985,10 @@ NV_STATUS uvm_va_block_add_mappings_after_migration(uvm_va_block_t *va_block,
         goto out;
     }
 
-    map_uvm_lite_gpus = uvm_processor_mask_cache_alloc();
-    if (!map_uvm_lite_gpus) {
-        status = NV_ERR_NO_MEMORY;
-        goto out;
-    }
-
     // Read duplication takes precedence over SetAccessedBy.
     //
     // Exclude ranges with read duplication set...
-    if (uvm_va_policy_is_read_duplicate(policy, va_space)) {
+    if (uvm_va_policy_is_read_duplicate(policy)) {
         status = NV_OK;
         goto out;
     }
@@ -11229,8 +11018,13 @@ NV_STATUS uvm_va_block_add_mappings_after_migration(uvm_va_block_t *va_block,
     // automatic mapping should be determined by the resident NUMA node
     // rather than system wide.
     if (uvm_va_space_has_integrated_gpu(va_space)) {
-        uvm_processor_mask_or(map_other_processors, map_other_processors, &va_space->registered_gpus);
-        uvm_processor_mask_set(map_other_processors, UVM_ID_CPU);
+        if (UVM_ID_IS_CPU(processor_id) || uvm_processor_mask_test(&va_space->integrated_gpus, processor_id)) {
+            uvm_processor_mask_t *mask = &va_space->scratch_processor_mask;
+
+            uvm_processor_mask_and(mask, &va_space->integrated_gpus, &va_space->registered_gpu_va_spaces);
+            uvm_processor_mask_or(map_other_processors, map_other_processors, mask);
+            uvm_processor_mask_set(map_other_processors, UVM_ID_CPU);
+        }
     }
 
     // Only processors that can access the new location must be considered
@@ -11247,55 +11041,6 @@ NV_STATUS uvm_va_block_add_mappings_after_migration(uvm_va_block_t *va_block,
         !uvm_id_equal(new_residency, preferred_location) &&
         uvm_processor_has_memory(preferred_location)) {
         uvm_processor_mask_clear(map_other_processors, preferred_location);
-    }
-
-    // Map the UVM-Lite GPUs if the new location is the preferred location. This
-    // will only create mappings on first touch. After that they're persistent
-    // so uvm_va_block_map will be a no-op.
-    uvm_processor_mask_and(map_uvm_lite_gpus, map_other_processors, block_get_uvm_lite_gpus(va_block));
-    if (!uvm_processor_mask_empty(map_uvm_lite_gpus) &&
-        uvm_va_policy_preferred_location_equal(policy, new_residency, va_block_context->make_resident.dest_nid)) {
-        for_each_id_in_mask (map_processor_id, map_uvm_lite_gpus) {
-            status = uvm_va_block_map(va_block,
-                                      va_block_context,
-                                      map_processor_id,
-                                      region,
-                                      final_page_mask,
-                                      UVM_PROT_READ_WRITE_ATOMIC,
-                                      UvmEventMapRemoteCauseCoherence,
-                                      &local_tracker);
-            if (status != NV_OK)
-                goto out;
-        }
-    }
-
-    uvm_processor_mask_andnot(map_other_processors, map_other_processors, block_get_uvm_lite_gpus(va_block));
-
-    // We can't map non-migratable pages to the CPU. If we have any, build a
-    // new mask of migratable pages and map the CPU separately.
-    if (uvm_processor_mask_test(map_other_processors, UVM_ID_CPU) &&
-        !uvm_range_group_all_migratable(va_space,
-                                        uvm_va_block_region_start(va_block, region),
-                                        uvm_va_block_region_end(va_block, region))) {
-        uvm_page_mask_t *migratable_mask = &va_block_context->mapping.migratable_mask;
-
-        uvm_range_group_migratable_page_mask(va_block, region, migratable_mask);
-        if (uvm_page_mask_and(migratable_mask, migratable_mask, final_page_mask)) {
-            status = do_block_add_mappings_after_migration(va_block,
-                                                           va_block_context,
-                                                           new_residency,
-                                                           processor_id,
-                                                           &g_uvm_processor_mask_cpu,
-                                                           region,
-                                                           migratable_mask,
-                                                           max_prot,
-                                                           thrashing_processors,
-                                                           &local_tracker);
-            if (status != NV_OK)
-                goto out;
-        }
-
-        uvm_processor_mask_clear(map_other_processors, UVM_ID_CPU);
     }
 
     status = do_block_add_mappings_after_migration(va_block,
@@ -11315,7 +11060,6 @@ out:
     tracker_status = uvm_tracker_add_tracker_safe(&va_block->tracker, &local_tracker);
     uvm_tracker_deinit(&local_tracker);
     uvm_processor_mask_cache_free(map_other_processors);
-    uvm_processor_mask_cache_free(map_uvm_lite_gpus);
 
     return status == NV_OK ? tracker_status : status;
 }
@@ -11329,8 +11073,12 @@ uvm_prot_t uvm_va_block_page_compute_highest_permission(uvm_va_block_t *va_block
     uvm_processor_mask_t *resident_processors = &va_block_context->scratch_processor_mask;
     NvU32 resident_processors_count;
 
-    if (uvm_processor_mask_test(block_get_uvm_lite_gpus(va_block), processor_id))
-        return UVM_PROT_READ_WRITE_ATOMIC;
+    // TODO: Bug 5841902
+    // There are several calls to uvm_va_block_is_hmm() which need to be removed
+    if (uvm_va_block_is_hmm(va_block))
+        return uvm_hmm_compute_mapping_prot(va_block,
+                                            processor_id,
+                                            page_index);
 
     uvm_va_block_page_resident_processors(va_block, page_index, resident_processors);
     resident_processors_count = uvm_processor_mask_get_count(resident_processors);
@@ -11379,10 +11127,6 @@ uvm_prot_t uvm_va_block_page_compute_highest_permission(uvm_va_block_t *va_block
 
         block_page_authorized_processors(va_block, page_index, UVM_PROT_READ_WRITE_ATOMIC, atomic_mappings);
 
-        // Exclude processors with system-wide atomics disabled from
-        // atomic_mappings
-        uvm_processor_mask_and(atomic_mappings, atomic_mappings, &va_space->system_wide_atomics_enabled_processors);
-
         // Exclude the processor for which the mapping protections are being
         // computed
         uvm_processor_mask_clear(atomic_mappings, processor_id);
@@ -11404,17 +11148,14 @@ uvm_prot_t uvm_va_block_page_compute_highest_permission(uvm_va_block_t *va_block
         // computed
         uvm_processor_mask_clear(write_mappings, processor_id);
 
-        // At this point, any processor with atomic mappings either has native
-        // atomics support to the processor with the resident copy or has
-        // disabled system-wide atomics. If the requesting processor has
-        // disabled system-wide atomics or has native atomics to that processor,
-        // we can map with ATOMIC privileges. Likewise, if there are no other
-        // processors with WRITE or ATOMIC mappings, we can map with ATOMIC
-        // privileges. For HMM, don't allow GPU atomic access to remote mapped
-        // system memory even if there are no write mappings since CPU access
-        // can be upgraded without notification.
-        if (!uvm_processor_mask_test(&va_space->system_wide_atomics_enabled_processors, processor_id) ||
-            uvm_processor_mask_test(&va_space->has_native_atomics[uvm_id_value(residency)], processor_id) ||
+        // At this point, any processor with atomic mappings has native atomics
+        // support to the processor with the resident copy and we can map with
+        // ATOMIC privileges. Likewise, if there are no other processors with
+        // WRITE or ATOMIC mappings, we can map with ATOMIC privileges.
+        // For HMM, don't allow GPU atomic access to remote mapped system memory
+        // even if there are no write mappings since CPU access can be upgraded
+        // without notification.
+        if (uvm_processor_mask_test(&va_space->has_native_atomics[uvm_id_value(residency)], processor_id) ||
             (uvm_processor_mask_empty(write_mappings) && !uvm_va_block_is_hmm(va_block))) {
             return UVM_PROT_READ_WRITE_ATOMIC;
         }
@@ -11431,20 +11172,13 @@ NV_STATUS uvm_va_block_add_mappings(uvm_va_block_t *va_block,
                                     UvmEventMapRemoteCause cause)
 {
     uvm_va_range_managed_t *managed_range = va_block->managed_range;
-    uvm_va_space_t *va_space = uvm_va_block_get_va_space(va_block);
     NV_STATUS status = NV_OK;
     uvm_page_index_t page_index;
-    uvm_range_group_range_iter_t iter;
     uvm_prot_t prot_to_map;
 
     if (UVM_ID_IS_CPU(processor_id) && !uvm_va_block_is_hmm(va_block)) {
         if (!uvm_va_range_vma_check(managed_range, va_block_context->mm))
             return NV_OK;
-
-        uvm_range_group_range_migratability_iter_first(va_space,
-                                                       uvm_va_block_region_start(va_block, region),
-                                                       uvm_va_block_region_end(va_block, region),
-                                                       &iter);
     }
 
     for (prot_to_map = UVM_PROT_READ_ONLY; prot_to_map <= UVM_PROT_READ_WRITE_ATOMIC; ++prot_to_map)
@@ -11462,17 +11196,6 @@ NV_STATUS uvm_va_block_add_mappings(uvm_va_block_t *va_block,
                                                                    page_index);
         if (prot_to_map == UVM_PROT_NONE)
             continue;
-
-        if (UVM_ID_IS_CPU(processor_id) && !uvm_va_block_is_hmm(va_block)) {
-            while (uvm_va_block_cpu_page_index(va_block, iter.end) < page_index) {
-                uvm_range_group_range_migratability_iter_next(va_space,
-                                                              &iter,
-                                                              uvm_va_block_region_end(va_block, region));
-            }
-
-            if (!iter.migratable)
-                continue;
-        }
 
         if (va_block_context->mask_by_prot[prot_to_map - 1].count++ == 0)
             uvm_page_mask_zero(&va_block_context->mask_by_prot[prot_to_map - 1].page_mask);
@@ -11504,7 +11227,7 @@ static bool can_read_duplicate(uvm_va_block_t *va_block,
                                const uvm_va_policy_t *policy,
                                const uvm_perf_thrashing_hint_t *thrashing_hint)
 {
-    if (uvm_va_policy_is_read_duplicate(policy, uvm_va_block_get_va_space(va_block)))
+    if (uvm_va_policy_is_read_duplicate(policy))
         return true;
 
     if (policy->read_duplication != UVM_READ_DUPLICATION_DISABLED &&
@@ -11830,11 +11553,25 @@ static void uvm_va_block_get_prefetch_hint(uvm_va_block_t *va_block,
                                            uvm_service_block_context_t *service_context)
 {
     uvm_processor_id_t new_residency;
-    uvm_va_space_t *va_space = uvm_va_block_get_va_space(va_block);
+    struct vm_area_struct *hmm_vma = NULL;
+
+    if (uvm_va_block_is_hmm(va_block)) {
+        hmm_vma = service_context->block_context->hmm.vma;
+        UVM_ASSERT(hmm_vma);
+        UVM_ASSERT(va_block->hmm.va_space->va_space_mm.mm == hmm_vma->vm_mm);
+        uvm_assert_mmap_lock_locked(va_block->hmm.va_space->va_space_mm.mm);
+    }
 
     // Performance heuristics policy: we only consider prefetching when there
     // are migrations to a single processor, only.
-    if (uvm_processor_mask_get_count(&service_context->resident_processors) == 1) {
+    // Don't consider prefetching if the va_block is HMM and is backed by a
+    // non-anonymous VMA. Otherwise, since truncation calls on the file changes
+    // inode->i_size but doesn't change the VMA boundaries, hmm_range_fault()
+    // would fail if the faulting region expands beyond i_size but still within
+    // the VMA bounds.
+    if ((!hmm_vma || vma_is_anonymous(hmm_vma)) &&
+        uvm_processor_mask_get_count(&service_context->resident_processors) == 1) {
+
         uvm_page_index_t page_index;
         uvm_page_mask_t *new_residency_mask;
 
@@ -11861,7 +11598,7 @@ static void uvm_va_block_get_prefetch_hint(uvm_va_block_t *va_block,
 
                 service_context->access_type[page_index] = UVM_FAULT_ACCESS_TYPE_PREFETCH;
 
-                if (uvm_va_policy_is_read_duplicate(policy, va_space) ||
+                if (uvm_va_policy_is_read_duplicate(policy) ||
                     (policy->read_duplication != UVM_READ_DUPLICATION_DISABLED &&
                      uvm_page_mask_test(&va_block->read_duplicated_pages, page_index))) {
                     if (service_context->read_duplicate_count++ == 0)
@@ -11944,6 +11681,7 @@ NV_STATUS uvm_va_block_service_copy(uvm_processor_id_t processor_id,
         uvm_page_mask_andnot(caller_page_mask, new_residency_mask, &service_context->read_duplicate_mask)) {
         if (service_context->read_duplicate_count == 0)
             uvm_page_mask_copy(caller_page_mask, new_residency_mask);
+
         status = uvm_va_block_make_resident_copy(va_block,
                                                  block_retry,
                                                  service_context->block_context,
@@ -12025,69 +11763,26 @@ NV_STATUS uvm_va_block_service_copy(uvm_processor_id_t processor_id,
     return NV_OK;
 }
 
-NV_STATUS uvm_va_block_service_finish(uvm_processor_id_t processor_id,
-                                      uvm_va_block_t *va_block,
-                                      uvm_service_block_context_t *service_context)
+static NV_STATUS block_service_finish_revoke_prot(uvm_va_block_t *va_block,
+                                                  uvm_processor_id_t processor_id,
+                                                  uvm_service_block_context_t *service_context)
 {
     uvm_processor_id_t new_residency = service_context->block_context->make_resident.dest_id;
-    uvm_page_mask_t *new_residency_mask =
-        &service_context->per_processor_masks[uvm_id_value(new_residency)].new_residency;
-    uvm_page_mask_t *did_migrate_mask = &service_context->block_context->make_resident.pages_changed_residency;
-    uvm_page_mask_t *caller_page_mask = &service_context->block_context->caller_page_mask;
     uvm_va_space_t *va_space = uvm_va_block_get_va_space(va_block);
-    uvm_prot_t new_prot;
-    uvm_page_index_t page_index;
-    uvm_processor_mask_t *revoke_processors;
     NV_STATUS status = NV_OK;
-
-    // Update residency.
-    if (service_context->read_duplicate_count == 0 || !uvm_page_mask_empty(caller_page_mask))
-        uvm_va_block_make_resident_finish(va_block,
-                                          service_context->block_context,
-                                          service_context->region,
-                                          caller_page_mask);
-
-    uvm_page_mask_andnot(&service_context->did_not_migrate_mask, new_residency_mask, did_migrate_mask);
-
-    // The loops below depend on the enums having the following values in order
-    // to index into service_context->mappings_by_prot[].
-    BUILD_BUG_ON(UVM_PROT_READ_ONLY != 1);
-    BUILD_BUG_ON(UVM_PROT_READ_WRITE != 2);
-    BUILD_BUG_ON(UVM_PROT_READ_WRITE_ATOMIC != 3);
-    BUILD_BUG_ON(UVM_PROT_MAX != 4);
+    uvm_prot_t new_prot;
+    uvm_processor_mask_t *revoke_processors;
 
     revoke_processors = uvm_processor_mask_cache_alloc();
     if (!revoke_processors)
         return NV_ERR_NO_MEMORY;
 
-    // 1- Compute mapping protections for the requesting processor on the new
-    // residency.
-    for (new_prot = UVM_PROT_READ_ONLY; new_prot < UVM_PROT_MAX; ++new_prot)
-        service_context->mappings_by_prot[new_prot - 1].count = 0;
-
-    for_each_va_block_page_in_region_mask(page_index, new_residency_mask, service_context->region) {
-        new_prot = compute_new_permission(va_block,
-                                          service_context->block_context,
-                                          page_index,
-                                          processor_id,
-                                          new_residency,
-                                          service_context->access_type[page_index]);
-
-        if (service_context->mappings_by_prot[new_prot - 1].count++ == 0)
-            uvm_page_mask_zero(&service_context->mappings_by_prot[new_prot - 1].page_mask);
-
-        uvm_page_mask_set(&service_context->mappings_by_prot[new_prot - 1].page_mask, page_index);
-    }
-
-    // 2- Revoke permissions
-    //
     // NOTE: uvm_va_block_make_resident_copy destroys mappings to old locations.
     //       Thus, we need to revoke only if residency did not change and we
     //       are mapping higher than READ ONLY.
     for (new_prot = UVM_PROT_READ_WRITE; new_prot <= UVM_PROT_READ_WRITE_ATOMIC; ++new_prot) {
         bool pages_need_revocation;
         uvm_prot_t revoke_prot;
-        bool this_processor_has_enabled_atomics;
 
         if (service_context->mappings_by_prot[new_prot - 1].count == 0)
             continue;
@@ -12098,30 +11793,20 @@ NV_STATUS uvm_va_block_service_finish(uvm_processor_id_t processor_id,
         if (!pages_need_revocation)
             continue;
 
-        uvm_processor_mask_and(revoke_processors, &va_block->mapped, &va_space->faultable_processors);
+        uvm_processor_mask_copy(revoke_processors, &va_block->mapped);
 
         // Do not revoke the processor that took the fault
         uvm_processor_mask_clear(revoke_processors, processor_id);
 
-        this_processor_has_enabled_atomics = uvm_processor_mask_test(&va_space->system_wide_atomics_enabled_processors,
-                                                                     processor_id);
-
-        // Atomic operations on processors with system-wide atomics
-        // disabled or with native atomics access to new_residency
-        // behave like writes.
+        // Atomic operations on processors with native atomics access to
+        // new_residency behave like writes.
         if (new_prot == UVM_PROT_READ_WRITE ||
-            !this_processor_has_enabled_atomics ||
             uvm_processor_mask_test(&va_space->has_native_atomics[uvm_id_value(new_residency)], processor_id)) {
 
             // Exclude processors with native atomics on the resident copy
             uvm_processor_mask_andnot(revoke_processors,
                                       revoke_processors,
                                       &va_space->has_native_atomics[uvm_id_value(new_residency)]);
-
-            // Exclude processors with disabled system-wide atomics
-            uvm_processor_mask_and(revoke_processors,
-                                   revoke_processors,
-                                   &va_space->system_wide_atomics_enabled_processors);
         }
 
         if (UVM_ID_IS_CPU(processor_id)) {
@@ -12132,8 +11817,7 @@ NV_STATUS uvm_va_block_service_finish(uvm_processor_id_t processor_id,
                                                                     UVM_PROT_READ_WRITE_ATOMIC;
         }
 
-        // UVM-Lite processors must always have RWA mappings
-        if (uvm_processor_mask_andnot(revoke_processors, revoke_processors, block_get_uvm_lite_gpus(va_block))) {
+        if (!uvm_processor_mask_empty(revoke_processors)) {
             // Access counters should never trigger revocations apart from
             // read-duplication, which are performed in the calls to
             // uvm_va_block_make_resident_read_duplicate, above.
@@ -12159,11 +11843,17 @@ NV_STATUS uvm_va_block_service_finish(uvm_processor_id_t processor_id,
     }
 
     uvm_processor_mask_cache_free(revoke_processors);
+    return status;
+}
 
-    if (status != NV_OK)
-        return status;
+static NV_STATUS block_service_finish_map(uvm_va_block_t *va_block,
+                                          uvm_processor_id_t processor_id,
+                                          uvm_service_block_context_t *service_context)
+{
+    NV_STATUS status = NV_OK;
+    uvm_va_space_t *va_space = uvm_va_block_get_va_space(va_block);
+    uvm_prot_t new_prot;
 
-    // 3- Map requesting processor with the necessary privileges
     for (new_prot = UVM_PROT_READ_ONLY; new_prot <= UVM_PROT_READ_WRITE_ATOMIC; ++new_prot) {
         const uvm_page_mask_t *map_prot_mask = &service_context->mappings_by_prot[new_prot - 1].page_mask;
 
@@ -12239,15 +11929,26 @@ NV_STATUS uvm_va_block_service_finish(uvm_processor_id_t processor_id,
             return status;
     }
 
-    // 4- If pages did migrate, map SetAccessedBy processors, except for
-    // UVM-Lite
+    return status;
+}
+
+static NV_STATUS block_service_finish_map_accessed_by(uvm_va_block_t *va_block,
+                                                      uvm_processor_id_t processor_id,
+                                                      uvm_page_mask_t *map_page_mask,
+                                                      uvm_page_mask_t *new_residency_mask,
+                                                      uvm_prot_t new_prot,
+                                                      uvm_service_block_context_t *service_context)
+{
+    uvm_processor_id_t new_residency = service_context->block_context->make_resident.dest_id;
+    NV_STATUS status = NV_OK;
+
     for (new_prot = UVM_PROT_READ_ONLY; new_prot <= UVM_PROT_READ_WRITE_ATOMIC; ++new_prot) {
         bool pages_need_mapping;
 
         if (service_context->mappings_by_prot[new_prot - 1].count == 0)
             continue;
 
-        pages_need_mapping = uvm_page_mask_and(caller_page_mask,
+        pages_need_mapping = uvm_page_mask_and(map_page_mask,
                                                new_residency_mask,
                                                &service_context->mappings_by_prot[new_prot - 1].page_mask);
         if (!pages_need_mapping)
@@ -12264,7 +11965,7 @@ NV_STATUS uvm_va_block_service_finish(uvm_processor_id_t processor_id,
                 NvU64 page_addr = uvm_va_block_cpu_page_address(va_block, pinned_page_index);
 
                 // Check protection type
-                if (!uvm_page_mask_test(caller_page_mask, pinned_page_index))
+                if (!uvm_page_mask_test(map_page_mask, pinned_page_index))
                     continue;
 
                 map_thrashing_processors = uvm_perf_thrashing_get_thrashing_processors(va_block, page_addr);
@@ -12274,18 +11975,15 @@ NV_STATUS uvm_va_block_service_finish(uvm_processor_id_t processor_id,
                                                                    new_residency,
                                                                    processor_id,
                                                                    uvm_va_block_region_for_page(pinned_page_index),
-                                                                   caller_page_mask,
+                                                                   map_page_mask,
                                                                    new_prot,
                                                                    map_thrashing_processors);
                 if (status != NV_OK)
                     return status;
             }
 
-            pages_need_mapping = uvm_page_mask_andnot(caller_page_mask,
-                                                      caller_page_mask,
-                                                      &service_context->thrashing_pin_mask);
-            if (!pages_need_mapping)
-                continue;
+            if (!uvm_page_mask_andnot(map_page_mask, map_page_mask, &service_context->thrashing_pin_mask))
+                return status;
         }
 
         // Map the rest of pages in a single shot
@@ -12294,22 +11992,122 @@ NV_STATUS uvm_va_block_service_finish(uvm_processor_id_t processor_id,
                                                            new_residency,
                                                            processor_id,
                                                            service_context->region,
-                                                           caller_page_mask,
+                                                           map_page_mask,
                                                            new_prot,
                                                            NULL);
         if (status != NV_OK)
-            return status;
+            break;
+    }
+
+    return status;
+}
+
+NV_STATUS uvm_va_block_service_finish(uvm_processor_id_t processor_id,
+                                      uvm_va_block_t *va_block,
+                                      uvm_service_block_context_t *service_context)
+{
+    uvm_processor_id_t new_residency = service_context->block_context->make_resident.dest_id;
+    uvm_page_mask_t *new_residency_mask =
+        &service_context->per_processor_masks[uvm_id_value(new_residency)].new_residency;
+    uvm_page_mask_t *did_migrate_mask = &service_context->block_context->make_resident.pages_changed_residency;
+    uvm_page_mask_t *caller_page_mask = &service_context->block_context->caller_page_mask;
+    uvm_prot_t new_prot;
+    uvm_page_index_t page_index;
+    NV_STATUS status = NV_OK;
+
+    // Update residency.
+    if (service_context->read_duplicate_count == 0 || !uvm_page_mask_empty(caller_page_mask)) {
+        uvm_va_block_make_resident_finish(va_block,
+                                          service_context->block_context,
+                                          service_context->region,
+                                          caller_page_mask);
+    }
+
+    uvm_page_mask_andnot(&service_context->did_not_migrate_mask, new_residency_mask, did_migrate_mask);
+
+    // The loops below depend on the enums having the following values in order
+    // to index into service_context->mappings_by_prot[].
+    BUILD_BUG_ON(UVM_PROT_READ_ONLY != 1);
+    BUILD_BUG_ON(UVM_PROT_READ_WRITE != 2);
+    BUILD_BUG_ON(UVM_PROT_READ_WRITE_ATOMIC != 3);
+    BUILD_BUG_ON(UVM_PROT_MAX != 4);
+
+    // 1- Compute mapping protections for the requesting processor on the new
+    // residency.
+    for (new_prot = UVM_PROT_READ_ONLY; new_prot < UVM_PROT_MAX; ++new_prot)
+        service_context->mappings_by_prot[new_prot - 1].count = 0;
+
+    for_each_va_block_page_in_region_mask(page_index, new_residency_mask, service_context->region) {
+        new_prot = compute_new_permission(va_block,
+                                          service_context->block_context,
+                                          page_index,
+                                          processor_id,
+                                          new_residency,
+                                          service_context->access_type[page_index]);
+
+        if (service_context->mappings_by_prot[new_prot - 1].count++ == 0)
+            uvm_page_mask_zero(&service_context->mappings_by_prot[new_prot - 1].page_mask);
+
+        uvm_page_mask_set(&service_context->mappings_by_prot[new_prot - 1].page_mask, page_index);
+    }
+
+    // 2- Revoke permissions
+    status = block_service_finish_revoke_prot(va_block, processor_id, service_context);
+    if (status != NV_OK)
+        return status;
+
+    // 3- Map requesting processor with the necessary privileges
+    status = block_service_finish_map(va_block, processor_id, service_context);
+    if (status != NV_OK)
+        return status;
+
+    // 4- If pages did migrate, map SetAccessedBy processors
+    status = block_service_finish_map_accessed_by(va_block,
+                                                  processor_id,
+                                                  caller_page_mask,
+                                                  new_residency_mask,
+                                                  new_prot,
+                                                  service_context);
+    if (status != NV_OK)
+        return status;
+
+
+    // Clear discard status for pages mapped with WRITE or higher permissions.
+    for (new_prot = UVM_PROT_READ_WRITE; new_prot <= UVM_PROT_READ_WRITE_ATOMIC; ++new_prot) {
+        if (service_context->mappings_by_prot[new_prot - 1].count != 0) {
+            uvm_page_mask_andnot(&va_block->discarded_pages,
+                                 &va_block->discarded_pages,
+                                 &service_context->mappings_by_prot[new_prot - 1].page_mask);
+        }
+    }
+
+    // If all pages are still discarded, then the pages being mapped by this
+    // call must have been mapped with RO permission.
+    // Otherwise, uvm_va_block_make_resident_finish() has already put it on
+    // the used list.
+    if (UVM_ID_IS_GPU(processor_id) && uvm_page_mask_full(&va_block->discarded_pages) &&
+        !uvm_va_block_is_hmm(va_block) &&
+        uvm_va_block_size(va_block) == UVM_CHUNK_SIZE_MAX) {
+        uvm_gpu_t *gpu = uvm_gpu_get(processor_id);
+        uvm_va_block_gpu_state_t *gpu_state = uvm_va_block_gpu_state_get(va_block, gpu->id);
+
+        if (gpu_state && gpu_state->chunks[0]) {
+            // Integrated GPUs do not have vidmem.
+            UVM_ASSERT(!gpu->parent->is_integrated_gpu);
+            uvm_pmm_gpu_mark_root_chunk_discarded(&gpu->pmm, gpu_state->chunks[0]);
+        }
     }
 
     return NV_OK;
 }
 
-NV_STATUS uvm_va_block_service_locked(uvm_processor_id_t processor_id,
+NV_STATUS uvm_va_block_service_locked(uvm_gpu_t *gpu,
                                       uvm_va_block_t *va_block,
                                       uvm_va_block_retry_t *block_retry,
                                       uvm_service_block_context_t *service_context)
 {
     uvm_va_space_t *va_space = uvm_va_block_get_va_space(va_block);
+    uvm_processor_id_t processor_id = gpu ? gpu->id : UVM_ID_CPU;
     uvm_processor_id_t new_residency;
     NV_STATUS status = NV_OK;
 
@@ -12335,7 +12133,7 @@ NV_STATUS uvm_va_block_service_locked(uvm_processor_id_t processor_id,
 
     for_each_id_in_mask(new_residency, &service_context->resident_processors) {
         if (uvm_va_block_is_hmm(va_block)) {
-            status = uvm_hmm_va_block_service_locked(processor_id,
+            status = uvm_hmm_va_block_service_locked(gpu,
                                                      new_residency,
                                                      va_block,
                                                      block_retry,
@@ -12362,8 +12160,7 @@ NV_STATUS uvm_va_block_check_logical_permissions(uvm_va_block_t *va_block,
                                                  uvm_va_block_context_t *va_block_context,
                                                  uvm_processor_id_t processor_id,
                                                  uvm_page_index_t page_index,
-                                                 uvm_fault_access_type_t access_type,
-                                                 bool allow_migration)
+                                                 uvm_fault_access_type_t access_type)
 {
     uvm_va_range_managed_t *managed_range = va_block->managed_range;
     uvm_prot_t access_prot = uvm_fault_access_type_to_prot(access_type);
@@ -12392,27 +12189,206 @@ NV_STATUS uvm_va_block_check_logical_permissions(uvm_va_block_t *va_block,
             return NV_ERR_INVALID_ACCESS_TYPE;
     }
 
-    // Non-migratable range:
-    // - CPU accesses are always fatal, regardless of the VA range residency
-    // - GPU accesses are fatal if the GPU can't map the preferred location
-    if (!allow_migration) {
-        UVM_ASSERT(!uvm_va_block_is_hmm(va_block));
+    return NV_OK;
+}
 
-        if (UVM_ID_IS_CPU(processor_id)) {
-            return NV_ERR_INVALID_OPERATION;
-        }
-        else {
-            uvm_va_space_t *va_space = uvm_va_block_get_va_space(va_block);
-            uvm_processor_id_t preferred_location = managed_range->policy.preferred_location;
+static void block_discarded_mapped_pages_get(uvm_va_block_t *va_block, uvm_page_mask_t *out_discarded_pages)
+{
+    uvm_processor_id_t id;
 
-            return uvm_processor_mask_test(
-                    &va_space->accessible_from[uvm_id_value(preferred_location)],
-                    processor_id)?
-                NV_OK : NV_ERR_INVALID_ACCESS_TYPE;
+    uvm_page_mask_zero(out_discarded_pages);
+    for_each_id_in_mask (id, &va_block->mapped)
+        uvm_page_mask_or(out_discarded_pages, out_discarded_pages, uvm_va_block_map_mask_get(va_block, id));
+
+    uvm_page_mask_and(out_discarded_pages, out_discarded_pages, &va_block->discarded_pages);
+}
+
+static NV_STATUS va_block_discard_locked(uvm_va_block_t *va_block,
+                                         uvm_va_block_retry_t *va_block_retry,
+                                         uvm_va_block_context_t *va_block_context,
+                                         NvU64 flags,
+                                         uvm_tracker_t *out_tracker)
+{
+    NV_STATUS status = NV_OK;
+    NV_STATUS tracker_status = NV_OK;
+    uvm_va_block_region_t region;
+    uvm_va_policy_t *policy = &va_block->managed_range->policy;
+    uvm_page_mask_t *resident_mask;
+    bool all_pages_discarded;
+    uvm_processor_id_t id;
+
+    uvm_assert_mutex_locked(&va_block->lock);
+
+    // UvmDiscard is not supported for HMM VA blocks.
+    UVM_ASSERT(!uvm_va_block_is_hmm(va_block));
+
+    region = uvm_va_block_region_from_block(va_block);
+
+    // Get the set of pages which are changing discard type.
+    if (flags == UVM_DISCARD_FLAGS_UNMAP) {
+        block_discarded_mapped_pages_get(va_block, &va_block_context->discard.scratch_page_mask);
+        uvm_page_mask_and(&va_block_context->discard.scratch_page_mask,
+                          &va_block_context->discard.scratch_page_mask,
+                          &va_block_context->discard.discarded_pages);
+    }
+    else {
+        uvm_va_block_unmapped_pages_get(va_block,
+                                        uvm_va_block_region_from_block(va_block),
+                                        &va_block_context->discard.scratch_page_mask);
+        uvm_page_mask_and(&va_block_context->discard.scratch_page_mask,
+                          &va_block_context->discard.scratch_page_mask,
+                          &va_block->discarded_pages);
+    }
+
+    // Compute the set of newly discarded pages.
+    uvm_page_mask_andnot(&va_block_context->discard.discarded_pages,
+                         &va_block_context->discard.discarded_pages,
+                         &va_block->discarded_pages);
+
+    // Set the pages which need to be handled to the sum of newly discarded
+    // pages and pages changing discard type.
+    uvm_page_mask_or(&va_block_context->discard.discarded_pages,
+                     &va_block_context->discard.discarded_pages,
+                     &va_block_context->discard.scratch_page_mask);
+    if (uvm_page_mask_empty(&va_block_context->discard.discarded_pages))
+        return status;
+
+    uvm_page_mask_or(&va_block->discarded_pages,
+                     &va_block->discarded_pages,
+                     &va_block_context->discard.discarded_pages);
+
+    all_pages_discarded = uvm_page_mask_full(&va_block->discarded_pages);
+
+    // Break read-duplication for any discarded pages. Note that this
+    // will also unmap those pages and put any root chunks on the
+    // appropriate PMM lists.
+    if (uvm_va_policy_is_read_duplicate(policy)) {
+        uvm_page_mask_t *break_read_duplication_pages = &va_block_context->caller_page_mask;
+
+        if (uvm_page_mask_and(break_read_duplication_pages,
+                              &va_block->read_duplicated_pages,
+                              &va_block_context->discard.discarded_pages)) {
+            uvm_processor_id_t break_read_duplicate_proc;
+
+            if (UVM_ID_IS_VALID(policy->preferred_location))
+                break_read_duplicate_proc = policy->preferred_location;
+            else
+                break_read_duplicate_proc = uvm_processor_mask_find_first_id(&va_block->resident);
+
+            status = uvm_va_block_make_resident(va_block,
+                                                va_block_retry,
+                                                va_block_context,
+                                                break_read_duplicate_proc,
+                                                uvm_va_block_region_from_block(va_block),
+                                                break_read_duplication_pages,
+                                                NULL,
+                                                UVM_MAKE_RESIDENT_CAUSE_API_HINT);
+            if (status != NV_OK)
+                return status;
+
+            status = uvm_va_block_migrate_map_mapped_pages(va_block,
+                                                           va_block_retry,
+                                                           va_block_context,
+                                                           uvm_va_block_region_from_block(va_block),
+                                                           break_read_duplicate_proc,
+                                                           UvmEventMapRemoteCauseInvalid);
+            if (status != NV_OK)
+                return status;
         }
     }
 
-    return NV_OK;
+
+    // Unmap any remaining pages discarded with UvmDiscard+Unmap.
+    if ((flags & UVM_DISCARD_FLAGS_UNMAP) && !uvm_processor_mask_empty(&va_block->mapped)) {
+        uvm_processor_mask_t *mapped_processors = uvm_processor_mask_cache_alloc();
+
+        if (!mapped_processors)
+            return NV_ERR_NO_MEMORY;
+
+        uvm_processor_mask_copy(mapped_processors, &va_block->mapped);
+        status = uvm_va_block_unmap_mask(va_block,
+                                         va_block_context,
+                                         mapped_processors,
+                                         region,
+                                         &va_block_context->discard.discarded_pages);
+        uvm_processor_mask_cache_free(mapped_processors);
+        if (status != NV_OK)
+            return status;
+
+        tracker_status = uvm_tracker_add_tracker_safe(out_tracker, &va_block->tracker);
+    }
+
+    // Revoke residency of all discarded pages.
+    for_each_id_in_mask(id, &va_block->resident) {
+        // Revoke residency of all pages discarded with UvmDiscard+Unmap.
+        // Note that below we can't use block_clear_resident_processor()
+        // because we may have to move the GPU root chunk to the "discarded"
+        // list.
+        if (flags & UVM_DISCARD_FLAGS_UNMAP) {
+            uvm_page_mask_t *proc_resident_mask = &va_block_context->discard.scratch_page_mask;
+            if (UVM_ID_IS_CPU(id)) {
+                int nid;
+
+                for_each_possible_uvm_node(nid) {
+                    resident_mask = uvm_va_block_resident_mask_get(va_block, id, nid);
+                    if (uvm_page_mask_and(proc_resident_mask,
+                                          resident_mask,
+                                          &va_block_context->discard.discarded_pages))
+                        uvm_va_block_cpu_clear_resident_mask(va_block, nid, proc_resident_mask);
+                }
+
+                resident_mask = uvm_va_block_resident_mask_get(va_block, id, NUMA_NO_NODE);
+            }
+            else {
+                resident_mask = uvm_va_block_resident_mask_get(va_block, id, NUMA_NO_NODE);
+                uvm_page_mask_andnot(resident_mask, resident_mask, &va_block_context->discard.discarded_pages);
+            }
+
+            if (uvm_page_mask_empty(resident_mask))
+                uvm_processor_mask_clear(&va_block->resident, id);
+        }
+    }
+
+    for_each_gpu_id(id) {
+        uvm_va_block_gpu_state_t *gpu_state = uvm_va_block_gpu_state_get(va_block, id);
+        uvm_gpu_t *gpu;
+
+        if (!gpu_state)
+            continue;
+
+        gpu = uvm_gpu_get(id);
+        if (all_pages_discarded && uvm_va_block_size(va_block) == UVM_CHUNK_SIZE_MAX) {
+            if (gpu_state->chunks[0]) {
+                if (uvm_processor_mask_empty(&va_block->resident))
+                    uvm_pmm_gpu_mark_root_chunk_unused(&gpu->pmm, gpu_state->chunks[0]);
+                else
+                    uvm_pmm_gpu_mark_root_chunk_discarded(&gpu->pmm, gpu_state->chunks[0]);
+            }
+        }
+    }
+
+    return status == NV_OK ? tracker_status : status;
+}
+
+NV_STATUS uvm_va_block_discard(uvm_va_block_t *va_block, uvm_va_block_context_t *va_block_context, NvU64 flags)
+{
+    uvm_va_block_retry_t va_block_retry;
+    NV_STATUS status;
+    uvm_tracker_t local_tracker = UVM_TRACKER_INIT();
+
+    UVM_ASSERT(!uvm_va_block_is_hmm(va_block));
+    status = UVM_VA_BLOCK_LOCK_RETRY(va_block,
+                                     &va_block_retry,
+                                     va_block_discard_locked(va_block,
+                                                             &va_block_retry,
+                                                             va_block_context,
+                                                             flags,
+                                                             &local_tracker));
+    if (status == NV_OK)
+        status = uvm_tracker_wait(&local_tracker);
+
+    uvm_tracker_deinit(&local_tracker);
+    return status;
 }
 
 // Check if we are faulting on a page with valid permissions to check if we can
@@ -12512,8 +12488,7 @@ static NV_STATUS block_cpu_fault_locked(uvm_va_block_t *va_block,
                                                     service_context->block_context,
                                                     UVM_ID_CPU,
                                                     page_index,
-                                                    fault_access_type,
-                                                    uvm_range_group_address_migratable(va_space, fault_addr));
+                                                    fault_access_type);
     if (status != NV_OK)
         return status;
 
@@ -12573,7 +12548,7 @@ static NV_STATUS block_cpu_fault_locked(uvm_va_block_t *va_block,
 
     service_context->region = uvm_va_block_region_for_page(page_index);
 
-    status = uvm_va_block_service_locked(UVM_ID_CPU, va_block, va_block_retry, service_context);
+    status = uvm_va_block_service_locked(NULL, va_block, va_block_retry, service_context);
     UVM_ASSERT(status != NV_WARN_MISMATCHED_TARGET);
 
 out:
@@ -12733,6 +12708,11 @@ static NV_STATUS va_block_write_cpu_to_gpu(uvm_va_block_t *va_block,
     if (status != NV_OK)
         return status;
 
+    // We may need to invalidate if the DMA mappings were created from PDE1-pre-
+    // population (see block_pre_populate_pde1_gpu()) but the GPU hasn't yet
+    // been mapped.
+    block_tlb_invalidate_phys(va_block, &push);
+
     src_gpu_address = uvm_mem_gpu_address_virtual_kernel(src_mem, gpu);
     gpu->parent->ce_hal->memcopy(&push, dst_gpu_address, src_gpu_address, size);
     return uvm_push_end_and_wait(&push);
@@ -12836,6 +12816,9 @@ static NV_STATUS va_block_read_gpu_to_cpu(uvm_va_block_t *va_block,
                                     src + size);
     if (status != NV_OK)
         return status;
+
+    // See the comment in va_block_write_cpu_to_gpu().
+    block_tlb_invalidate_phys(va_block, &push);
 
     dst_gpu_address = uvm_mem_gpu_address_virtual_kernel(dst_mem, gpu);
     gpu->parent->ce_hal->memcopy(&push, dst_gpu_address, src_gpu_address, size);
@@ -13046,6 +13029,11 @@ NV_STATUS uvm_va_block_evict_chunks(uvm_va_block_t *va_block,
 
     block_context = service_context->block_context;
 
+    if (uvm_va_block_is_hmm(va_block)) {
+        memset(block_context->hmm.src_pfns, 0, sizeof(block_context->hmm.src_pfns));
+        memset(block_context->hmm.dst_pfns, 0, sizeof(block_context->hmm.dst_pfns));
+    }
+
     pages_to_evict = &block_context->caller_page_mask;
     uvm_page_mask_zero(pages_to_evict);
     chunk_region.outer = 0;
@@ -13065,8 +13053,11 @@ NV_STATUS uvm_va_block_evict_chunks(uvm_va_block_t *va_block,
 
         if (uvm_va_block_is_hmm(va_block)) {
             status = uvm_hmm_va_block_evict_chunk_prep(va_block, block_context, gpu_state->chunks[i], chunk_region);
-            if (status != NV_OK)
-                break;
+            if (status != NV_OK) {
+                // remove any migration PTEs we prepped
+                uvm_hmm_va_block_evict_chunk_cancel(block_context);
+                goto out;
+            }
         }
 
         uvm_page_mask_region_fill(pages_to_evict, chunk_region);
@@ -13076,8 +13067,14 @@ NV_STATUS uvm_va_block_evict_chunks(uvm_va_block_t *va_block,
     if (chunks_to_evict == 0)
         goto out;
 
-    // Only move pages resident on the GPU
-    uvm_page_mask_and(pages_to_evict, pages_to_evict, uvm_va_block_resident_mask_get(va_block, gpu->id, NUMA_NO_NODE));
+    // Only move pages resident on the GPU. However, UvmDiscard may have
+    // revoked residency of discarded pages on this GPU.
+    // So, add all resident and discarded pages and then only evict pages
+    // that are in that union.
+    uvm_page_mask_or(&block_context->scratch_page_mask,
+                     &va_block->discarded_pages,
+                     uvm_va_block_resident_mask_get(va_block, gpu->id, NUMA_NO_NODE));
+    uvm_page_mask_and(pages_to_evict, pages_to_evict, &block_context->scratch_page_mask);
     uvm_processor_mask_zero(&block_context->make_resident.all_involved_processors);
 
     if (uvm_va_block_is_hmm(va_block)) {
@@ -13086,6 +13083,18 @@ NV_STATUS uvm_va_block_evict_chunks(uvm_va_block_t *va_block,
                                                pages_to_evict,
                                                uvm_va_block_region_from_block(va_block),
                                                &accessed_by_set);
+
+        // Device page free callbacks (device_coherent_page_free,
+        // devmem_page_free) add GPU chunks to va_block_lazy_free rather than
+        // freeing them directly. During HMM eviction the callbacks fire from
+        // migrate_device_finalize(), leaving chunks on va_block_lazy_free.
+        //
+        // Drain that list now so that evict_root_chunk's subsequent
+        // merge_gpu_chunk() call finds list_empty(&subchunk->list). When the
+        // root chunk is in_eviction, chunk_free_locked() treats TEMP_PINNED
+        // chunks as a no-op, so each chunk ends up TEMP_PINNED with an empty
+        // list as merge_gpu_chunk() requires.
+        nv_kthread_q_flush(&gpu->parent->lazy_free_q);
     }
     else {
         const uvm_va_policy_t *policy = &va_block->managed_range->policy;
@@ -13158,6 +13167,8 @@ NV_STATUS uvm_va_block_evict_chunks(uvm_va_block_t *va_block,
         gpu_state->chunks[i] = NULL;
     }
 
+    uvm_processor_mask_clear(&va_block->ever_fully_resident, gpu->id);
+
 out:
     uvm_service_block_context_free(service_context);
 
@@ -13165,74 +13176,6 @@ out:
         uvm_va_space_mm_release(va_space);
 
     return status;
-}
-
-static NV_STATUS block_gpu_force_4k_ptes(uvm_va_block_t *block, uvm_va_block_context_t *block_context, uvm_gpu_t *gpu)
-{
-    uvm_va_block_gpu_state_t *gpu_state = block_gpu_state_get_alloc(block, gpu);
-    uvm_push_t push;
-    NV_STATUS status;
-
-    // See comment in uvm_va_block_set_cancel
-    UVM_ASSERT(!gpu->parent->fault_cancel_va_supported);
-
-    if (!gpu_state)
-        return NV_ERR_NO_MEMORY;
-
-    // Force all pages to be 4K and prevent future upgrades during cancel
-    gpu_state->force_4k_ptes = true;
-
-    // If we have no page tables we're done. For fault cancel we need to make
-    // sure that fatal faults are on different 4k PTEs than non-fatal faults,
-    // and we need to service all non-fatal faults before issuing the cancel. So
-    // either all faults are fatal and we have no PTEs (we're PROT_NONE), or
-    // we'll allocate PTEs later when we service the non-fatal faults. Those
-    // PTEs will be 4k since force_4k_ptes is set.
-    if (!block_gpu_has_page_tables(block, gpu))
-        return NV_OK;
-
-    // Are we 4k already?
-    if (!gpu_state->pte_is_2m && bitmap_empty(gpu_state->big_ptes, MAX_BIG_PAGES_PER_UVM_VA_BLOCK))
-        return NV_OK;
-
-    status = block_alloc_ptes_with_retry(block, gpu, UVM_PAGE_SIZE_4K, NULL);
-    if (status != NV_OK)
-        return status;
-
-    status = uvm_push_begin_acquire(gpu->channel_manager,
-                                    UVM_CHANNEL_TYPE_MEMOPS,
-                                    &block->tracker,
-                                    &push,
-                                    "Forcing 4k PTEs on block [0x%llx, 0x%llx)",
-                                    block->start,
-                                    block->end + 1);
-    if (status != NV_OK)
-        return status;
-
-    if (gpu_state->pte_is_2m)
-        block_gpu_split_2m(block, block_context, gpu, NULL, &push);
-    else
-        block_gpu_split_big(block, block_context, gpu, gpu_state->big_ptes, &push);
-
-    uvm_push_end(&push);
-
-    UVM_ASSERT(block_check_mappings(block, block_context));
-
-    return uvm_tracker_add_push_safe(&block->tracker, &push);
-}
-
-NV_STATUS uvm_va_block_set_cancel(uvm_va_block_t *va_block, uvm_va_block_context_t *block_context, uvm_gpu_t *gpu)
-{
-    uvm_assert_mutex_locked(&va_block->lock);
-
-    // Volta+ devices support a global VA cancel method that does not require
-    // 4k PTEs. Thus, skip doing this PTE splitting, particularly because it
-    // could result in 4k PTEs on P9 systems which otherwise would never need
-    // them.
-    if (gpu->parent->fault_cancel_va_supported)
-        return NV_OK;
-
-    return block_gpu_force_4k_ptes(va_block, block_context, gpu);
 }
 
 NV_STATUS uvm_test_va_block_inject_error(UVM_TEST_VA_BLOCK_INJECT_ERROR_PARAMS *params, struct file *filp)
@@ -13505,7 +13448,6 @@ NV_STATUS uvm_test_va_residency_info(UVM_TEST_VA_RESIDENCY_INFO_PARAMS *params, 
     uvm_processor_mask_t *resident_on_mask;
     uvm_processor_id_t id;
     uvm_page_index_t page_index;
-    unsigned release_block_count = 0;
     NvU64 addr = UVM_ALIGN_DOWN(params->lookup_address, PAGE_SIZE);
     size_t index;
 
@@ -13537,7 +13479,7 @@ NV_STATUS uvm_test_va_residency_info(UVM_TEST_VA_RESIDENCY_INFO_PARAMS *params, 
             goto out;
         }
         // Update current CPU mapping information.
-        status = uvm_hmm_va_block_update_residency_info(block, mm, addr, false);
+        status = uvm_hmm_va_block_update_residency_info_unlocked(block, mm, addr, false);
         if (status != NV_OK) {
             block = NULL;
             goto out;
@@ -13624,17 +13566,15 @@ NV_STATUS uvm_test_va_residency_info(UVM_TEST_VA_RESIDENCY_INFO_PARAMS *params, 
 
             if (UVM_ID_IS_CPU(block_page.processor)) {
                 uvm_parent_gpu_t *egm_routing_gpu = uvm_va_space_get_egm_routing_gpu(va_space, gpu, nid);
-
                 if (egm_routing_gpu) {
                     uvm_gpu_t *egm_gpu = uvm_parent_gpu_find_first_valid_gpu(egm_routing_gpu);
-
                     compute_egm_page_mask(block, block_context, gpu, egm_gpu->parent, &block_context->caller_page_mask);
                     if (uvm_page_mask_test(&block_context->caller_page_mask, block_page.page_index)) {
                         struct page *page = block_page_get(block, block_page);
 
-                        phys_addr = page_to_phys(page) - egm_routing_gpu->egm.base_address;
+                        phys_addr = page_to_phys(page) - uvm_parent_gpu_egm_iova_address(egm_routing_gpu);
                         if (egm_routing_gpu->nvswitch_info.is_nvswitch_connected && egm_routing_gpu != gpu->parent)
-                            phys_addr += egm_routing_gpu->nvswitch_info.egm_fabric_memory_window_start;
+                            phys_addr += uvm_parent_gpu_egm_fabric_address(egm_routing_gpu);
 
                         params->is_egm_mapping[count] = true;
                     }
@@ -13651,26 +13591,6 @@ NV_STATUS uvm_test_va_residency_info(UVM_TEST_VA_RESIDENCY_INFO_PARAMS *params, 
 
         params->page_size[count] = page_size;
         ++count;
-    }
-
-    if (params->resident_on_count == 1 && !uvm_processor_mask_test(resident_on_mask, UVM_ID_CPU)) {
-        uvm_reverse_map_t gpu_mapping;
-        size_t num_pages;
-        uvm_gpu_t *gpu = uvm_gpu_get(uvm_processor_mask_find_first_id(resident_on_mask));
-        uvm_gpu_phys_address_t phys_addr;
-
-        phys_addr = uvm_va_block_gpu_phys_page_address(block, page_index, gpu);
-        num_pages = uvm_pmm_gpu_phys_to_virt(&gpu->pmm, phys_addr.address, PAGE_SIZE, &gpu_mapping);
-
-        // Chunk may be in TEMP_PINNED state so it may not have a VA block
-        // assigned. In that case, we don't get a valid translation.
-        if (num_pages > 0) {
-            UVM_ASSERT(num_pages == 1);
-            UVM_ASSERT(gpu_mapping.va_block == block);
-            UVM_ASSERT(uvm_reverse_map_start(&gpu_mapping) == addr);
-
-            ++release_block_count;
-        }
     }
 
     params->mapped_on_count = count;
@@ -13691,8 +13611,6 @@ out:
         if (!params->is_async && status == NV_OK)
             status = uvm_tracker_wait(&block->tracker);
         uvm_mutex_unlock(&block->lock);
-        while (release_block_count--)
-            uvm_va_block_release(block);
     }
 
     uvm_va_space_up_read(va_space);
@@ -13705,7 +13623,58 @@ out_unlocked:
     return status;
 }
 
-void uvm_va_block_mark_cpu_dirty(uvm_va_block_t *va_block)
+NV_STATUS uvm_test_va_block_discard_status(UVM_TEST_VA_BLOCK_DISCARD_STATUS_PARAMS *params, struct file *filp)
 {
-    block_mark_region_cpu_dirty(va_block, uvm_va_block_region_from_block(va_block));
+    NV_STATUS status = NV_OK;
+    uvm_va_space_t *va_space = uvm_va_space_get(filp);
+    uvm_va_range_managed_t *managed_range;
+    uvm_va_range_t *va_range;
+    uvm_va_block_t *block = NULL;
+    struct mm_struct *mm;
+    uvm_page_index_t page_index;
+    NvU64 addr = UVM_ALIGN_DOWN(params->lookup_address, PAGE_SIZE);
+    size_t index;
+
+    mm = uvm_va_space_mm_or_current_retain_lock(va_space);
+    uvm_va_space_down_read(va_space);
+
+    // Inline uvm_va_block_find() to get the va_range.
+    va_range = uvm_va_range_find(va_space, addr);
+    managed_range = uvm_va_range_to_managed_or_null(va_range);
+    if (!va_range) {
+        NvU64 start, end;
+
+        status = uvm_hmm_va_block_find(va_space, addr, &block);
+        if (status != NV_OK) {
+            if (status != NV_ERR_OBJECT_NOT_FOUND)
+                goto out;
+            status = uvm_hmm_va_block_range_bounds(va_space, mm, addr, &start, &end, NULL);
+            goto out;
+        }
+    }
+    else if (!managed_range) {
+        status = NV_ERR_INVALID_ADDRESS;
+        goto out;
+    }
+    else {
+        index = uvm_va_range_block_index(managed_range, addr);
+        block = uvm_va_range_block(managed_range, index);
+        if (!block) {
+            params->discarded = false;
+            status = NV_OK;
+            goto out;
+        }
+    }
+
+    uvm_mutex_lock(&block->lock);
+
+    page_index = uvm_va_block_cpu_page_index(block, addr);
+    params->discarded = uvm_page_mask_test(&block->discarded_pages, page_index);
+    uvm_mutex_unlock(&block->lock);
+
+out:
+    uvm_va_space_up_read(va_space);
+    uvm_va_space_mm_or_current_release_unlock(va_space, mm);
+
+    return status;
 }

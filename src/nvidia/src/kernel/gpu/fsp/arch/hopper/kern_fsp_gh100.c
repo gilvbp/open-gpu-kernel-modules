@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -27,19 +27,24 @@
  * @brief   Provides the implementation for HOPPER chip specific FSP HAL
  *          interfaces.
  */
+
 #include "gpu/fsp/kern_fsp.h"
 #include "gpu/fsp/kern_fsp_retval.h"
+#include "events/gpu/fsp/fsp_events.h"
+#include "nvoc/event_bus.h"
+#include "nvport/time.h"
 #include "gpu/gsp/kernel_gsp.h"
+#include "gpu/gsp/gsp_init_args.h"
 #include "gpu/mem_mgr/mem_mgr.h"
 #include "gpu/pmu/kern_pmu.h"
 #include "gpu/spdm/spdm.h"
 #include "fsp/nvdm_payload_cmd_response.h"
 #include "fsp/fsp_clock_boost_rpc.h"
 #include "fsp/fsp_caps_query_rpc.h"
+#include "fsp/fsp_emem_channels.h"
 
 #include "published/hopper/gh100/dev_fsp_pri.h"
 #include "published/hopper/gh100/dev_fsp_addendum.h"
-#include "fsp/fsp_nvdm_format.h"
 #include "published/hopper/gh100/dev_bus.h"
 #include "published/hopper/gh100/dev_bus_addendum.h"
 #include "published/hopper/gh100/dev_gc6_island_addendum.h"
@@ -48,13 +53,25 @@
 #include "published/hopper/gh100/dev_therm.h"
 #include "published/hopper/gh100/dev_therm_addendum.h"
 #include "os/os.h"
-#include "nvRmReg.h"
+#include "nvrm_registry.h"
 #include "nverror.h"
+#include "cper/gpu_cper.h"
+
+#include "mctp_format.h"
+#include "nvdm_format.h"
+
+#define KFSP_GH100_GPU_INIT_ERROR_FMT \
+    "Error status 0x%x while polling for FSP boot complete, 0x%x, 0x%x, 0x%x, 0x%x, 0x%x"
 
 #include "gpu/conf_compute/conf_compute.h"
 
+#include "gpu/tdisp/tdisp_mgr.h"
+
+#include "kernel/gpu/nvlink/kernel_nvlink.h"
+
 // Blocks are 64 DWORDS
 #define DWORDS_PER_EMEM_BLOCK 64U
+#define FSP_EMEM_MAX_MESSAGE_SIZE_BYTES (32 * 1024)
 
 static void _kfspUpdateQueueHeadTail_GH100(OBJGPU *pGpu, KernelFsp *pKernelFsp,
     NvU32 queueHead, NvU32 queueTail);
@@ -162,6 +179,24 @@ _kfspGetMsgQueueHeadTail_GH100
 }
 
 /*!
+ * @brief Return the max message size in bytes
+ *
+ * @param[in] pGpu               OBJGPU pointer
+ * @param[in] pKernelFsp         KernelFsp pointer
+ *
+ * @return Max message size in bytes
+ */
+NvU32
+kfspGetMaxSendMessageSize_GH100
+(
+    OBJGPU *pGpu,
+    KernelFsp *pKernelFsp
+)
+{
+    return FSP_EMEM_MAX_MESSAGE_SIZE_BYTES - FSP_MESSAGE_HEADER_BYTES;
+}
+
+/*!
  * @brief Get maximum size of a packet we can send.
  *
  * @param[in] pGpu       OBJGPU pointer
@@ -246,11 +281,14 @@ kfspCanSendPacket_GH100
 {
     NvU32 cmdqHead;
     NvU32 cmdqTail;
+    NvU32 msgqHead;
+    NvU32 msgqTail;
 
     _kfspGetQueueHeadTail_GH100(pGpu, pKernelFsp, &cmdqHead, &cmdqTail);
+    _kfspGetMsgQueueHeadTail_GH100(pGpu, pKernelFsp, &msgqHead, &msgqTail);
 
     // FSP will set QUEUE_HEAD = TAIL after each packet is received
-    return (cmdqHead == cmdqTail);
+    return (cmdqHead == cmdqTail) && (msgqHead == msgqTail);
 }
 
 /*!
@@ -288,57 +326,6 @@ kfspNvdmToSeid_GH100
     }
 
     return seid;
-}
-
-/*!
- * @brief Create MCTP header
- *
- * @param[in] pGpu       OBJGPU pointer
- * @param[in] pKernelFsp KernelFsp pointer
- * @param[in] som        Start of Message flag
- * @param[in] eom        End of Message flag
- * @param[in] tag        Message tag
- * @param[in] seq        Packet sequence number
- *
- * @return Constructed MCTP header
- */
-NvU32
-kfspCreateMctpHeader_GH100
-(
-    OBJGPU    *pGpu,
-    KernelFsp *pKernelFsp,
-    NvU8       som,
-    NvU8       eom,
-    NvU8       seid,
-    NvU8       seq
-)
-{
-    return REF_NUM(MCTP_HEADER_SOM,  (som)) |
-           REF_NUM(MCTP_HEADER_EOM,  (eom)) |
-           REF_NUM(MCTP_HEADER_SEID, (seid)) |
-           REF_NUM(MCTP_HEADER_SEQ,  (seq));
-}
-
-/*!
- * @brief Create NVDM payload header
- *
- * @param[in] pGpu       OBJGPU pointer
- * @param[in] pKernelFsp KernelFsp pointer
- * @param[in] nvdmType   NVDM type to include in header
- *
- * @return Constructed NVDM payload header
- */
-NvU32
-kfspCreateNvdmHeader_GH100
-(
-    OBJGPU    *pGpu,
-    KernelFsp *pKernelFsp,
-    NvU32      nvdmType
-)
-{
-    return REF_DEF(MCTP_MSG_HEADER_TYPE, _VENDOR_PCI) |
-           REF_DEF(MCTP_MSG_HEADER_VENDOR_ID, _NV)    |
-           REF_NUM(MCTP_MSG_HEADER_NVDM_TYPE, (nvdmType));
 }
 
 /*!
@@ -430,7 +417,7 @@ kfspValidateMctpPayloadHeader_GH100
     mctpMessageType = REF_VAL(MCTP_MSG_HEADER_TYPE, mctpPayloadHeader);
     if (mctpMessageType != MCTP_MSG_HEADER_TYPE_VENDOR_PCI)
     {
-        NV_PRINTF(LEVEL_ERROR, "Invalid MCTP Message type 0x%0x, expecting 0x7e (Vendor Defined PCI)\n",
+        NV_PRINTF(LEVEL_ERROR, "Invalid MCTP Message type 0x%08x, expecting 0x7e (Vendor Defined PCI)\n",
                   mctpMessageType);
         return NV_ERR_INVALID_DATA;
     }
@@ -438,7 +425,7 @@ kfspValidateMctpPayloadHeader_GH100
     mctpVendorId = REF_VAL(MCTP_MSG_HEADER_VENDOR_ID, mctpPayloadHeader);
     if (mctpVendorId != MCTP_MSG_HEADER_VENDOR_ID_NV)
     {
-        NV_PRINTF(LEVEL_ERROR, "Invalid PCI Vendor Id 0x%0x, expecting 0x10de (Nvidia)\n",
+        NV_PRINTF(LEVEL_ERROR, "Invalid PCI Vendor Id 0x%08x, expecting 0x10de (Nvidia)\n",
                   mctpVendorId);
         return NV_ERR_INVALID_DATA;
     }
@@ -483,7 +470,7 @@ kfspProcessNvdmMessage_GH100
             status = kfspProcessCommandResponse_HAL(pGpu, pKernelFsp, pBuffer, size);
             break;
         default:
-            NV_PRINTF(LEVEL_ERROR, "Unknown or unsupported NVDM type received: 0x%0x\n",
+            NV_PRINTF(LEVEL_ERROR, "Unknown or unsupported NVDM type received: 0x%08x\n",
                       nvdmType);
             status = NV_ERR_NOT_SUPPORTED;
             break;
@@ -491,7 +478,6 @@ kfspProcessNvdmMessage_GH100
 
     return status;
 }
-
 
 /*!
  * @brief Process FSP command response
@@ -518,12 +504,12 @@ kfspProcessCommandResponse_GH100
 
     if (size < (headerSize + sizeof(NVDM_PAYLOAD_COMMAND_RESPONSE)))
     {
-        NV_PRINTF(LEVEL_ERROR, "Expected FSP command response, but packet is not big enough for payload. Size: 0x%0x\n", size);
+        NV_PRINTF(LEVEL_ERROR, "Expected FSP command response, but packet is not big enough for payload. Size: 0x%08x\n", size);
         return NV_ERR_INVALID_DATA;
     }
 
     pCmdResponse = (NVDM_PAYLOAD_COMMAND_RESPONSE *)&(pBuffer[1]);
-    NV_PRINTF(LEVEL_INFO, "Received FSP command response. Task ID: 0x%0x Command type: 0x%0x Error code: 0x%0x\n",
+    NV_PRINTF(LEVEL_INFO, "Received FSP command response. Task ID: 0x%08x Command type: 0x%08x Error code: 0x%08x\n",
               pCmdResponse->taskId, pCmdResponse->commandNvdmType, pCmdResponse->errorCode);
 
     status = kfspErrorCode2NvStatusMap_HAL(pGpu, pKernelFsp, pCmdResponse->errorCode);
@@ -533,8 +519,9 @@ kfspProcessCommandResponse_GH100
     }
     else if (status != NV_ERR_OBJECT_NOT_FOUND && status != NV_ERR_INVALID_ARGUMENT)
     {
-        NV_PRINTF(LEVEL_ERROR, "FSP response reported error. Task ID: 0x%0x Command type: 0x%0x Error code: 0x%0x\n",
+        NV_PRINTF(LEVEL_ERROR, "FSP response reported error. Task ID: 0x%08x Command type: 0x%08x Error code: 0x%08x\n",
                 pCmdResponse->taskId, pCmdResponse->commandNvdmType, pCmdResponse->errorCode);
+        kfspDumpDebugState_HAL(pGpu, pKernelFsp);
     }
 
     return status;
@@ -787,6 +774,7 @@ kfspWaitForSecureBoot_GH100
 {
     NV_STATUS status  = NV_OK;
     RMTIMEOUT timeout;
+    NvU32 timeoutUs;
 
     //
     // Polling for FSP boot complete
@@ -795,22 +783,25 @@ kfspWaitForSecureBoot_GH100
     // for this wait to match MODS GetGFWBootTimeoutMs.
     // For flags, we must not use the GPU TMR since it is inaccessible.
     //
-    gpuSetTimeout(pGpu, NV_MAX(gpuScaleTimeout(pGpu, 4000000), pGpu->timeoutData.defaultus),
-                  &timeout, GPU_TIMEOUT_FLAGS_OSTIMER);
+    timeoutUs = NV_MAX(gpuScaleTimeout(pGpu, 4000000), pGpu->timeoutData.defaultus);
+    gpuSetTimeout(pGpu, timeoutUs, &timeout, GPU_TIMEOUT_FLAGS_OSTIMER);
 
+    NvU64 timeoutNs = (NvU64)timeoutUs * 1000ULL;
+    NvU64 waitStartNs = portTimeGetUptimeNanosecondsHighPrecision();
     status = gpuTimeoutCondWait(pGpu, _kfspWaitBootCond_GH100, NULL, &timeout);
 
     if (status != NV_OK)
     {
+        NvU64 waitEndNs = portTimeGetUptimeNanosecondsHighPrecision();
+        NvU32 fspBootComplete = GPU_REG_RD32(pGpu, NV_THERM_I2CS_SCRATCH_FSP_BOOT_COMPLETE);
+        NvU32 s0 = GPU_REG_RD32(pGpu, NV_PFSP_FALCON_COMMON_SCRATCH_GROUP_2(0));
+        NvU32 s1 = GPU_REG_RD32(pGpu, NV_PFSP_FALCON_COMMON_SCRATCH_GROUP_2(1));
+        NvU32 s2 = GPU_REG_RD32(pGpu, NV_PFSP_FALCON_COMMON_SCRATCH_GROUP_2(2));
+        NvU32 s3 = GPU_REG_RD32(pGpu, NV_PFSP_FALCON_COMMON_SCRATCH_GROUP_2(3));
+
         NV_ASSERT_OK(gpuMarkDeviceForReset(pGpu));
-        NV_ERROR_LOG((void*) pGpu, GPU_INIT_ERROR, "Error status 0x%x while polling for FSP boot complete, "
-                     "0x%x, 0x%x, 0x%x, 0x%x, 0x%x",
-                     status,
-                     GPU_REG_RD32(pGpu, NV_THERM_I2CS_SCRATCH_FSP_BOOT_COMPLETE),
-                     GPU_REG_RD32(pGpu, NV_PFSP_FALCON_COMMON_SCRATCH_GROUP_2(0)),
-                     GPU_REG_RD32(pGpu, NV_PFSP_FALCON_COMMON_SCRATCH_GROUP_2(1)),
-                     GPU_REG_RD32(pGpu, NV_PFSP_FALCON_COMMON_SCRATCH_GROUP_2(2)),
-                     GPU_REG_RD32(pGpu, NV_PFSP_FALCON_COMMON_SCRATCH_GROUP_2(3)));
+        eventEmit(FspBootTimeout, pKernelFsp, timeoutNs, waitEndNs - waitStartNs,
+                  status, fspBootComplete, s0, s1, s2, s3);
     }
     return status;
 }
@@ -824,7 +815,21 @@ kfspGetGspUcodeArchive
 {
     KernelGsp *pKernelGsp                 = GPU_GET_KERNEL_GSP(pGpu);
     ConfidentialCompute *pCC              = GPU_GET_CONF_COMPUTE(pGpu);
+    NvBool        bLoadCcProfile          = NV_FALSE;
     NV_ASSERT(pCC != NULL);
+
+    KernelNvlink *pKernelNvlink           = GPU_GET_KERNEL_NVLINK(pGpu);
+
+    if (pKernelNvlink != NULL &&
+        knvlinkIsNvleStandaloneModeEnabled(pGpu, pKernelNvlink))
+    {
+        bLoadCcProfile = NV_TRUE;
+    }
+
+    if (!bLoadCcProfile && gpuIsBaremetalSecureAiEnabled(pGpu))
+    {
+        bLoadCcProfile = NV_TRUE;
+    }
 
     if (pKernelFsp->getProperty(pKernelFsp, PDB_PROP_KFSP_GSP_MODE_GSPRM))
     {
@@ -832,7 +837,13 @@ kfspGetGspUcodeArchive
 
         if (kgspIsDebugModeEnabled_HAL(pGpu, pKernelGsp))
         {
-            if (pCC != NULL && pCC->getProperty(pCC, PDB_PROP_CONFCOMPUTE_CC_FEATURE_ENABLED))
+            TdispMgr *pTdispMgr = GPU_GET_TDISP_MGR(pGpu);
+            if (pTdispMgr != NULL && pTdispMgr->getProperty(pTdispMgr, PDB_PROP_TDISPMGR_TDISP_ENABLED))
+            {
+                return NULL;
+            }
+
+            if ((pCC != NULL && pCC->getProperty(pCC, PDB_PROP_CONFCOMPUTE_CC_FEATURE_ENABLED)) || bLoadCcProfile)
             {
                 return NULL;
             }
@@ -844,7 +855,12 @@ kfspGetGspUcodeArchive
         }
         else
         {
-            if (pCC != NULL && pCC->getProperty(pCC, PDB_PROP_CONFCOMPUTE_CC_FEATURE_ENABLED))
+            TdispMgr *pTdispMgrProd = GPU_GET_TDISP_MGR(pGpu);
+            if (pTdispMgrProd != NULL && pTdispMgrProd->getProperty(pTdispMgrProd, PDB_PROP_TDISPMGR_TDISP_ENABLED))
+            {
+                return kgspGetBinArchiveGspRmFmcTdispGfwProdSigned_HAL(pKernelGsp);
+            }
+            if ((pCC != NULL && pCC->getProperty(pCC, PDB_PROP_CONFCOMPUTE_CC_FEATURE_ENABLED)) || bLoadCcProfile)
             {
                 return kgspGetBinArchiveGspRmCcFmcGfwProdSigned_HAL(pKernelGsp);
             }
@@ -859,6 +875,9 @@ kfspGetGspUcodeArchive
     {
         Gsp *pGsp = GPU_GET_GSP(pGpu);
         Spdm *pSpdm = GPU_GET_SPDM(pGpu);
+        NvBool bIsNvleQualModeEnabled = NV_FALSE;
+        KernelNvlink *pKernelNvlink = GPU_GET_KERNEL_NVLINK(pGpu);
+        bIsNvleQualModeEnabled = (pKernelNvlink != NULL && knvlinkIsNvleQualModeEnabled(pGpu, pKernelNvlink));
 
         // Intentional error print so that we know which mode RM is loaded with
         NV_PRINTF(LEVEL_ERROR, "Loading GSP image for monolithic RM using FSP.\n");
@@ -867,17 +886,6 @@ kfspGetGspUcodeArchive
             if (gpuIsGspToBootInInstInSysMode_HAL(pGpu))
             {
                 NV_PRINTF(LEVEL_ERROR, "Loading GSP debug inst-in-sys image for monolithic RM using FSP.\n");
-
-                //
-                // GB20X inst-in-sys images will reset PMU, FBFALCON, FECS and GPCCS
-                // and then lower CPUCTL/reset PLM.
-                // Reason for that is that there is fuse configration
-                // changing source isolation of those registers (to GSP/FSP/SEC2).
-                //
-                if (IsGB20X(pGpu))
-                {
-                    pGsp->setProperty(pGsp, PDB_PROP_GSP_INST_IN_SYS_FMC_WILL_RESET_ENGINES, NV_TRUE);
-                }
 
                 return gspGetBinArchiveGspFmcInstInSysGfwDebugSigned_HAL(pGsp);
             }
@@ -891,10 +899,15 @@ kfspGetGspUcodeArchive
                 //
                 NV_ASSERT_OR_RETURN(gspSetupRMProxyImage(pGpu, pGsp) == NV_OK, NULL);
 
-                // For debug board, when CC enabled, only pick SPDM profile if SPDM is enabled.
-                if  (pCC->getProperty(pCC, PDB_PROP_CONFCOMPUTE_ENABLED))
+                // NVLE qual mode always uses SPDM profile.
+                if (bIsNvleQualModeEnabled)
                 {
-                    if (confComputeIsSpdmEnabled(pGpu, pCC) &&
+                    return gspGetBinArchiveGspFmcSpdmGfwDebugSigned_HAL(pGsp);
+                }
+                // For debug board, when CC enabled, only pick SPDM profile if SPDM is enabled.
+                else if (pCC->getProperty(pCC, PDB_PROP_CONFCOMPUTE_ENABLED))
+                {
+                    if (confComputeIsSpdmSupported(pGpu, pCC) &&
                         pSpdm->getProperty(pSpdm, PDB_PROP_SPDM_ENABLED))
                     {
                         return gspGetBinArchiveGspFmcSpdmGfwDebugSigned_HAL(pGsp);
@@ -904,6 +917,12 @@ kfspGetGspUcodeArchive
                         // When CC is enabled but SPDM is not enabled. Only for MODS.
                         return gspGetBinArchiveGspFmcGfwDebugSigned_HAL(pGsp);
                     }
+                }
+                else
+                // GSP has a separate stress test profile for cases when ACR is enabled during inst-in-sys mode for the chip
+                if (gspIsStressTestEnabled_HAL(pGpu, pGsp))
+                {
+                    return gspGetBinArchiveGspFmcGfwStressDebugSigned_HAL(pGsp);
                 }
                 else
                 {
@@ -917,17 +936,6 @@ kfspGetGspUcodeArchive
             {
                 NV_PRINTF(LEVEL_ERROR, "Loading GSP prod inst-in-sys image for monolithic RM using FSP.\n");
 
-                //
-                // GB20X inst-in-sys images will reset PMU, FBFALCON, FECS and GPCCS
-                // and then lower CPUCTL/reset PLM.
-                // Reason for that is that there is fuse configration
-                // changing source isolation of those registers (to GSP/FSP/SEC2).
-                //
-                if (IsGB20X(pGpu))
-                {
-                    pGsp->setProperty(pGsp, PDB_PROP_GSP_INST_IN_SYS_FMC_WILL_RESET_ENGINES, NV_TRUE);
-                }
-
                 return gspGetBinArchiveGspFmcInstInSysGfwProdSigned_HAL(pGsp);
             }
             else
@@ -935,9 +943,15 @@ kfspGetGspUcodeArchive
                 NV_ASSERT_OR_RETURN(gspSetupRMProxyImage(pGpu, pGsp) == NV_OK, NULL);
                 Spdm  *pSpdm = GPU_GET_SPDM(pGpu);
 
-                if (pCC->getProperty(pCC, PDB_PROP_CONFCOMPUTE_ENABLED))
+                // NVLE qual mode always uses SPDM profile.
+                if (bIsNvleQualModeEnabled)
                 {
-                    if (confComputeIsSpdmEnabled(pGpu, pCC) &&
+                    return gspGetBinArchiveGspCcFmcGfwProdSigned_HAL(pGsp);
+                }
+                // For prod board, when CC enabled, only pick SPDM profile if SPDM is enabled
+                else if (pCC->getProperty(pCC, PDB_PROP_CONFCOMPUTE_ENABLED))
+                {
+                    if (confComputeIsSpdmSupported(pGpu, pCC) &&
                         pSpdm->getProperty(pSpdm, PDB_PROP_SPDM_ENABLED))
                     {
                         return gspGetBinArchiveGspCcFmcGfwProdSigned_HAL(pGsp);
@@ -945,7 +959,7 @@ kfspGetGspUcodeArchive
                     else
                     {
                         // When CC is enabled but SPDM is not enabled. Only for MODS.
-                        return gspGetBinArchiveGspFmcGfwDebugSigned_HAL(pGsp);
+                        return gspGetBinArchiveGspFmcGfwProdSigned_HAL(pGsp);
                     }
                 }
                 else
@@ -1024,7 +1038,10 @@ kfspSetupGspImages
     // On systems with SEV enabled, the GSP-FMC image has to be accessible
     // to FSP (an unit inside GPU) and hence placed in unprotected sysmem
     //
-    flags = MEMDESC_FLAGS_ALLOC_IN_UNPROTECTED_MEMORY;
+    if (confComputeForceUnprotAlloc(pGpu))
+    {
+        flags |= MEMDESC_FLAGS_ALLOC_IN_UNPROTECTED_MEMORY;
+    }
 
     // Detect the mode of operation for GSP and fetch the right image to boot
     pBinArchive = kfspGetGspUcodeArchive(pGpu, pKernelFsp);
@@ -1071,7 +1088,7 @@ kfspSetupGspImages
     NV_ASSERT_OR_GOTO(status == NV_OK, failed);
 
     // Clean up CPU side resources since they are not needed anymore
-    memdescUnmap(pKernelFsp->pGspFmcMemdesc, NV_TRUE, 0, pVaKernel, pPrivKernel);
+    memdescUnmap(pKernelFsp->pGspFmcMemdesc, NV_TRUE, pVaKernel, pPrivKernel);
 
     pCotPayload->gspFmcSysmemOffset = memdescGetPhysAddr(pKernelFsp->pGspFmcMemdesc, AT_GPU, 0);
 
@@ -1123,11 +1140,10 @@ _kfspIsGspTargetMaskReleased
     NvU32 reg;
 
     //
-    // This register is read with the raw OS read to avoid the 0xbadf sanity checking
+    // This register is read with GPU_REG_RD32_UNCHECKED to avoid the 0xbadf sanity checking
     // done by the usual register read utilities.
     //
-    reg = osDevReadReg032(pGpu, gpuGetDeviceMapping(pGpu, DEVICE_INDEX_GPU, 0),
-                          DRF_BASE(NV_PGSP) + NV_PFALCON_FALCON_HWCFG2);
+    reg = GPU_REG_RD32_UNCHECKED(pGpu, DRF_BASE(NV_PGSP) + NV_PFALCON_FALCON_HWCFG2);
 
     return ((reg != 0) && ((reg & privErrTargetLockedMask) != privErrTargetLocked));
 }
@@ -1204,6 +1220,8 @@ kfspDumpDebugState_GH100
               GPU_REG_RD32(pGpu, NV_PGSP_FALCON_MAILBOX0));
     NV_PRINTF(LEVEL_ERROR, "NV_PGSP_FALCON_MAILBOX1 = 0x%x\n",
               GPU_REG_RD32(pGpu, NV_PGSP_FALCON_MAILBOX1));
+    NV_PRINTF(LEVEL_ERROR, "NV_PBUS_SW_SCRATCH_GSP_FMC_ERROR = 0x%x\n",
+              GPU_REG_RD32(pGpu, NV_PBUS_SW_SCRATCH_GSP_FMC_ERROR));
 }
 
 /*!
@@ -1395,7 +1413,11 @@ kfspPrepareBootCommands_GH100
         // On systems with SEV enabled, the FRTS has to be accessible to
         // FSP (an unit inside GPU) and hence placed in unprotected sysmem
         //
-        flags = MEMDESC_FLAGS_ALLOC_IN_UNPROTECTED_MEMORY;
+        if (confComputeForceUnprotAlloc(pGpu))
+        {
+            flags |= MEMDESC_FLAGS_ALLOC_IN_UNPROTECTED_MEMORY;
+        }
+
         if ((pKernelFsp->pSysmemFrtsMemdesc == NULL) || !bReUseInitMem)
         {
             NV_ASSERT(pKernelFsp->pSysmemFrtsMemdesc == NULL); // If we assert the pointer becomes a zombie.
@@ -1432,35 +1454,19 @@ kfspPrepareBootCommands_GH100
     //
     if (!pKernelFsp->getProperty(pKernelFsp, PDB_PROP_KFSP_DISABLE_FRTS_VIDMEM) && !bIsKeepWPRGc6)
     {
-        //
-        // Since we are very early in the boot path, we cannot know how much
-        // vidmem reservation RM will need at the end of FB. For now use an
-        // estimated value to leave enough space for buffers such as vga
-        // workspace, BAR instance blocks and BAR page directories which will
-        // be allocated at the end of FB. If more reservations are added in the
-        // future, this code will need to be updated.
-        // Bug 200711957 has more info and tracks longer term improvements.
-        //
-
         // Offset from end of FB to be used by FSP
-        NvU64 frtsOffsetFromEnd =
-            memmgrGetFBEndReserveSizeEstimate_HAL(pGpu, GPU_GET_MEMORY_MANAGER(pGpu));
+        NvU64 frtsOffsetFromEnd = VGA_WORKSPACE_SIZE;
 
         //
-        // Layout: 0|| ....... | FRTS | PMU | rsvd est ||END
-        // frtsOffsetFromEnd =        ^ .............. ^
+        // Layout: 0|| ....... | FRTS | PMU | VGA workspace ||END
+        // frtsOffsetFromEnd =        ^ ................... ^
         //
         if (kpmuReservedMemorySizeGet(GPU_GET_KERNEL_PMU(pGpu)) != 0U)
         {
             frtsOffsetFromEnd += kfspGetExtraReservedMemorySize_HAL(pGpu, pKernelFsp) +
                 kpmuReservedMemorySizeGet(GPU_GET_KERNEL_PMU(pGpu));
-
-            //
-            // 2M alignment seems to be required? Should be NOP unless kpmuReserve
-            // is non 0 and GH100 WAR is needed
-            //
-            frtsOffsetFromEnd = NV_ALIGN_UP(frtsOffsetFromEnd, 0x200000U);
         }
+
         KernelGsp *pKernelGsp = GPU_GET_KERNEL_GSP(pGpu);
 
         //
@@ -1468,12 +1474,26 @@ kfspPrepareBootCommands_GH100
         // This is done to avoid memory with an ECC error that caused the first boot
         // attempt failure. This value will be 0 during normal boot.
         //
-        // Align the margin size to 2MB, as there's potentially an undocumented alignment
-        // requirement (the previous value should already be 2MB-aligned) and the extra
-        // padding won't hurt.
-        //
         if (pKernelGsp != NULL)
-            frtsOffsetFromEnd += NV_ALIGN_UP64(kgspGetWprEndMargin(pGpu, pKernelGsp), 0x200000U);
+        {
+            frtsOffsetFromEnd += kgspGetWprEndMargin(pGpu, pKernelGsp);
+        }
+        //
+        // Ensure that FRTS offset from end is aligned to WPR granularity,
+        // which is sized to 128K, hence using the MMU-related 128K constant define.
+        //
+        // TODO: we use several different constants in our code to refer to WPR's
+        // 128K alignment requirement, they need to be unified.
+        //
+        // Note that we can safely assume that FB size is aligned to this value,
+        // since FB size always has 1MB granularity.
+        //
+        // FRTS size itself is also aligned to WPR granularity (FRTS is expected to be 1MB),
+        // so this will guarantee that a WPR can be created where FRTS starts.
+        //
+        // This also helps us with placing PMU's backing store in the PMU reservation.
+        //
+        frtsOffsetFromEnd = NV_ALIGN_UP(frtsOffsetFromEnd, WPR_ALIGNMENT);
 
         pKernelFsp->pCotPayload->frtsVidmemOffset = frtsOffsetFromEnd;
         pKernelFsp->pCotPayload->frtsVidmemSize = frtsSize;
@@ -1514,6 +1534,7 @@ failed:
 
     return status;
 }
+
 /*!
  * @brief Send GSP-FMC and FRTS info to FSP
  *
@@ -1538,8 +1559,12 @@ kfspSendBootCommands_GH100
 
     NV_ASSERT_OR_RETURN(pKernelFsp->pCotPayload != NULL, NV_ERR_INVALID_STATE);
 
+    // Reset the GSP-FMC error code register to prevent reporting stale data
+    gpuResetGspFmcErrorCode_HAL(pGpu);
+
     status = kfspSendAndReadMessage(pGpu, pKernelFsp, (NvU8 *)pKernelFsp->pCotPayload,
                                     sizeof(NVDM_PAYLOAD_COT), NVDM_TYPE_COT, NULL, 0);
+
     if (status != NV_OK)
     {
         NV_PRINTF(LEVEL_ERROR, "Sent following content to FSP: \n");

@@ -1,5 +1,5 @@
 /*******************************************************************************
-    Copyright (c) 2015-2024 NVIDIA Corporation
+    Copyright (c) 2015-2026 NVIDIA Corporation
 
     Permission is hereby granted, free of charge, to any person obtaining a copy
     of this software and associated documentation files (the "Software"), to
@@ -36,9 +36,13 @@
 #include "uvm_tools.h"
 #include "uvm_mmu.h"
 #include "uvm_gpu_access_counters.h"
+#include "uvm_pmm_gpu.h"
 #include "uvm_pmm_sysmem.h"
 #include "uvm_migrate_pageable.h"
 #include "uvm_test_file.h"
+#include "uvm_user_channel.h"
+#include "uvm_gpu_non_replayable_faults.h"
+#include "uvm_gpu.h"
 
 static NV_STATUS uvm_test_get_gpu_ref_count(UVM_TEST_GET_GPU_REF_COUNT_PARAMS *params, struct file *filp)
 {
@@ -114,7 +118,7 @@ static NV_STATUS uvm_test_verify_bh_affinity(uvm_intr_handler_t *isr, int node)
     // something obviously went wrong. Otherwise, check that the CPUs on which
     // the bottom half was executed is a subset of the NUMA node's cpumask.
     if ((isr->stats.bottom_half_count && cpumask_empty(&isr->stats.cpus_used_mask)) ||
-        !cpumask_subset(&isr->stats.cpus_used_mask, uvm_cpumask_of_node(node))) {
+        !cpumask_subset(&isr->stats.cpus_used_mask, cpumask_of_node(node))) {
         UVM_TEST_PRINT("ISR BH cpu mask check failed! BH ran on CPU cores outside NUMA %u\n",
                        node);
         return NV_ERR_INVALID_STATE;
@@ -144,33 +148,29 @@ static NV_STATUS uvm_test_numa_check_affinity(UVM_TEST_NUMA_CHECK_AFFINITY_PARAM
         goto unlock;
     }
 
-    if (gpu->parent->replayable_faults_supported) {
-        UVM_ASSERT(gpu->parent->isr.access_counters);
-        UVM_ASSERT(gpu->parent->access_counter_buffer);
+    UVM_ASSERT(gpu->parent->isr.access_counters);
+    UVM_ASSERT(gpu->parent->access_counters.buffer);
 
-        uvm_parent_gpu_replayable_faults_isr_lock(gpu->parent);
-        status = uvm_test_verify_bh_affinity(&gpu->parent->isr.replayable_faults,
+    uvm_parent_gpu_replayable_faults_isr_lock(gpu->parent);
+    status = uvm_test_verify_bh_affinity(&gpu->parent->isr.replayable_faults,
+                                          gpu->parent->closest_cpu_numa_node);
+    uvm_parent_gpu_replayable_faults_isr_unlock(gpu->parent);
+    if (status != NV_OK)
+        goto unlock;
+
+    uvm_parent_gpu_non_replayable_faults_isr_lock(gpu->parent);
+    status = uvm_test_verify_bh_affinity(&gpu->parent->isr.non_replayable_faults,
+                                          gpu->parent->closest_cpu_numa_node);
+    uvm_parent_gpu_non_replayable_faults_isr_unlock(gpu->parent);
+    if (status != NV_OK)
+        goto unlock;
+
+    if (gpu->parent->access_counters_supported) {
+        // We only need to test one notification buffer, we pick index 0.
+        uvm_access_counters_isr_lock(&gpu->parent->access_counters.buffer[0]);
+        status = uvm_test_verify_bh_affinity(&gpu->parent->isr.access_counters[0],
                                               gpu->parent->closest_cpu_numa_node);
-        uvm_parent_gpu_replayable_faults_isr_unlock(gpu->parent);
-        if (status != NV_OK)
-            goto unlock;
-
-        if (gpu->parent->non_replayable_faults_supported) {
-            uvm_parent_gpu_non_replayable_faults_isr_lock(gpu->parent);
-            status = uvm_test_verify_bh_affinity(&gpu->parent->isr.non_replayable_faults,
-                                                  gpu->parent->closest_cpu_numa_node);
-            uvm_parent_gpu_non_replayable_faults_isr_unlock(gpu->parent);
-            if (status != NV_OK)
-                goto unlock;
-        }
-
-        if (gpu->parent->access_counters_supported) {
-            // We only need to test one notification buffer, we pick index 0.
-            uvm_access_counters_isr_lock(&gpu->parent->access_counter_buffer[0]);
-            status = uvm_test_verify_bh_affinity(&gpu->parent->isr.access_counters[0],
-                                                  gpu->parent->closest_cpu_numa_node);
-            uvm_access_counters_isr_unlock(&gpu->parent->access_counter_buffer[0]);
-        }
+        uvm_access_counters_isr_unlock(&gpu->parent->access_counters.buffer[0]);
     }
 
 unlock:
@@ -238,6 +238,22 @@ static NV_STATUS uvm_test_inject_nvlink_error(UVM_TEST_INJECT_NVLINK_ERROR_PARAM
     return status;
 }
 
+static NV_STATUS uvm_test_query_cdmm_devmem(UVM_TEST_QUERY_CDMM_DEVMEM_PARAMS *params, struct file *filp)
+{
+    uvm_gpu_t *gpu;
+
+    uvm_mutex_lock(&g_uvm_global.global_lock);
+
+    gpu = uvm_gpu_get_by_uuid(&params->gpu_uuid);
+    if (gpu)
+        params->cdmmDevmemEnabled = uvm_devmem_cdmm_present(gpu->parent);
+    else
+        params->cdmmDevmemEnabled = false;
+
+    uvm_mutex_unlock(&g_uvm_global.global_lock);
+    return NV_OK;
+}
+
 long uvm_test_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
     // Disable all test entry points if the module parameter wasn't provided.
@@ -295,9 +311,6 @@ long uvm_test_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_FLUSH_DEFERRED_WORK,          uvm_test_flush_deferred_work);
         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_NV_KTHREAD_Q,                 uvm_test_nv_kthread_q);
         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_SET_PAGE_PREFETCH_POLICY,     uvm_test_set_page_prefetch_policy);
-        UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_RANGE_GROUP_TREE,             uvm_test_range_group_tree);
-        UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_RANGE_GROUP_RANGE_INFO,       uvm_test_range_group_range_info);
-        UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_RANGE_GROUP_RANGE_COUNT,      uvm_test_range_group_range_count);
         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_GET_PREFETCH_FAULTS_REENABLE_LAPSE,
                                        uvm_test_get_prefetch_faults_reenable_lapse);
         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_SET_PREFETCH_FAULTS_REENABLE_LAPSE,
@@ -312,18 +325,17 @@ long uvm_test_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_RESET_ACCESS_COUNTERS,        uvm_test_reset_access_counters);
         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_SET_IGNORE_ACCESS_COUNTERS,   uvm_test_set_ignore_access_counters);
         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_CHECK_CHANNEL_VA_SPACE,       uvm_test_check_channel_va_space);
-        UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_ENABLE_NVLINK_PEER_ACCESS,    uvm_test_enable_nvlink_peer_access);
-        UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_DISABLE_NVLINK_PEER_ACCESS,   uvm_test_disable_nvlink_peer_access);
+        UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_ENABLE_STATIC_PEER_ACCESS,    uvm_test_enable_static_peer_access);
+        UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_DISABLE_STATIC_PEER_ACCESS,   uvm_test_disable_static_peer_access);
         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_GET_PAGE_THRASHING_POLICY,    uvm_test_get_page_thrashing_policy);
         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_SET_PAGE_THRASHING_POLICY,    uvm_test_set_page_thrashing_policy);
-        UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_PMM_SYSMEM,                   uvm_test_pmm_sysmem);
-        UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_PMM_REVERSE_MAP,              uvm_test_pmm_reverse_map);
         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_VA_SPACE_MM_RETAIN,           uvm_test_va_space_mm_retain);
         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_PMM_CHUNK_WITH_ELEVATED_PAGE, uvm_test_pmm_chunk_with_elevated_page);
         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_VA_SPACE_INJECT_ERROR,        uvm_test_va_space_inject_error);
         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_GET_GPU_TIME,                 uvm_test_get_gpu_time);
         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_PMM_RELEASE_FREE_ROOT_CHUNKS, uvm_test_pmm_release_free_root_chunks);
         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_DRAIN_REPLAYABLE_FAULTS,      uvm_test_drain_replayable_faults);
+        UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_DRAIN_ACCESS_COUNTERS,        uvm_test_drain_access_counters);
         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_PMA_GET_BATCH_SIZE,           uvm_test_pma_get_batch_size);
         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_PMM_QUERY_PMA_STATS,          uvm_test_pmm_query_pma_stats);
         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_NUMA_CHECK_AFFINITY,          uvm_test_numa_check_affinity);
@@ -333,7 +345,7 @@ long uvm_test_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
                                        uvm_test_va_space_remove_dummy_thread_contexts);
         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_THREAD_CONTEXT_SANITY,        uvm_test_thread_context_sanity);
         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_THREAD_CONTEXT_PERF,          uvm_test_thread_context_perf);
-        UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_GET_PAGEABLE_MEM_ACCESS_TYPE, uvm_test_get_pageable_mem_access_type);
+        UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_GET_PAGEABLE_MEM_TYPE,        uvm_test_get_pageable_mem_type);
         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_TOOLS_FLUSH_REPLAY_EVENTS,    uvm_test_tools_flush_replay_events);
         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_REGISTER_UNLOAD_STATE_BUFFER, uvm_test_register_unload_state_buffer);
         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_RB_TREE_DIRECTED,             uvm_test_rb_tree_directed);
@@ -358,6 +370,18 @@ long uvm_test_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         UVM_ROUTE_CMD_STACK_NO_INIT_CHECK(UVM_TEST_FILE_INITIALIZE,           uvm_test_file_initialize);
         UVM_ROUTE_CMD_STACK_NO_INIT_CHECK(UVM_TEST_FILE_UNMAP,                uvm_test_file_unmap);
         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_QUERY_ACCESS_COUNTERS,        uvm_test_query_access_counters);
+        UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_VA_BLOCK_DISCARD_STATUS,      uvm_test_va_block_discard_status);
+        UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_PMM_GET_ALLOC_LIST,           uvm_test_pmm_get_alloc_list);
+        UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_DUMP_ACCESS_BITS,             uvm_test_dump_access_bits);
+        UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_DEAD_CHANNEL,                 uvm_test_dead_channel);
+        UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_SET_NON_REPLAYABLE_DELAY,     uvm_test_set_non_replayable_delay);
+        UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_QUERY_CDMM_DEVMEM,            uvm_test_query_cdmm_devmem);
+        UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_EXPORT_DMA_BUF,               uvm_test_export_dma_buf);
+        UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_REVOKE_DMA_BUF,               uvm_test_revoke_dma_buf);
+        UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_QUERY_EGM_STATE,              uvm_test_query_egm_state);
+        UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_PMM_LAZY_FREE_SET_DELAY,      uvm_test_pmm_lazy_free_set_delay);
+        UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_PMM_EVICT_TEMP_PINNED,        uvm_test_pmm_evict_temp_pinned);
+        UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_TEST_INJECT_MIGRATION_EVENT,       uvm_test_inject_migration_event);
     }
 
     return -EINVAL;

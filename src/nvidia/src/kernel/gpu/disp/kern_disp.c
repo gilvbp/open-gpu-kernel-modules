@@ -54,21 +54,8 @@
 
 #include "gpu/external_device/external_device.h"
 
-#include "ctrl/ctrl2080.h"
+#include "ctrl/ctrl2080/ctrl2080internal.h"
 
-#include "class/cl5070.h"
-#include "class/cl917a.h"
-#include "class/cl917b.h"
-#include "class/cl917e.h"
-#include "class/cl927c.h"
-#include "class/cl947d.h"
-#include "class/cl957d.h"
-#include "class/cl977d.h"
-#include "class/cl987d.h"
-#include "class/clc37a.h"
-#include "class/clc37b.h"
-#include "class/clc37d.h"
-#include "class/clc37e.h"
 #include "class/clc57a.h"
 #include "class/clc57b.h"
 #include "class/clc57d.h"
@@ -80,6 +67,11 @@
 #include "class/clc77f.h" //NVC77F_ANY_CHANNEL_DMA
 
 #include "class/clc77d.h"
+
+#include "class/clc87a.h"
+#include "class/clc87b.h"
+#include "class/clc87d.h"
+#include "class/clc87e.h"
 
 #include "class/clc97a.h"
 #include "class/clc97b.h"
@@ -95,6 +87,11 @@
 #include "class/clcb7b.h"
 #include "class/clcb7d.h"
 #include "class/clcb7e.h"
+
+#include "class/clcc7a.h"
+#include "class/clcc7b.h"
+#include "class/clcc7d.h"
+#include "class/clcc7e.h"
 
 #include "gpu/disp/rg_line_callback/rg_line_callback.h"
 
@@ -120,7 +117,7 @@ kdispConstructEngine_IMPL(OBJGPU        *pGpu,
     // Sanity check: the only time KERNEL_DISPLAY module should be enabled
     // while DISP is disabled is on KERNEL_ONLY build.
     //
-    NV_ASSERT(IS_VIRTUAL(pGpu) || IS_GSP_CLIENT(pGpu) || RMCFG_MODULE_DISP);
+    NV_ASSERT(IS_VIRTUAL(pGpu) || IS_FW_CLIENT(pGpu) || RMCFG_MODULE_DISP);
 
     //
     // We also need to check if we are in certain configurations which can't
@@ -128,6 +125,13 @@ kdispConstructEngine_IMPL(OBJGPU        *pGpu,
     //
     if (pKernelDisplay->getProperty(pKernelDisplay, PDB_PROP_KDISP_IS_MISSING))
         return NV_ERR_NOT_SUPPORTED;
+
+    // Construct IO aperture during ConstructEngine so it's ready before any register reads.
+    status = kdispConstructIoAperture_HAL(pGpu, pKernelDisplay);
+    if (status != NV_OK)
+    {
+        return status;
+    }
 
     // Create children
     pKernelDisplay->pInst = NULL;
@@ -142,9 +146,10 @@ kdispConstructEngine_IMPL(OBJGPU        *pGpu,
     // We defer checking whether DISP has been disabled some other way until
     // StateInit, when we can do a control call.
 
-    NV_ASSERT_OR_RETURN(pKernelDisplay->pLowLatencySpinLock == NULL, NV_ERR_INVALID_STATE);
-    pKernelDisplay->pLowLatencySpinLock = (PORT_SPINLOCK *) portSyncSpinlockCreate(portMemAllocatorGetGlobalNonPaged());
-    NV_ASSERT_OR_RETURN((pKernelDisplay->pLowLatencySpinLock != NULL), NV_ERR_INSUFFICIENT_RESOURCES);
+    // make sure this is cleared properly
+    pKernelDisplay->pOsVblankCallback = NULL;
+
+    portAtomicSetS32(&pKernelDisplay->lowLatencyLock, 0);
 
     if ((osReadRegistryDword(pGpu, NV_REG_INTERNAL_PANEL_DISCONNECTED, &data) == NV_OK)
         && (data == NV_REG_INTERNAL_PANEL_DISCONNECTED_ENABLE))
@@ -160,6 +165,18 @@ kdispConstructEngine_IMPL(OBJGPU        *pGpu,
                                     NV_FALSE);
     }
 
+    if (osReadRegistryDword(pGpu,
+                            NV_REG_STR_RM_ENABLE_AGGRESSIVE_VBLANK,
+                            &data) != NV_OK)
+    {
+        data = NV_REG_STR_RM_ENABLE_AGGRESSIVE_VBLANK_DEFAULT;
+    }
+    if (NV_REG_STR_RM_ENABLE_AGGRESSIVE_VBLANK_ENABLE == data)
+    {
+        pKernelDisplay->setProperty(pGpu, PDB_PROP_KDISP_AGGRESSIVE_VBLANK_HANDLING, NV_TRUE);
+    }
+
+
     return status;
 }
 
@@ -169,15 +186,13 @@ kdispDestruct_IMPL
     KernelDisplay *pKernelDisplay
 )
 {
-    if (pKernelDisplay->pLowLatencySpinLock != NULL)
-    {
-        portSyncSpinlockDestroy(pKernelDisplay->pLowLatencySpinLock);
-        pKernelDisplay->pLowLatencySpinLock = NULL;
-    }
-
     // Destroy children
     kdispDestructInstMem_HAL(pKernelDisplay);
     kdispDestructKhead(pKernelDisplay);
+    kdispDestroyVBlank(pKernelDisplay);
+
+    // Destroy display aperture
+    kdispDestructIoAperture_HAL(pKernelDisplay);
 }
 
 /*! Constructor for DisplayInstanceMemory */
@@ -209,6 +224,115 @@ kdispDestructInstMem_IMPL
 {
     objDelete(pKernelDisplay->pInst);
     pKernelDisplay->pInst = NULL;
+}
+
+/*!
+ * @brief Construct display register IO aperture for Tegra SOC
+ *
+ * This creates an IoAperture abstraction for display register access,
+ * handling the base offset adjustment automatically.
+ *
+ * @param[in]  pGpu             OBJGPU pointer
+ * @param[in]  pKernelDisplay   KernelDisplay pointer
+ *
+ * @return NV_OK on success
+ */
+NV_STATUS
+kdispConstructIoAperture_IMPL
+(
+    OBJGPU        *pGpu,
+    KernelDisplay *pKernelDisplay
+)
+{
+    NV_STATUS status;
+    IoAperture *pAperture = NULL;
+    IoAperture *pParentAperture = NULL;
+    DEVICE_MAPPING *pMapping = NULL;
+    NvU32 deviceIndex;
+    NvS32 baseOffset;
+    NvU32 apertureLength;
+
+    // Get the display base offset (negative value like -0x610000)
+    baseOffset = kdispGetBaseOffset_HAL(pGpu, pKernelDisplay);
+
+    // Get display MMIO range size via HAL
+    apertureLength = kdispGetDisplayApertureLength_HAL(pGpu, pKernelDisplay);
+    if (apertureLength == 0)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+                  "Invalid display aperture length\n");
+        return NV_ERR_INVALID_STATE;
+    }
+
+    // Setup aperture parameters based on platform
+    if (pGpu->getProperty(pGpu, PDB_PROP_GPU_TEGRA_SOC_NVDISPLAY))
+    {
+        deviceIndex = DEVICE_INDEX_DISPLAY;
+        pParentAperture = NULL;
+        pMapping = &pGpu->deviceMappings[SOC_DEV_MAPPING_DISP];
+
+        if (pMapping->gpuNvAddr == NULL)
+        {
+            NV_PRINTF(LEVEL_ERROR,
+                      "Display device mapping not initialized for Tegra\n");
+            return NV_ERR_INVALID_STATE;
+        }
+    }
+    else
+    {
+        deviceIndex = DEVICE_INDEX_GPU;
+        pParentAperture = pGpu->pIOApertures[DEVICE_INDEX_GPU];
+        pMapping = NULL;
+
+        if (pParentAperture == NULL)
+        {
+            NV_PRINTF(LEVEL_ERROR,
+                      "GPU IO aperture not initialized for dGPU\n");
+            return NV_ERR_INVALID_STATE;
+        }
+    }
+
+    // Create and initialize the IoAperture object
+    status = objCreate(&pAperture,
+                      pKernelDisplay,
+                      IoAperture,
+                      pParentAperture,
+                      pGpu,
+                      deviceIndex,
+                      0,
+                      pMapping,
+                      -baseOffset,
+                      0,
+                      apertureLength);
+    if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+                  "Failed to create IoAperture (status=0x%x)\n",
+                  status);
+        return status;
+    }
+
+    pKernelDisplay->pAperture = pAperture;
+
+    return NV_OK;
+}
+
+/*!
+ * @brief Destruct display register IO aperture
+ *
+ * @param[in]  pKernelDisplay   KernelDisplay pointer
+ */
+void
+kdispDestructIoAperture_IMPL
+(
+    KernelDisplay *pKernelDisplay
+)
+{
+    if (pKernelDisplay && pKernelDisplay->pAperture != NULL)
+    {
+        objDelete(pKernelDisplay->pAperture);
+        pKernelDisplay->pAperture = NULL;
+    }
 }
 
 /*! Constructor for Kernel head */
@@ -349,6 +473,7 @@ kdispInitBrightcStateLoad_IMPL(OBJGPU *pGpu,
     NvU32 status = NV_ERR_NOT_SUPPORTED;
     RM_API *pRmApi = GPU_GET_PHYSICAL_RMAPI(pGpu);
     NvBool bInternalSkuFuseEnabled;
+    NvU32  edpPwmGenBitCountOverride = 0U;
 
     // Skip ACPI _DSM backlight control if internal SKU fuse is enabled
     bInternalSkuFuseEnabled = gpuIsInternalSkuFuseEnabled_HAL(pGpu);
@@ -360,6 +485,21 @@ kdispInitBrightcStateLoad_IMPL(OBJGPU *pGpu,
         return NV_ERR_NO_MEMORY;
     }
     portMemSet(pBrightcInfo, 0, sizeof(*pBrightcInfo));
+
+    // The Unix client has no nits interface; physical RM arms the PWM fallback instead.
+    pBrightcInfo->bNitsPwmFallbackEnabled = RMCFG_FEATURE_PLATFORM_UNIX;
+
+    //
+    // Linux only: eDP PWM generator bit count override from the regkey.
+    // pBrightcInfo is zeroed above, so an unset regkey or a non-Unix client
+    // sends 0 and physical RM keeps the panel caps.
+    //
+    if (RMCFG_FEATURE_PLATFORM_UNIX &&
+        (osReadRegistryDword(pGpu, NV_REG_STR_RM_EDP_PWMGEN_BIT_COUNT_OVERRIDE,
+                             &edpPwmGenBitCountOverride) == NV_OK))
+    {
+        pBrightcInfo->edpPwmGenBitCountOverride = edpPwmGenBitCountOverride;
+    }
 
     pBrightcInfo->status = status;
     if ((pKernelDisplay != NULL)
@@ -699,7 +839,7 @@ kdispImportImpData_IMPL(KernelDisplay *pKernelDisplay)
     // rather than using a Linux OS layer function.  (The function is expected
     // to fail on other OSes besides Linux.)
     //
-    nvStatus = osTegraSocGetImpImportData(&params.tegraImpImportData);
+    nvStatus = osTegraSocGetImpImportData(pGpu, &params.tegraImpImportData);
     (void) nvStatus;    // shut up compiler warning re: unused variable
     NV_PRINTF(LEVEL_INFO,
               "osTegraSocGetImpImportData returned nvStatus = 0x%08X\n",
@@ -734,57 +874,44 @@ kdispGetIntChnClsForHwCls_IMPL
 
     switch (hwClass)
     {
-        case NV917A_CURSOR_CHANNEL_PIO:
-        case NVC37A_CURSOR_IMM_CHANNEL_PIO:
         case NVC57A_CURSOR_IMM_CHANNEL_PIO:
         case NVC67A_CURSOR_IMM_CHANNEL_PIO:
+        case NVC87A_CURSOR_IMM_CHANNEL_PIO:
         case NVC97A_CURSOR_IMM_CHANNEL_PIO:
         case NVCA7A_CURSOR_IMM_CHANNEL_PIO:
         case NVCB7A_CURSOR_IMM_CHANNEL_PIO:
+        case NVCC7A_CURSOR_IMM_CHANNEL_PIO:
             *pDispChnClass = dispChnClass_Curs;
             break;
 
-        case NV917B_OVERLAY_IMM_CHANNEL_PIO:
-            *pDispChnClass = dispChnClass_Ovim;
-            break;
-
-        case NV927C_BASE_CHANNEL_DMA:
-            *pDispChnClass = dispChnClass_Base;
-            break;
-
-        case NV947D_CORE_CHANNEL_DMA:
-        case NV957D_CORE_CHANNEL_DMA:
-        case NV977D_CORE_CHANNEL_DMA:
-        case NV987D_CORE_CHANNEL_DMA:
-        case NVC37D_CORE_CHANNEL_DMA:
         case NVC57D_CORE_CHANNEL_DMA:
         case NVC67D_CORE_CHANNEL_DMA:
         case NVC77D_CORE_CHANNEL_DMA:
+        case NVC87D_CORE_CHANNEL_DMA:
         case NVC97D_CORE_CHANNEL_DMA:
         case NVCA7D_CORE_CHANNEL_DMA:
         case NVCB7D_CORE_CHANNEL_DMA:
+        case NVCC7D_CORE_CHANNEL_DMA:
             *pDispChnClass = dispChnClass_Core;
             break;
 
-        case NV917E_OVERLAY_CHANNEL_DMA:
-            *pDispChnClass = dispChnClass_Ovly;
-            break;
-
-        case NVC37B_WINDOW_IMM_CHANNEL_DMA:
         case NVC57B_WINDOW_IMM_CHANNEL_DMA:
         case NVC67B_WINDOW_IMM_CHANNEL_DMA:
+        case NVC87B_WINDOW_IMM_CHANNEL_DMA:
         case NVC97B_WINDOW_IMM_CHANNEL_DMA:
         case NVCA7B_WINDOW_IMM_CHANNEL_DMA:
         case NVCB7B_WINDOW_IMM_CHANNEL_DMA:
+        case NVCC7B_WINDOW_IMM_CHANNEL_DMA:
             *pDispChnClass = dispChnClass_Winim;
             break;
 
-        case NVC37E_WINDOW_CHANNEL_DMA:
         case NVC57E_WINDOW_CHANNEL_DMA:
         case NVC67E_WINDOW_CHANNEL_DMA:
+        case NVC87E_WINDOW_CHANNEL_DMA:
         case NVC97E_WINDOW_CHANNEL_DMA:
         case NVCA7E_WINDOW_CHANNEL_DMA:
         case NVCB7E_WINDOW_CHANNEL_DMA:
+        case NVCC7E_WINDOW_CHANNEL_DMA:
             *pDispChnClass = dispChnClass_Win;
             break;
 
@@ -904,7 +1031,7 @@ kdispNotifyEvent_IMPL
     while (serverutilShareIterNext(&it))
     {
         RsShared   *pShared = it.pShared;
-        DispObject *pDispObject;
+        NvDispApi  *pNvDispApi;
         DisplayApi *pDisplayApi;
         INotifier  *pNotifier;
         Device     *pDevice;
@@ -914,18 +1041,18 @@ kdispNotifyEvent_IMPL
             continue;
 
         pNotifier = pNotifierShare->pNotifier;
-        pDispObject = dynamicCast(pNotifier, DispObject);
+        pNvDispApi = dynamicCast(pNotifier, NvDispApi);
 
         // Only notify matching GPUs
-        if (pDispObject == NULL)
+        if (pNvDispApi == NULL)
             continue;
 
-        pDevice = dynamicCast(RES_GET_REF(pDispObject)->pParentRef->pResource, Device);
+        pDevice = dynamicCast(RES_GET_REF(pNvDispApi)->pParentRef->pResource, Device);
 
         if (GPU_RES_GET_GPU(pDevice) != pGpu)
             continue;
 
-        pDisplayApi = staticCast(pDispObject, DisplayApi);
+        pDisplayApi = staticCast(pNvDispApi, DisplayApi);
 
         gpuSetThreadBcState(GPU_RES_GET_GPU(pDevice), pDisplayApi->bBcResource);
 
@@ -962,6 +1089,322 @@ kdispNotifyEvent_IMPL
         if (pNotifyActions[notifyIndex] == singleCmd)
         {
             pNotifyActions[notifyIndex] = disableCmd;
+        }
+    }
+}
+
+void kdispAcquireLowLatencyLock(PORT_ATOMIC NvS32 * pLowLatencyLock)
+{
+    while (!portAtomicCompareAndSwapS32(pLowLatencyLock, 1, 0))
+        osSpinLoop();
+}
+
+NvBool kdispAcquireLowLatencyLockConditional(PORT_ATOMIC NvS32 *pLowLatencyLock)
+{
+    return portAtomicCompareAndSwapS32(pLowLatencyLock, 1, 0);
+}
+
+void kdispReleaseLowLatencyLock(PORT_ATOMIC NvS32 *pLowLatencyLock)
+{
+    portAtomicCompareAndSwapS32(pLowLatencyLock, 0, 1);
+}
+
+NV_STATUS kdispSetupVBlank_IMPL(OBJGPU *pGpu, KernelDisplay *pKernelDisplay, void * pProc,
+                   void * pParm1, void * pParm2, NvU32 Head, void * pParm3)
+{
+    POSVBLANKCALLBACK pTmpCallback = pKernelDisplay->pOsVblankCallback;
+
+    if (pKernelDisplay == NULL)
+    {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+
+    if (pProc == NULL)
+    {
+        // Clear this head from the callback mask
+        pKernelDisplay->vblankCallbackHeadMask &= ~NVBIT(Head);
+    }
+
+    // If the callback data has not been initialized, do so now.
+    if (!pTmpCallback)
+    {
+        pTmpCallback = portMemAllocNonPaged(sizeof(OSVBLANKCALLBACK) * kdispGetNumHeads(pKernelDisplay));
+        if (NULL != pTmpCallback)
+        {
+            portMemSet(pTmpCallback, 0x0, sizeof(OSVBLANKCALLBACK) * kdispGetNumHeads(pKernelDisplay));
+        }
+        else
+        {
+            return NV_ERR_INSUFFICIENT_RESOURCES;
+        }
+    }
+
+    //
+    // Need to protect pDevInfo->pOsVblankCallback accesses as
+    // kdispOptimizePerFrameOsCallbacks (headIntr_Vblank) may be running.
+    //
+    kdispAcquireLowLatencyLock(&pKernelDisplay->lowLatencyLock);
+
+    pKernelDisplay->pOsVblankCallback = pTmpCallback;
+    if (pKernelDisplay->pOsVblankCallback)
+    {
+        pKernelDisplay->pOsVblankCallback[Head].pProc = pProc;
+        pKernelDisplay->pOsVblankCallback[Head].pParm1 = pParm1;
+        pKernelDisplay->pOsVblankCallback[Head].pParm2 = pParm2;
+        pKernelDisplay->pOsVblankCallback[Head].pParm3 = pParm3;
+    }
+
+    if (pProc)
+    {
+        // Add this head to the callback mask
+        pKernelDisplay->vblankCallbackHeadMask |= NVBIT(Head);
+    }
+
+    kdispReleaseLowLatencyLock(&pKernelDisplay->lowLatencyLock);
+
+    return NV_OK;
+}
+
+void
+kdispDestroyVBlank_IMPL(KernelDisplay *pKernelDisplay)
+{
+    portMemFree(pKernelDisplay->pOsVblankCallback);
+    pKernelDisplay->pOsVblankCallback = NULL;
+}
+
+
+// This handling must be protected by the lowLatencyLock
+NV_STATUS kdispOptimizePerFrameOsCallbacks_IMPL
+(
+    OBJGPU              *pGpu,
+    KernelDisplay       *pKernelDisplay,
+    NvBool               clearIntr,
+    THREAD_STATE_NODE   *pThreadState,
+    NvU32               *pIntrServicedHeadMask,
+    MC_ENGINE_BITVECTOR *pIntrPending
+)
+{
+    NV_STATUS     status = NV_OK;
+    NvU32         headIntrMask = 0;
+    NvU32         head, exVblankServiceHeadMask = 0, vblankServicedHeadMask = 0;
+    NvBool        bIsLowLatencyInterruptLine = NV_FALSE;
+    Intr         *pIntr = GPU_GET_INTR(pGpu);
+
+    *pIntrServicedHeadMask = vblankServicedHeadMask;
+    NV_ASSERT_OR_RETURN(pKernelDisplay, NV_ERR_INVALID_ARGUMENT);
+
+    bIsLowLatencyInterruptLine = (pIntrPending != NULL) && bitVectorTest(pIntrPending, MC_ENGINE_IDX_DISP_LOW);
+
+    if (bIsLowLatencyInterruptLine)
+    {
+        intrClearLeafVector_HAL(pGpu, pIntr,
+                                pIntr->displayLowLatencyIntrVector,
+                                pThreadState);
+    }
+    // handle win_sem interrupt
+    kdispHandleWinSemEvt_HAL(pGpu, pKernelDisplay, pThreadState);
+
+    //
+    // Handle AWAKEN interrupts inline to avoid regressing high fps performance
+    // with enabling of immediate flip completion notification to OS (Bug 1976509)
+    // Skip on DCE client where AWAKEN is handled by DCE RM to avoid race conditions.
+    //
+    if (!IS_DCE_CLIENT(pGpu))
+    {
+        kdispServiceAwakenIntr_HAL(pGpu, pKernelDisplay, pThreadState);
+    }
+
+    exVblankServiceHeadMask = kdispGetDeferredVblankHeadMask(pKernelDisplay);
+
+    for (head = 0; head < kdispGetNumHeads(pKernelDisplay); ++head)
+    {
+        KernelHead *pKernelHead = KDISP_GET_HEAD(pKernelDisplay, head);
+
+        headIntrMask = kheadReadPendingRgLineIntr_HAL(pGpu, pKernelHead, pThreadState);
+
+        if (headIntrMask != 0)
+        {
+            NvU32 clearIntrMask = 0;
+
+            kheadProcessRgLineCallbacks_HAL(pGpu, pKernelHead, head, &headIntrMask, &clearIntrMask, osIsISR());
+
+            if (clearIntrMask != 0)
+            {
+                kheadResetRgLineIntrMask_HAL(pGpu, pKernelHead, clearIntrMask, pThreadState);
+            }
+        }
+
+        if (kheadReadPendingVblank_HAL(pGpu, pKernelHead, NULL, pThreadState))
+        {
+            headIntrMask |= headIntr_Vblank;
+        }
+
+        // Is vblank pending for this head?
+        if (headIntrMask & headIntr_Vblank)
+        {
+            OSVBLANKCALLBACK osVblankCallback;
+            VBLANKCALLBACK  *pCallback = NULL;
+            NvBool dataValid = NV_FALSE;
+
+            // Keep track of which heads that we serviced
+            vblankServicedHeadMask |= NVBIT(head);
+
+            // Clear the intr if we were asked to
+            if (clearIntr == NV_TRUE)
+            {
+                if (bIsLowLatencyInterruptLine)
+                {
+                    kheadResetPendingLastData_HAL(pGpu, pKernelHead, pThreadState);
+                }
+                else
+                {
+                    kheadResetPendingVblank_HAL(pGpu, pKernelHead, pThreadState);
+                }
+            }
+
+            //
+            // Copy the data locally as pKernelDisplay->pOsVblankCallback may be updated
+            // by kdispSetupVBlank as we are running here.
+            //
+            if (pKernelDisplay->pOsVblankCallback)
+            {
+                osVblankCallback = pKernelDisplay->pOsVblankCallback[head];
+                dataValid = NV_TRUE;
+            }
+
+            if (dataValid && osVblankCallback.pProc)
+            {
+                //
+                // Increment the count so that the DPC does not process this callback
+                // as well during headProcessVblankCallbacks.
+                //
+                pCallback = (VBLANKCALLBACK *) osVblankCallback.pParm3;
+                if (pCallback)
+                {
+                    // Increment count only when not deferred.
+                    if (!(exVblankServiceHeadMask & (NVBIT(head))))
+                    {
+                        pCallback->VBlankCount++;
+                    }
+                }
+
+                //
+                // Typically this is KMD's vblank callback function which can immediately
+                // call RmAddDeleteVblankCallback to remove and free this and the corresponding
+                // RM callback above - aka osVblankCallback.pParm3.
+                //
+
+                if (pCallback->bIsVblankNotifyEnable)
+                {
+                    osVblankCallback.pProc(osVblankCallback.pParm1, osVblankCallback.pParm2);
+                }
+            }
+        }
+    }
+
+    *pIntrServicedHeadMask = vblankServicedHeadMask;
+
+    if (bIsLowLatencyInterruptLine)
+    {
+        kdispIntrRetrigger_HAL(pGpu, pKernelDisplay, DISP_INTERRUPT_VECTOR_LOW_LATENCY, pThreadState);
+    }
+
+    return status;
+}
+
+
+// This function must be called with the lowLatencyLock held
+void
+kdispHandleAggressiveVblank_IMPL
+(
+    OBJGPU *pGpu,
+    KernelDisplay *pKernelDisplay,
+    THREAD_STATE_NODE *pThreadState,
+    MC_ENGINE_BITVECTOR *pPending
+)
+{
+    NV_STATUS rmStatus                   = NV_OK;
+    NvU32     vblankIntrServicedHeadMask = 0;
+
+    // This function is only called if the display interrupt is pending.
+
+    // Service some Vblank events locally
+    pKernelDisplay->isrVblankHeads = 0;
+
+    //
+    // This assumes aggressive vblank handling and can only be
+    // done on Windows (for which this function is anyway only
+    // compiled for).
+    //
+
+    // Service vblank and rg line intrs by calling KMD callback
+    rmStatus = kdispOptimizePerFrameOsCallbacks(pGpu, pKernelDisplay, NV_TRUE, pThreadState,
+                                             &vblankIntrServicedHeadMask, pPending);
+    NV_ASSERT(rmStatus == NV_OK);
+
+    //
+    // Need to setup deferred vblank handling for once the
+    // GPUs Lock is released since we cleared vblank intrs.
+    //
+    if (vblankIntrServicedHeadMask)
+    {
+        vblankIntrServicedHeadMask |= kdispGetDeferredVblankHeadMask(pKernelDisplay);
+        kdispSetDeferredVblankHeadMask(pKernelDisplay, vblankIntrServicedHeadMask);
+    }
+}
+
+/*!
+ * @brief Handle the aggressive vblank inline such that KMD callbacks are not delayed
+ *        in case of VR to avoid stutter.
+ *        This is required as a WAR for Bug# 1778552
+ *
+ * @param[in] pGpu               OBJGPU  pointer
+ * @param[in] pDisp              OBJDISP pointer
+ *
+ */
+void kdispApplyAggressiveVblankHandlingWar_IMPL
+(
+    OBJGPU *pGpu,
+    KernelDisplay *pKernelDisplay
+)
+{
+    //
+    // Check if the RM GPU lock is held before applying the WAR to
+    // mimic the exact behavior as the top half of interrupt handler
+    //
+    if(rmGpuLockIsOwner())
+    {
+        Intr *pIntr = GPU_GET_INTR(pGpu);
+        MC_ENGINE_BITVECTOR pending;
+
+        intrGetPendingLowLatencyHwDisplayIntr_HAL(pGpu, pIntr, &pending, NULL);
+
+        if (( pKernelDisplay->getProperty(pKernelDisplay, PDB_PROP_KDISP_HAS_SEPARATE_LOW_LATENCY_LINE) && bitVectorTest(&pending, MC_ENGINE_IDX_DISP_LOW)) ||
+            (!pKernelDisplay->getProperty(pKernelDisplay, PDB_PROP_KDISP_HAS_SEPARATE_LOW_LATENCY_LINE) && bitVectorTest(&pending, MC_ENGINE_IDX_DISP)))
+        {
+            kdispAcquireLowLatencyLock(&pKernelDisplay->lowLatencyLock);
+
+#if defined(_WIN32_WINNT) && (_WIN32_WINNT >= 0x0600)
+            kdispHandleAggressiveVblank(pGpu, pKernelDisplay, NULL, &pending);
+#else
+
+            if (pKernelDisplay->getProperty(pKernelDisplay, PDB_PROP_KDISP_AGGRESSIVE_VBLANK_HANDLING))
+            {
+                kdispHandleAggressiveVblank(pGpu, pKernelDisplay, NULL, &pending);
+            }
+            else
+            {
+                kdispServiceLowLatencyIntrs_HAL(pGpu, pKernelDisplay,
+                                                0,
+                                                VBLANK_STATE_PROCESS_ALL_CALLBACKS,
+                                                NULL /* threadstate */,
+                                                NULL /* vblankIntrServicedHeadMask */,
+                                                &pending);
+
+            }
+#endif // defined(_WIN32_WINNT) && (_WIN32_WINNT >= 0x0600) and !RMCFG_FEATURE_PLATFORM_WINDOWS
+
+            kdispReleaseLowLatencyLock(&pKernelDisplay->lowLatencyLock);
         }
     }
 }
@@ -1034,24 +1477,10 @@ kdispInvokeRgLineCallback_KERNEL
     {
         rglcbInvoke(pCallbackObject, bIsIrqlIsr);
     }
-    else if (IS_GSP_CLIENT(ENG_GET_GPU(pKernelDisplay)))
-    {
-        //
-        // For offloaded RM case, getting a callback invocation without a registered callback could
-        // happen during or after deregistration: there might already have been an event in the
-        // queue by the time we asked physical RM to deconfigure the interrupt.
-        //
-        // Because this could lead to an A-B-A situation where a new callback is registered to the
-        // same slot and invoked in place of the old callback, we must assert against this case.
-        // To avoid this, RgLineCallback must drain the client RM event queue after deconfiguring
-        // the interrupt and before calling kdispRegisterRgLineCallback to deregister the callback.
-        //
-        NV_ASSERT_FAILED("got RgLineCallback invocation for null callback");
-    }
     else
     {
         //
-        // For the monolithic RM case, getting a callback invocation without a registered callback
+        // On Kernel RM getting a callback invocation without a registered callback
         // could happen during registration: after configuring hardware for the interrupt, but
         // before registering the callback with KernelDisplay, the interrupt could be handled.
         //
@@ -1138,8 +1567,11 @@ kdispServiceLowLatencyIntrs_KERNEL
     // handle win_sem interrupt
     kdispHandleWinSemEvt_HAL(pGpu, pKernelDisplay, pThreadState);
 
-    // handle awaken interrupt
-    kdispServiceAwakenIntr_HAL(pGpu, pKernelDisplay, pThreadState);
+    // handle awaken interrupt (it's handled by DCE on Tegra)
+    if (!IS_DCE_CLIENT(pGpu))
+    {
+        kdispServiceAwakenIntr_HAL(pGpu, pKernelDisplay, pThreadState);
+    }
 
     for (head = 0; head < kdispGetNumHeads(pKernelDisplay); ++head)
     {
@@ -1350,13 +1782,17 @@ kdispServiceLowLatencyIntrs_KERNEL
     if (!unionNonEmptyQueues)
     {
         // all queues (belonging to heads with pending vblank ints) are empty.
-        if (IS_GSP_CLIENT(pGpu) ||
+        if (IS_FW_CLIENT(pGpu) ||
             pKernelDisplay->getProperty(pKernelDisplay, PDB_PROP_KDISP_HAS_SEPARATE_LOW_LATENCY_LINE))
         {
-            for (Head = 0; Head < kdispGetNumHeads(pKernelDisplay); Head++)
+            // LAST_DATA is handled by DCE on Tegra
+            if (!IS_DCE_CLIENT(pGpu))
             {
-                pKernelHead = KDISP_GET_HEAD(pKernelDisplay, Head);         
-                kheadResetPendingLastData_HAL(pGpu, pKernelHead, pThreadState);
+                for (Head = 0; Head < kdispGetNumHeads(pKernelDisplay); Head++)
+                {
+                    pKernelHead = KDISP_GET_HEAD(pKernelDisplay, Head);
+                    kheadResetPendingLastData_HAL(pGpu, pKernelHead, pThreadState);
+                }
             }
         }
 
@@ -1411,7 +1847,8 @@ kdispServiceLowLatencyIntrs_KERNEL
         for (i = 0; i < kdispGetNumHeads(pKernelDisplay); i++)
         {
             pKernelHead = KDISP_GET_HEAD(pKernelDisplay, i);
-            if (IS_GSP_CLIENT(pGpu))
+            // LAST_DATA is handled by DCE on Tegra
+            if (IS_FW_CLIENT(pGpu) && !IS_DCE_CLIENT(pGpu))
             {
                 kheadResetPendingLastData_HAL(pGpu, pKernelHead, pThreadState);
             }
@@ -1420,12 +1857,16 @@ kdispServiceLowLatencyIntrs_KERNEL
     else
     {
         // reset the VBlank intrs we've handled, and don't reset the vblank intrs we haven't.
-        for (i = 0; i < kdispGetNumHeads(pKernelDisplay); i++)
+        // LAST_DATA is handled by DCE on Tegra
+        if (!IS_DCE_CLIENT(pGpu))
         {
-            pKernelHead = KDISP_GET_HEAD(pKernelDisplay, i);
-            if (pending & NVBIT(i) & ~maskCallbacksStillPending)
+            for (i = 0; i < kdispGetNumHeads(pKernelDisplay); i++)
             {
-                kheadResetPendingLastData_HAL(pGpu, pKernelHead, pThreadState);
+                pKernelHead = KDISP_GET_HEAD(pKernelDisplay, i);
+                if (pending & NVBIT(i) & ~maskCallbacksStillPending)
+                {
+                    kheadResetPendingLastData_HAL(pGpu, pKernelHead, pThreadState);
+                }
             }
         }
     }
@@ -1439,6 +1880,7 @@ done:
     if (bIsLowLatencyInterruptLine)
     {
         kdispIntrRetrigger_HAL(pGpu, pKernelDisplay, DISP_INTERRUPT_VECTOR_LOW_LATENCY, pThreadState);
+        intrReenableIntrMask(pGpu, pIntr);
     }
 
     return;
@@ -1500,9 +1942,9 @@ kdispServiceInterrupt_KERNEL
     NV_ASSERT_OR_RETURN(pParams != NULL, 0);
     NV_ASSERT_OR_RETURN(pParams->engineIdx == MC_ENGINE_IDX_DISP ||
                         pParams->engineIdx == MC_ENGINE_IDX_DISP_LOW, 0);
-    NV_ASSERT_OR_RETURN(pKernelDisplay->pLowLatencySpinLock != NULL, 0);
 
-    portSyncSpinlockAcquire(pKernelDisplay->pLowLatencySpinLock);
+    kdispAcquireLowLatencyLock(&pKernelDisplay->lowLatencyLock);
+
     //
     // Encode the interrupt type for kdispServiceLowLatencyIntrs_HAL
     // to know what interrupt type it is
@@ -1514,7 +1956,7 @@ kdispServiceInterrupt_KERNEL
                                     VBLANK_STATE_PROCESS_LOW_LATENCY,
                                     NULL, NULL, &intrPending);
 
-    portSyncSpinlockRelease(pKernelDisplay->pLowLatencySpinLock);
+    kdispReleaseLowLatencyLock(&pKernelDisplay->lowLatencyLock);
 
     return 0;
 }

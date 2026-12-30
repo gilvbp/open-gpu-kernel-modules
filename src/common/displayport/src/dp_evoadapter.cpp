@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -31,6 +31,7 @@
 #include "dp_internal.h"
 #include "dp_evoadapter.h"
 #include "dp_auxdefs.h"
+#include "dp_qse.h"
 #include "dp_tracing.h"
 #include "dp_vrr.h"
 #include "dp_printf.h"
@@ -76,37 +77,59 @@ const struct
     DP_REG_VAL_TYPE valueType;
 } DP_REGKEY_TABLE [] =
 {
-    {NV_DP_REGKEY_OVERRIDE_DPCD_REV,                &dpRegkeyDatabase.dpcdRevOveride,                  DP_REG_VAL_U32},
-    {NV_DP_REGKEY_DISABLE_SSC,                      &dpRegkeyDatabase.bSscDisabled,                    DP_REG_VAL_BOOL},
-    {NV_DP_REGKEY_ENABLE_FAST_LINK_TRAINING,        &dpRegkeyDatabase.bFastLinkTrainingEnabled,        DP_REG_VAL_BOOL},
-    {NV_DP_REGKEY_DISABLE_MST,                      &dpRegkeyDatabase.bMstDisabled,                    DP_REG_VAL_BOOL},
-    {NV_DP_REGKEY_ENABLE_INBAND_STEREO_SIGNALING,   &dpRegkeyDatabase.bInbandStereoSignalingEnabled,   DP_REG_VAL_BOOL},
-    {NV_DP_REGKEY_SKIP_POWEROFF_EDP_IN_HEAD_DETACH, &dpRegkeyDatabase.bPoweroffEdpInHeadDetachSkipped, DP_REG_VAL_BOOL},
-    {NV_DP_REGKEY_ENABLE_OCA_LOGGING,               &dpRegkeyDatabase.bOcaLoggingEnabled,              DP_REG_VAL_BOOL},
-    {NV_DP_REGKEY_REPORT_DEVICE_LOST_BEFORE_NEW,    &dpRegkeyDatabase.bReportDeviceLostBeforeNew,      DP_REG_VAL_BOOL},
-    {NV_DP_REGKEY_APPLY_LINK_BW_OVERRIDE_WAR,       &dpRegkeyDatabase.bLinkBwOverrideWarApplied,       DP_REG_VAL_BOOL},
-    {NV_DP_REGKEY_APPLY_MAX_LINK_RATE_OVERRIDES,    &dpRegkeyDatabase.applyMaxLinkRateOverrides,       DP_REG_VAL_U32},
-    {NV_DP_REGKEY_DISABLE_DSC,                      &dpRegkeyDatabase.bDscDisabled,                    DP_REG_VAL_BOOL},
-    {NV_DP_REGKEY_SKIP_ASSESSLINK_FOR_EDP,          &dpRegkeyDatabase.bAssesslinkForEdpSkipped,        DP_REG_VAL_BOOL},
-    {NV_DP_REGKEY_HDCP_AUTH_ONLY_ON_DEMAND,         &dpRegkeyDatabase.bHdcpAuthOnlyOnDemand,           DP_REG_VAL_BOOL},
-    {NV_DP_REGKEY_ENABLE_MSA_OVER_MST,              &dpRegkeyDatabase.bMsaOverMstEnabled,              DP_REG_VAL_BOOL},
-    {NV_DP_REGKEY_KEEP_OPT_LINK_ALIVE,              &dpRegkeyDatabase.bOptLinkKeptAlive,               DP_REG_VAL_BOOL},
-    {NV_DP_REGKEY_KEEP_OPT_LINK_ALIVE_MST,          &dpRegkeyDatabase.bOptLinkKeptAliveMst,            DP_REG_VAL_BOOL},
-    {NV_DP_REGKEY_KEEP_OPT_LINK_ALIVE_SST,          &dpRegkeyDatabase.bOptLinkKeptAliveSst,            DP_REG_VAL_BOOL},
-    {NV_DP_REGKEY_FORCE_EDP_ILR,                    &dpRegkeyDatabase.bBypassEDPRevCheck,              DP_REG_VAL_BOOL},
-    {NV_DP_DSC_MST_CAP_BUG_3143315,                 &dpRegkeyDatabase.bDscMstCapBug3143315,            DP_REG_VAL_BOOL},
-    {NV_DP_REGKEY_POWER_DOWN_PHY,                   &dpRegkeyDatabase.bPowerDownPhyBeforeD3,           DP_REG_VAL_BOOL},
-    {NV_DP2X_REGKEY_FPGA_UHBR_SUPPORT,              &dpRegkeyDatabase.supportInternalUhbrOnFpga,       DP_REG_VAL_U32},
-    {NV_DP2X_IGNORE_CABLE_ID_CAPS,                  &dpRegkeyDatabase.bIgnoreCableIdCaps,              DP_REG_VAL_BOOL},
-    {NV_DP2X_REGKEY_DISABLE_EFF_BPP_SST_8b10b,      &dpRegkeyDatabase.bDisableEffBppSST8b10b,          DP_REG_VAL_BOOL},
-    {NV_DP_REGKEY_MST_PCON_CAPS_READ_DISABLED,      &dpRegkeyDatabase.bMSTPCONCapsReadDisabled,        DP_REG_VAL_BOOL},
-    {NV_DP_REGKEY_DISABLE_TUNNEL_BW_ALLOCATION,     &dpRegkeyDatabase.bForceDisableTunnelBwAllocation, DP_REG_VAL_BOOL},
-    {NV_DP_REGKEY_DISABLE_DOWNSPREAD,               &dpRegkeyDatabase.bDownspreadDisabled,             DP_REG_VAL_BOOL},
-    {NV_DP_REGKEY_DISABLE_AVOID_HBR3_WAR,           &dpRegkeyDatabase.bDisableAvoidHBR3War,            DP_REG_VAL_BOOL},
-    {NV_DP_REGKEY_SKIP_ZERO_OUI_CACHE,              &dpRegkeyDatabase.bSkipZeroOuiCache,               DP_REG_VAL_BOOL},
-    {NV_DP_REGKEY_ENABLE_FIX_FOR_5147205,           &dpRegkeyDatabase.bEnable5147205Fix,               DP_REG_VAL_BOOL},
-    {NV_DP_REGKEY_FORCE_HEAD_SHUTDOWN,              &dpRegkeyDatabase.bForceHeadShutdown,              DP_REG_VAL_BOOL},
-    {NV_DP_REGKEY_ENABLE_LOWER_BPP_CHECK_FOR_DSC,   &dpRegkeyDatabase.bEnableLowerBppCheckForDsc,      DP_REG_VAL_BOOL}
+    {NV_DP_REGKEY_DISABLE_QSES,                           &dpRegkeyDatabase.bQsesDisabled,                      DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_OVERRIDE_DPCD_REV,                      &dpRegkeyDatabase.dpcdRevOveride,                     DP_REG_VAL_U32},
+    {NV_DP_REGKEY_DISABLE_SSC,                            &dpRegkeyDatabase.bSscDisabled,                       DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_ENABLE_FAST_LINK_TRAINING,              &dpRegkeyDatabase.bFastLinkTrainingEnabled,           DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_DISABLE_MST,                            &dpRegkeyDatabase.bMstDisabled,                       DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_ENABLE_INBAND_STEREO_SIGNALING,         &dpRegkeyDatabase.bInbandStereoSignalingEnabled,      DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_SKIP_POWEROFF_EDP_IN_HEAD_DETACH,       &dpRegkeyDatabase.bPoweroffEdpInHeadDetachSkipped,    DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_ENABLE_OCA_LOGGING,                     &dpRegkeyDatabase.bOcaLoggingEnabled,                 DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_REPORT_DEVICE_LOST_BEFORE_NEW,          &dpRegkeyDatabase.bReportDeviceLostBeforeNew,         DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_APPLY_LINK_BW_OVERRIDE_WAR,             &dpRegkeyDatabase.bLinkBwOverrideWarApplied,          DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_APPLY_MAX_LINK_RATE_OVERRIDES,          &dpRegkeyDatabase.applyMaxLinkRateOverrides,          DP_REG_VAL_U32},
+    {NV_DP_REGKEY_DISABLE_DSC,                            &dpRegkeyDatabase.bDscDisabled,                       DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_SKIP_ASSESSLINK_FOR_EDP,                &dpRegkeyDatabase.bAssesslinkForEdpSkipped,           DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_MST_AUTO_HDCP_AUTH_AT_ATTACH,           &dpRegkeyDatabase.bMstAutoHdcpAuthAtAttach,           DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_MST_RESTORE_HDCP_AT_ATTACH_SKIPPED,     &dpRegkeyDatabase.bMstRestoreHdcpAtAttachSkipped,     DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_ENABLE_MSA_OVER_MST,                    &dpRegkeyDatabase.bMsaOverMstEnabled,                 DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_KEEP_OPT_LINK_ALIVE,                    &dpRegkeyDatabase.bOptLinkKeptAlive,                  DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_KEEP_OPT_LINK_ALIVE_MST,                &dpRegkeyDatabase.bOptLinkKeptAliveMst,               DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_KEEP_OPT_LINK_ALIVE_SST,                &dpRegkeyDatabase.bOptLinkKeptAliveSst,               DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_FORCE_EDP_ILR,                          &dpRegkeyDatabase.bBypassEDPRevCheck,                 DP_REG_VAL_BOOL},
+    {NV_DP_DSC_MST_CAP_BUG_3143315,                       &dpRegkeyDatabase.bDscMstCapBug3143315,               DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_POWER_DOWN_PHY,                         &dpRegkeyDatabase.bPowerDownPhyBeforeD3,              DP_REG_VAL_BOOL},
+    {NV_DP2X_REGKEY_FPGA_UHBR_SUPPORT,                    &dpRegkeyDatabase.supportInternalUhbrOnFpga,          DP_REG_VAL_U32},
+    {NV_DP2X_IGNORE_CABLE_ID_CAPS,                        &dpRegkeyDatabase.bIgnoreCableIdCaps,                 DP_REG_VAL_BOOL},
+    {NV_DP2X_REGKEY_VCONN_SOURCE_UNKNOWN_WAR,             &dpRegkeyDatabase.bCableVconnSourceUnknownWar,        DP_REG_VAL_BOOL},
+    {NV_DP2X_REGKEY_DISABLE_EFF_BPP_SST_8b10b,            &dpRegkeyDatabase.bDisableEffBppSST8b10b,             DP_REG_VAL_BOOL},
+    {NV_DP2X_REGKEY_DISABLE_WATERMARK_CACHING,            &dpRegkeyDatabase.bDisableWatermarkCaching,           DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_MST_PCON_CAPS_READ_DISABLED,            &dpRegkeyDatabase.bMSTPCONCapsReadDisabled,           DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_DISABLE_TUNNEL_BW_ALLOCATION,           &dpRegkeyDatabase.bForceDisableTunnelBwAllocation,    DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_DISABLE_DOWNSPREAD,                     &dpRegkeyDatabase.bDownspreadDisabled,                DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_DISABLE_AVOID_HBR3_WAR,                 &dpRegkeyDatabase.bDisableAvoidHBR3War,               DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_DISABLE_POLLING_FOR_DP_MST_DETECTION,   &dpRegkeyDatabase.bDisablePollingForDpMstDetection,   DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_SKIP_ZERO_OUI_CACHE,                    &dpRegkeyDatabase.bSkipZeroOuiCache,                  DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_FORCE_HEAD_SHUTDOWN,                    &dpRegkeyDatabase.bForceHeadShutdown,                 DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_LEGACY_HEAD_SHUTDOWN_POLICY,            &dpRegkeyDatabase.bUseLegacyHeadShutdownPolicy,       DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_EXPOSE_DSC_DEVID_WAR,                   &dpRegkeyDatabase.bEnableDevId,                       DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_ENABLE_CQA_STATS_COLLECTION,            &dpRegkeyDatabase.bEnableCqaStatsCollection,          DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_IGNORE_CAPS_AND_FORCE_HIGHEST_LC,       &dpRegkeyDatabase.bIgnoreCapsAndForceHighestLc,       DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_ENABLE_128b132b_DSC_LNK_CFG_REDUCTION,  &dpRegkeyDatabase.bEnable128b132bDSCLnkCfgReduction,  DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_DISABLE_NATIVE_DISPLAYID2X_SUPPORT,     &dpRegkeyDatabase.bDisableNativeDisplayId2xSupport,   DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_FORCE_NATIVE_DISPLAYID2X_READ,          &dpRegkeyDatabase.bForceNativeDisplayId2xRead,        DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_USE_MAX_DSC_COMPRESSION_MST,            &dpRegkeyDatabase.bUseMaxDSCCompressionMST,           DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_DISABLE_4949066_PCLK_WAR,               &dpRegkeyDatabase.bDisable4949066PclkWar,             DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_DISABLE_5339220_IRQ_MAX_LC_RECOVERY,    &dpRegkeyDatabase.bDisable5339220IrqMaxLcRecovery,    DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_DISABLE_FEC_ON_EDP,                     &dpRegkeyDatabase.bDisableFecOnEdp,                   DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_DISABLE_DEFERRED_SBM_CALLBACKS,         &dpRegkeyDatabase.bDisableDeferredSBMCallbacks,       DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_ENABLE_DP_TUN_SW_AUTO_READ_WAR_ALL_SINKS, &dpRegkeyDatabase.bEnableDpTunSwAutoReadWarAllSinks,  DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_DISABLE_DP_MST_TUNNELING_NO_VCPF_WAR,   &dpRegkeyDatabase.bDisableDpMstTunnelingNoVcpfWar,    DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_DISABLE_DP_MST_TUNNELING_FEC,           &dpRegkeyDatabase.bDisableDpMstTunnelingFec,          DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_DISABLE_DP_TUN_LTTPR_CAPS_CHUNK_READ_WAR, &dpRegkeyDatabase.bDisableDpTunLttprCapsChunkRead,  DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_DISABLE_DP_TUN_DIA_DPCD_REV_WAR,        &dpRegkeyDatabase.bDisableDpTunDiaDpcdRevWar,         DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_SKIP_DP_LINK_ASSESS,                    &dpRegkeyDatabase.bSkipDpLinkAssess,                  DP_REG_VAL_BOOL},
+    {NV_DP_REGKEY_DISABLE_DP_TUN_NAB_EARLY_EXIT,          &dpRegkeyDatabase.bDisableDpTunNabEarlyExit,          DP_REG_VAL_BOOL}
 };
 
 EvoMainLink::EvoMainLink(EvoInterface * provider, Timer * timer) :
@@ -127,9 +150,12 @@ EvoMainLink::EvoMainLink(EvoInterface * provider, Timer * timer) :
     _isDynamicMuxCapable       = false;
     _isLTPhyRepeaterSupported  = true;
     _rmPhyRepeaterCount        = 0;
+    _bIsDpTunnelingHwBugWarEnabled   = false;
+    _bIsInternalDpTunnelingSupported = false;
     dpMemZero(&_DSC, sizeof(_DSC));
     dpMemZero(&dfpParams, sizeof(dfpParams));
     dpMemZero(&dpParams, sizeof(dpParams));
+     dpMemZero(&paramsHdcpCtrl, sizeof(paramsHdcpCtrl));
 
     //
     //  Tell RM to hands off on the DisplayPort hardware
@@ -284,6 +310,9 @@ bool EvoMainLink::queryGPUCapability()
     _isLTPhyRepeaterSupported       = (dpParams.bIsTrainPhyRepeater == NV_TRUE) ? true : false;
     _isDownspreadSupported          = (dpParams.bSupportDPDownSpread == NV_TRUE) ? true : false;
     _bAvoidHBR3                     = (dpParams.bAvoidHBR3 == NV_TRUE) ? true : false;
+    _bPollingEnabledForDpMstDetection = (dpParams.bPollingEnabledForDpMstDetection == NV_TRUE) ? true : false;
+    _bIsDpTunnelingHwBugWarEnabled    = (dpParams.bIsDpTunnelingHwBugWarEnabled == NV_TRUE) ? true : false;
+    _bIsInternalDpTunnelingSupported  = (dpParams.bIsInternalDpTunnelingSupported == NV_TRUE) ? true : false;
 
     _gpuSupportedDpVersions         = dpParams.dpVersionsSupported;
 
@@ -328,14 +357,311 @@ void EvoMainLink::triggerACT()
     }
 }
 
-void EvoMainLink::configureHDCPRenegotiate(NvU64 cN, NvU64 cKSV, bool bForceReAuth, bool bRxIDMsgPending) {}
+void EvoMainLink::setDpWarFlag(NvU32 warId, bool bEnable)
+{
+    NV0073_CTRL_CMD_DP_SET_WAR_FLAGS_PARAMS params = {0};
+    params.subDeviceInstance = this->subdeviceIndex;
+    params.displayId = this->displayId;
+    params.warId = warId;
+    params.bEnable = bEnable ? NV_TRUE : NV_FALSE;
+
+    NvU32 ret = provider->rmControl0073(NV0073_CTRL_CMD_DP_SET_WAR_FLAGS, &params, sizeof params);
+
+    //
+    // RM implements this control only where RMCFG_FEATURE_DP_TUNNELING is
+    // enabled. The clear runs on every plug and unplug, so ignore ERROR_NOT_SUPPORTED instead of
+    // logging it on every hotplug on GPUs that cannot have the WAR at all.
+    //
+    if (ret != NVOS_STATUS_SUCCESS && ret != NVOS_STATUS_ERROR_NOT_SUPPORTED)
+    {
+        DP_PRINTF(DP_WARNING, "setDpWarFlag failed (warId: 0x%x, bEnable: %d, status: 0x%x)",
+                  warId, bEnable, ret);
+    }
+}
+
+void EvoMainLink::configureAndTriggerECF(NvU64 ecf, NvBool bForceClearEcf, NvBool bAddStreamBack)
+{
+    NV0073_CTRL_CMD_DP_SET_ECF_PARAMS params = {0};
+    params.subDeviceInstance = this->subdeviceIndex;
+    params.sorIndex = provider->getSorIndex();
+    params.ecf = ecf;
+    //
+    // ForceClearECF will delete DP MST Time slots along with ECF from GA10X and Later
+    // if ADD Stream Back is set then it will add back same time slots after clearing ECF
+    // bForceClear = TRUE should be set to have significance for bAddStreamBack
+    // bForceClear will be set in case of Detach Stream/Flush mode, QSES error scenario,
+    // or MST HDCP content-type reAuth (GroupImpl::hdcpSetEncrypted, bNeedReNegotiate) —
+    // the latter deletes/re-adds time slots for the whole SOR, not just the group whose
+    // type changed. In all other cases these are set to FALSE.
+    //
+    params.bForceClearEcf = bForceClearEcf;
+    params.bAddStreamBack = bAddStreamBack;
+
+    NvU32 ret = provider->rmControl0073(NV0073_CTRL_CMD_DP_SET_ECF, &params, sizeof params);
+    if (ret != NVOS_STATUS_SUCCESS)
+    {
+        DP_PRINTF(DP_ERROR, "Set EFC failed!");
+    }
+    triggerACT();
+    // Wait for 1 link frame time for ECF to take effect i.e
+    // Wait Time = 1024 MTPs * 64 clocks/MTP * (1/162MHz) = 404.5 us.
+    // As the minimum time available for timer->sleep() is 1 ms hence taking that time
+    timer->sleep(1);
+
+}
+
+//TODO: we need to re-arch this code to remove from dp library
+void EvoMainLink::configureHDCPRenegotiate(NvU64 cN, NvU64 cKSV, bool bForceReAuth, bool bRxIDMsgPending)
+{
+    dpMemZero(&paramsHdcpCtrl, sizeof(paramsHdcpCtrl));
+    paramsHdcpCtrl.subDeviceInstance = this->subdeviceIndex;
+    paramsHdcpCtrl.displayId = this->displayId;
+    paramsHdcpCtrl.cN = cN;
+    paramsHdcpCtrl.cKsv = cKSV;
+    if (bForceReAuth)
+    {
+        paramsHdcpCtrl.flags |= DRF_DEF(0073_CTRL_SPECIFIC, _HDCP_CTRL, _FLAGS_FORCE_REAUTH, _YES);
+    }
+    else
+    {
+        paramsHdcpCtrl.flags |= DRF_DEF(0073_CTRL_SPECIFIC, _HDCP_CTRL, _FLAGS_FORCE_REAUTH, _NO);
+    }
+
+    if (bRxIDMsgPending)
+    {
+        paramsHdcpCtrl.flags |= DRF_DEF(0073_CTRL_SPECIFIC, _HDCP_CTRL, _FLAGS_RXIDMSG_PENDING, _YES);
+    }
+    else
+    {
+        paramsHdcpCtrl.flags |= DRF_DEF(0073_CTRL_SPECIFIC, _HDCP_CTRL, _FLAGS_RXIDMSG_PENDING, _NO);
+    }
+
+    paramsHdcpCtrl.cmd |= DRF_DEF(0073_CTRL_SPECIFIC, _HDCP_CTRL, _CMD, _RENEGOTIATE);
+
+    NvU32 ret = provider->rmControl0073(NV0073_CTRL_CMD_SPECIFIC_HDCP_CTRL, &paramsHdcpCtrl, sizeof paramsHdcpCtrl);
+    if (ret != NVOS_STATUS_SUCCESS)
+    {
+        DP_PRINTF(DP_ERROR, "configureHDCPRenegotiate failed!");
+    }
+}
+
+void EvoMainLink::configureHDCPDisableAuthentication()
+{
+    dpMemZero(&paramsHdcpCtrl, sizeof(paramsHdcpCtrl));
+    paramsHdcpCtrl.subDeviceInstance = this->subdeviceIndex;
+    paramsHdcpCtrl.displayId = this->displayId;
+
+    paramsHdcpCtrl.cmd |= DRF_DEF(0073_CTRL_SPECIFIC, _HDCP_CTRL, _CMD, _DISABLE_AUTHENTICATION);
+
+    NvU32 ret = provider->rmControl0073(NV0073_CTRL_CMD_SPECIFIC_HDCP_CTRL, &paramsHdcpCtrl, sizeof paramsHdcpCtrl);
+    if (ret != NVOS_STATUS_SUCCESS)
+    {
+        DP_PRINTF(DP_ERROR, "configureHDCPDisableAuthentication failed!");
+    }
+}
+
+void EvoMainLink::configureHDCPAbortAuthentication(AbortAuthReason abortAuthReason)
+{
+    dpMemZero(&paramsHdcpCtrl, sizeof(paramsHdcpCtrl));
+    paramsHdcpCtrl.subDeviceInstance = this->subdeviceIndex;
+    paramsHdcpCtrl.displayId = this->displayId;
+    paramsHdcpCtrl.cN = HDCP_DUMMY_CN;
+    paramsHdcpCtrl.cKsv = HDCP_DUMMY_CKSV;
+    switch (abortAuthReason)
+    {
+        case UNTRUST: paramsHdcpCtrl.flags |= DRF_DEF(0073_CTRL_SPECIFIC, _HDCP_CTRL, _FLAGS_ABORT, _UNTRUST); break; //Abort due to Kp mismatch
+        case UNRELBL: paramsHdcpCtrl.flags |= DRF_DEF(0073_CTRL_SPECIFIC, _HDCP_CTRL, _FLAGS_ABORT, _UNRELBL); break; //Abort due to repeated link failure
+        case KSV_LEN: paramsHdcpCtrl.flags |= DRF_DEF(0073_CTRL_SPECIFIC, _HDCP_CTRL, _FLAGS_ABORT, _KSV_LEN); break; //Abort due to KSV length
+        case KSV_SIG: paramsHdcpCtrl.flags |= DRF_DEF(0073_CTRL_SPECIFIC, _HDCP_CTRL, _FLAGS_ABORT, _KSV_SIG); break; //Abort due to KSV signature
+        case SRM_SIG: paramsHdcpCtrl.flags |= DRF_DEF(0073_CTRL_SPECIFIC, _HDCP_CTRL, _FLAGS_ABORT, _SRM_SIG); break; //Abort due to SRM signature
+        case SRM_REV: paramsHdcpCtrl.flags |= DRF_DEF(0073_CTRL_SPECIFIC, _HDCP_CTRL, _FLAGS_ABORT, _SRM_REV); break; //Abort due to SRM revocation
+        case NORDY:   paramsHdcpCtrl.flags |= DRF_DEF(0073_CTRL_SPECIFIC, _HDCP_CTRL, _FLAGS_ABORT, _NORDY); break; //Abort due to repeater not ready
+        case KSVTOP:  paramsHdcpCtrl.flags |= DRF_DEF(0073_CTRL_SPECIFIC, _HDCP_CTRL, _FLAGS_ABORT, _KSVTOP); break; //Abort due to KSV topology error
+        case BADBKSV: paramsHdcpCtrl.flags |= DRF_DEF(0073_CTRL_SPECIFIC, _HDCP_CTRL, _FLAGS_ABORT, _BADBKSV); break; //Abort due to invalid Bksv
+        default: paramsHdcpCtrl.flags |= DRF_DEF(0073_CTRL_SPECIFIC, _HDCP_CTRL, _FLAGS_ABORT, _NONE); break; // Default value;
+    }
+    paramsHdcpCtrl.cmd |= DRF_DEF(0073_CTRL_SPECIFIC, _HDCP_CTRL, _CMD, _ABORT_AUTHENTICATION);
+
+    NvU32 ret = provider->rmControl0073(NV0073_CTRL_CMD_SPECIFIC_HDCP_CTRL, &paramsHdcpCtrl, sizeof paramsHdcpCtrl);
+    if (ret != NVOS_STATUS_SUCCESS)
+    {
+        DP_PRINTF(DP_ERROR, "configureHDCPAbortAuthentication failed!");
+    }
+}
+
+void EvoMainLink::configureHDCPValidateLink(HDCPValidateData &hdcpValidateData, NvU64 cN, NvU64 cKsv)
+{
+    dpMemZero(&paramsHdcpCtrl, sizeof(paramsHdcpCtrl));
+    paramsHdcpCtrl.subDeviceInstance = this->subdeviceIndex;
+    paramsHdcpCtrl.displayId = this->displayId;
+    paramsHdcpCtrl.linkCount = 1;
+    paramsHdcpCtrl.cN = cN;
+    paramsHdcpCtrl.cKsv = cKsv;
+    paramsHdcpCtrl.cmd |= DRF_DEF(0073_CTRL_SPECIFIC, _HDCP_CTRL, _CMD, _VALIDATE_LINK);
+
+    NvU32 ret = provider->rmControl0073(NV0073_CTRL_CMD_SPECIFIC_HDCP_CTRL, &paramsHdcpCtrl, sizeof paramsHdcpCtrl);
+    if (ret != NVOS_STATUS_SUCCESS)
+    {
+        DP_PRINTF(DP_ERROR, "configureHDCPValidateLink(): HDCP_CTRL failed!");
+    }
+
+    for (unsigned i = 0; i < NV0073_CTRL_HDCP_VPRIME_SIZE; i++)
+    {
+        hdcpValidateData.vP[i] = paramsHdcpCtrl.vP[i];
+    }
+
+    hdcpValidateData.aN = paramsHdcpCtrl.aN[0]; // Only primary link An for DP use.
+    hdcpValidateData.mP = paramsHdcpCtrl.mP;
+}
+
 void EvoMainLink::configureHDCPGetHDCPState(HDCPState &hdcpState)
 {
-    // HDCP Not Supported
-    hdcpState.HDCP_State_Repeater_Capable = false;
-    hdcpState.HDCP_State_22_Capable = false;
-    hdcpState.HDCP_State_Encryption = false;
-    hdcpState.HDCP_State_Authenticated = false;
+    NV0073_CTRL_SPECIFIC_GET_HDCP_STATE_PARAMS params = {0};
+    params.subDeviceInstance = this->subdeviceIndex;
+    params.displayId = this->displayId;
+
+    // Set CACHED to False, it will cause a hdcpStatusRead which gating the eng.
+    // params.flags = FLD_SET_DRF(0073_CTRL_SPECIFIC, _HDCP_STATE, _ENCRYPTING_CACHED, _TRUE, 0);
+
+    NvU32 ret = provider->rmControl0073(NV0073_CTRL_CMD_SPECIFIC_GET_HDCP_STATE, &params, sizeof params);
+    if (ret != NVOS_STATUS_SUCCESS)
+    {
+        DP_PRINTF(DP_ERROR, "configureHDCPGetHDCPState(): Get HDCP state failed!");
+    }
+
+    hdcpState.HDCP_State_1X_Capable = FLD_TEST_DRF(0073_CTRL_SPECIFIC,
+        _HDCP_STATE, _RECEIVER_CAPABLE, _YES, params.flags) ? true : false;
+
+    if (FLD_TEST_DRF(0073_CTRL_SPECIFIC, _HDCP_STATE, _REPEATER_CAPABLE,
+                     _YES, params.flags) ||
+        FLD_TEST_DRF(0073_CTRL_SPECIFIC, _HDCP_STATE, _HDCP22_REPEATER_CAPABLE,
+                     _YES, params.flags))
+    {
+        hdcpState.HDCP_State_Repeater_Capable = true;
+    }
+    else
+    {
+        hdcpState.HDCP_State_Repeater_Capable = false;
+    }
+
+    if (FLD_TEST_DRF(0073_CTRL_SPECIFIC, _HDCP_STATE, _HDCP22_RECEIVER_CAPABLE,
+                     _YES, params.flags) ||
+        FLD_TEST_DRF(0073_CTRL_SPECIFIC, _HDCP_STATE, _HDCP22_REPEATER_CAPABLE,
+                     _YES, params.flags))
+    {
+        hdcpState.HDCP_State_22_Capable = true;
+    }
+    else
+    {
+        hdcpState.HDCP_State_22_Capable = false;
+    }
+
+    if (hdcpState.HDCP_State_22_Capable)
+    {
+        if (FLD_TEST_DRF(0073_CTRL_SPECIFIC, _HDCP_STATE, _HDCP22_ENCRYPTING,_YES, params.flags))
+        {
+            hdcpState.HDCP_State_Encryption = true;
+        }
+        else
+        {
+            hdcpState.HDCP_State_Encryption = false;
+        }
+    }
+    else
+    {
+        if (FLD_TEST_DRF(0073_CTRL_SPECIFIC, _HDCP_STATE,_ENCRYPTING, _YES, params.flags))
+        {
+            hdcpState.HDCP_State_Encryption = true;
+        }
+        else
+        {
+            hdcpState.HDCP_State_Encryption = false;
+        }
+    }
+
+    if (FLD_TEST_DRF(0073_CTRL_SPECIFIC, _HDCP_STATE, _AUTHENTICATED,
+                     _YES, params.flags))
+    {
+        hdcpState.HDCP_State_Authenticated = true;
+    }
+    else
+    {
+        hdcpState.HDCP_State_Authenticated = false;
+    }
+}
+
+void EvoMainLink::disableAlternateScramblerReset()
+{
+    NV0073_CTRL_DP_ASSR_CTRL_PARAMS assrParams;
+    dpMemZero(&assrParams, sizeof(assrParams));
+    assrParams.subDeviceInstance = subdeviceIndex;
+    assrParams.displayId         = displayId;
+
+    assrParams.cmd               = DRF_DEF(0073_CTRL, _DP, _ASSR_CMD, _DISABLE);
+
+    NvU32 code = provider->rmControl0073(NV0073_CTRL_CMD_DP_ASSR_CTRL, &assrParams, sizeof(assrParams));
+
+    if (code != NVOS_STATUS_SUCCESS || assrParams.err)
+    {
+        DP_ASSERT(0 && "Unable to change scrambler reset");
+    }
+}
+
+bool EvoMainLink::setStreamType(unsigned streamIndex, NvU8 streamType, bool * bNeedReNegotiate)
+{
+    dpMemZero(&paramsHdcpCtrl, sizeof(paramsHdcpCtrl));
+    paramsHdcpCtrl.subDeviceInstance = this->subdeviceIndex;
+    paramsHdcpCtrl.displayId = this->displayId;
+    paramsHdcpCtrl.streamIndex = streamIndex;
+    paramsHdcpCtrl.streamType = streamType;
+
+    //
+    // According to spec, Type1 content cannot be transmitted to repeater HDCP1.X downstream device.
+    // Thus RM provides option for client that force to type0 instead repeater blank the output with type1.
+    // TODO: check Playready/HWDRM behavior with this,
+    //  1. Will it stop engaging HWDRM with this fix ?
+    //  2. VPR blanking gets applied and blanks repeater display as well
+    //
+    paramsHdcpCtrl.bEnforceType0Hdcp1xDS = (streamType == NV0073_CTRL_SPECIFIC_HDCP_CTRL_HDCP22_TYPE_1);
+
+    paramsHdcpCtrl.cmd |= DRF_DEF(0073_CTRL_SPECIFIC, _HDCP_CTRL, _CMD,
+                                    _SET_TYPE);
+
+    *bNeedReNegotiate = false;
+
+    if (!provider->rmControl0073(NV0073_CTRL_CMD_SPECIFIC_HDCP_CTRL,
+                                 &paramsHdcpCtrl, sizeof paramsHdcpCtrl))
+    {
+        if (FLD_TEST_DRF(0073_CTRL_SPECIFIC, _HDCP_CTRL_FLAGS, _TYPE_CHANGED,
+                        _YES, paramsHdcpCtrl.flags))
+        {
+            *bNeedReNegotiate = true;
+        }
+
+        return true;
+    }
+    else
+    {
+        DP_PRINTF(DP_ERROR, "DP_EVO> set stream type cmd failed!");
+        return false;
+    }
+}
+
+void EvoMainLink::forwardPendingKsvListReady(NvBool bKsvListReady)
+{
+    dpMemZero(&paramsHdcpCtrl, sizeof(paramsHdcpCtrl));
+    paramsHdcpCtrl.subDeviceInstance = this->subdeviceIndex;
+    paramsHdcpCtrl.displayId = this->displayId;
+    paramsHdcpCtrl.bPendingKsvListReady = bKsvListReady;
+    paramsHdcpCtrl.cmd |= DRF_DEF(0073_CTRL_SPECIFIC, _HDCP_CTRL, _CMD,
+                                    _FORWARD_KSVLIST_READY);
+
+    NvU32 ret = provider->rmControl0073(NV0073_CTRL_CMD_SPECIFIC_HDCP_CTRL, &paramsHdcpCtrl,
+                                        sizeof paramsHdcpCtrl);
+    if (ret != NVOS_STATUS_SUCCESS)
+    {
+        DP_PRINTF(DP_ERROR, "configureSingleHeadMultiStreamMode failed!");
+    }
 }
 
 void EvoMainLink::configureSingleStream(NvU32 head,
@@ -700,6 +1026,9 @@ bool EvoMainLink::physicalLayerSetTestPattern(PatternInfo * patternInfo)
     return code == NVOS_STATUS_SUCCESS;
 }
 
+#define EDP_AUX_BUS_POLL_INTERVAL_MS    10
+#define EDP_AUX_BUS_MAX_RETRIES         60
+
 AuxBus::status EvoAuxBus::transaction(Action action, Type type, int address,
                                       NvU8 * buffer, unsigned sizeRequested,
                                       unsigned * sizeCompleted,
@@ -707,7 +1036,9 @@ AuxBus::status EvoAuxBus::transaction(Action action, Type type, int address,
                                       NvU8 offset, NvU8 nWriteTransactions)
 {
     NV0073_CTRL_DP_AUXCH_CTRL_PARAMS params;
-
+    bool bDp20Supported = false;
+    bDp20Supported = FLD_TEST_DRF(0073_CTRL_CMD_DP, _GET_CAPS_DP_VERSIONS_SUPPORTED,
+                                  _DP2_0, _YES, gpuSupportedDpVersions);
     DP_ASSERT(sizeRequested <= NV0073_CTRL_DP_AUXCH_MAX_DATA_SIZE);
 
     dpMemZero(&params, sizeof(params));
@@ -772,17 +1103,35 @@ AuxBus::status EvoAuxBus::transaction(Action action, Type type, int address,
 
     NvU32 code = 0;
     NvU8  retries = 0;
-    do
-    {
+    NvU32 maxRetries = 3;
+    do {
         retries++;
         params.retryTimeMs = 0;
         code = provider->rmControl0073(NV0073_CTRL_CMD_DP_AUXCH_CTRL, &params, sizeof(params));
+
+        if (code == NVOS_STATUS_SUCCESS)
+        {
+            break;
+        }
         // eDP is not fully powered up yet. Should not access the panel too early.
         if (params.retryTimeMs > 0)
         {
-            timer->sleep(params.retryTimeMs);
+            if (bDp20Supported)
+            {
+                maxRetries = NV_CEIL(params.retryTimeMs, EDP_AUX_BUS_POLL_INTERVAL_MS);
+                // The assumption is that the retryTimeMs is always greater than 0, and static.
+                if (maxRetries > EDP_AUX_BUS_MAX_RETRIES)
+                {
+                    maxRetries = EDP_AUX_BUS_MAX_RETRIES;
+                }
+                timer->sleep(EDP_AUX_BUS_POLL_INTERVAL_MS);
+            }
+            else
+            {
+                timer->sleep(params.retryTimeMs);
+            }
         }
-    } while (NVOS_STATUS_SUCCESS != code && params.retryTimeMs && retries < 3);
+    } while (NVOS_STATUS_SUCCESS != code && params.retryTimeMs && retries < maxRetries);
 
     if (pNakReason != NULL)
     {
@@ -797,7 +1146,7 @@ AuxBus::status EvoAuxBus::transaction(Action action, Type type, int address,
         // error, the request still went out on the DPAUX channel as part of
         // the last IC-over-AUX write transaction. So the error should be ignored.
         //
-        DP_PRINTF(DP_NOTICE, "DP> %s: Ignore ERROR_NOT_SUPPORTED for writeStatusUpdateRequest. Returning Success", __FUNCTION__);
+        DP_PRINTF(DP_NOTICE, "DP> Ignore ERROR_NOT_SUPPORTED for writeStatusUpdateRequest. Returning Success");
         return AuxBus::success;
     }
 
@@ -862,6 +1211,31 @@ void EvoAuxBus::setDevicePlugged(bool plugged)
     devicePlugged = plugged;
 }
 
+void EvoAuxBus::setGpuDPSupportedVersions(NvU32 dpVersionsSupported)
+{
+    gpuSupportedDpVersions = dpVersionsSupported;
+}
+
+NvU32 EvoAuxBus::getDpTunnelingDownstreamDpcdRev()
+{
+    NV0073_CTRL_CMD_DP_GET_WAR_DATA_PARAMS params = {0};
+    params.subDeviceInstance = this->subdeviceIndex;
+    params.displayId = this->displayId;
+    params.warId = NV0073_CTRL_DP_WAR_DATA_DIA_DPCD_REV;
+
+    NvU32 ret = provider->rmControl0073(NV0073_CTRL_CMD_DP_GET_WAR_DATA,
+                                       &params, sizeof params);
+    if (ret != NVOS_STATUS_SUCCESS)
+    {
+        DP_PRINTF(DP_WARNING,
+                  "DP> Failed to read DIA aggregated DPCD rev, status 0x%08x", ret);
+        return 0;
+    }
+
+    // Zero when the display is not on a DP IN adapter.
+    return params.data;
+}
+
 void EvoMainLink::preLinkTraining(NvU32 head)
 {
     provider->preLinkTraining(head);
@@ -918,6 +1292,7 @@ void EvoMainLink::applyRegkeyOverrides()
     _isMSTPCONCapsReadDisabled           = dpRegkeyDatabase.bMSTPCONCapsReadDisabled;
     _isDownspreadDisabledByRegkey        = dpRegkeyDatabase.bDownspreadDisabled;
     _bAvoidHBR3DisabledByRegkey          = dpRegkeyDatabase.bDisableAvoidHBR3War;
+    _bPollingDpMstDisabledByRegkey       = dpRegkeyDatabase.bDisablePollingForDpMstDetection;
 }
 
 NvU32 EvoMainLink::getRegkeyValue(const char *key)
@@ -978,15 +1353,27 @@ bool EvoMainLink::isInbandStereoSignalingSupported()
     return provider->isInbandStereoSignalingSupported();
 }
 
-bool EvoMainLink::train(const LinkConfiguration & link, bool force,
-                        LinkTrainingType linkTrainingType,
-                        LinkConfiguration *retLink, bool bSkipLt,
-                        bool isPostLtAdjRequestGranted, unsigned phyRepeaterCount)
+bool EvoMainLink::train(const LinkTrainParameters &trainParams)
 {
-    NvU32       targetIndex;
-    NvU32       ltCounter = retLink->getLTCounter();
-    bool        bTrainPhyRepeater =
-                    (!link.bDisableLTTPR) && (_isLTPhyRepeaterSupported);
+    const LinkConfiguration    &link                        = trainParams.link;
+    const bool                  force                       = trainParams.force;
+    const LinkTrainingType      linkTrainingType            = trainParams.linkTrainingType;
+    LinkConfiguration          *retLink                     = trainParams.retLink;
+    const bool                  bSkipLt                     = trainParams.bSkipLt;
+    const bool                  isPostLtAdjRequestGranted   = trainParams.isPostLtAdjRequestGranted;
+    const unsigned              phyRepeaterCount            = trainParams.phyRepeaterCount;
+    NvU32                       targetIndex;
+    NvU32                       ltCounter                   = retLink->getLTCounter();
+    bool                        bTrainPhyRepeater           = (!link.bDisableLTTPR) && (_isLTPhyRepeaterSupported);
+
+    NvU32                       bNotifyLT                   = NVOS_STATUS_SUCCESS;
+
+    NV0073_CTRL_DP_NOTIFY_LT_PARAMS     notifyParams;
+    dpMemZero(&notifyParams, sizeof(notifyParams));
+
+    notifyParams.subDeviceInstance       = subdeviceIndex;
+    notifyParams.displayId               = displayId;
+    notifyParams.bLTInProgress           = NV_FALSE;
 
     if (provider->getSorIndex() == DP_INVALID_SOR_INDEX)
     {
@@ -1055,11 +1442,25 @@ bool EvoMainLink::train(const LinkConfiguration & link, bool force,
     //
     NvU32 crHighRateFallbackCount = 0;
 
+    if (link.lanes != 0)
+    {
+        notifyParams.bLTInProgress = NV_TRUE;
+        bNotifyLT = provider->rmControl0073(NV0073_CTRL_CMD_DP_NOTIFY_LT, &notifyParams, sizeof(notifyParams));
+    }
+
     //
     // The rate and lane count we send to RM might be different than what client
     // sent to us since fallback might happen.
     //
     LinkConfiguration requestRmLC = link;
+    LinkRate lastAttemptRate = link.peakRate;
+    unsigned lastAttemptLanes = link.lanes;
+    bool lastAttemptFecRequested = link.bEnableFEC;
+
+    DP_USED(lastAttemptRate);
+    DP_USED(lastAttemptLanes);
+    DP_USED(lastAttemptFecRequested);
+
     do
     {
         NvU32 dpCtrlData = 0;
@@ -1085,6 +1486,11 @@ bool EvoMainLink::train(const LinkConfiguration & link, bool force,
                 if (requestRmLC.lanes != 0)
                 {
                     DP_ASSERT(0 && "Unknown rate");
+                    if (bNotifyLT == NVOS_STATUS_SUCCESS)
+                    {
+                        notifyParams.bLTInProgress = NV_FALSE;
+                        provider->rmControl0073(NV0073_CTRL_CMD_DP_NOTIFY_LT, &notifyParams, sizeof(notifyParams));
+                    }
                     return false;
                 }
                 break;
@@ -1109,7 +1515,7 @@ bool EvoMainLink::train(const LinkConfiguration & link, bool force,
         dpCtrlCmd = FLD_SET_DRF(0073_CTRL, _DP_CMD, _FALLBACK_CONFIG, _FALSE, dpCtrlCmd);
         do
         {
-            NV0073_CTRL_DP_CTRL_PARAMS params;
+            NV0073_CTRL_DP_CTRL_PARAMS          params;
 
             dpMemZero(&params, sizeof(params));
             params.subDeviceInstance       = subdeviceIndex;
@@ -1119,6 +1525,10 @@ bool EvoMainLink::train(const LinkConfiguration & link, bool force,
 
             retries++;
             params.retryTimeMs = 0;
+            // Preserve the attempted configuration before fallback can change it.
+            lastAttemptRate = requestRmLC.peakRate;
+            lastAttemptLanes = requestRmLC.lanes;
+            lastAttemptFecRequested = FLD_TEST_DRF(0073_CTRL, _DP_CMD, _ENABLE_FEC, _TRUE, dpCtrlCmd);
             status = provider->rmControl0073(NV0073_CTRL_CMD_DP_CTRL, &params, sizeof(params));
             ltCounter++;
             err = params.err;
@@ -1264,6 +1674,11 @@ bool EvoMainLink::train(const LinkConfiguration & link, bool force,
         }
     } while (crHighRateFallbackCount < NV_DP_RBR_FALLBACK_MAX_TRIES);
 
+    if (bNotifyLT == NVOS_STATUS_SUCCESS)
+    {
+        notifyParams.bLTInProgress = NV_FALSE;
+        provider->rmControl0073(NV0073_CTRL_CMD_DP_NOTIFY_LT, &notifyParams, sizeof(notifyParams));
+    }
     //
     // Result should be checked for only the control call status. 'err'
     // doesn't represent failure in LT - some compliance tests such as 700.1.1.2
@@ -1273,10 +1688,35 @@ bool EvoMainLink::train(const LinkConfiguration & link, bool force,
     retLink->setLaneRate(requestRmLC.peakRate, result ? requestRmLC.lanes : 0);
     retLink->setLTCounter(ltCounter);
 
+    //
+    // Log RM's 'err' as diagnostic context; only status determines success.
+    // ltCounter is DPLib's cumulative DP_CTRL call count, not RM's internal
+    // training iteration count.
+    //
+    if (!result)
+    {
+        DP_PRINTF(DP_ERROR,
+                  "DP_EVO> Link training failed: status=0x%x err=0x%08x ltCounter=%u "
+                  "peakRate=%" LinkRate_fmtu " lanes=%u fecRequested=%u",
+                  status, err, ltCounter, lastAttemptRate, lastAttemptLanes,
+                  (unsigned)lastAttemptFecRequested);
+    }
+    else if (err != 0)
+    {
+        DP_PRINTF(DP_NOTICE,
+                  "DP_EVO> Link training succeeded with non-zero err=0x%08x (ltCounter=%u "
+                  "peakRate=%" LinkRate_fmtu " lanes=%u)",
+                  err, ltCounter, lastAttemptRate, lastAttemptLanes);
+    }
+
     if (requestRmLC.bEnableFEC && (FLD_TEST_DRF(0073_CTRL_DP, _ERR, _ENABLE_FEC, _ERR, err)))
     {
         retLink->bEnableFEC = false;
-        DP_ASSERT(0);
+        DP_PRINTF(DP_ERROR,
+                  "DP_EVO> RM reported FEC enable failure (err=0x%08x); clearing bEnableFEC "
+                  "for peakRate=%" LinkRate_fmtu " lanes=%u",
+                  err, lastAttemptRate, lastAttemptLanes);
+        DP_ASSERT(0 && "RM reported ENABLE_FEC error during link training");
     }
 
     NV_DPTRACE_INFO(LINK_TRAINING_DONE, status, requestRmLC.peakRate, requestRmLC.lanes);
@@ -1896,8 +2336,7 @@ bool EvoMainLink::configureLinkRateTable
                     pLinkRates->import((NvU16)params.linkBwTbl[i]);
                     break;
                 default:
-                    DP_PRINTF(DP_ERROR, "DP_EVO> %s: Unsupported link rate received",
-                             __FUNCTION__);
+                    DP_PRINTF(DP_ERROR, "DP_EVO> Unsupported link rate received");
                     DP_ASSERT(0);
                     break;
             }
@@ -1935,4 +2374,17 @@ bool EvoMainLink::configureFec
     }
 
     return false;
+}
+
+void EvoMainLink::applyStuffDummySymbolWAR(NvU32 head, bool enable)
+{
+    NV0073_CTRL_STUFF_DUMMY_SYMBOL_WAR_PARAMS params = {0};
+    params.subDeviceInstance = provider->getSubdeviceIndex();
+    params.head = head;
+    params.bEnable = enable ? NV_TRUE : NV_FALSE;
+    NvU32 ret = provider->rmControl0073(NV0073_CTRL_CMD_STUFF_DUMMY_SYMBOL_WAR, &params, sizeof(params));
+    if (ret != NVOS_STATUS_SUCCESS)
+    {
+        DP_PRINTF(DP_ERROR, "Failed to program the dummy symbol WAR!: %d", enable);
+    }
 }

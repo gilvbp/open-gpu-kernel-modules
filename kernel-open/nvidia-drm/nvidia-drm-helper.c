@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2016, NVIDIA CORPORATION. All rights reserved.
+ * Copyright (c) 2016-2026, NVIDIA CORPORATION. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -33,7 +33,7 @@
 
 #include "nvmisc.h"
 
-#if defined(NV_DRM_ATOMIC_MODESET_AVAILABLE)
+#if defined(NV_DRM_AVAILABLE)
 
 #if defined(NV_DRM_DRMP_H_PRESENT)
 #include <drm/drmP.h>
@@ -43,27 +43,7 @@
 #include <drm/drm_atomic_uapi.h>
 #endif
 
-/*
- * The inclusion of drm_framebuffer.h was removed from drm_crtc.h by commit
- * 720cf96d8fec ("drm: Drop drm_framebuffer.h from drm_crtc.h") in v6.0.
- *
- * We only need drm_framebuffer.h for drm_framebuffer_put(), and it is always
- * present (v4.9+) when drm_framebuffer_{put,get}() is present (v4.12+), so it
- * is safe to unconditionally include it when drm_framebuffer_get() is present.
- */
-#if defined(NV_DRM_FRAMEBUFFER_GET_PRESENT)
 #include <drm/drm_framebuffer.h>
-#endif
-
-static void __nv_drm_framebuffer_put(struct drm_framebuffer *fb)
-{
-#if defined(NV_DRM_FRAMEBUFFER_GET_PRESENT)
-    drm_framebuffer_put(fb);
-#else
-    drm_framebuffer_unreference(fb);
-#endif
-
-}
 
 /*
  * drm_atomic_helper_disable_all() has been added by commit
@@ -74,7 +54,7 @@ static void __nv_drm_framebuffer_put(struct drm_framebuffer *fb)
  * drm_atomic_helper_disable_all() is copied from
  * linux/drivers/gpu/drm/drm_atomic_helper.c and modified to use
  * nv_drm_for_each_crtc instead of drm_for_each_crtc to loop over all crtcs,
- * use nv_drm_for_each_*_in_state instead of for_each_connector_in_state to loop
+ * use for_each_new_*_in_state instead of for_each_connector_in_state to loop
  * over all modeset object states, and use drm_atomic_state_free() if
  * drm_atomic_state_put() is not available.
  *
@@ -111,7 +91,7 @@ static void __nv_drm_framebuffer_put(struct drm_framebuffer *fb)
 int nv_drm_atomic_helper_disable_all(struct drm_device *dev,
                                      struct drm_modeset_acquire_ctx *ctx)
 {
-    struct drm_atomic_state *state;
+    nv_drm_atomic_state_base_t *state;
     struct drm_connector_state *conn_state;
     struct drm_connector *conn;
     struct drm_plane_state *plane_state;
@@ -121,7 +101,7 @@ int nv_drm_atomic_helper_disable_all(struct drm_device *dev,
     unsigned plane_mask = 0;
     int ret, i;
 
-    state = drm_atomic_state_alloc(dev);
+    state = nv_drm_atomic_state_base_alloc(dev);
     if (!state)
         return -ENOMEM;
 
@@ -149,7 +129,6 @@ int nv_drm_atomic_helper_disable_all(struct drm_device *dev,
             goto free;
     }
 
-#if defined(NV_DRM_ROTATION_AVAILABLE)
     nv_drm_for_each_plane(plane, dev) {
         plane_state = drm_atomic_get_plane_state(state, plane);
         if (IS_ERR(plane_state)) {
@@ -159,15 +138,14 @@ int nv_drm_atomic_helper_disable_all(struct drm_device *dev,
 
         plane_state->rotation = DRM_MODE_ROTATE_0;
     }
-#endif
 
-    nv_drm_for_each_connector_in_state(state, conn, conn_state, i) {
+    for_each_new_connector_in_state(state, conn, conn_state, i) {
         ret = drm_atomic_set_crtc_for_connector(conn_state, NULL);
         if (ret < 0)
             goto free;
     }
 
-    nv_drm_for_each_plane_in_state(state, plane, plane_state, i) {
+    for_each_new_plane_in_state(state, plane, plane_state, i) {
         ret = drm_atomic_set_crtc_for_plane(plane_state, NULL);
         if (ret < 0)
             goto free;
@@ -189,29 +167,108 @@ free:
                 WARN_ON(plane->state->crtc);
 
                 if (plane->old_fb)
-                    __nv_drm_framebuffer_put(plane->old_fb);
+                    drm_framebuffer_put(plane->old_fb);
            }
            plane->old_fb = NULL;
        }
     }
 
-#if defined(NV_DRM_ATOMIC_STATE_REF_COUNTING_PRESENT)
-    drm_atomic_state_put(state);
-#else
-    if (ret != 0) {
-        drm_atomic_state_free(state);
-    } else {
-        /*
-         * In case of success, drm_atomic_commit() takes care to cleanup and
-         * free @state.
-         *
-         * Comment placed above drm_atomic_commit() says: The caller must not
-         * free or in any other way access @state. If the function fails then
-         * the caller must clean up @state itself.
-         */
-    }
-#endif
+    nv_drm_atomic_state_base_put(state);
+
     return ret;
 }
 
-#endif /* NV_DRM_ATOMIC_MODESET_AVAILABLE */
+void
+nv_drm_atomic_replace_property_blob(struct drm_property_blob **blob,
+                                    struct drm_property_blob *new_blob,
+                                    NvBool *replaced)
+{
+    struct drm_property_blob *old_blob = *blob;
+
+    if (old_blob != new_blob) {
+        drm_property_blob_put(old_blob);
+        if (new_blob) {
+            drm_property_blob_get(new_blob);
+        }
+        *blob = new_blob;
+        if (replaced) {
+            *replaced = NV_TRUE;
+        }
+    } else {
+        if (replaced) {
+            *replaced = NV_FALSE;
+        }
+    }
+}
+
+int
+nv_drm_atomic_replace_property_blob_from_id(struct drm_device *dev,
+                                            struct drm_property_blob **blob,
+                                            uint64_t blob_id,
+                                            ssize_t expected_size,
+                                            NvBool *replaced)
+{
+    struct drm_property_blob *new_blob = NULL;
+
+    if (blob_id != 0) {
+        new_blob = drm_property_lookup_blob(dev, blob_id);
+        if (new_blob == NULL) {
+            return -EINVAL;
+        }
+
+        if ((expected_size > 0) &&
+            (new_blob->length != expected_size)) {
+            drm_property_blob_put(new_blob);
+            return -EINVAL;
+        }
+    }
+
+    nv_drm_atomic_replace_property_blob(blob, new_blob, replaced);
+    drm_property_blob_put(new_blob);
+
+    return 0;
+}
+
+int
+nv_drm_atomic_replace_property_blob_from_id_size_range(struct drm_device *dev,
+                                                       struct drm_property_blob **blob,
+                                                       uint64_t blob_id,
+                                                       ssize_t min_size,
+                                                       ssize_t max_size)
+{
+    struct drm_property_blob *new_blob = NULL;
+
+    if (blob_id != 0) {
+        new_blob = drm_property_lookup_blob(dev, blob_id);
+        if (new_blob == NULL) {
+            return -EINVAL;
+        }
+
+        if (((min_size > 0) && (new_blob->length < min_size)) ||
+            ((max_size > 0) && (new_blob->length > max_size))) {
+            drm_property_blob_put(new_blob);
+            return -EINVAL;
+        }
+    }
+
+    nv_drm_atomic_replace_property_blob(blob, new_blob, NULL);
+    drm_property_blob_put(new_blob);
+
+    return 0;
+}
+
+NvBool nv_drm_blobs_equal(const struct drm_property_blob *old_blob,
+                          const struct drm_property_blob *new_blob)
+{
+    if (!old_blob || !new_blob) {
+        return old_blob == new_blob;
+    }
+
+    if (old_blob->length != new_blob->length) {
+        return NV_FALSE;
+    }
+
+    return (memcmp(old_blob->data, new_blob->data, old_blob->length) == 0);
+}
+
+#endif /* NV_DRM_AVAILABLE */

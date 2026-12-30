@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -46,6 +46,8 @@
 #undef RPC_MESSAGE_STRUCTURES
 #undef RPC_MESSAGE_GENERIC_UNION
 
+#include "mctp_format.h"
+#include "nvdm_format.h"
 #include "gpu/gsp/message_queue.h"
 #include "gpu/gsp/message_queue_priv.h"
 #include "msgq/msgq_priv.h"
@@ -53,8 +55,6 @@
 #include "nvrm_registry.h"
 #include "gpu/conf_compute/ccsl.h"
 #include "gpu/conf_compute/conf_compute.h"
-
-ct_assert(GSP_MSG_QUEUE_HEADER_SIZE > sizeof(msgqTxHeader) + sizeof(msgqRxHeader));
 
 static void _gspMsgQueueCleanup(MESSAGE_QUEUE_INFO *pMQI);
 
@@ -69,8 +69,23 @@ _getMsgQueueParams
     MESSAGE_QUEUE_INFO *pRmQueueInfo = &pMQCollection->rpcQueues[RPC_TASK_RM_QUEUE_IDX];
     NvU32 numPtes;
     const NvLength defaultCommandQueueSize = 0x40000; // 256 KB
-    const NvLength defaultStatusQueueSize  = 0x40000; // 256 KB
+    const NvLength defaultStatusQueueSize  = 0x80000; // 512 KB
     NvU32 regStatusQueueSize;
+
+    //
+    // NOTE: We know if CC is enabled here because ConfidentialCompute engine
+    // is marked as bConstructEarly in gpu_child_list.h, while KernelGsp is not.
+    // We end up here in kgspConstructEngine, which happens after CC enablement.
+    //
+    pRmQueueInfo->bEncryptionEnabled = gpuIsCCFeatureEnabled(pGpu) || gpuIsBaremetalSecureAiEnabled(pGpu);
+
+    pRmQueueInfo->queueElementHdrSize = pRmQueueInfo->bEncryptionEnabled ?
+        GSP_MSG_QUEUE_ELEMENT_SIZE_WITH_ENCRYPTION : GSP_MSG_QUEUE_ELEMENT_SIZE_NO_ENCRYPTION;
+
+    pRmQueueInfo->queueElementSizeMin = RM_PAGE_SIZE;
+    pRmQueueInfo->queueElementSizeMax = RM_PAGE_SIZE * 16;
+    pRmQueueInfo->queueHeaderAlign    = 4;
+    pRmQueueInfo->queueElementAlign   = RM_PAGE_SHIFT;
 
     // RmQueue sizes
     if (IS_SILICON(pGpu))
@@ -90,14 +105,15 @@ _getMsgQueueParams
     if (osReadRegistryDword(pGpu, NV_REG_STR_RM_GSP_STATUS_QUEUE_SIZE, &regStatusQueueSize) == NV_OK)
     {
         regStatusQueueSize *= 1024; // to bytes
-        regStatusQueueSize = NV_MAX(GSP_MSG_QUEUE_ELEMENT_SIZE_MAX, regStatusQueueSize);
-        regStatusQueueSize = NV_ALIGN_UP(regStatusQueueSize, 1 << GSP_MSG_QUEUE_ALIGN);
+        regStatusQueueSize = NV_MAX(pRmQueueInfo->queueElementSizeMax, regStatusQueueSize);
+        regStatusQueueSize = NV_ALIGN_UP(regStatusQueueSize, 1 << RM_PAGE_SHIFT);
         pRmQueueInfo->statusQueueSize = regStatusQueueSize;
     }
     else
     {
         pRmQueueInfo->statusQueueSize = defaultStatusQueueSize;
     }
+    pRmQueueInfo->bErrorInjectionEnabled = NV_FALSE;
 
     //
     // Calculate the number of entries required to map both queues in addition
@@ -121,7 +137,8 @@ _getMsgQueueParams
 static NV_STATUS
 _gspMsgQueueInit
 (
-    MESSAGE_QUEUE_INFO *pMQI
+    MESSAGE_QUEUE_INFO *pMQI,
+    OBJGPU *pGpu
 )
 {
     NvU32 workAreaSize;
@@ -129,8 +146,8 @@ _gspMsgQueueInit
     int nRet;
 
     // Allocate work area.
-    workAreaSize = (1 << GSP_MSG_QUEUE_ELEMENT_ALIGN) +
-                   GSP_MSG_QUEUE_ELEMENT_SIZE_MAX + msgqGetMetaSize();
+    workAreaSize = (1 << pMQI->queueElementAlign) +
+                   pMQI->queueElementSizeMax + msgqGetMetaSize();
     pMQI->pWorkArea = portMemAllocNonPaged(workAreaSize);
     if (pMQI->pWorkArea == NULL)
     {
@@ -141,8 +158,8 @@ _gspMsgQueueInit
     portMemSet(pMQI->pWorkArea, 0, workAreaSize);
 
     pMQI->pCmdQueueElement = (GSP_MSG_QUEUE_ELEMENT *)
-        NV_ALIGN_UP((NvUPtr)pMQI->pWorkArea, 1 << GSP_MSG_QUEUE_ELEMENT_ALIGN);
-    pMQI->pMetaData = (void *)((NvUPtr)pMQI->pCmdQueueElement + GSP_MSG_QUEUE_ELEMENT_SIZE_MAX);
+        NV_ALIGN_UP((NvUPtr)pMQI->pWorkArea, 1 << pMQI->queueElementAlign);
+    pMQI->pMetaData = (void *)((NvUPtr)pMQI->pCmdQueueElement + pMQI->queueElementSizeMax);
 
     nRet = msgqInit(&pMQI->hQueue, pMQI->pMetaData);
     if (nRet < 0)
@@ -152,13 +169,18 @@ _gspMsgQueueInit
         goto error_ret;
     }
 
+    NvU32 cmdHead, cmdTail;
+    NV_ASSERT_OK_OR_GOTO(nvStatus, gpuGetGspMsgQueueRegisters(pGpu, RPC_TASK_RM_QUEUE_IDX, &cmdHead, &cmdTail, NULL, NULL), error_ret);
+
     nRet = msgqTxCreate(pMQI->hQueue,
                 pMQI->pCommandQueue,
                 pMQI->commandQueueSize,
-                GSP_MSG_QUEUE_ELEMENT_SIZE_MIN,
-                GSP_MSG_QUEUE_HEADER_ALIGN,
-                GSP_MSG_QUEUE_ELEMENT_ALIGN,
-                MSGQ_FLAGS_SWAP_RX);
+                pMQI->queueElementSizeMin,
+                pMQI->queueHeaderAlign,
+                pMQI->queueElementAlign,
+                pGpu,
+                cmdHead,
+                cmdTail);
     if (nRet < 0)
     {
         NV_PRINTF(LEVEL_ERROR, "msgqTxCreate failed: %d\n", nRet);
@@ -166,7 +188,7 @@ _gspMsgQueueInit
         goto error_ret;
     }
 
-    pMQI->pRpcMsgBuf   = &pMQI->pCmdQueueElement->rpc;
+    pMQI->pRpcMsgBuf = gspMsgQueueGetRpcMessageHeader(pMQI, pMQI->pCmdQueueElement);
 
     NV_PRINTF(LEVEL_INFO, "Created command queue.\n");
     return nvStatus;
@@ -223,7 +245,10 @@ GspMsgQueuesInit
                     pRmQueueInfo->commandQueueSize +
                     pRmQueueInfo->statusQueueSize;
 
-    flags |= MEMDESC_FLAGS_ALLOC_IN_UNPROTECTED_MEMORY;
+    if (confComputeForceUnprotAlloc(pGpu))
+    {
+        flags |= MEMDESC_FLAGS_ALLOC_IN_UNPROTECTED_MEMORY;
+    }
 
     //
     // For now, put all shared queue memory in one block.
@@ -232,13 +257,23 @@ GspMsgQueuesInit
         memdescCreate(&pMQCollection->pSharedMemDesc, pGpu, sharedBufSize,
             RM_PAGE_SIZE, NV_MEMORY_NONCONTIGUOUS, ADDR_SYSMEM, NV_MEMORY_CACHED,
             flags),
-        done);
+        error_ret);
 
     memdescSetFlag(pMQCollection->pSharedMemDesc, MEMDESC_FLAGS_KERNEL_MODE, NV_TRUE);
 
     memdescSetPageSize(pMQCollection->pSharedMemDesc, AT_GPU, RM_PAGE_SIZE_HUGE);
     memdescTagAlloc(nvStatus, NV_FB_ALLOC_RM_INTERNAL_OWNER_UNNAMED_TAG_58,
                     pMQCollection->pSharedMemDesc);
+
+    if (nvStatus == NV_ERR_NO_MEMORY)
+    {
+        // TODO: Bug 5299603
+        NV_PRINTF(LEVEL_ERROR, "Allocation failed with big page size, retrying with default page size\n");
+        memdescSetPageSize(pMQCollection->pSharedMemDesc, AT_GPU, RM_PAGE_SIZE);
+        memdescTagAlloc(nvStatus, NV_FB_ALLOC_RM_INTERNAL_OWNER_UNNAMED_TAG_58,
+                        pMQCollection->pSharedMemDesc);
+    }
+
     NV_ASSERT_OK_OR_GOTO(nvStatus, nvStatus, error_ret);
 
     // Create kernel mapping for command queue.
@@ -290,7 +325,7 @@ GspMsgQueuesInit
     NV_ASSERT(NvP64_PLUS_OFFSET(pVaKernel, sharedBufSize) ==
               NvP64_PLUS_OFFSET(lastQueueVa, lastQueueSize));
 
-    NV_ASSERT_OK_OR_GOTO(nvStatus, _gspMsgQueueInit(pRmQueueInfo), error_ret);
+    NV_ASSERT_OK_OR_GOTO(nvStatus, _gspMsgQueueInit(pRmQueueInfo, pGpu), error_ret);
     pRmQueueInfo->queueIdx = RPC_TASK_RM_QUEUE_IDX;
 
     *ppMQCollection             = pMQCollection;
@@ -333,6 +368,8 @@ NV_STATUS GspStatusQueueInit(OBJGPU *pGpu, MESSAGE_QUEUE_INFO **ppMQI)
 
     gpuSetTimeout(pGpu, timeoutUs, &timeout, timeoutFlags);
 
+    NvU32 msgHead, msgTail;
+    NV_ASSERT_OK_OR_RETURN(gpuGetGspMsgQueueRegisters(pGpu, RPC_TASK_RM_QUEUE_IDX, NULL, NULL, &msgHead, &msgTail));
     // Wait other end of the queue to run msgqInit.  Retry until the timeout.
     for (nRetries = 0; ; nRetries++)
     {
@@ -340,7 +377,7 @@ NV_STATUS GspStatusQueueInit(OBJGPU *pGpu, MESSAGE_QUEUE_INFO **ppMQI)
         portAtomicMemoryFenceFull();
 
         nRet = msgqRxLink((*ppMQI)->hQueue, (*ppMQI)->pStatusQueue,
-            (*ppMQI)->statusQueueSize, GSP_MSG_QUEUE_ELEMENT_SIZE_MIN);
+                          (*ppMQI)->statusQueueSize, (*ppMQI)->queueElementSizeMin, msgHead, msgTail);
 
         if (nRet == 0)
         {
@@ -418,7 +455,7 @@ void GspMsgQueuesCleanup(MESSAGE_QUEUE_COLLECTION **ppMQCollection)
         // Destroy kernel mapping for command queue.
         if (pVaKernel != 0)
         {
-            memdescUnmap(pMQCollection->pSharedMemDesc, NV_TRUE, osGetCurrentProcess(),
+            memdescUnmap(pMQCollection->pSharedMemDesc, NV_TRUE,
                          pVaKernel, pPrivKernel);
         }
 
@@ -443,7 +480,7 @@ void GspMsgQueuesCleanup(MESSAGE_QUEUE_COLLECTION **ppMQCollection)
  *  NV_ERR_BUSY_RETRY           - No space in the queue.
  *  NV_ERR_INVALID_STATE        - Something really bad happenned.
  */
-NV_STATUS GspMsgQueueSendCommand(MESSAGE_QUEUE_INFO *pMQI, OBJGPU *pGpu)
+NV_STATUS GspMsgQueueSendCommand(MESSAGE_QUEUE_INFO *pMQI, OBJGPU *pGpu, NvU32 nvdmType, NvU32 size)
 {
     GSP_MSG_QUEUE_ELEMENT *pCQE = pMQI->pCmdQueueElement;
     NvU8      *pSrc             = (NvU8 *)pCQE;
@@ -452,41 +489,39 @@ NV_STATUS GspMsgQueueSendCommand(MESSAGE_QUEUE_INFO *pMQI, OBJGPU *pGpu)
     NvU32      i;
     RMTIMEOUT  timeout;
     NV_STATUS  nvStatus         = NV_OK;
-    NvU32      msgLen           = GSP_MSG_QUEUE_ELEMENT_HDR_SIZE +
-                                  pMQI->pCmdQueueElement->rpc.length;
+    NvU32      nElements;
 
-    if ((msgLen < sizeof(GSP_MSG_QUEUE_ELEMENT)) ||
-        (msgLen > GSP_MSG_QUEUE_ELEMENT_SIZE_MAX))
+    if ((pMQI->queueElementHdrSize + size) > pMQI->queueElementSizeMax)
     {
-        NV_PRINTF(LEVEL_ERROR, "Incorrect message length %u\n",
-            pMQI->pCmdQueueElement->rpc.length);
+        NV_PRINTF(LEVEL_ERROR, "Incorrect message length %u\n", size);
         nvStatus = NV_ERR_INVALID_PARAM_STRUCT;
         goto done;
     }
 
-    // Make sure the queue element in our working space is zero padded for checksum.
-    if ((msgLen & 7) != 0)
-        portMemSet(pSrc + msgLen, 0, 8 - (msgLen & 7));
+    pCQE->mctpMagic = MCTP_MAGIC;
+    pCQE->mctpPayloadSize = pMQI->queueElementHdrSize + size;
+    pCQE->mctpHeader = mctpCreateTransportHeader(
+        1,                    // SOM = 1 (start of message)
+        1,                    // EOM = 1 (assume single packet, large RPC handled in vgpu/rpc.c "CONTINUATION_RECORD")
+        0,                    // SEID = 0 (unused)
+        0,                    // DEID = 0 (unused)
+        0                     // SEQ = 0 (unused)
+    );
+    pCQE->nvdmHeader = mctpCreateNvdmHeader(nvdmType);
 
-    pCQE->seqNum    = pMQI->txSeqNum;
-    pCQE->elemCount = GSP_MSG_QUEUE_BYTES_TO_ELEMENTS(msgLen);
-    pCQE->checkSum  = 0; // The checkSum field is included in the checksum calculation, so zero it.
+    nElements = gspMsgQueueBytesToElements(pCQE->mctpPayloadSize, pMQI->queueElementSizeMin);
 
-    if (gpuIsCCFeatureEnabled(pGpu))
+    if (pMQI->bEncryptionEnabled)
     {
         ConfidentialCompute *pCC = GPU_GET_CONF_COMPUTE(pGpu);
 
-        // Use sequence number as AAD.
-        portMemCopy((NvU8*)pCQE->aadBuffer, sizeof(pCQE->aadBuffer), (NvU8 *)&pCQE->seqNum, sizeof(pCQE->seqNum));
+        pCQE->withEncryption.nvdmPayloadSize = size;
+        pCQE->withEncryption.reserved = 0;
 
         // We need to encrypt the full queue elements to obscure the data.
-        nvStatus = ccslEncryptWithRotationChecks(pCC->pRpcCcslCtx,
-                               (pCQE->elemCount * GSP_MSG_QUEUE_ELEMENT_SIZE_MIN) - GSP_MSG_QUEUE_ELEMENT_HDR_SIZE,
-                               pSrc + GSP_MSG_QUEUE_ELEMENT_HDR_SIZE,
-                               (NvU8*)pCQE->aadBuffer,
-                               sizeof(pCQE->aadBuffer),
-                               pSrc + GSP_MSG_QUEUE_ELEMENT_HDR_SIZE,
-                               pCQE->authTagBuffer);
+        pCQE->mctpPayloadSize = NV_ALIGN_UP(pCQE->mctpPayloadSize, pMQI->queueElementSizeMin);
+        const NvU32 encryptedSize = pCQE->mctpPayloadSize - GSP_MSG_QUEUE_ELEMENT_ENCRYPTION_OFFSET;
+        nvStatus = gspMsgQueueCCEncrypt(pCC->pRpcCcslCtx, pMQI, pCQE, encryptedSize);
 
         if (nvStatus != NV_OK)
         {
@@ -500,16 +535,20 @@ NV_STATUS GspMsgQueueSendCommand(MESSAGE_QUEUE_INFO *pMQI, OBJGPU *pGpu)
             }
             return nvStatus;
         }
-
-        // Now that encryption covers elements completely, include them in checksum.
-        pCQE->checkSum = _checkSum32(pSrc, pCQE->elemCount * GSP_MSG_QUEUE_ELEMENT_SIZE_MIN);
     }
     else
     {
-        pCQE->checkSum = _checkSum32(pSrc, msgLen);
+        pCQE->noEncryption.nvdmPayloadSize = size;
+        pCQE->noEncryption.reserved = 0;
     }
 
-    for (i = 0; i < pCQE->elemCount; i++)
+    if (pMQI->bErrorInjectionEnabled)
+    {
+        NvU32 *pData = (NvU32 *)pSrc;
+        *pData = 0xFFFFFFFF;
+    }
+
+    for (i = 0; i < nElements; i++)
     {
         NvU32 timeoutFlags = 0;
 
@@ -541,7 +580,7 @@ NV_STATUS GspMsgQueueSendCommand(MESSAGE_QUEUE_INFO *pMQI, OBJGPU *pGpu)
             pMQI->txBufferFull++;
             NV_PRINTF_COND(pMQI->txBufferFull == 1, LEVEL_ERROR, LEVEL_INFO,
                            "buffer is full (waiting for %d free elements, got %d)\n",
-                           pCQE->elemCount, i);
+                           nElements, i);
             nvStatus = NV_ERR_BUSY_RETRY;
             goto done;
         }
@@ -550,9 +589,9 @@ NV_STATUS GspMsgQueueSendCommand(MESSAGE_QUEUE_INFO *pMQI, OBJGPU *pGpu)
             pMQI->txBufferFull = 0;
         }
 
-        portMemCopy(pNextElement, GSP_MSG_QUEUE_ELEMENT_SIZE_MIN,
-                    pSrc,         GSP_MSG_QUEUE_ELEMENT_SIZE_MIN);
-        pSrc += GSP_MSG_QUEUE_ELEMENT_SIZE_MIN;
+        portMemCopy(pNextElement, pMQI->queueElementSizeMin,
+                    pSrc, pMQI->queueElementSizeMin);
+        pSrc += pMQI->queueElementSizeMin;
     }
 
     //
@@ -565,7 +604,7 @@ NV_STATUS GspMsgQueueSendCommand(MESSAGE_QUEUE_INFO *pMQI, OBJGPU *pGpu)
     //
     portAtomicMemoryFenceStore();
 
-    nRet = msgqTxSubmitBuffers(pMQI->hQueue, pCQE->elemCount);
+    nRet = msgqTxSubmitBuffers(pMQI->hQueue, nElements);
 
     if (nRet != 0)
     {
@@ -573,9 +612,6 @@ NV_STATUS GspMsgQueueSendCommand(MESSAGE_QUEUE_INFO *pMQI, OBJGPU *pGpu)
         nvStatus = NV_ERR_INVALID_STATE;
         goto done;
     }
-
-    // Advance seq num only if we actually used it.
-    pMQI->txSeqNum++;
 
     nvStatus = NV_OK;
 
@@ -595,23 +631,23 @@ done:
  *  NV_ERR_NOT_READY            - Partial read.
  *  NV_ERR_INVALID_STATE        - Something really bad happenned.
  */
-NV_STATUS GspMsgQueueReceiveStatus(MESSAGE_QUEUE_INFO *pMQI, OBJGPU *pGpu)
+NV_STATUS GspMsgQueueReceiveStatus(MESSAGE_QUEUE_INFO *pMQI, OBJGPU *pGpu, NvU32 *pNvdmType)
 {
     const NvU8 *pNextElement = NULL;
-    NvU8       *pTgt         = (NvU8 *)pMQI->pCmdQueueElement;
+    GSP_MSG_QUEUE_ELEMENT *pCQE = pMQI->pCmdQueueElement;
+    GSP_MSG_QUEUE_ELEMENT *pFirstElementInSharedMemory = NULL;
+    NvU8       *pTgt         = (NvU8 *)pCQE;
     int         nRet;
     NvU32       i;
     NvU32       nRetries;
     NvU32       nMaxRetries  = 3;
+    NvU32       seenMsgIgnores = 16;
     NvU32       nElements    = 1;  // Assume record fits in one queue element for now.
-    NvU32       msgLen;
-    NvU32       checkSum;
-    NvU32       seqMismatchDiff = NV_U32_MAX;
     NV_STATUS   nvStatus     = NV_OK;
 
     for (nRetries = 0; nRetries < nMaxRetries; nRetries++)
     {
-        pTgt      = (NvU8 *)pMQI->pCmdQueueElement;
+        pTgt      = (NvU8 *)pCQE;
         nvStatus  = NV_OK;
         nElements = 1;  // Assume record fits in one queue element for now.
 
@@ -635,17 +671,30 @@ NV_STATUS GspMsgQueueReceiveStatus(MESSAGE_QUEUE_INFO *pMQI, OBJGPU *pGpu)
             }
 
             // Copy the next element to our staging area.
-            portMemCopy(pTgt, GSP_MSG_QUEUE_ELEMENT_SIZE_MIN,
-                        pNextElement, GSP_MSG_QUEUE_ELEMENT_SIZE_MIN);
-            pTgt += GSP_MSG_QUEUE_ELEMENT_SIZE_MIN;
+            portMemCopy(pTgt, pMQI->queueElementSizeMin,
+                        pNextElement, pMQI->queueElementSizeMin);
+            pTgt += pMQI->queueElementSizeMin;
 
             if (i == 0)
             {
+                // Sanity check for the given RPC length
+                if ((pCQE->mctpPayloadSize < pMQI->queueElementHdrSize) ||
+                    (pCQE->mctpPayloadSize > pMQI->queueElementSizeMax))
+                {
+                    // The length is not valid.  If we are running without a fence,
+                    // this could mean that the data is still in flight from the CPU.
+                    NV_PRINTF(LEVEL_ERROR, "Incorrect message length %u\n", pCQE->mctpPayloadSize);
+                    nvStatus = NV_ERR_INVALID_PARAM_STRUCT;
+                    break;
+                }
+
                 //
                 // Special processing for first element of the record.
-                // Pull out the element count. This adjusts the loop condition.
+                // Calculate element count from the message size. This adjusts the loop condition.
                 //
-                nElements = pMQI->pCmdQueueElement->elemCount;
+                nElements = gspMsgQueueBytesToElements(pCQE->mctpPayloadSize,
+                                                       pMQI->queueElementSizeMin);
+                pFirstElementInSharedMemory = (GSP_MSG_QUEUE_ELEMENT *)pNextElement;
             }
         }
 
@@ -653,59 +702,78 @@ NV_STATUS GspMsgQueueReceiveStatus(MESSAGE_QUEUE_INFO *pMQI, OBJGPU *pGpu)
         if (nvStatus != NV_OK)
             continue;
 
-        // Retry if checksum fails.
-        if (gpuIsCCFeatureEnabled(pGpu))
+        // Validate MCTP/NVDM protocol headers.
         {
-            //
-            // In the Confidential Compute scenario, the actual message length
-            // is inside the encrypted payload, and we can't access it before
-            // decryption, therefore the checksum encompasses the whole element
-            // range. This makes checksum verification significantly slower
-            // because messages are typically much smaller than element size.
-            //
-            checkSum = _checkSum32(pMQI->pCmdQueueElement,
-                                   (nElements * GSP_MSG_QUEUE_ELEMENT_SIZE_MIN));
-        } else
-        {
-            checkSum = _checkSum32(pMQI->pCmdQueueElement,
-                                   (GSP_MSG_QUEUE_ELEMENT_HDR_SIZE +
-                                    pMQI->pCmdQueueElement->rpc.length));
-        }
+            NvU32 mctpVersion = REF_VAL(MCTP_HEADER_VERSION, pCQE->mctpHeader);
+            NvU32 vendorId    = REF_VAL(MCTP_MSG_HEADER_VENDOR_ID, pCQE->nvdmHeader);
 
-        if (checkSum != 0)
-        {
-            NV_PRINTF(LEVEL_ERROR, "Bad checksum.\n");
-            nvStatus = NV_ERR_INVALID_DATA;
-            continue;
-        }
-
-        // Retry if sequence number is wrong.
-        if (pMQI->pCmdQueueElement->seqNum != pMQI->rxSeqNum)
-        {
-            NV_PRINTF(LEVEL_ERROR, "Bad sequence number.  Expected %u got %u. Possible memory corruption.\n",
-                pMQI->rxSeqNum, pMQI->pCmdQueueElement->seqNum);
-
-            // If we read an old piece of data, try to ignore it and move on..
-            if (pMQI->pCmdQueueElement->seqNum < pMQI->rxSeqNum)
+            if (mctpVersion != 0x1)
             {
-                // Make sure we're converging to the desired pMQI->rxSeqNum
-                if ((pMQI->rxSeqNum - pMQI->pCmdQueueElement->seqNum) < seqMismatchDiff)
-                {
-                    NV_PRINTF(LEVEL_ERROR, "Attempting recovery: ignoring old package with seqNum=%u of %u elements.\n",
-                        pMQI->pCmdQueueElement->seqNum, nElements);
-
-                    seqMismatchDiff = pMQI->rxSeqNum - pMQI->pCmdQueueElement->seqNum;
-                    nRet = msgqRxMarkConsumed(pMQI->hQueue, nElements);
-                    if (nRet < 0)
-                    {
-                        NV_PRINTF(LEVEL_ERROR, "msgqRxMarkConsumed failed: %d\n", nRet);
-                    }
-                    nMaxRetries++;
-                }
+                NV_PRINTF(LEVEL_ERROR,
+                          "MCTP protocol violation: invalid header version 0x%x (expected 0x1)\n",
+                          mctpVersion);
+                nvStatus = NV_ERR_INVALID_DATA;
+                continue;
             }
 
+            if (vendorId != MCTP_MSG_HEADER_VENDOR_ID_NV)
+            {
+                NV_PRINTF(LEVEL_ERROR,
+                          "MCTP protocol violation: invalid vendor ID 0x%x (expected 0x%x)\n",
+                          vendorId, MCTP_MSG_HEADER_VENDOR_ID_NV);
+                nvStatus = NV_ERR_INVALID_DATA;
+                continue;
+            }
+
+            if (pCQE->mctpMagic != MCTP_MAGIC && pCQE->mctpMagic != MCTP_MAGIC_SEEN)
+            {
+                NV_PRINTF(LEVEL_ERROR, "MCTP protocol violation: invalid magic number 0x%x (expected 0x%x)\n",
+                          pCQE->mctpMagic, MCTP_MAGIC);
+                nvStatus = NV_ERR_INVALID_DATA;
+                continue;
+            }
+
+            *pNvdmType = REF_VAL(MCTP_MSG_HEADER_NVDM_TYPE, pCQE->nvdmHeader);
+        }
+
+        //
+        // Extra resiliency in case we read a stale message. This "shouldn't"
+        // ever happen, but it has already happened at least twice in the past:
+        //    - Because we were missing a fence somewhere
+        //    - Because the DMA kickoff from GSP failed silently
+        // so, we keep an extra eye open on repeat messages.
+        // We do this by changing the MCTP magic number from "MCTP" to "SEEN"
+        // when we read a message. If we ever see "SEEN", we skip the message.
+        //
+        if (pCQE->mctpMagic == MCTP_MAGIC_SEEN)
+        {
+            NV_PRINTF(LEVEL_ERROR, "Stale message detected (nvdmType=0x%x, mctpPayloadSize=%u). Ignoring.\n",
+                *pNvdmType, pCQE->mctpPayloadSize);
+
             nvStatus = NV_ERR_INVALID_DATA;
+            if (seenMsgIgnores > 0)
+            {
+                seenMsgIgnores--;
+                nMaxRetries++;
+                nRet = msgqRxMarkConsumed(pMQI->hQueue, nElements);
+                if (nRet < 0)
+                {
+                    NV_PRINTF(LEVEL_ERROR, "msgqRxMarkConsumed failed: %d\n", nRet);
+                    nvStatus = NV_ERR_GENERIC;
+                    goto exit;
+                }
+            }
+            else
+            {
+                NV_PRINTF(LEVEL_ERROR, "Too many stale messages detected. Giving up.\n");
+                nMaxRetries = 0;
+            }
             continue;
+        }
+        else
+        {
+            pFirstElementInSharedMemory->mctpMagic = MCTP_MAGIC_SEEN;
+            portAtomicMemoryFenceStore();
         }
 
         // We have the whole record, so break out of the retry loop.
@@ -721,56 +789,34 @@ NV_STATUS GspMsgQueueReceiveStatus(MESSAGE_QUEUE_INFO *pMQI, OBJGPU *pGpu)
         else
         {
             NV_PRINTF(LEVEL_ERROR, "Read failed after %d retries.\n", nRetries);
-            return nvStatus;
+            goto exit;
         }
     }
 
-    if (gpuIsCCFeatureEnabled(pGpu))
+    if (pMQI->bEncryptionEnabled)
     {
         ConfidentialCompute *pCC = GPU_GET_CONF_COMPUTE(pGpu);
-        nvStatus = ccslDecryptWithRotationChecks(pCC->pRpcCcslCtx,
-                               (nElements * GSP_MSG_QUEUE_ELEMENT_SIZE_MIN) - GSP_MSG_QUEUE_ELEMENT_HDR_SIZE,
-                               ((NvU8*)pMQI->pCmdQueueElement) + GSP_MSG_QUEUE_ELEMENT_HDR_SIZE,
-                               NULL,
-                               (NvU8*)pMQI->pCmdQueueElement->aadBuffer,
-                               sizeof(pMQI->pCmdQueueElement->aadBuffer),
-                               ((NvU8*)pMQI->pCmdQueueElement) + GSP_MSG_QUEUE_ELEMENT_HDR_SIZE,
-                               ((NvU8*)pMQI->pCmdQueueElement->authTagBuffer));
+
+        const NvU32 encryptedSize = pCQE->mctpPayloadSize - GSP_MSG_QUEUE_ELEMENT_ENCRYPTION_OFFSET;
+        nvStatus = gspMsgQueueCCDecrypt(pCC->pRpcCcslCtx, pMQI, pCQE, encryptedSize);
 
         if (nvStatus != NV_OK)
         {
             // Do not re-try if decryption failed. Decryption failure is considered fatal.
             NV_PRINTF(LEVEL_ERROR, "Fatal error detected in RPC decrypt: 0x%x!\n", nvStatus);
             confComputeSetErrorState(pGpu, pCC);
-            return nvStatus;
+            goto exit;
         }
     }
 
-    // Sanity check for the given RPC length
-    msgLen = GSP_MSG_QUEUE_ELEMENT_HDR_SIZE + pMQI->pCmdQueueElement->rpc.length;
+exit:
 
-    if ((msgLen < sizeof(GSP_MSG_QUEUE_ELEMENT)) ||
-        (msgLen > GSP_MSG_QUEUE_ELEMENT_SIZE_MAX))
+    nRet = msgqRxMarkConsumed(pMQI->hQueue, nElements);
+    if (nRet < 0)
     {
-        // The length is not valid.  If we are running without a fence,
-        // this could mean that the data is still in flight from the CPU.
-        NV_PRINTF(LEVEL_ERROR, "Incorrect message length %u\n",
-            pMQI->pCmdQueueElement->rpc.length);
-        nvStatus = NV_ERR_INVALID_PARAM_STRUCT;
-    }
-
-    if (nvStatus == NV_OK)
-    {
-        pMQI->rxSeqNum++;
-
-        nRet = msgqRxMarkConsumed(pMQI->hQueue, nElements);
-        if (nRet < 0)
-        {
-            NV_PRINTF(LEVEL_ERROR, "msgqRxMarkConsumed failed: %d\n", nRet);
-            nvStatus = NV_ERR_GENERIC;
-        }
+        NV_PRINTF(LEVEL_ERROR, "msgqRxMarkConsumed failed: %d\n", nRet);
+        nvStatus = NV_ERR_GENERIC;
     }
 
     return nvStatus;
 }
-

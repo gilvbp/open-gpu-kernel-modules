@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -38,6 +38,7 @@
  * @param[in] pGpu                OBJGPU pointer
  * @param[in] pKernelMemorySystem pointer to the kernel side KernelMemorySystem instance.
  * @param[in] physAddr            Physical Address of FB memory
+ * @param[in] physSize            Size of FB memory onlined to the OS
  * @param[in] numaNodeId          NUMA node id where FB memory is added to the
  *                                kernel
  *
@@ -49,17 +50,25 @@ kmemsysGetFbNumaInfo_GV100
     OBJGPU             *pGpu,
     KernelMemorySystem *pKernelMemorySystem,
     NvU64              *physAddr,
+    NvU64              *physSize,
     NvU64              *rsvdPhysAddr,
     NvS32              *numaNodeId
 )
 {
     NV_STATUS     status;
 
-    status = osGetFbNumaInfo(pGpu, physAddr, rsvdPhysAddr, numaNodeId);
+    status = osGetFbNumaInfo(pGpu, physAddr, physSize, rsvdPhysAddr, numaNodeId);
     if (status == NV_OK)
     {
-        NV_PRINTF(LEVEL_INFO, "NUMA FB Physical address: 0x%llx Node ID: 0x%x\n",
-                  *physAddr, *numaNodeId);
+        if (pKernelMemorySystem->coherentCpuFbBaseOverride.bEnabled)
+        {
+            *physAddr = pKernelMemorySystem->coherentCpuFbBaseOverride.value;
+            NV_PRINTF(LEVEL_INFO, "NUMA FB Physical address overrided to 0x%llx via regkey.\n",
+                      *physAddr);
+        }
+
+        NV_PRINTF(LEVEL_INFO, "NUMA FB Physical address: 0x%llx Size: 0x%llxsNode ID: 0x%x\n",
+                  *physAddr, *physSize, *numaNodeId);
     }
 
     return status;
@@ -81,7 +90,7 @@ kmemsysNeedInvalidateGpuCacheOnMap_GV100
     OBJGPU              *pGpu,
     KernelMemorySystem  *pKernelMemorySystem,
     NvBool               bIsVolatile,
-    NvU32                aperture
+    GMMU_APERTURE        aperture
 )
 {
     //
@@ -89,9 +98,9 @@ kmemsysNeedInvalidateGpuCacheOnMap_GV100
     // because GPU's L2 is not coherent with CPU updates to sysmem
     // See bug 3342220 for more info
     //
-    return (!bIsVolatile && (aperture == NV_MMU_PTE_APERTURE_PEER_MEMORY ||
-                             aperture == NV_MMU_PTE_APERTURE_SYSTEM_COHERENT_MEMORY ||
-                             aperture == NV_MMU_PTE_APERTURE_SYSTEM_NON_COHERENT_MEMORY));
+    return (!bIsVolatile && (aperture == GMMU_APERTURE_PEER ||
+                             aperture == GMMU_APERTURE_SYS_COH ||
+                             aperture == GMMU_APERTURE_SYS_NONCOH));
 }
 
 /*!
@@ -383,10 +392,13 @@ kmemsysRemoveAllAtsPeers_GV100
     KernelMemorySystem *pKernelMemorySystem
 )
 {
+    KernelNvlink *pKernelNvlink = GPU_GET_KERNEL_NVLINK(pGpu);
     NvU32 gpuAttachCnt, gpuAttachMask, gpuInstance = 0;
 
     NV_STATUS status     = NV_OK;
     OBJGPU   *pRemoteGpu = NULL;
+
+    NV_CHECK_OR_RETURN_VOID(LEVEL_WARNING, pKernelNvlink != NULL);
 
     // loop over all possible GPU pairs and remove the ATS config
     gpumgrGetGpuAttachInfo(&gpuAttachCnt, &gpuAttachMask);
@@ -399,6 +411,9 @@ kmemsysRemoveAllAtsPeers_GV100
             continue;
 
         if (GPU_GET_KERNEL_MEMORY_SYSTEM(pRemoteGpu) == NULL)
+            continue;
+
+        if (!knvlinkIsNvlinkP2pSupported(pGpu, pKernelNvlink, pRemoteGpu))
             continue;
 
         status = _kmemsysRemoveAtsPeers(pGpu, pKernelMemorySystem, pRemoteGpu);

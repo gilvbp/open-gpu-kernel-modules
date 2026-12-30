@@ -101,6 +101,18 @@ NVDPLibConnectorPtr nvDPCreateConnector(NVConnectorEvoPtr pConnectorEvo)
     return NULL;
 }
 
+void nvDPSetClientForcedConnected(NVConnectorEvoPtr pConnectorEvo,
+    NvBool enabled)
+{
+    NVDPLibConnectorPtr pNVDpLibConnector = pConnectorEvo->pDpLibConnector;
+
+    if (!pNVDpLibConnector || !pNVDpLibConnector->isActive) {
+        return;
+    }
+
+    pNVDpLibConnector->connector->setClientForcedConnected(enabled == TRUE);
+}
+
 void nvDPNotifyLongPulse(NVConnectorEvoPtr pConnectorEvo,
                          NvBool connected)
 {
@@ -151,16 +163,6 @@ void nvDPDestroyConnector(NVDPLibConnectorPtr pNVDpLibConnector)
     nvFree(pNVDpLibConnector);
 }
 
-NvBool nvDPIsLinkAwaitingTransition(NVConnectorEvoPtr pConnectorEvo)
-{
-    if (nvConnectorUsesDPLib(pConnectorEvo)) {
-        DisplayPort::Connector *c = pConnectorEvo->pDpLibConnector->connector;
-        return c->isLinkAwaitingTransition();
-    }
-
-    return FALSE;
-}
-
 /*!
  * Create a new DisplayPort group and populate it with the devices specified by
  * dpyIdList.  For MST groups, this allocates a dynamic RM display ID.
@@ -190,25 +192,25 @@ static DisplayPort::Group* CreateGroup(
 }
 
 static NvU32 GetColorDepth(
-    const enum NvKmsDpyAttributeCurrentColorSpaceValue colorSpace,
+    const enum NvKmsDpyAttributeCurrentColorFormatValue colorFormat,
     const enum NvKmsDpyAttributeColorBpcValue colorBpc)
 {
-    switch (colorSpace) {
-        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr420:
+    switch (colorFormat) {
+        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr420:
             /*
-             * In YUV420, HW is programmed with RGB color space and full color
+             * In YUV420, HW is programmed with RGB color format and full color
              * range.  The color space conversion and color range compression
              * happen in a headSurface composite shader.
              */
-        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr444:
-        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_RGB:
+        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr444:
+        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB:
             /*
              * For RGB/YCbCr444, each pixel is always 3 components.  For
              * YCbCr/YUV420, we currently always scan out from the headSurface
              * as RGB.
              */
             return colorBpc * 3;
-        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr422:
+        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr422:
             return colorBpc * 2;
     }
 
@@ -216,6 +218,7 @@ static NvU32 GetColorDepth(
 }
 
 static void SetDPMSATiming(const NVDispEvoRec *pDispEvo,
+                           const NVDpyEvoRec *pDpyEvo,
                            const NvU32 displayId,
                            NV0073_CTRL_CMD_DP_SET_MSA_PROPERTIES_PARAMS *msaParams,
                            const NVHwModeTimingsEvo *pTimings)
@@ -227,18 +230,18 @@ static void SetDPMSATiming(const NVDispEvoRec *pDispEvo,
     nvkms_memset(msaParams, 0, sizeof(*msaParams));
 
     /*
-     * Fill in displayId and subDeviceInstance unconditionally.
+     * Fill in displayId unconditionally.
      * From CL#27980662, dplib started passing the client provided displayId
      * to RM for setting MSA properties.
      * Default value of displayId is 0, leading to RMControl failure in
      * the displayport library.
      */
-    msaParams->subDeviceInstance = pDispEvo->displayOwner;
     msaParams->displayId = displayId;
 
     if ((displayId == 0x0) ||
         ((pTimings->yuv420Mode != NV_YUV420_MODE_SW) &&
-         !nvIsAdaptiveSyncDpyVrrType(pTimings->vrr.type))) {
+         ((pTimings->vrr.type == NVKMS_VRR_TYPE_NONE) ||
+          !nvIsAdaptiveSyncDpyVrrType(pDpyEvo->vrr.type)))) {
         return;
     }
 
@@ -260,7 +263,9 @@ static void SetDPMSATiming(const NVDispEvoRec *pDispEvo,
      * In case of Adaptive-Sync VRR, override VTotal field of MSA (Main Stream
      * Attributes) to workaround bug 4164132.
      */
-    if (nvIsAdaptiveSyncDpyVrrType(pTimings->vrr.type)) {
+    if ((pTimings->vrr.type != NVKMS_VRR_TYPE_NONE) &&
+        nvIsAdaptiveSyncDpyVrrType(pDpyEvo->vrr.type)) {
+
         featureMask->bRasterTotalVertical  = true;
         featureValues->rasterTotalVertical = pTimings->rasterSize.y;
     }
@@ -268,14 +273,15 @@ static void SetDPMSATiming(const NVDispEvoRec *pDispEvo,
 
 static void InitDpModesetParams(
     const NVDispEvoRec *pDispEvo,
+    const NVDpyEvoRec *pDpyEvo,
     const NvU32 head,
     const NvU32 displayId,
     const NVHwModeTimingsEvo *pTimings,
-    const enum NvKmsDpyAttributeCurrentColorSpaceValue colorSpace,
+    const enum NvKmsDpyAttributeCurrentColorFormatValue colorFormat,
     const enum NvKmsDpyAttributeColorBpcValue colorBpc,
     DisplayPort::DpModesetParams *pParams)
 {
-    pParams->modesetInfo.pixelClockHz = pTimings->pixelClock * 1000;
+    pParams->modesetInfo.pixelClockHz = pTimings->pixelClockHz;
     pParams->modesetInfo.rasterWidth  = pTimings->rasterSize.x;
     pParams->modesetInfo.rasterHeight = pTimings->rasterSize.y;
     pParams->modesetInfo.rasterBlankStartX = pTimings->rasterBlankStart.x;
@@ -284,31 +290,31 @@ static void InitDpModesetParams(
     pParams->modesetInfo.surfaceHeight = nvEvoVisibleHeight(pTimings);
 
     pParams->modesetInfo.depth =
-        GetColorDepth(colorSpace, colorBpc);
+        GetColorDepth(colorFormat, colorBpc);
     pParams->modesetInfo.bitsPerComponent = colorBpc;
 
     pParams->colorFormat = dpColorFormat_Unknown;
-    switch (colorSpace) {
-        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr420:
+    switch (colorFormat) {
+        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr420:
             /* HW YUV420 mode is only supported for HDMI, not DP */
             nvAssert(pTimings->yuv420Mode == NV_YUV420_MODE_SW);
             pParams->modesetInfo.pixelClockHz *= 2;
             pParams->colorFormat = dpColorFormat_YCbCr420;
             break;
-        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr444:
+        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr444:
             pParams->colorFormat = dpColorFormat_YCbCr444;
             break;
-        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr422:
+        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr422:
             pParams->colorFormat = dpColorFormat_YCbCr422;
             break;
-        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_RGB:
+        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB:
             pParams->colorFormat = dpColorFormat_RGB;
             break;
     }
 
     pParams->headIndex = head;
 
-    SetDPMSATiming(pDispEvo, displayId, &pParams->msaparams, pTimings);
+    SetDPMSATiming(pDispEvo, pDpyEvo, displayId, &pParams->msaparams, pTimings);
 }
 
 NVDPLibModesetStatePtr nvDPLibCreateModesetState(
@@ -316,7 +322,7 @@ NVDPLibModesetStatePtr nvDPLibCreateModesetState(
     const NvU32 head,
     const NvU32 displayId,
     const NVDpyIdList dpyIdList,
-    const enum NvKmsDpyAttributeCurrentColorSpaceValue colorSpace,
+    const enum NvKmsDpyAttributeCurrentColorFormatValue colorFormat,
     const enum NvKmsDpyAttributeColorBpcValue colorBpc,
     const NVHwModeTimingsEvo *pTimings,
     const NVDscInfoEvoRec *pDscInfo)
@@ -347,11 +353,14 @@ NVDPLibModesetStatePtr nvDPLibCreateModesetState(
         return NULL;
     }
 
+    pDpyEvo = nvGetOneArbitraryDpyEvo(dpyIdList, pDispEvo);
+
     InitDpModesetParams(pDispEvo,
+                        pDpyEvo,
                         head,
                         displayId,
                         pTimings,
-                        colorSpace,
+                        colorFormat,
                         colorBpc,
                         &pDpLibModesetState->modesetParams);
     if (pDscInfo->type == NV_DSC_INFO_EVO_TYPE_DP) {
@@ -415,7 +424,7 @@ static NvBool ConstructDpLibIsModesetPossibleParamsOneHead(
     const NvU32 head,
     const NvU32 displayId,
     const NVDpyIdList dpyIdList,
-    const enum NvKmsDpyAttributeCurrentColorSpaceValue colorSpace,
+    const enum NvKmsDpyAttributeCurrentColorFormatValue colorFormat,
     const enum NvKmsDpyAttributeColorBpcValue colorBpc,
     const struct NvKmsModeValidationParams *pModeValidationParams,
     const NVHwModeTimingsEvo *pTimings,
@@ -466,11 +475,14 @@ static NvBool ConstructDpLibIsModesetPossibleParamsOneHead(
         goto failed;
     }
 
+    pDpyEvo = nvGetOneArbitraryDpyEvo(dpyIdList, pDispEvo);
+
     InitDpModesetParams(pDispEvo,
+                        pDpyEvo,
                         head,
                         displayId,
                         pTimings,
-                        colorSpace,
+                        colorFormat,
                         colorBpc,
                         pParams->head[head].pModesetParams);
 
@@ -489,12 +501,18 @@ static NvBool ConstructDpLibIsModesetPossibleParamsOneHead(
                         DisplayPort::DSC_FORCE_ENABLE;
                     break;
                 case NVKMS_DSC_MODE_FORCE_DISABLE:
+                    nvAssert(!pTimings->dscPassThrough);
                     pParams->head[head].pDscParams->forceDsc =
                         DisplayPort::DSC_FORCE_DISABLE;
                     break;
                 default:
-                    pParams->head[head].pDscParams->forceDsc =
-                        DisplayPort::DSC_DEFAULT;
+                    if (pTimings->dscPassThrough) {
+                        pParams->head[head].pDscParams->forceDsc =
+                            DisplayPort::DSC_FORCE_ENABLE;
+                    } else {
+                        pParams->head[head].pDscParams->forceDsc =
+                            DisplayPort::DSC_DEFAULT;
+                    }
                     break;
             }
 
@@ -525,8 +543,33 @@ static NvBool ConstructDpLibIsModesetPossibleParamsOneHead(
             break;
     }
 
-    pParams->head[head].pDscParams->bitsPerPixelX16 =
-        pModeValidationParams->dscOverrideBitsPerPixelX16;
+    if (pTimings->dscPassThrough) {
+        const NVT_DISPLAYID_2_0_INFO *pDisplyIdInfo =
+            &pDpyEvo->parsedEdid.info.ext_displayid20;
+        const NVT_DISPLAYID_VENDOR_SPECIFIC *pDisplayIdVS =
+            &pDisplyIdInfo->vendor_specific;
+        const VESA_VSDB_PARSED_INFO *pVesaVSDB = &pDisplayIdVS->vesaVsdb;
+
+        if (pVesaVSDB->pass_through_integer.pass_through_integer_dsc == 0) {
+            goto failed;
+        }
+
+        const NvU32 dscPassThroughBitsPerPixel16 =
+            (pVesaVSDB->pass_through_integer.pass_through_integer_dsc * 16) +
+            pVesaVSDB->pass_through_fractional.pass_through_fraction_dsc;
+
+        if ((pModeValidationParams->dscOverrideBitsPerPixelX16 != 0) &&
+                (pModeValidationParams->dscOverrideBitsPerPixelX16 !=
+                     dscPassThroughBitsPerPixel16)) {
+            goto failed;
+        }
+
+        pParams->head[head].pDscParams->bitsPerPixelX16 =
+            dscPassThroughBitsPerPixel16;
+    } else {
+        pParams->head[head].pDscParams->bitsPerPixelX16 =
+            pModeValidationParams->dscOverrideBitsPerPixelX16;
+    }
     pParams->head[head].pErrorStatus = pErrorCode;
 
     return TRUE;
@@ -596,7 +639,7 @@ NvBool nvDPLibIsModePossible(const NVDPLibConnectorRec *pDpLibConnector,
                 head,
                 pParams->head[head].displayId,
                 pParams->head[head].dpyIdList,
-                pParams->head[head].colorSpace,
+                pParams->head[head].colorFormat,
                 pParams->head[head].colorBpc,
                 pParams->head[head].pModeValidationParams,
                 pParams->head[head].pTimings,
@@ -720,7 +763,7 @@ NvBool nvDPValidateModeForDpyEvo(
 
     pParams->head[head].displayId = 0;
     pParams->head[head].dpyIdList = nvAddDpyIdToEmptyDpyIdList(pDpyEvo->id);
-    pParams->head[head].colorSpace = pDpyColor->format;
+    pParams->head[head].colorFormat = pDpyColor->format;
     pParams->head[head].colorBpc = pDpyColor->bpc;
     pParams->head[head].pModeValidationParams = pModeValidationParams;
     pParams->head[head].pTimings = pTimings;
@@ -908,7 +951,6 @@ void nvDPPause(NVDPLibConnectorPtr pNVDpLibConnector)
 
         NV0073_CTRL_CMD_DP_CONFIG_RAD_SCRATCH_REG_PARAMS params = {0};
 
-        params.subDeviceInstance = pDispEvo->displayOwner;
         params.displayId = nvDpyIdToNvU32(pConnectorEvo->displayId);
 
         nvAssert(pConnectorEvo->or.protocol ==
@@ -1095,10 +1137,11 @@ void nvDPSetAllowMultiStreamingOneConnector(
     pDpLibConnector->connector->setAllowMultiStreaming(allowMST);
 }
 
-static NvBool IsDpSinkMstCapableForceSst(const NVDispEvoRec *pDispEvo,
-                                         const NvU32 apiHead,
-                                         void *pData)
+static NvBool IsDpSinkMstTransitionNeeded(const NVDispEvoRec *pDispEvo,
+                                          const NvU32 apiHead,
+                                          void *pData)
 {
+    const NvBool *pAllowMST = reinterpret_cast<const NvBool*>(pData);
     const NVDispApiHeadStateEvoRec *pApiHeadState =
         &pDispEvo->apiHeadState[apiHead];
     const NVDpyEvoRec *pDpyEvo =
@@ -1114,49 +1157,24 @@ static NvBool IsDpSinkMstCapableForceSst(const NVDispEvoRec *pDispEvo,
     DisplayPort::Connector *c =
         pConnectorEvo->pDpLibConnector->connector;
 
-    return (c->getSinkMultiStreamCap() && !c->getAllowMultiStreaming());
-}
+    return c->isLinkAwaitingTransition() ||
+           (c->getSinkMultiStreamCap() &&
+            c->getAllowMultiStreaming() != *pAllowMST);
 
-static NvBool IsDpLinkTransitionWaitingForHeadShutDown(
-    const NVDispEvoRec *pDispEvo,
-    const NvU32 apiHead,
-    void *pData)
-{
-    const NVDispApiHeadStateEvoRec *pApiHeadState =
-        &pDispEvo->apiHeadState[apiHead];
-    const NVDpyEvoRec *pDpyEvo =
-        nvGetOneArbitraryDpyEvo(pApiHeadState->activeDpys, pDispEvo);
-
-    return (pDpyEvo != NULL) &&
-           nvDPIsLinkAwaitingTransition(pDpyEvo->pConnectorEvo);
 }
 
 void nvDPSetAllowMultiStreaming(NVDevEvoPtr pDevEvo, NvBool allowMST)
 {
-    NvBool needUpdate = FALSE;
     NVDispEvoPtr pDispEvo;
     NvU32 dispIndex;
 
-    FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
-        NVConnectorEvoPtr pConnectorEvo;
-
-        FOR_ALL_EVO_CONNECTORS(pConnectorEvo, pDispEvo) {
-            NVDPLibConnectorPtr pDpLibConnector =
-                                pConnectorEvo->pDpLibConnector;
-            if (pDpLibConnector &&
-                pDpLibConnector->connector->getAllowMultiStreaming()
-                    != allowMST) {
-                needUpdate = TRUE;
-            }
-        }
-    }
-
-    if (!needUpdate) {
-        return;
-    }
-
+    /*
+     * Shut down any heads that are driving SST and need to transition to MST,
+     * and any heads where we're toggling the value of allowMST.
+     */
     nvShutDownApiHeads(pDevEvo, pDevEvo->pNvKmsOpenDev,
-                       IsDpSinkMstCapableForceSst, NULL /* pData */,
+                       IsDpSinkMstTransitionNeeded,
+                       reinterpret_cast<void *>(&allowMST),
                        TRUE /* doRasterLock */);
 
     /*
@@ -1181,15 +1199,10 @@ void nvDPSetAllowMultiStreaming(NVDevEvoPtr pDevEvo, NvBool allowMST)
         }
     }
 
-    /* Shut down all DisplayPort heads that need to transition to/from SST. */
-    nvShutDownApiHeads(pDevEvo, pDevEvo->pNvKmsOpenDev,
-                       IsDpLinkTransitionWaitingForHeadShutDown,
-                       NULL /* pData */,
-                       TRUE /* doRasterLock */);
-
     /*
      * Handle any pending timers the DP library scheduled to notify us
-     * about changes in the connected device list.
+     * about changes to MST devices on connectors that now allow or disallow
+     * MST.
      */
     nvDPFireExpiredTimers(pDevEvo);
 }
@@ -1214,4 +1227,26 @@ void nvDPSetLinkHandoff(NVDPLibConnectorPtr pDpLibConnector, NvBool enable)
         pDpLibConnector->linkHandoffEnabled = FALSE;
         pDpLibConnector->connector->releaseLinkHandsOff();
     }
+}
+
+NvBool nvDPIsFECForceEnabled(NVConnectorEvoPtr pConnectorEvo)
+{
+    NVDPLibConnectorPtr pDpLibConnector = pConnectorEvo->pDpLibConnector;
+    DisplayPort::LinkConfiguration linkConfig =
+        pDpLibConnector->connector->getActiveLinkConfig();
+
+    return linkConfig.bEnableFEC;
+}
+
+NvBool nvDPForceEnableFEC(NVConnectorEvoPtr pConnectorEvo, NvBool enable)
+{
+    NVDPLibConnectorPtr pDpLibConnector = pConnectorEvo->pDpLibConnector;
+    DisplayPort::LinkConfiguration linkConfig =
+        pDpLibConnector->connector->getActiveLinkConfig();
+
+    linkConfig.bEnableFEC = enable;
+
+    return pDpLibConnector->connector->setPreferredLinkConfig(linkConfig,
+                                                              TRUE /* commit */,
+                                                              TRUE /* force */);
 }

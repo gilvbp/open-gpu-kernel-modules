@@ -1,5 +1,5 @@
 /*******************************************************************************
-    Copyright (c) 2016-2024 NVIDIA Corporation
+    Copyright (c) 2016-2025 NVIDIA Corporation
 
     Permission is hereby granted, free of charge, to any person obtaining a copy
     of this software and associated documentation files (the "Software"), to
@@ -289,7 +289,7 @@ uvm_chunk_sizes_mask_t uvm_mem_kernel_chunk_sizes(uvm_gpu_t *gpu)
 {
     // Get the mmu mode hal directly as the internal address space tree has not
     // been created yet.
-    uvm_mmu_mode_hal_t *hal = gpu->parent->arch_hal->mmu_mode_hal(gpu->big_page.internal_size);
+    uvm_mmu_mode_hal_t *hal = gpu->parent->arch_hal->mmu_mode_hal();
     NvU64 page_sizes = hal->page_sizes();
 
     return (uvm_chunk_sizes_mask_t)(page_sizes & UVM_CHUNK_SIZES_MASK);
@@ -305,10 +305,10 @@ static NvU64 mem_pick_chunk_size(uvm_mem_t *mem)
 
     biggest_page_size = uvm_mmu_biggest_page_size_up_to(&mem->backing_gpu->address_space_tree, UVM_CHUNK_SIZE_MAX);
 
-    if (mem->size < mem->backing_gpu->big_page.internal_size)
+    if (mem->size < UVM_BIG_PAGE_SIZE)
         chunk_size = UVM_PAGE_SIZE_4K;
     else if (mem->size < biggest_page_size)
-        chunk_size = mem->backing_gpu->big_page.internal_size;
+        chunk_size = UVM_BIG_PAGE_SIZE;
     else
         chunk_size = biggest_page_size;
 
@@ -328,15 +328,8 @@ static NvU64 mem_pick_gpu_page_size(uvm_mem_t *mem, uvm_gpu_t *gpu, uvm_page_tre
         return mem->chunk_size;
     }
 
-    // For sysmem, check whether the GPU supports mapping it with large pages.
-    if (gpu->parent->can_map_sysmem_with_large_pages) {
-        // If it's supported, pick the largest page size not bigger than
-        // the chunk size.
-        return uvm_mmu_biggest_page_size_up_to(gpu_page_tree, mem->chunk_size);
-    }
-
-    // Otherwise just use 4K.
-    return UVM_PAGE_SIZE_4K;
+    // For sysmem, pick the largest page size not bigger than the chunk size.
+    return uvm_mmu_biggest_page_size_up_to(gpu_page_tree, mem->chunk_size);
 }
 
 static void mem_free_vidmem_chunks(uvm_mem_t *mem)
@@ -375,9 +368,10 @@ static void mem_free_sysmem_dma_chunks(uvm_mem_t *mem)
         if (!mem->sysmem.va[i])
             break;
 
-        uvm_parent_gpu_dma_free_page(mem->dma_owner->parent,
-                                     mem->sysmem.va[i],
-                                     mem->sysmem.dma_addrs[gpu_index][i]);
+        uvm_parent_gpu_dma_free(mem->chunk_size,
+                                mem->dma_owner->parent,
+                                mem->sysmem.va[i],
+                                mem->sysmem.dma_addrs[gpu_index][i]);
     }
 
 end:
@@ -436,16 +430,16 @@ static NV_STATUS mem_alloc_dma_addrs(uvm_mem_t *mem, const uvm_gpu_t *gpu)
     return NV_OK;
 }
 
-static gfp_t sysmem_allocation_gfp_flags(int order, bool zero)
+static gfp_t sysmem_allocation_gfp_flags(uvm_mem_t *mem, bool zero)
 {
     gfp_t gfp_flags = NV_UVM_GFP_FLAGS;
 
     if (zero)
         gfp_flags |= __GFP_ZERO;
 
-    // High-order page allocations require the __GFP_COMP flag to work with
+    // High-order non-DMA page allocations require the __GFP_COMP flag to work with
     // vm_insert_page.
-    if (order > 0)
+    if (get_order(mem->chunk_size) > 0 && !mem->dma_owner)
         gfp_flags |= __GFP_COMP;
 
     return gfp_flags;
@@ -468,10 +462,8 @@ static NV_STATUS mem_alloc_sysmem_dma_chunks(uvm_mem_t *mem, gfp_t gfp_flags)
     NV_STATUS status;
     NvU64 *dma_addrs;
 
-    UVM_ASSERT_MSG(mem->chunk_size == PAGE_SIZE,
-                   "mem->chunk_size is 0x%llx. PAGE_SIZE is only supported.",
-                   mem->chunk_size);
     UVM_ASSERT(uvm_mem_is_sysmem_dma(mem));
+    UVM_ASSERT(!(gfp_flags & __GFP_COMP));
 
     mem->sysmem.pages = uvm_kvmalloc_zero(sizeof(*mem->sysmem.pages) * mem->chunks_count);
     mem->sysmem.va = uvm_kvmalloc_zero(sizeof(*mem->sysmem.va) * mem->chunks_count);
@@ -487,7 +479,7 @@ static NV_STATUS mem_alloc_sysmem_dma_chunks(uvm_mem_t *mem, gfp_t gfp_flags)
     for (i = 0; i < mem->chunks_count; ++i) {
         void *va;
 
-        status = uvm_gpu_dma_alloc_page(mem->dma_owner, gfp_flags, &va, &dma_addrs[i]);
+        status = uvm_gpu_dma_alloc(mem->chunk_size, mem->dma_owner, gfp_flags, &va, &dma_addrs[i]);
         if (status != NV_OK)
             goto error;
 
@@ -578,7 +570,7 @@ static NV_STATUS mem_alloc_chunks(uvm_mem_t *mem, struct mm_struct *mm, bool zer
         NV_STATUS status;
 
         UVM_ASSERT(PAGE_ALIGNED(mem->chunk_size));
-        gfp_flags = sysmem_allocation_gfp_flags(get_order(mem->chunk_size), zero);
+        gfp_flags = sysmem_allocation_gfp_flags(mem, zero);
         if (UVM_CGROUP_ACCOUNTING_SUPPORTED() && mm)
             gfp_flags |= NV_UVM_GFP_FLAGS_ACCOUNT;
 
@@ -728,7 +720,7 @@ static NV_STATUS mem_map_cpu_to_sysmem_kernel(uvm_mem_t *mem)
             pages[page_index] = mem_cpu_page(mem, page_index * PAGE_SIZE);
     }
 
-    if (g_uvm_global.conf_computing_enabled && uvm_mem_is_sysmem_dma(mem))
+    if (g_uvm_global.hw_conf_computing_enabled && uvm_mem_is_sysmem_dma(mem))
         prot = uvm_pgprot_decrypted(PAGE_KERNEL_NOENC);
     else
         prot = PAGE_KERNEL;
@@ -961,6 +953,7 @@ static uvm_gpu_phys_address_t mem_gpu_physical_sysmem(uvm_mem_t *mem, uvm_gpu_t 
     UVM_ASSERT(uvm_mem_is_sysmem(mem));
     UVM_ASSERT(sysmem_mapped_on_gpu_phys(mem, gpu));
 
+    // Sysmem should use coherent sys aperture
     return uvm_gpu_phys_address(UVM_APERTURE_SYS, dma_addr + offset % mem->chunk_size);
 }
 

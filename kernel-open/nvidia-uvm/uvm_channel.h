@@ -196,11 +196,6 @@ typedef struct
     // Owning channel manager
     uvm_channel_manager_t *manager;
 
-    // On Volta+ GPUs, all channels in a pool are members of the same TSG, i.e.,
-    // num_tsgs is 1. Pre-Volta GPUs also have a single TSG object, but since HW
-    // does not support TSG for CE engines, a HW TSG is not created, but a TSG
-    // object is required to allocate channels.
-    //
     // When Confidential Computing mode is enabled, the WLC and LCIC channel
     // types require one TSG for each WLC/LCIC pair of channels. In this case,
     // we do not use a TSG per channel pool, but instead a TSG per WLC/LCIC
@@ -725,6 +720,7 @@ const char *uvm_channel_pool_type_to_string(uvm_channel_pool_type_t channel_pool
 // acquires the channel pool lock.
 NvU32 uvm_channel_get_available_gpfifo_entries(uvm_channel_t *channel);
 
+void uvm_gpu_print_ce_mapping(const uvm_gpu_t *gpu, struct seq_file *s);
 void uvm_channel_print_pending_pushes(uvm_channel_t *channel);
 
 bool uvm_channel_is_locked_for_push(uvm_channel_t *channel);
@@ -776,5 +772,23 @@ uvm_channel_pool_t *uvm_channel_pool_next(uvm_channel_manager_t *manager,
          pool = uvm_channel_pool_next(manager, pool, pool_type_mask))
 
 #define uvm_for_each_pool(pool, manager) uvm_for_each_pool_of_type(pool, manager, UVM_CHANNEL_POOL_TYPE_MASK)
+
+// Read the current work-submit token for a channel.
+//
+// The RM-provided UvmGpuChannelInfo carries two token representations:
+//   - workSubmissionToken (NvU32): snapshot captured at channel allocation.
+//   - pWorkSubmissionToken (volatile NvU32 *): live location in the
+//     channel's notifier page.  RM updates this whenever the token is
+//     regenerated (runlist rebind, SR-IOV vChId remap, live migration).
+//
+// Per the contract in nv_uvm_types.h the token must be read from the
+// live location before every doorbell write. Falls back to the cached
+// snapshot when the pointer is not set.
+static inline NvU32 uvm_channel_read_work_submit_token(const UvmGpuChannelInfo *info)
+{
+    if (info->pWorkSubmissionToken)
+        return READ_ONCE(*info->pWorkSubmissionToken);
+    return info->workSubmissionToken;
+}
 
 #endif // __UVM_CHANNEL_H__

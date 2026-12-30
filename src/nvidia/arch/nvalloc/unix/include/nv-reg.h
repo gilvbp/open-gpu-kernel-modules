@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2006-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2006-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -254,38 +254,29 @@
 #define __NV_REGISTRY_DWORDS_PER_DEVICE RegistryDwordsPerDevice
 #define NV_REG_REGISTRY_DWORDS_PER_DEVICE NV_REG_STRING(__NV_REGISTRY_DWORDS_PER_DEVICE)
 
-#define __NV_RM_MSG RmMsg
-#define NV_RM_MSG NV_REG_STRING(__NV_RM_MSG)
-
 /*
- * Option: UsePageAttributeTable
+ * Option: RegistryBinaryFilePerDevice
  *
  * Description:
  *
- * Enable/disable use of the page attribute table (PAT) available in
- * modern x86/x86-64 processors to set the effective memory type of memory
- * mappings to write-combining (WC).
+ * This option allows specifying binary registry files per GPU device. It
+ * accepts semicolon separated key=value pairs and uses "pci=DDDD:BB:DD.F;"
+ * scoping identical to RegistryDwordsPerDevice.
  *
- * If enabled, an x86 processor with PAT support is present and the host
- * system's Linux kernel did not configure one of the PAT entries to
- * indicate the WC memory type, the driver will change the second entry in
- * the PAT from its default (write-through (WT)) to WC at module load
- * time. If the kernel did update one of the PAT entries, the driver will
- * not modify the PAT.
+ * For each scoped key, the value is interpreted as a file path relative to
+ * /lib/firmware/nvidia/ and consumed during probe-time initialization.
  *
- * In both cases, the driver will honor attempts to map memory with the WC
- * memory type by selecting the appropriate PAT entry using the correct
- * set of PTE flags.
+ * Format:
  *
- * Possible values:
- *
- * ~0 = use the NVIDIA driver's default logic (default)
- *  1 = enable use of the PAT for WC mappings.
- *  0 = disable use of the PAT for WC mappings.
+ *  NVreg_RegistryBinaryFilePerDevice="pci=DDDD:BB:DD.F;<key=relative/path>;..; \
+ *                 pci=DDDD:BB:DD.F;<key=relative/path>;..;"
  */
 
-#define __NV_USE_PAGE_ATTRIBUTE_TABLE UsePageAttributeTable
-#define NV_USE_PAGE_ATTRIBUTE_TABLE NV_REG_STRING(__NV_USE_PAGE_ATTRIBUTE_TABLE)
+#define __NV_REGISTRY_BINARY_FILE_PER_DEVICE RegistryBinaryFilePerDevice
+#define NV_REG_REGISTRY_BINARY_FILE_PER_DEVICE NV_REG_STRING(__NV_REGISTRY_BINARY_FILE_PER_DEVICE)
+
+#define __NV_RM_MSG RmMsg
+#define NV_RM_MSG NV_REG_STRING(__NV_RM_MSG)
 
 /*
  * Option: EnableMSI
@@ -430,25 +421,37 @@
 #define NV_REG_ENABLE_STREAM_MEMOPS NV_REG_STRING(__NV_ENABLE_STREAM_MEMOPS)
 
 /*
- * Option: EnableUserNUMAManagement
+ * Internal-only. This is used as the opposite of CoherentGPUMemoryMode
+ *
+ * This option has no effect on platforms that do not support onlining
+ * device memory to a NUMA node 
+ * Possible Values:
+ *
+ *  0: disable NUMA mode (default)
+ *  1: enable NUMA mode
+ */
+#define __NV_ENABLE_NUMA EnableNUMA
+#define NV_REG_ENABLE_NUMA NV_REG_STRING(__NV_ENABLE_NUMA)
+
+/*
+ * Option: CoherentGPUMemoryMode
  *
  * Description:
  *
- * When this option is enabled, the NVIDIA kernel module will require the
- * user-mode NVIDIA Persistence daemon to manage the onlining and offlining
- * of its NUMA device memory.
+ * This option can be set to control how GPU Memory is accessed through
+ * the coherent link. 
  *
  * This option has no effect on platforms that do not support onlining
- * device memory to a NUMA node (this feature is only supported on certain
- * POWER9 systems).
+ * device memory to a NUMA node.
  *
- * Possible Values:
+ * Possible string values:
  *
- *  0: disable user-mode NUMA management
- *  1: enable user-mode NUMA management (default)
+ *  "driver" (or unset) : disable onlining coherent memory to the OS as a NUMA node. The driver
+ *             will manage it in this case (default)
+ *  "numa"   : enable onlining coherent memory to the OS as a NUMA node
  */
-#define __NV_ENABLE_USER_NUMA_MANAGEMENT EnableUserNUMAManagement
-#define NV_REG_ENABLE_USER_NUMA_MANAGEMENT NV_REG_STRING(__NV_ENABLE_USER_NUMA_MANAGEMENT)
+#define __NV_COHERENT_GPU_MEMORY_MODE CoherentGPUMemoryMode
+#define NV_REG_COHERENT_GPU_MEMORY_MODE NV_REG_STRING(__NV_COHERENT_GPU_MEMORY_MODE)
 
 /*
  * Option: GpuBlacklist
@@ -476,6 +479,22 @@
  */
 #define __NV_EXCLUDED_GPUS ExcludedGpus
 #define NV_REG_EXCLUDED_GPUS NV_REG_STRING(__NV_EXCLUDED_GPUS)
+
+/*
+ * Option: NVreg_ExcludeAllGpus
+ *
+ * Description:
+ *
+ * This option allows the user to exclude all GPUs. If used in conjunction with
+ * UUID based GPU exclusion, all GPUs will be excluded
+ *
+ * Possible values:
+ * 1 - Excludes all GPUs from being attached or used
+ * 0 - No effect (default)
+ */
+ #define __NV_EXCLUDE_ALL_GPUS ExcludeAllGpus
+ #define NV_EXCLUDE_ALL_GPUS NV_REG_STRING(__NV_EXCLUDE_ALL_GPUS)
+ #define NV_EXCLUDE_ALL_GPUS_DEFAULT 0
 
 /*
  * Option: NvLinkDisable
@@ -515,6 +534,23 @@
 #define __NV_RM_PROFILING_ADMIN_ONLY_PARAMETER RestrictProfilingToAdminUsers
 #define NV_REG_RM_PROFILING_ADMIN_ONLY NV_REG_STRING(__NV_RM_PROFILING_ADMIN_ONLY)
 
+
+/*
+* Option: EnableDebuggerInterface
+* 
+* Description:
+*
+* When this option is enabled, the NVIDIA kernel module will allow non-administrator users to 
+* create a non-preemptable debugger session for non-CILP contexts.
+*
+* Possible Values:
+*
+*  0: Do not allow non-administrator users to create non-preemptable debugger sessions (default)
+*  1: Allow non-administrator users to create non-preemptable debugger sessions
+*/
+#define __NV_ENABLE_NON_PREEMTABLE_DEBUGGER_SESSION EnableDebuggerInterface
+#define NV_REG_ENABLE_NON_PREEMTABLE_DEBUGGER_SESSION NV_REG_STRING(__NV_ENABLE_NON_PREEMTABLE_DEBUGGER_SESSION)
+
 /*
  * Option: TemporaryFilePath
  *
@@ -538,12 +574,35 @@
  *
  * Possible Values:
  *
- *  0: Preserve only select video memory allocations (default)
+ *  0: Preserve only select video memory allocations
  *  1: Preserve all video memory allocations
+ *  2: Automatically enable video memory allocations when
+ *     NVreg_UseKernelSuspendNotifiers is enabled (default)
  */
 #define __NV_PRESERVE_VIDEO_MEMORY_ALLOCATIONS PreserveVideoMemoryAllocations
 #define NV_REG_PRESERVE_VIDEO_MEMORY_ALLOCATIONS \
     NV_REG_STRING(__NV_PRESERVE_VIDEO_MEMORY_ALLOCATIONS)
+
+#define NV_REG_PRESERVE_VIDEO_MEMORY_ALLOCATIONS_DISABLED    0
+#define NV_REG_PRESERVE_VIDEO_MEMORY_ALLOCATIONS_ENABLED     1
+#define NV_REG_PRESERVE_VIDEO_MEMORY_ALLOCATIONS_AUTO        2
+
+/*
+ * Option: UseKernelSuspendNotifiers
+ *
+ * If enabled, this option prompts the NVIDIA kernel module to register a
+ * notifier that saves and restores all video memory allocations across system
+ * power management cycles if PreserveVideoMemoryAllocations is enabled.
+ *
+ * Possible Values:
+ *
+ *  0: Suspend notifiers are not used
+ *  1: Suspend notifiers are used when available (default)
+ */
+
+#define __NV_USE_KERNEL_SUSPEND_NOTIFIERS UseKernelSuspendNotifiers
+#define NV_REG_USE_KERNEL_SUSPEND_NOTIFIERS \
+    NV_REG_STRING(__NV_USE_KERNEL_SUSPEND_NOTIFIERS)
 
 /*
  * Option: EnableS0ixPowerManagement
@@ -643,6 +702,16 @@
     NV_REG_STRING(__NV_DYNAMIC_POWER_MANAGEMENT_VIDEO_MEMORY_THRESHOLD)
 
 /*
+ * Option: TegraGpuPgMask
+ *
+ * This option controls the TPC/GPC/FBP power-gating mask for Tegra iGPU.
+ *
+ */
+#define __NV_TEGRA_GPU_PG_MASK TegraGpuPgMask
+#define NV_REG_TEGRA_GPU_PG_MASK \
+    NV_REG_STRING(__NV_TEGRA_GPU_PG_MASK)
+
+/*
  * Option: RegisterPCIDriver
  *
  * Description:
@@ -658,6 +727,42 @@
 
 #define __NV_REGISTER_PCI_DRIVER  RegisterPCIDriver
 #define NV_REG_REGISTER_PCI_DRIVER NV_REG_STRING(__NV_REGISTER_PCI_DRIVER)
+
+/*
+ * Option: RegisterPlatformDeviceDriver
+ *
+ * Description:
+ *
+ * When this option is enabled, the NVIDIA driver will register with
+ * platform subsystem.
+ *
+ * Possible values:
+ *
+ *  1 - register as platform driver (default)
+ *  0 - do not register as platform driver
+ */
+
+#define __NV_REGISTER_PLATFORM_DEVICE_DRIVER  RegisterPlatformDeviceDriver
+#define NV_REG_REGISTER_PLATFORM_DEVICE_DRIVER NV_REG_STRING(__NV_REGISTER_PLATFORM_DEVICE_DRIVER)
+
+/*
+ * Option: EnablePCIeErrorRecovery
+ *
+ * Description:
+ *
+ * When this option is enabled, the NVIDIA driver registers PCIe error
+ * handlers with the PCI subsystem. A fatal AER or DPC event then marks the
+ * GPU inaccessible, and the GPU requires an explicit reset before it will
+ * accept new work.
+ *
+ * Possible values:
+ *
+ *  1 - register PCIe error handlers (default)
+ *  0 - do not register PCIe error handlers
+ */
+
+#define __NV_ENABLE_PCIE_ERROR_RECOVERY  EnablePCIeErrorRecovery
+#define NV_REG_ENABLE_PCIE_ERROR_RECOVERY NV_REG_STRING(__NV_ENABLE_PCIE_ERROR_RECOVERY)
 
 /*
  * Option: EnablePCIERelaxedOrderingMode
@@ -890,24 +995,61 @@
 #define NV_CREATE_IMEX_CHANNEL_0 NV_REG_STRING(__CREATE_IMEX_CHANNEL_0)
 
 /*
- * Option: NVreg_GrdmaPciTopoCheckOverride
+ * Option: NVreg_EnableSystemMemoryPools
  *
  * Description:
  *
- * This option is applicable only on coherent systems with BAR1 enabled to allow
- * maximum bandwidth between GPU and a third party device over a dedicated
- * PCIe link instead of over C2C for GPUDirect RDMA use-cases.
- * Such a config is only supported for a specific topology which is checked by
- * the GPU driver's dma-buf and nv-p2p subsystems.
+ * This option controls system memory page pools creation for different page sizes
+ * Pool for pageSize is enabled by setting bit (pageSize >> NV_ENABLE_SYSTEM_MEMORY_POOLS_SHIFT)
+ * The pools keep memory cached once freed to speed-up reallocation
+ * Pools are shared by all adapters
  *
- * This option allows the user to override the driver's topology check.
+ * This feature is only supported by OpenRM driver
+ *
+ * By default 4K, 64K, 2M page size pools are enabled
+ */
+#define __NV_ENABLE_SYSTEM_MEMORY_POOLS EnableSystemMemoryPools
+#define NV_ENABLE_SYSTEM_MEMORY_POOLS NV_REG_STRING(__NV_ENABLE_SYSTEM_MEMORY_POOLS)
+#define NV_ENABLE_SYSTEM_MEMORY_POOLS_DEFAULT 0x00000211
+#define NV_ENABLE_SYSTEM_MEMORY_POOLS_SHIFT 12
+
+/*
+ * Option: NVreg_OsEnableCxlSupport
+ *
+ * Description:
+ *
+ * When this option is enabled, the driver will enable support for
+ * CXL at the OS layer.
+ *
+ * This option has no effect on platforms that do not support CXL or on
+ * GPUs without CXL capability.
+ *
+ * Possible Values:
+ *
+ *  0: disable CXL support
+ *  1: enable CXL support (default)
+ */
+#define __NV_OS_ENABLE_CXL_SUPPORT OsEnableCxlSupport
+#define NV_REG_OS_ENABLE_CXL_SUPPORT NV_REG_STRING(__NV_OS_ENABLE_CXL_SUPPORT)
+
+/*
+ * Option: NVreg_GpuInitOnProbe
+ *
+ * Description:
+ *
+ * This option allows the user to control initialization of the GPU at PCI probe time.
  *
  * Possible values:
- * 0 - Do not override topology check (default).
- * 1 - Override topology check.
+ *  0 - Force disable GPU initialization on PCI probe
+ *  1 - Force enable GPU initialization on PCI probe
+ *  2 - Automatically enable/disable GPU initialization on PCI probe
  */
-#define __NV_GRDMA_PCI_TOPO_CHECK_OVERRIDE GrdmaPciTopoCheckOverride
-#define NV_GRDMA_PCI_TOPO_CHECK_OVERRIDE NV_REG_STRING(__NV_GRDMA_PCI_TOPO_CHECK_OVERRIDE)
+#define __NV_GPU_INIT_ON_PROBE GpuInitOnProbe
+#define NV_GPU_INIT_ON_PROBE NV_REG_STRING(__NV_GPU_INIT_ON_PROBE)
+#define NV_GPU_INIT_ON_PROBE_FORCE_OFF 0
+#define NV_GPU_INIT_ON_PROBE_FORCE_ON  1
+#define NV_GPU_INIT_ON_PROBE_AUTO      2
+#define NV_GPU_INIT_ON_PROBE_DEFAULT NV_GPU_INIT_ON_PROBE_AUTO
 
 #if defined(NV_DEFINE_REGISTRY_KEY_TABLE)
 
@@ -922,12 +1064,12 @@ NV_DEFINE_REG_ENTRY(__NV_DEVICE_FILE_UID, 0);
 NV_DEFINE_REG_ENTRY(__NV_DEVICE_FILE_GID, 0);
 NV_DEFINE_REG_ENTRY(__NV_DEVICE_FILE_MODE, 0666);
 NV_DEFINE_REG_ENTRY(__NV_INITIALIZE_SYSTEM_MEMORY_ALLOCATIONS, 1);
-NV_DEFINE_REG_ENTRY(__NV_USE_PAGE_ATTRIBUTE_TABLE, ~0);
 NV_DEFINE_REG_ENTRY(__NV_ENABLE_PCIE_GEN3, 0);
 NV_DEFINE_REG_ENTRY(__NV_ENABLE_MSI, 1);
 NV_DEFINE_REG_ENTRY(__NV_ENABLE_STREAM_MEMOPS, 0);
 NV_DEFINE_REG_ENTRY(__NV_RM_PROFILING_ADMIN_ONLY_PARAMETER, 1);
-NV_DEFINE_REG_ENTRY(__NV_PRESERVE_VIDEO_MEMORY_ALLOCATIONS, 0);
+NV_DEFINE_REG_ENTRY(__NV_PRESERVE_VIDEO_MEMORY_ALLOCATIONS,
+                    NV_REG_PRESERVE_VIDEO_MEMORY_ALLOCATIONS_AUTO);
 NV_DEFINE_REG_ENTRY(__NV_ENABLE_S0IX_POWER_MANAGEMENT, 0);
 NV_DEFINE_REG_ENTRY(__NV_S0IX_POWER_MANAGEMENT_VIDEO_MEMORY_THRESHOLD, 256);
 NV_DEFINE_REG_ENTRY(__NV_DYNAMIC_POWER_MANAGEMENT, 3);
@@ -936,7 +1078,7 @@ NV_DEFINE_REG_ENTRY(__NV_ENABLE_GPU_FIRMWARE, NV_REG_ENABLE_GPU_FIRMWARE_DEFAULT
 NV_DEFINE_REG_ENTRY(__NV_ENABLE_GPU_FIRMWARE_LOGS, NV_REG_ENABLE_GPU_FIRMWARE_LOGS_ENABLE_ON_DEBUG);
 NV_DEFINE_REG_ENTRY(__NV_OPENRM_ENABLE_UNSUPPORTED_GPUS, 1);
 
-NV_DEFINE_REG_ENTRY_GLOBAL(__NV_ENABLE_USER_NUMA_MANAGEMENT, 1);
+NV_DEFINE_REG_ENTRY_GLOBAL(__NV_ENABLE_NUMA, 0);
 NV_DEFINE_REG_ENTRY_GLOBAL(__NV_MEMORY_POOL_SIZE, 0);
 NV_DEFINE_REG_ENTRY_GLOBAL(__NV_KMALLOC_HEAP_MAX_SIZE, 0);
 NV_DEFINE_REG_ENTRY_GLOBAL(__NV_VMALLOC_HEAP_MAX_SIZE, 0);
@@ -944,12 +1086,19 @@ NV_DEFINE_REG_ENTRY_GLOBAL(__NV_IGNORE_MMIO_CHECK, 0);
 NV_DEFINE_REG_ENTRY_GLOBAL(__NV_NVLINK_DISABLE, 0);
 NV_DEFINE_REG_ENTRY_GLOBAL(__NV_ENABLE_PCIE_RELAXED_ORDERING_MODE, 0);
 NV_DEFINE_REG_ENTRY_GLOBAL(__NV_REGISTER_PCI_DRIVER, 1);
+NV_DEFINE_REG_ENTRY_GLOBAL(__NV_REGISTER_PLATFORM_DEVICE_DRIVER, 1);
+NV_DEFINE_REG_ENTRY_GLOBAL(__NV_ENABLE_PCIE_ERROR_RECOVERY, 1);
 NV_DEFINE_REG_ENTRY_GLOBAL(__NV_ENABLE_RESIZABLE_BAR, 0);
 NV_DEFINE_REG_ENTRY_GLOBAL(__NV_ENABLE_DBG_BREAKPOINT, 0);
+NV_DEFINE_REG_ENTRY_GLOBAL(__NV_TEGRA_GPU_PG_MASK, ~0);
 NV_DEFINE_REG_ENTRY_GLOBAL(__NV_ENABLE_NONBLOCKING_OPEN, 1);
+NV_DEFINE_REG_ENTRY_GLOBAL(__NV_EXCLUDE_ALL_GPUS, NV_EXCLUDE_ALL_GPUS_DEFAULT);
+NV_DEFINE_REG_ENTRY_GLOBAL(__NV_GPU_INIT_ON_PROBE, NV_GPU_INIT_ON_PROBE_DEFAULT);
 
+NV_DEFINE_REG_STRING_ENTRY(__NV_COHERENT_GPU_MEMORY_MODE, NULL);
 NV_DEFINE_REG_STRING_ENTRY(__NV_REGISTRY_DWORDS, NULL);
 NV_DEFINE_REG_STRING_ENTRY(__NV_REGISTRY_DWORDS_PER_DEVICE, NULL);
+NV_DEFINE_REG_STRING_ENTRY(__NV_REGISTRY_BINARY_FILE_PER_DEVICE, NULL);
 NV_DEFINE_REG_STRING_ENTRY(__NV_RM_MSG, NULL);
 NV_DEFINE_REG_STRING_ENTRY(__NV_GPU_BLACKLIST, NULL);
 NV_DEFINE_REG_STRING_ENTRY(__NV_TEMPORARY_FILE_PATH, NULL);
@@ -959,8 +1108,10 @@ NV_DEFINE_REG_STRING_ENTRY(__NV_RM_NVLINK_BW, NULL);
 NV_DEFINE_REG_ENTRY(__NV_RM_NVLINK_BW_LINK_COUNT, 0);
 NV_DEFINE_REG_ENTRY_GLOBAL(__NV_IMEX_CHANNEL_COUNT, 2048);
 NV_DEFINE_REG_ENTRY_GLOBAL(__NV_CREATE_IMEX_CHANNEL_0, 0);
-NV_DEFINE_REG_ENTRY_GLOBAL(__NV_GRDMA_PCI_TOPO_CHECK_OVERRIDE, 0);
-
+NV_DEFINE_REG_ENTRY_GLOBAL(__NV_ENABLE_SYSTEM_MEMORY_POOLS, NV_ENABLE_SYSTEM_MEMORY_POOLS_DEFAULT);
+NV_DEFINE_REG_ENTRY_GLOBAL(__NV_OS_ENABLE_CXL_SUPPORT, 1);
+NV_DEFINE_REG_ENTRY_GLOBAL(__NV_USE_KERNEL_SUSPEND_NOTIFIERS, 1);
+NV_DEFINE_REG_ENTRY(__NV_ENABLE_NON_PREEMTABLE_DEBUGGER_SESSION, 0);
 /*
  *----------------registry database definition----------------------
  */
@@ -980,7 +1131,6 @@ nv_parm_t nv_parms[] = {
     NV_DEFINE_PARAMS_TABLE_ENTRY(__NV_DEVICE_FILE_GID),
     NV_DEFINE_PARAMS_TABLE_ENTRY(__NV_DEVICE_FILE_MODE),
     NV_DEFINE_PARAMS_TABLE_ENTRY(__NV_INITIALIZE_SYSTEM_MEMORY_ALLOCATIONS),
-    NV_DEFINE_PARAMS_TABLE_ENTRY(__NV_USE_PAGE_ATTRIBUTE_TABLE),
     NV_DEFINE_PARAMS_TABLE_ENTRY(__NV_ENABLE_MSI),
     NV_DEFINE_PARAMS_TABLE_ENTRY(__NV_ENABLE_PCIE_GEN3),
     NV_DEFINE_PARAMS_TABLE_ENTRY(__NV_MEMORY_POOL_SIZE),
@@ -988,16 +1138,19 @@ nv_parm_t nv_parms[] = {
     NV_DEFINE_PARAMS_TABLE_ENTRY(__NV_VMALLOC_HEAP_MAX_SIZE),
     NV_DEFINE_PARAMS_TABLE_ENTRY(__NV_IGNORE_MMIO_CHECK),
     NV_DEFINE_PARAMS_TABLE_ENTRY(__NV_ENABLE_STREAM_MEMOPS),
-    NV_DEFINE_PARAMS_TABLE_ENTRY(__NV_ENABLE_USER_NUMA_MANAGEMENT),
+    NV_DEFINE_PARAMS_TABLE_ENTRY(__NV_ENABLE_NUMA),
     NV_DEFINE_PARAMS_TABLE_ENTRY(__NV_NVLINK_DISABLE),
     NV_DEFINE_PARAMS_TABLE_ENTRY_CUSTOM_NAME(__NV_RM_PROFILING_ADMIN_ONLY,
         __NV_RM_PROFILING_ADMIN_ONLY_PARAMETER),
     NV_DEFINE_PARAMS_TABLE_ENTRY(__NV_PRESERVE_VIDEO_MEMORY_ALLOCATIONS),
+    NV_DEFINE_PARAMS_TABLE_ENTRY(__NV_USE_KERNEL_SUSPEND_NOTIFIERS),
     NV_DEFINE_PARAMS_TABLE_ENTRY(__NV_ENABLE_S0IX_POWER_MANAGEMENT),
     NV_DEFINE_PARAMS_TABLE_ENTRY(__NV_S0IX_POWER_MANAGEMENT_VIDEO_MEMORY_THRESHOLD),
     NV_DEFINE_PARAMS_TABLE_ENTRY(__NV_DYNAMIC_POWER_MANAGEMENT),
     NV_DEFINE_PARAMS_TABLE_ENTRY(__NV_DYNAMIC_POWER_MANAGEMENT_VIDEO_MEMORY_THRESHOLD),
+    NV_DEFINE_PARAMS_TABLE_ENTRY(__NV_TEGRA_GPU_PG_MASK),
     NV_DEFINE_PARAMS_TABLE_ENTRY(__NV_REGISTER_PCI_DRIVER),
+    NV_DEFINE_PARAMS_TABLE_ENTRY(__NV_ENABLE_PCIE_ERROR_RECOVERY),
     NV_DEFINE_PARAMS_TABLE_ENTRY(__NV_ENABLE_PCIE_RELAXED_ORDERING_MODE),
     NV_DEFINE_PARAMS_TABLE_ENTRY(__NV_ENABLE_RESIZABLE_BAR),
     NV_DEFINE_PARAMS_TABLE_ENTRY(__NV_ENABLE_GPU_FIRMWARE),
@@ -1008,7 +1161,10 @@ nv_parm_t nv_parms[] = {
     NV_DEFINE_PARAMS_TABLE_ENTRY(__NV_DMA_REMAP_PEER_MMIO),
     NV_DEFINE_PARAMS_TABLE_ENTRY(__NV_IMEX_CHANNEL_COUNT),
     NV_DEFINE_PARAMS_TABLE_ENTRY(__NV_CREATE_IMEX_CHANNEL_0),
-    NV_DEFINE_PARAMS_TABLE_ENTRY(__NV_GRDMA_PCI_TOPO_CHECK_OVERRIDE),
+    NV_DEFINE_PARAMS_TABLE_ENTRY(__NV_ENABLE_SYSTEM_MEMORY_POOLS),
+    NV_DEFINE_PARAMS_TABLE_ENTRY(__NV_OS_ENABLE_CXL_SUPPORT),
+    NV_DEFINE_PARAMS_TABLE_ENTRY(__NV_ENABLE_NON_PREEMTABLE_DEBUGGER_SESSION),
+    NV_DEFINE_PARAMS_TABLE_ENTRY(__NV_GPU_INIT_ON_PROBE),
     {NULL, NULL}
 };
 

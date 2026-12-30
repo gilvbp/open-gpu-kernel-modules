@@ -1,5 +1,5 @@
 /*******************************************************************************
-    Copyright (c) 2015-2024 NVIDIA Corporation
+    Copyright (c) 2015-2025 NVIDIA Corporation
 
     Permission is hereby granted, free of charge, to any person obtaining a copy
     of this software and associated documentation files (the "Software"), to
@@ -58,6 +58,7 @@ typedef struct uvm_va_policy_struct uvm_va_policy_t;
 typedef struct uvm_va_range_struct uvm_va_range_t;
 typedef struct uvm_va_range_managed_struct uvm_va_range_managed_t;
 typedef struct uvm_va_range_external_struct uvm_va_range_external_t;
+typedef struct uvm_va_range_dma_buf_struct uvm_va_range_dma_buf_t;
 typedef struct uvm_va_range_channel_struct uvm_va_range_channel_t;
 typedef struct uvm_va_range_sked_reflected_struct uvm_va_range_sked_reflected_t;
 typedef struct uvm_va_range_semaphore_pool_struct uvm_va_range_semaphore_pool_t;
@@ -78,6 +79,7 @@ typedef struct uvm_thread_context_struct uvm_thread_context_t;
 typedef struct uvm_thread_context_wrapper_struct uvm_thread_context_wrapper_t;
 
 typedef struct uvm_perf_module_struct uvm_perf_module_t;
+typedef struct uvm_perf_dynamic_threshold_struct uvm_perf_dynamic_threshold_t;
 
 typedef struct uvm_page_table_range_vec_struct uvm_page_table_range_vec_t;
 typedef struct uvm_page_table_range_struct uvm_page_table_range_t;
@@ -98,7 +100,4 @@ typedef struct uvm_non_replayable_fault_buffer_struct uvm_non_replayable_fault_b
 typedef struct uvm_access_counter_buffer_entry_struct uvm_access_counter_buffer_entry_t;
 typedef struct uvm_access_counter_buffer_struct uvm_access_counter_buffer_t;
 typedef struct uvm_access_counter_service_batch_context_struct uvm_access_counter_service_batch_context_t;
-typedef struct uvm_pmm_sysmem_mappings_struct uvm_pmm_sysmem_mappings_t;
-
-typedef struct uvm_reverse_map_struct uvm_reverse_map_t;
 #endif //__UVM_FORWARD_DECL_H__

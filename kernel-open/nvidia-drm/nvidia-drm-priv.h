@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2015-2022, NVIDIA CORPORATION. All rights reserved.
+ * Copyright (c) 2015-2026, NVIDIA CORPORATION. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -30,14 +30,10 @@
 #if defined(NV_DRM_DRMP_H_PRESENT)
 #include <drm/drmP.h>
 #endif
+#include <drm/drm_print.h>
 
-#if defined(NV_DRM_DRM_DEVICE_H_PRESENT)
 #include <drm/drm_device.h>
-#endif
-
-#if defined(NV_DRM_DRM_GEM_H_PRESENT)
 #include <drm/drm_gem.h>
-#endif
 
 #include "nvidia-drm-os-interface.h"
 
@@ -88,7 +84,33 @@
 enum nv_drm_input_color_space {
     NV_DRM_INPUT_COLOR_SPACE_NONE,
     NV_DRM_INPUT_COLOR_SPACE_SCRGB_LINEAR,
-    NV_DRM_INPUT_COLOR_SPACE_BT2100_PQ
+    NV_DRM_INPUT_COLOR_SPACE_BT2100_PQ,
+    NV_DRM_INPUT_COLOR_SPACE_MAX
+};
+
+enum nv_drm_dithering_mode {
+    NV_DRM_DITHERING_MODE_AUTO = 0,
+    NV_DRM_DITHERING_MODE_OFF,
+    NV_DRM_DITHERING_MODE_STATIC_2X2,
+    NV_DRM_DITHERING_MODE_DYNAMIC_2X2,
+    NV_DRM_DITHERING_MODE_TEMPORAL,
+    NV_DRM_DITHERING_MODE_ON,
+    NV_DRM_DITHERING_MODE_MAX
+};
+
+enum nv_drm_connector_color_format {
+    NV_DRM_CONNECTOR_COLOR_FORMAT_AUTO = 0,
+    NV_DRM_CONNECTOR_COLOR_FORMAT_RGB,
+    NV_DRM_CONNECTOR_COLOR_FORMAT_YCbCr422,
+    NV_DRM_CONNECTOR_COLOR_FORMAT_YCbCr444,
+};
+
+enum nv_drm_connector_output_bpc {
+    NV_DRM_CONNECTOR_OUTPUT_BPC_AUTO = 0,
+    NV_DRM_CONNECTOR_OUTPUT_BPC_6,
+    NV_DRM_CONNECTOR_OUTPUT_BPC_8,
+    NV_DRM_CONNECTOR_OUTPUT_BPC_10,
+    NV_DRM_CONNECTOR_OUTPUT_BPC_12,
 };
 
 struct nv_drm_device {
@@ -99,7 +121,6 @@ struct nv_drm_device {
 
     struct NvKmsKapiDevice *pDevice;
 
-#if defined(NV_DRM_ATOMIC_MODESET_AVAILABLE)
     /*
      * Lock to protect drm-subsystem and fields of this structure
      * from concurrent access.
@@ -129,11 +150,10 @@ struct nv_drm_device {
     NvU8 genericPageKind;
     NvU8 pageKindGeneration;
     NvU8 sectorLayout;
-#if defined(NV_DRM_FORMAT_MODIFIERS_PRESENT)
     NvU64 modifiers[6 /* block linear */ + 1 /* linear */ + 1 /* terminator */];
-#endif
 
     struct delayed_work hotplug_event_work;
+    struct delayed_work content_protection_event_work;
     atomic_t enable_event_handling;
 
     /**
@@ -144,22 +164,22 @@ struct nv_drm_device {
      */
     wait_queue_head_t flip_event_wq;
 
-#endif
-
-#if defined(NV_DRM_FENCE_AVAILABLE)
     NvU64 semsurf_stride;
     NvU64 semsurf_max_submitted_offset;
-#endif
 
     NvBool hasVideoMemory;
 
+    NvBool contiguousPhysicalMappings;
+
     NvBool supportsSyncpts;
-    NvBool requiresVrrSemaphores;
+    NvBool supportsColorPassthrough;
+    NvBool isSocDgpuDisplayNeedingWar;
     NvBool subOwnershipGranted;
     NvBool hasFramebufferConsole;
 
     struct drm_property *nv_out_fence_property;
     struct drm_property *nv_input_colorspace_property;
+    struct drm_property *nv_hdcp_level_property;
 
     struct {
         NvU32 count;
@@ -169,6 +189,7 @@ struct nv_drm_device {
 #if defined(NV_DRM_HAS_HDR_OUTPUT_METADATA)
     struct drm_property *nv_hdr_output_metadata_property;
 #endif
+    struct drm_property *nv_hdcp_topology_property;
 
     struct drm_property *nv_plane_lms_ctm_property;
     struct drm_property *nv_plane_lms_to_itp_ctm_property;
@@ -182,16 +203,36 @@ struct nv_drm_device {
 
     struct drm_property *nv_plane_tmo_lut_property;
     struct drm_property *nv_plane_tmo_lut_size_property;
+    struct drm_property *nv_plane_tmo_sat_corr_enable_property;
+
+    struct drm_property *nv_plane_color_passthrough_property;
 
     struct drm_property *nv_crtc_regamma_tf_property;
     struct drm_property *nv_crtc_regamma_lut_property;
     struct drm_property *nv_crtc_regamma_lut_size_property;
     struct drm_property *nv_crtc_regamma_divisor_property;
 
+    struct drm_property *nv_crtc_color_passthrough_property;
+
+    struct drm_property *nv_connector_dithering_mode_property;
+
+    struct drm_property *nv_connector_color_format_property;
+    struct drm_property *nv_connector_output_bpc_property;
+
+    struct drm_property *nv_connector_hdmi_vsif_metadata_property;
+
+    struct drm_property *nv_connector_allm_capable_property;
+    struct drm_property *nv_connector_allm_mode_property;
+
     struct nv_drm_device *next;
 
     NvU64 vtFbBaseAddress;
     NvU64 vtFbSize;
+
+    nv_drm_workthread vblank_worker;
+
+    struct mutex drm_lut_surface_pool_mutex;
+    struct list_head drm_lut_surface_pool;
 };
 
 static inline NvU32 nv_drm_next_display_semaphore(

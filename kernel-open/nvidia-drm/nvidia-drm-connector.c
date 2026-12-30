@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2015, NVIDIA CORPORATION. All rights reserved.
+ * Copyright (c) 2015-2026, NVIDIA CORPORATION. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -20,9 +20,9 @@
  * DEALINGS IN THE SOFTWARE.
  */
 
-#include "nvidia-drm-conftest.h" /* NV_DRM_ATOMIC_MODESET_AVAILABLE */
+#include "nvidia-drm-conftest.h" /* NV_DRM_AVAILABLE */
 
-#if defined(NV_DRM_ATOMIC_MODESET_AVAILABLE)
+#if defined(NV_DRM_AVAILABLE)
 
 #include "nvidia-drm-helper.h"
 #include "nvidia-drm-priv.h"
@@ -30,6 +30,7 @@
 #include "nvidia-drm-crtc.h"
 #include "nvidia-drm-utils.h"
 #include "nvidia-drm-encoder.h"
+#include "nv_drm_common_ioctl.h"
 
 /*
  * Commit fcd70cd36b9b ("drm: Split out drm_probe_helper.h")
@@ -44,6 +45,100 @@
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_edid.h>
+#include <drm/drm_sysfs.h>
+
+static void nv_drm_connector_set_allm_capable(struct nv_drm_connector *nv_connector,
+                                              NvBool allmCapable);
+
+/*
+ * Dithering support requires connector atomic_check, which we only enable on
+ * kernels with HDR metadata support (v5.14+). This serves as a proxy for
+ * "new enough kernel" with the new atomic_check signature that takes
+ * drm_atomic_state.
+ */
+#if defined(NV_DRM_CONNECTOR_ATTACH_HDR_OUTPUT_METADATA_PROPERTY_PRESENT)
+static int
+nv_drm_connector_translate_dither_mode(enum nv_drm_dithering_mode mode,
+                                       enum NvKmsDpyAttributeRequestedDitheringValue *state,
+                                       enum NvKmsDpyAttributeRequestedDitheringModeValue *hw_mode)
+{
+    switch (mode) {
+    case NV_DRM_DITHERING_MODE_AUTO:
+        *state = NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_AUTO;
+        *hw_mode = NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_MODE_AUTO;
+        break;
+    case NV_DRM_DITHERING_MODE_OFF:
+        *state = NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_DISABLED;
+        *hw_mode = NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_MODE_AUTO;
+        break;
+    case NV_DRM_DITHERING_MODE_STATIC_2X2:
+        *state = NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_ENABLED;
+        *hw_mode = NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_MODE_STATIC_2X2;
+        break;
+    case NV_DRM_DITHERING_MODE_DYNAMIC_2X2:
+        *state = NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_ENABLED;
+        *hw_mode = NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_MODE_DYNAMIC_2X2;
+        break;
+    case NV_DRM_DITHERING_MODE_TEMPORAL:
+        *state = NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_ENABLED;
+        *hw_mode = NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_MODE_TEMPORAL;
+        break;
+    case NV_DRM_DITHERING_MODE_ON:
+        *state = NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_ENABLED;
+        *hw_mode = NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_MODE_AUTO;
+        break;
+    default:
+        return -EINVAL;
+    }
+
+    return 0;
+}
+
+static int
+nv_drm_connector_translate_color_format(enum nv_drm_connector_color_format fmt,
+                                        NvU32 *nvkms_fmt)
+{
+    switch (fmt) {
+    case NV_DRM_CONNECTOR_COLOR_FORMAT_AUTO:
+        *nvkms_fmt = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN;
+        return 0;
+    case NV_DRM_CONNECTOR_COLOR_FORMAT_RGB:
+        *nvkms_fmt = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB;
+        return 0;
+    case NV_DRM_CONNECTOR_COLOR_FORMAT_YCbCr422:
+        *nvkms_fmt = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_YCbCr422;
+        return 0;
+    case NV_DRM_CONNECTOR_COLOR_FORMAT_YCbCr444:
+        *nvkms_fmt = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_YCbCr444;
+        return 0;
+    }
+    return -EINVAL;
+}
+
+static int
+nv_drm_connector_translate_output_bpc(enum nv_drm_connector_output_bpc bpc,
+                                      NvU32 *nvkms_bpc)
+{
+    switch (bpc) {
+    case NV_DRM_CONNECTOR_OUTPUT_BPC_AUTO:
+        *nvkms_bpc = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN;
+        return 0;
+    case NV_DRM_CONNECTOR_OUTPUT_BPC_6:
+        *nvkms_bpc = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_6;
+        return 0;
+    case NV_DRM_CONNECTOR_OUTPUT_BPC_8:
+        *nvkms_bpc = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8;
+        return 0;
+    case NV_DRM_CONNECTOR_OUTPUT_BPC_10:
+        *nvkms_bpc = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10;
+        return 0;
+    case NV_DRM_CONNECTOR_OUTPUT_BPC_12:
+        *nvkms_bpc = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_12;
+        return 0;
+    }
+    return -EINVAL;
+}
+#endif /* NV_DRM_CONNECTOR_ATTACH_HDR_OUTPUT_METADATA_PROPERTY_PRESENT */
 
 static void nv_drm_connector_destroy(struct drm_connector *connector)
 {
@@ -56,6 +151,8 @@ static void nv_drm_connector_destroy(struct drm_connector *connector)
     if (nv_connector->edid != NULL) {
         nv_drm_free(nv_connector->edid);
     }
+
+    drm_property_blob_put(nv_connector->hdcp_topology_blob);
 
     nv_drm_free(nv_connector);
 }
@@ -124,10 +221,16 @@ __nv_drm_detect_encoder(struct NvKmsKapiDynamicDisplayParams *pDetectParams,
         return false;
     }
 
+    dev->mode_config.max_width  = pDetectParams->maxWidthInPixels;
+    dev->mode_config.max_height = pDetectParams->maxHeightInPixels;
+
 #if defined(NV_DRM_CONNECTOR_HAS_VRR_CAPABLE_PROPERTY)
     drm_connector_attach_vrr_capable_property(&nv_connector->base);
     drm_connector_set_vrr_capable_property(&nv_connector->base, pDetectParams->vrrSupported ? true : false);
 #endif
+
+    nv_drm_connector_set_allm_capable(nv_connector,
+                                      pDetectParams->allmCapable);
 
     if (pDetectParams->connected) {
         if (!pDetectParams->overrideEdid && pDetectParams->edid.bufferSize) {
@@ -170,6 +273,8 @@ static enum drm_connector_status __nv_drm_connector_detect_internal(
         nv_drm_free(nv_connector->edid);
         nv_connector->edid = NULL;
     }
+
+    nv_drm_connector_set_allm_capable(nv_connector, NV_FALSE);
 
     if ((pDetectParams = nv_drm_calloc(
                 1,
@@ -216,6 +321,96 @@ done:
     return status;
 }
 
+static void nv_drm_connector_atomic_destroy_state(
+            struct drm_connector *connector,
+            struct drm_connector_state *state);
+
+#if defined(NV_DRM_CONNECTOR_FUNCS_HAS_ATOMIC_CREATE_STATE)
+/**
+ * nv_drm_connector_atomic_create_state - connector state creation hook
+ * @crtc: DRM connector
+ *
+ * Allocate an empty DRM connector state.
+ */
+static struct drm_connector_state *
+nv_drm_connector_atomic_create_state(struct drm_connector *connector)
+{
+    struct nv_drm_connector_state *nv_connector_state =
+        nv_drm_calloc(1, sizeof(*nv_connector_state));
+
+    if (!nv_connector_state) {
+        return ERR_PTR(-ENOMEM);
+    }
+
+#if defined(NV_DRM_ATOMIC_HELPER_CONNECTOR_STATE_INIT)
+    __drm_atomic_helper_connector_state_init(&nv_connector_state->base, connector);
+#else
+    __drm_atomic_helper_connector_state_reset(&nv_connector_state->base, connector);
+#endif
+
+    return &nv_connector_state->base;
+}
+#else
+static void nv_drm_connector_reset(struct drm_connector *connector)
+{
+    struct nv_drm_connector_state  * nv_connector_state =
+            nv_drm_calloc(1, sizeof(*nv_connector_state));
+
+    if (!nv_connector_state) {
+        return;
+    }
+
+    if (connector->state != NULL) {
+        nv_drm_connector_atomic_destroy_state(connector, connector->state);
+        connector->state = NULL;
+    }
+
+    __drm_atomic_helper_connector_reset(connector, &nv_connector_state->base);
+}
+#endif
+
+static struct drm_connector_state* nv_drm_connector_atomic_duplicate_state(struct drm_connector *connector)
+{
+    struct nv_drm_connector_state *nv_drm_old_connector_state =
+           to_nv_drm_connector_state(connector->state);
+    struct nv_drm_connector_state *nv_drm_new_connector_state =
+           nv_drm_calloc(1, sizeof(*nv_drm_new_connector_state));
+
+    if (!nv_drm_new_connector_state) {
+        return NULL;
+    }
+
+    __drm_atomic_helper_connector_duplicate_state(connector, &nv_drm_new_connector_state->base);
+
+    nv_drm_new_connector_state->dithering_mode = nv_drm_old_connector_state->dithering_mode;
+    nv_drm_new_connector_state->color_format = nv_drm_old_connector_state->color_format;
+    nv_drm_new_connector_state->output_bpc = nv_drm_old_connector_state->output_bpc;
+    nv_drm_new_connector_state->hdmi_vsif_metadata =
+        nv_drm_old_connector_state->hdmi_vsif_metadata;
+    if (nv_drm_new_connector_state->hdmi_vsif_metadata) {
+        drm_property_blob_get(nv_drm_new_connector_state->hdmi_vsif_metadata);
+    }
+
+    nv_drm_new_connector_state->allmMode =
+        nv_drm_old_connector_state->allmMode;
+
+    return &nv_drm_new_connector_state->base;
+}
+
+static void nv_drm_connector_atomic_destroy_state(
+            struct drm_connector *connector,
+            struct drm_connector_state *state)
+{
+    struct nv_drm_connector_state *nv_drm_connector_state =
+           to_nv_drm_connector_state(state);
+
+    __drm_atomic_helper_connector_destroy_state(state);
+
+    drm_property_blob_put(nv_drm_connector_state->hdmi_vsif_metadata);
+
+    nv_drm_free(nv_drm_connector_state);
+}
+
 static void __nv_drm_connector_force(struct drm_connector *connector)
 {
     __nv_drm_connector_detect_internal(connector);
@@ -227,17 +422,123 @@ nv_drm_connector_detect(struct drm_connector *connector, bool force)
     return __nv_drm_connector_detect_internal(connector);
 }
 
+static int nv_drm_connector_atomic_set_property(
+    struct drm_connector *connector,
+    struct drm_connector_state *state,
+    struct drm_property *property,
+    uint64_t val)
+{
+    struct nv_drm_device *nv_dev = to_nv_device(connector->dev);
+    struct nv_drm_connector_state *nv_connector_state =
+        to_nv_drm_connector_state(state);
+
+    if (property == nv_dev->nv_connector_dithering_mode_property) {
+        if (val >= NV_DRM_DITHERING_MODE_MAX) {
+            return -EINVAL;
+        }
+        nv_connector_state->dithering_mode = val;
+        return 0;
+    } else if (property == nv_dev->nv_connector_color_format_property) {
+        nv_connector_state->color_format = val;
+        return 0;
+    } else if (property == nv_dev->nv_connector_output_bpc_property) {
+        nv_connector_state->output_bpc = val;
+        return 0;
+    } else if (property == nv_dev->nv_hdcp_level_property) {
+        // nv_hdcp_level_property is read only
+        return -EINVAL;
+    }
+    
+
+    if (property == nv_dev->nv_connector_hdmi_vsif_metadata_property) {
+        return nv_drm_atomic_replace_property_blob_from_id_size_range(
+                    nv_dev->dev,
+                    &nv_connector_state->hdmi_vsif_metadata,
+                    val,
+                    NV_DRM_HDMI_VSIF_METADATA_MIN_PAYLOAD_SIZE,
+                    NV_DRM_HDMI_VSIF_METADATA_MAX_PAYLOAD_SIZE);
+    }
+
+    if (property == nv_dev->nv_connector_allm_mode_property) {
+        struct nv_drm_connector *nv_connector = to_nv_connector(connector);
+        if (val > NV_DRM_ALLM_MODE_ENABLED_FORCED) {
+            return -EINVAL;
+        }
+        if (((enum nv_drm_allm_mode) val != NV_DRM_ALLM_MODE_DISABLED) &&
+            !nv_connector->allmCapable) {
+            NV_DRM_DEV_LOG_INFO(
+                nv_dev,
+                "allmMode=%llu requires allm capability. Display is not ALLM-capable",
+                val);
+            return -EINVAL;
+        }
+        nv_connector_state->allmMode = (enum nv_drm_allm_mode) val;
+        return 0;
+    }
+
+    /* Unknown property - DRM core handles standard connector properties */
+    return -EINVAL;
+}
+
+static int nv_drm_connector_atomic_get_property(
+    struct drm_connector *connector,
+    const struct drm_connector_state *state,
+    struct drm_property *property,
+    uint64_t *val)
+{
+    struct nv_drm_device *nv_dev = to_nv_device(connector->dev);
+    struct nv_drm_connector *nv_conn = to_nv_connector(connector);    
+    const struct nv_drm_connector_state *nv_connector_state =
+        to_nv_drm_connector_state_const(state);
+
+    if (property == nv_dev->nv_connector_dithering_mode_property) {
+        *val = nv_connector_state->dithering_mode;
+        return 0;
+    } else if (property == nv_dev->nv_connector_color_format_property) {
+        *val = nv_connector_state->color_format;
+        return 0;
+    } else if (property == nv_dev->nv_connector_output_bpc_property) {
+        *val = nv_connector_state->output_bpc;
+        return 0;
+    } else if (property == nv_dev->nv_hdcp_level_property) {
+        *val = nv_conn->cp;
+        return 0;
+    }
+
+    if (property == nv_dev->nv_connector_hdmi_vsif_metadata_property) {
+        *val = nv_connector_state->hdmi_vsif_metadata ?
+            nv_connector_state->hdmi_vsif_metadata->base.id : 0;
+        return 0;
+    }
+
+    if (property == nv_dev->nv_connector_allm_capable_property) {
+        *val = nv_conn->allmCapable ? 1 : 0;
+        return 0;
+    }
+
+    if (property == nv_dev->nv_connector_allm_mode_property) {
+        *val = nv_connector_state->allmMode;
+        return 0;
+    }
+
+    /* Unknown property - DRM core handles standard connector properties */
+    return -EINVAL;
+}
+
 static struct drm_connector_funcs nv_connector_funcs = {
-#if defined NV_DRM_ATOMIC_HELPER_CONNECTOR_DPMS_PRESENT
-    .dpms                   = drm_atomic_helper_connector_dpms,
-#endif
     .destroy                = nv_drm_connector_destroy,
-    .reset                  = drm_atomic_helper_connector_reset,
+#if defined(NV_DRM_CONNECTOR_FUNCS_HAS_ATOMIC_CREATE_STATE)
+    .atomic_create_state    = nv_drm_connector_atomic_create_state,
+#else
+    .reset                  = nv_drm_connector_reset,
+#endif
     .force                  = __nv_drm_connector_force,
     .detect                 = nv_drm_connector_detect,
     .fill_modes             = drm_helper_probe_single_connector_modes,
-    .atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
-    .atomic_destroy_state   = drm_atomic_helper_connector_destroy_state,
+    .atomic_duplicate_state = nv_drm_connector_atomic_duplicate_state,
+    .atomic_destroy_state   = nv_drm_connector_atomic_destroy_state,
+    .atomic_set_property    = nv_drm_connector_atomic_set_property,
+    .atomic_get_property    = nv_drm_connector_atomic_get_property,
 };
 
 static int nv_drm_connector_get_modes(struct drm_connector *connector)
@@ -313,11 +614,11 @@ static int nv_drm_connector_get_modes(struct drm_connector *connector)
     return count;
 }
 
-static int nv_drm_connector_mode_valid(struct drm_connector    *connector,
+static enum drm_mode_status nv_drm_connector_mode_valid(struct drm_connector    *connector,
 #if defined(NV_DRM_CONNECTOR_HELPER_FUNCS_MODE_VALID_HAS_CONST_MODE_ARG)
-                                       const struct drm_display_mode *mode)
+                                                        const struct drm_display_mode *mode)
 #else
-                                       struct drm_display_mode *mode)
+                                                        struct drm_display_mode *mode)
 #endif
 {
     struct drm_device *dev = connector->dev;
@@ -362,18 +663,30 @@ static const NvU32 __nv_drm_connector_supported_colorspaces =
 #if defined(NV_DRM_CONNECTOR_ATTACH_HDR_OUTPUT_METADATA_PROPERTY_PRESENT)
 static int
 __nv_drm_connector_atomic_check(struct drm_connector *connector,
-                                struct drm_atomic_state *state)
+                                nv_drm_atomic_state_base_t *state)
 {
     struct drm_connector_state *new_connector_state =
         drm_atomic_get_new_connector_state(state, connector);
     struct drm_connector_state *old_connector_state =
         drm_atomic_get_old_connector_state(state, connector);
     struct nv_drm_device *nv_dev = to_nv_device(connector->dev);
-
+    struct nv_drm_connector *nv_connector = to_nv_connector(connector);
+    struct nv_drm_connector_state *nv_new_connector_state =
+        to_nv_drm_connector_state(new_connector_state);
+    struct nv_drm_connector_state *nv_old_connector_state =
+        to_nv_drm_connector_state(old_connector_state);
     struct drm_crtc *crtc = new_connector_state->crtc;
+    static const enum NvKmsAllmMode allmModeMap[] = {
+        [NV_DRM_ALLM_MODE_DISABLED]        = NVKMS_ALLM_MODE_DISABLED,
+        [NV_DRM_ALLM_MODE_ENABLED_DYNAMIC] = NVKMS_ALLM_MODE_ENABLED_DYNAMIC,
+        [NV_DRM_ALLM_MODE_ENABLED_FORCED]  = NVKMS_ALLM_MODE_ENABLED_FORCED,
+    };
     struct drm_crtc_state *crtc_state;
     struct nv_drm_crtc_state *nv_crtc_state;
     struct NvKmsKapiHeadRequestedConfig *req_config;
+    NvU32 nvkms_fmt;
+    NvU32 nvkms_bpc;
+    int ret;
 
     if (!crtc) {
         return 0;
@@ -382,6 +695,88 @@ __nv_drm_connector_atomic_check(struct drm_connector *connector,
     crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
     nv_crtc_state = to_nv_crtc_state(crtc_state);
     req_config = &nv_crtc_state->req_config;
+
+    /*
+     * The property setter validates userspace writes, but hotplug/detect can
+     * change connector capability while atomic state still preserves a
+     * non-disabled ALLM mode.
+     */
+    if ((nv_new_connector_state->allmMode != NV_DRM_ALLM_MODE_DISABLED) &&
+        !nv_connector->allmCapable) {
+        NV_DRM_DEV_LOG_INFO(
+            nv_dev,
+            "allmMode requires allm capability. Display is not ALLM-capable");
+        return -EINVAL;
+    }
+
+    /* Handle dithering changes */
+    req_config->flags.ditheringChanged =
+        nv_old_connector_state->dithering_mode !=
+        nv_new_connector_state->dithering_mode;
+    if (req_config->flags.ditheringChanged) {
+        enum NvKmsDpyAttributeRequestedDitheringValue state;
+        enum NvKmsDpyAttributeRequestedDitheringModeValue mode;
+        ret = nv_drm_connector_translate_dither_mode(
+            nv_new_connector_state->dithering_mode, &state, &mode);
+        if (ret != 0) {
+            return ret;
+        }
+        req_config->modeSetConfig.dithering.state = state;
+        req_config->modeSetConfig.dithering.mode = mode;
+    }
+
+    /* Handle color format changes */
+    req_config->flags.colorFormatChanged =
+        (nv_old_connector_state->color_format !=
+         nv_new_connector_state->color_format);
+    ret = nv_drm_connector_translate_color_format(
+        nv_new_connector_state->color_format, &nvkms_fmt);
+    if (ret != 0) {
+        return ret;
+    }
+    req_config->modeSetConfig.colorFormat = nvkms_fmt;
+
+    /* Handle output bpc changes */
+    req_config->flags.colorBpcChanged =
+        (nv_old_connector_state->output_bpc !=
+         nv_new_connector_state->output_bpc);
+    ret = nv_drm_connector_translate_output_bpc(
+        nv_new_connector_state->output_bpc, &nvkms_bpc);
+    if (ret != 0) {
+        return ret;
+    }
+    req_config->modeSetConfig.colorBpc = nvkms_bpc;
+
+    /* Handle HDMI VSIF metadata changes */
+    req_config->flags.hdmiVsifMetadataChanged =
+        !nv_drm_blobs_equal(nv_old_connector_state->hdmi_vsif_metadata,
+                            nv_new_connector_state->hdmi_vsif_metadata);
+    if (req_config->flags.hdmiVsifMetadataChanged) {
+        if (nv_new_connector_state->hdmi_vsif_metadata &&
+            nv_new_connector_state->hdmi_vsif_metadata->data) {
+            struct drm_nvidia_hdmi_vsif_metadata* vsif_metadata =
+                (struct drm_nvidia_hdmi_vsif_metadata*)
+                nv_new_connector_state->hdmi_vsif_metadata->data;
+            NvU32 payload_size =
+                nv_new_connector_state->hdmi_vsif_metadata->length;
+            WARN_ON(payload_size < NV_DRM_HDMI_VSIF_METADATA_MIN_PAYLOAD_SIZE ||
+                    payload_size > NV_DRM_HDMI_VSIF_METADATA_MAX_PAYLOAD_SIZE);
+            memcpy(req_config->modeSetConfig.hdmiVsifMetadata.payload,
+                   vsif_metadata->payload,
+                   payload_size);
+            req_config->modeSetConfig.hdmiVsifMetadata.payloadSize =
+                payload_size;
+        } else {
+            req_config->modeSetConfig.hdmiVsifMetadata.payloadSize = 0;
+        }
+    }
+
+    /* Handle ALLM enable changes */
+    req_config->flags.allmModeChanged =
+        (nv_old_connector_state->allmMode !=
+         nv_new_connector_state->allmMode);
+    req_config->modeSetConfig.allmMode =
+        allmModeMap[nv_new_connector_state->allmMode];
 
     /*
      * Override metadata for the entire head instead of allowing NVKMS to derive
@@ -448,6 +843,14 @@ __nv_drm_connector_atomic_check(struct drm_connector *connector,
             req_config->modeSetConfig.colorimetry =
                 NVKMS_OUTPUT_COLORIMETRY_DEFAULT;
             break;
+        case DRM_MODE_COLORIMETRY_BT601_YCC:
+            req_config->modeSetConfig.colorimetry =
+                NVKMS_OUTPUT_COLORIMETRY_BT601;
+            break;
+        case DRM_MODE_COLORIMETRY_BT709_YCC:
+            req_config->modeSetConfig.colorimetry =
+                NVKMS_OUTPUT_COLORIMETRY_BT709;
+            break;
         case DRM_MODE_COLORIMETRY_BT2020_RGB:
         case DRM_MODE_COLORIMETRY_BT2020_YCC:
             // Ignore RGB/YCC
@@ -482,16 +885,19 @@ nv_drm_connector_new(struct drm_device *dev,
 {
     struct nv_drm_device *nv_dev = to_nv_device(dev);
     struct nv_drm_connector *nv_connector = NULL;
+    struct nv_drm_connector_state *nv_connector_state = NULL;
     int ret = -ENOMEM;
 
     if ((nv_connector = nv_drm_calloc(1, sizeof(*nv_connector))) == NULL) {
         goto failed;
     }
 
-    if ((nv_connector->base.state =
-            nv_drm_calloc(1, sizeof(*nv_connector->base.state))) == NULL) {
+    if ((nv_connector_state =
+            nv_drm_calloc(1, sizeof(*nv_connector_state))) == NULL) {
         goto failed_state_alloc;
     }
+
+    nv_connector->base.state = &nv_connector_state->base;
     nv_connector->base.state->connector = &nv_connector->base;
 
     nv_connector->physicalIndex = physicalIndex;
@@ -499,6 +905,7 @@ nv_drm_connector_new(struct drm_device *dev,
     nv_connector->internal = internal;
     nv_connector->modeset_permission_filep = NULL;
     nv_connector->modeset_permission_crtc = NULL;
+    nv_connector->cp = NVKMS_CONTENT_PROTECTION_OFF;
 
     strcpy(nv_connector->dpAddress, dpAddress);
 
@@ -524,6 +931,29 @@ nv_drm_connector_new(struct drm_device *dev,
             DRM_CONNECTOR_POLL_CONNECT | DRM_CONNECTOR_POLL_DISCONNECT;
     }
 
+#ifdef NV_DRM_SUPPORT_CONTENT_PROTECTION_PROPERTY
+    /* attach content protection properties */
+    if ((nv_connector->type == NVKMS_CONNECTOR_TYPE_DP) ||
+        (nv_connector->type == NVKMS_CONNECTOR_TYPE_HDMI)) {
+        ret = drm_connector_attach_content_protection_property(&nv_connector->base, true);
+        if (ret != 0) {
+            NV_DRM_DEV_LOG_ERR(
+                nv_dev,
+                "Failed to attach content protection properties to connector created from physical index %u",
+                nv_connector->physicalIndex);
+            goto failed_connector_init;
+        }
+        /* attach nvidia defined connector properties */
+        drm_object_attach_property(&nv_connector->base.base,
+                                   nv_dev->nv_hdcp_topology_property,
+                                   0);
+        drm_object_attach_property(&nv_connector->base.base,
+                                   nv_dev->nv_hdcp_level_property,
+                                   0);
+    }
+#endif
+
+
 #if defined(NV_DRM_CONNECTOR_ATTACH_HDR_OUTPUT_METADATA_PROPERTY_PRESENT)
     if (nv_connector->type == NVKMS_CONNECTOR_TYPE_HDMI) {
 #if defined(NV_DRM_MODE_CREATE_DP_COLORSPACE_PROPERTY_HAS_SUPPORTED_COLORSPACES_ARG)
@@ -536,6 +966,23 @@ nv_drm_connector_new(struct drm_device *dev,
             drm_connector_attach_colorspace_property(&nv_connector->base);
         }
         drm_connector_attach_hdr_output_metadata_property(&nv_connector->base);
+
+        if (nv_dev->nv_connector_hdmi_vsif_metadata_property) {
+            drm_object_attach_property(&nv_connector->base.base,
+                                       nv_dev->nv_connector_hdmi_vsif_metadata_property,
+                                       0);
+        }
+
+        if (nv_dev->nv_connector_allm_capable_property) {
+            drm_object_attach_property(&nv_connector->base.base,
+                                       nv_dev->nv_connector_allm_capable_property,
+                                       0);
+        }
+        if (nv_dev->nv_connector_allm_mode_property) {
+            drm_object_attach_property(&nv_connector->base.base,
+                                       nv_dev->nv_connector_allm_mode_property,
+                                       NV_DRM_ALLM_MODE_DISABLED);
+        }
     } else if (nv_connector->type == NVKMS_CONNECTOR_TYPE_DP) {
 #if defined(NV_DRM_MODE_CREATE_DP_COLORSPACE_PROPERTY_HAS_SUPPORTED_COLORSPACES_ARG)
         if (drm_mode_create_dp_colorspace_property(
@@ -549,6 +996,29 @@ nv_drm_connector_new(struct drm_device *dev,
         drm_connector_attach_hdr_output_metadata_property(&nv_connector->base);
     }
 #endif /* defined(NV_DRM_CONNECTOR_ATTACH_HDR_OUTPUT_METADATA_PROPERTY_PRESENT) */
+
+    /* Attach dithering mode property */
+    if (nv_dev->nv_connector_dithering_mode_property) {
+        drm_object_attach_property(&nv_connector->base.base,
+                                   nv_dev->nv_connector_dithering_mode_property,
+                                   NV_DRM_DITHERING_MODE_AUTO);
+    }
+
+    /* Attach color format and output bpc properties for HDMI connectors */
+    if (nv_connector->type == NVKMS_CONNECTOR_TYPE_HDMI) {
+        if (nv_dev->nv_connector_color_format_property) {
+            drm_object_attach_property(
+                &nv_connector->base.base,
+                nv_dev->nv_connector_color_format_property,
+                NV_DRM_CONNECTOR_COLOR_FORMAT_AUTO);
+        }
+        if (nv_dev->nv_connector_output_bpc_property) {
+            drm_object_attach_property(
+                &nv_connector->base.base,
+                nv_dev->nv_connector_output_bpc_property,
+                NV_DRM_CONNECTOR_OUTPUT_BPC_AUTO);
+        }
+    }
 
     /* Register connector with DRM subsystem */
 
@@ -588,16 +1058,11 @@ nv_drm_get_connector(struct drm_device *dev,
                      char dpAddress[NVKMS_DP_ADDRESS_STRING_LENGTH])
 {
     struct drm_connector *connector = NULL;
-#if defined(NV_DRM_CONNECTOR_LIST_ITER_PRESENT)
     struct drm_connector_list_iter conn_iter;
-    nv_drm_connector_list_iter_begin(dev, &conn_iter);
-#else
-    struct drm_mode_config *config = &dev->mode_config;
-    mutex_lock(&config->mutex);
-#endif
+    drm_connector_list_iter_begin(dev, &conn_iter);
 
     /* Lookup for existing connector with same physical index */
-    nv_drm_for_each_connector(connector, &conn_iter, dev) {
+    drm_for_each_connector_iter(connector, &conn_iter) {
         struct nv_drm_connector *nv_connector = to_nv_connector(connector);
 
         if (nv_connector->physicalIndex == physicalIndex) {
@@ -612,11 +1077,7 @@ nv_drm_get_connector(struct drm_device *dev,
     connector = NULL;
 
 done:
-#if defined(NV_DRM_CONNECTOR_LIST_ITER_PRESENT)
-    nv_drm_connector_list_iter_end(&conn_iter);
-#else
-    mutex_unlock(&config->mutex);
-#endif
+    drm_connector_list_iter_end(&conn_iter);
 
     if (!connector) {
         connector = nv_drm_connector_new(dev,
@@ -647,6 +1108,101 @@ bool nv_drm_connector_revoke_permissions(struct drm_device *dev,
     }
     nv_connector->modeset_permission_filep = NULL;
     return ret;
+}
+
+/*
+ * The caller must hold dev->mode_config.mutex (for nv_connector->cp) and
+ * dev->mode_config.connection_mutex (for calling drm_hdcp_update_content_protection).
+ */
+void nv_drm_connector_update_content_protection(struct nv_drm_connector *nv_connector)
+{
+#ifdef NV_DRM_SUPPORT_CONTENT_PROTECTION_PROPERTY
+    struct drm_connector *connector = &nv_connector->base;
+    struct drm_device *dev = connector->dev;
+    struct drm_connector_state *state;
+    unsigned int content_protection;
+    unsigned int hdcp_content_type;
+    bool update_cp = false;
+    unsigned int cp_val;
+
+    WARN_ON(!mutex_is_locked(&dev->mode_config.mutex));
+    WARN_ON(!drm_modeset_is_locked(&dev->mode_config.connection_mutex));
+
+    state = connector->state;
+    content_protection = state->content_protection;
+    hdcp_content_type = state->hdcp_content_type;
+
+    if ((content_protection == DRM_MODE_CONTENT_PROTECTION_DESIRED) &&
+        (hdcp_content_type == DRM_MODE_HDCP_CONTENT_TYPE0)) {
+        if ((nv_connector->cp == NVKMS_CONTENT_PROTECTION_HDCP1X_ON) ||
+            (nv_connector->cp == NVKMS_CONTENT_PROTECTION_HDCP2X_TYPE0_ON) ||
+            (nv_connector->cp == NVKMS_CONTENT_PROTECTION_HDCP2X_TYPE1_ON)) {
+            cp_val = DRM_MODE_CONTENT_PROTECTION_ENABLED;
+            update_cp = true;
+        }
+    } else if ((content_protection == DRM_MODE_CONTENT_PROTECTION_DESIRED) &&
+             (hdcp_content_type == DRM_MODE_HDCP_CONTENT_TYPE1)) {
+        if (nv_connector->cp == NVKMS_CONTENT_PROTECTION_HDCP2X_TYPE1_ON) {
+            cp_val = DRM_MODE_CONTENT_PROTECTION_ENABLED;
+            update_cp = true;
+        }
+    } else if (content_protection == DRM_MODE_CONTENT_PROTECTION_ENABLED) {
+        if ((nv_connector->cp == NVKMS_CONTENT_PROTECTION_OFF) || 
+            (nv_connector->cp == NVKMS_CONTENT_PROTECTION_FAILED)) {
+            cp_val = DRM_MODE_CONTENT_PROTECTION_DESIRED;
+            update_cp = true;
+        }
+    }
+
+    if (update_cp) {
+        drm_hdcp_update_content_protection(connector, cp_val);
+    }
+#endif
+}
+
+int nv_drm_connector_update_topology_property(struct nv_drm_connector *nv_connector,
+                                              const void *topology)
+{
+#ifdef NV_DRM_SUPPORT_CONTENT_PROTECTION_PROPERTY
+    struct drm_connector *connector = &nv_connector->base;
+    struct drm_device *dev = connector->dev;
+    struct nv_drm_device *nv_dev = to_nv_device(dev);
+    int ret;
+
+    ret = drm_property_replace_global_blob(dev,
+                                            &nv_connector->hdcp_topology_blob,
+                                            NVKMS_HDCP_TOPOLOGY_SIZE,
+                                            topology,
+                                            &connector->base,
+                                            nv_dev->nv_hdcp_topology_property);
+    // Generate uevent on cp property when topology is updated
+#if defined(NV_DRM_SYSFS_CONNECTOR_PROPERTY_EVENT_PRESENT)
+    drm_sysfs_connector_property_event(connector,
+        dev->mode_config.content_protection_property);
+#elif defined(NV_DRM_SYSFS_CONNECTOR_STATUS_EVENT_PRESENT)
+    drm_sysfs_connector_status_event(connector,
+        dev->mode_config.content_protection_property);
+#endif
+
+    return ret;
+#else
+    return 0;
+#endif
+}
+
+static void nv_drm_connector_set_allm_capable(struct nv_drm_connector *nv_connector,
+                                              NvBool allmCapable)
+{
+    struct nv_drm_device *nv_dev = to_nv_device(nv_connector->base.dev);
+
+    nv_connector->allmCapable = allmCapable;
+
+    if ((nv_connector->type == NVKMS_CONNECTOR_TYPE_HDMI) &&
+        nv_dev->nv_connector_allm_capable_property) {
+        drm_object_property_set_value(&nv_connector->base.base,
+                                      nv_dev->nv_connector_allm_capable_property,
+                                      nv_connector->allmCapable);
+    }
 }
 
 #endif

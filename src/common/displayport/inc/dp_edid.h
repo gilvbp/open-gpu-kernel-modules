@@ -168,9 +168,11 @@ namespace DisplayPort
             bool bIgnoreDscCap;           // Ignore DSC even if sink reports DSC capability
             bool bDisableDownspread;
             bool bForceHeadShutdown;
-            bool bDP2XPreferNonDSCForLowPClk;
             bool bDisableDscMaxBppLimit;
+            bool bApplyDscMinBppForDpTunneling;
+            bool bApplyStuffDummySymbolsWAR;
             bool bForceHeadShutdownOnModeTransition;
+            bool bDP2XPreferNonDSCForLowPClk;
             bool bSkipCableIdCheck;
             bool bAllocateManualTimeslots;
         }_WARFlags;
@@ -184,6 +186,9 @@ namespace DisplayPort
             unsigned maxLaneAtLowRate;  // Max lane count supported at RBR
             unsigned optimalLinkRate;   // Optimal link rate value to override
             unsigned optimalLaneCount;  // Optimal lane count value to override
+            unsigned minDscBppX16ForDpTunneling;
+            bool     bStuffDummySymbolsFor128b132b;
+            bool     bStuffDummySymbolsFor8b10b;
         }_WARData;
 
         _WARData WARData;
@@ -194,9 +199,12 @@ namespace DisplayPort
             checkSumValid = false;
             forcedCheckSum = false;
             fallbackEdid = false;
-            // clear the WARFlags
-            _WARFlags temp = {0};
-            WARFlags = temp;
+            patchedChecksum = false;
+            // clear the WARFlags and WARData.
+            _WARFlags flagTemp = {0};
+            _WARData  dataTemp = {0};
+            WARFlags = flagTemp;
+            WARData  = dataTemp;
         }
 
         bool operator== (const Edid & other)
@@ -250,9 +258,9 @@ namespace DisplayPort
 
         EdidReadMultistream(Timer * timer, MessageManager * manager, EdidReadMultistream::EdidReadMultistreamEventSink * sink, Address topologyAddress)
            : topologyAddress(topologyAddress), manager(manager), edidReaderManager(&edid), ddcIndex(0),
-             retries(0), timer(timer), sink(sink)
+             retries(0),i2c_retry(0),timer(timer), sink(sink)
         {
-            startReadingEdid();
+            timer->queueCallback(this, "EDID", MST_EDID_COOLDOWN);
         }
 
         Edid edid;
@@ -268,6 +276,7 @@ namespace DisplayPort
         NvU8 DDCAddress;
         NvU8 ddcIndex;
         unsigned retries;
+        unsigned i2c_retry;
         Timer * timer;
 
         void readNextBlock(NvU8 seg, NvU8 offset);

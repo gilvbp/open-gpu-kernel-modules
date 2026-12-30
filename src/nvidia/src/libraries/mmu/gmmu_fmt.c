@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2014-2019 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2014-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -92,7 +92,8 @@ gmmuFmtPdePhysAddrFld
     const GMMU_APERTURE aperture
 )
 {
-    if (pPde->version == GMMU_FMT_VERSION_3)
+    if ((pPde->mode == GMMU_FMT_MODE_PTR && pPde->version == GMMU_FMT_VERSION_3)
+    )
     {
         // GMMU_FMT_VERSION_3 uses a unified PDE field
         return &pPde->fldAddr;
@@ -113,11 +114,15 @@ gmmuFmtPdePhysAddrFld
     }
 }
 
+#define NV_PAGE_SIZE_2MB (1 << 21)
+
 const GMMU_FIELD_ADDRESS *
 gmmuFmtPtePhysAddrFld
 (
-    const GMMU_FMT_PTE *pPte,
-    const GMMU_APERTURE aperture
+    const GMMU_FMT_PTE  *pPte,
+    const MMU_FMT_LEVEL *pLevel,
+    const GMMU_APERTURE  aperture,
+    const GMMU_PEER_TYPE peerType
 )
 {
     switch (aperture)
@@ -126,7 +131,9 @@ gmmuFmtPtePhysAddrFld
         case GMMU_APERTURE_SYS_NONCOH:
             return &pPte->fldAddrSysmem;
         case GMMU_APERTURE_PEER:
-            return &pPte->fldAddrPeer;
+            {
+                return &pPte->fldAddrPeer;
+            }
         case GMMU_APERTURE_VIDEO:
             return &pPte->fldAddrVidmem;
         default:

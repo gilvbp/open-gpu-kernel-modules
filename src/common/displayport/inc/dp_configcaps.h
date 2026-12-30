@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -320,6 +320,12 @@ namespace DisplayPort
         virtual bool getSDPExtnForColorimetry() = 0;
         virtual bool getRootAsyncSDPSupported() = 0;
 
+        //
+        // DPCD offset 00008h[0] (or 02208h[0] when the Extended Receiver Capability
+        // field is present) - LOCAL_NATIVE_DISPLAYID_PRESENT.
+        //
+        virtual bool getLocalNativeDisplayIdPresent() = 0;
+
         bool isAtLeastVersion(unsigned major, unsigned minor)
         {
             if (getRevisionMajor() > major)
@@ -409,10 +415,14 @@ namespace DisplayPort
 
         virtual void setDPCDOffline(bool enable) = 0;
         virtual void updateDPCDOffline() = 0;
+        virtual void updateDPCDOfflineRetryOnNack() = 0;
         virtual bool auxAccessAvailable() = 0;
 
         virtual void setSupportsESI(bool bIsESISupported) = 0;
         virtual void setLttprSupported(bool isLttprSupported) = 0;
+
+        virtual void setPollingEnabledForDpMstDetection(bool bEnable) = 0;
+        virtual bool isPollingEnabledForDpMstDetection() = 0;
 
         //
         // Intermediate Link Rate (eDP ILR)
@@ -451,6 +461,8 @@ namespace DisplayPort
         //
         //  Interrupts
         //
+        virtual bool             clearPendingServiceIrqs() = 0;
+
         virtual bool             interruptContentProtection() = 0;
         virtual void             clearInterruptContentProtection() = 0;
 
@@ -551,7 +563,10 @@ namespace DisplayPort
         virtual bool readPsrEvtIndicator(vesaPsrEventIndicator *psrErr) = 0;
         virtual bool readPrSinkDebugInfo(panelReplaySinkDebugInfo *prDbgInfo) = 0;
 
-        virtual void     enableDpTunnelingBwAllocationSupport() = 0;
+        virtual bool     isDpInTunnelingSupported() = 0;
+        virtual void     setDpTunnelingBwAllocationSupport(bool bEnable) = 0;
+        virtual bool     isDpInTunnelingPanelReplayOptimizationSupported() = 0;
+        virtual bool     isDpInTunnelingBwAllocationSupported() = 0;
         virtual bool     isDpTunnelBwAllocationEnabled() = 0;
         virtual bool     getDpTunnelEstimatedBw(NvU8 &estimatedBw) = 0;
         virtual bool     getDpTunnelGranularityMultiplier(NvU8 &granularityMultiplier) = 0;
@@ -563,16 +578,24 @@ namespace DisplayPort
         virtual bool     clearDpTunnelingBwRequestStatus() = 0;
         virtual bool     clearDpTunnelingEstimatedBwStatus() = 0;
         virtual bool     clearDpTunnelingBwAllocationCapStatus() = 0;
+        virtual void     setIgnoreDiaLttprInterlaneAlignStatus() = 0;
+        virtual void     setIgnoreDiaNonLttprCrDoneStatus() = 0;
+        virtual void     setOverrideExtendedWakeCapsForDpTunneling() = 0;
+        virtual void     setChunkedLttprCapsReadForDpTunneling() = 0;
+        virtual void     setOverrideDpcdRevFromDia() = 0;
 
         virtual AuxRetry::status notifySDPErrDetectionCapability() = 0;
         virtual bool isDp2xChannelCodingCapable() = 0;
         virtual void setIgnoreCableIdCaps(bool bIgnore) = 0;
         virtual void overrideCableIdCap(LinkRate linkRate, bool bEnable) = 0;
+        virtual void setConnectorTypeC(bool bTypeC) = 0;
         virtual void initialize() = 0;
         virtual AuxRetry::status setMainLinkChannelCoding(MainLinkChannelCoding channelCoding) = 0;
-        virtual void setConnectorTypeC(bool bTypeC) = 0;
         virtual void setUSBCCableIDInfo(NV0073_CTRL_DP_USBC_CABLEID_INFO *cableIDInfo) = 0;
         virtual void setCableVconnSourceUnknown() = 0;
+        virtual bool isCableIdHandshakeCompleted() = 0;
+
+        virtual AuxRetry::status readLegacyIrqBlock() = 0;
         virtual ~DPCDHAL() {}
     };
 
@@ -593,6 +616,7 @@ namespace DisplayPort
         bool      bMultistream;
         bool      bGpuFECSupported;
         bool      bLttprSupported;
+        bool      bPollingEnabledForDpMstDetection;
         bool      bBypassILREdpRevCheck;
         NvU32     overrideDpcdMaxLinkRate;
         NvU32     overrideDpcdRev;
@@ -656,6 +680,13 @@ namespace DisplayPort
 
             bool      extendedRxCapsPresent;                        // DPCD offset 000Eh [7] - Extended Receiver Capability present
 
+            //
+            // DPCD offset 00008h [0] (02208h [0] when extendedRxCapsPresent) -
+            // LOCAL_NATIVE_DISPLAYID_PRESENT. Sink advertises a Native DisplayID
+            // structure at DDC addresses A4h/A5h.
+            //
+            bool      bLocalNativeDisplayIdPresent;
+
             // DPCD Offset 2211h;
             unsigned  extendedSleepWakeTimeoutRequestMs;
             // DPCD Offset 0119h [0] - If we grant the extendedSleepWakeTimeoutRequest
@@ -679,9 +710,6 @@ namespace DisplayPort
                 // If all the LTTPRs supports FEC
                 bool      bFECSupported;
                 bool      bAuxlessALPMSupported;                    // DPCD offset F0009
-                // 0xE000D, DP Tunneling capabilities of DIA which acts as PHY Repeater
-                bool      bDpTunnelingSupported;
-                bool      bDpTunnelingBwAllocModeSupported;
             } repeaterCaps;
 
             struct
@@ -703,6 +731,11 @@ namespace DisplayPort
         // This is set by connectorImpl depending on the request from client/regkey
         bool bEnableDpTunnelBwAllocationSupport;
         bool bIsDpTunnelBwAllocationEnabled;                        // This is set to true after we succeed in enabling BW allocation
+        bool bIsIgnoreDiaLttprInterlaneAlignStatus;
+        bool bIsIgnoreDiaNonLttprCrDoneStatus;
+        bool bOverrideExtendedWakeCapsForDpTunneling;
+        bool bChunkedLttprCapsReadForDpTunneling;
+        bool bOverrideDpcdRevFromDia;
 
         struct
         {
@@ -741,7 +774,11 @@ namespace DisplayPort
                 //
                 bool linkStatusDirtied;
             } laneStatusIntr;
-
+            struct
+            {
+                bool receiverPort0InSync;
+                bool receiverPort1InSync;
+            } sinkStatus;                                           // DPCD offset 205
             struct
             {
                 bool testRequestTraining;                          // DPCD offset 218
@@ -785,7 +822,12 @@ namespace DisplayPort
         : bus(bus), timer(timer), bGrantsPostLtRequest(false), uprequestEnable(false),
           upstreamIsSource(false), bMultistream(false), bGpuFECSupported(false),
           bBypassILREdpRevCheck(false), overrideDpcdMaxLinkRate(0),
-          overrideDpcdRev(0), gpuDPSupportedVersions(0)
+          overrideDpcdRev(0), gpuDPSupportedVersions(0),
+          bIsIgnoreDiaLttprInterlaneAlignStatus(false),
+          bIsIgnoreDiaNonLttprCrDoneStatus(false),
+          bOverrideExtendedWakeCapsForDpTunneling(false),
+          bChunkedLttprCapsReadForDpTunneling(false),
+          bOverrideDpcdRevFromDia(false)
         {
             // start with default caps.
             dpcdOffline = true;
@@ -827,6 +869,7 @@ namespace DisplayPort
         }
 
         void updateDPCDOffline();
+        void updateDPCDOfflineRetryOnNack();
         bool auxAccessAvailable();
 
         void setPC2Disabled(bool disabled)
@@ -838,6 +881,17 @@ namespace DisplayPort
         {
             bLttprSupported = isLttprSupported;
         }
+
+        void setPollingEnabledForDpMstDetection(bool bEnable)
+        {
+            bPollingEnabledForDpMstDetection = bEnable;
+        }
+
+        bool isPollingEnabledForDpMstDetection()
+        {
+            return bPollingEnabledForDpMstDetection;
+        }
+
 
         bool isPC2Disabled()
         {
@@ -884,6 +938,12 @@ namespace DisplayPort
         virtual bool getNoLinkTraining()
         {
             return caps.noLinkTraining;
+        }
+
+        // DPCD offset 00008h [0] / 02208h [0]
+        virtual bool getLocalNativeDisplayIdPresent()
+        {
+            return caps.bLocalNativeDisplayIdPresent;
         }
 
         virtual unsigned getPhyRepeaterCount()
@@ -1129,7 +1189,7 @@ namespace DisplayPort
         void readLTTPRLinkStatus(NvS32 rxIndex, NvU8 *buffer);
         void resetIntrLaneStatus();
 
-        void fetchLinkStatusESI();
+        virtual void fetchLinkStatusESI();
         void fetchLinkStatusLegacy();
 
         virtual bool readTraining(NvU8* voltageSwingLane,  NvU8* preemphasisLane,
@@ -1400,6 +1460,8 @@ namespace DisplayPort
         // To clear pending message {DOWN_REP/UP_REQ} and reply true if existed.
         virtual bool clearPendingMsg();
 
+        virtual bool clearPendingServiceIrqs();
+
         virtual bool isMessagingEnabled();
 
         virtual void setIndexedLinkrateEnabled(bool val)
@@ -1472,14 +1534,52 @@ namespace DisplayPort
         virtual TriState getDpTunnelBwRequestStatus();
         virtual bool     setDpTunnelBwAllocation(bool bEnable);
 
-        virtual void     enableDpTunnelingBwAllocationSupport()
+        virtual bool isDpInTunnelingSupported()
         {
-            bEnableDpTunnelBwAllocationSupport = true;
+            return caps.dpInTunnelingCaps.bIsSupported;
+        }
+
+        virtual bool isDpInTunnelingPanelReplayOptimizationSupported()
+        {
+            return caps.dpInTunnelingCaps.bIsPanelReplayOptimizationSupported;
+        }
+        virtual bool isDpInTunnelingBwAllocationSupported()
+        {
+            return caps.dpInTunnelingCaps.bIsBwAllocationSupported;
+        }
+        virtual void setDpTunnelingBwAllocationSupport(bool bEnable)
+        {
+            bEnableDpTunnelBwAllocationSupport = bEnable;
         }
 
         virtual bool isDpTunnelBwAllocationEnabled()
         {
             return bIsDpTunnelBwAllocationEnabled;
+        }
+
+        virtual void setIgnoreDiaLttprInterlaneAlignStatus()
+        {
+            bIsIgnoreDiaLttprInterlaneAlignStatus = true;
+        }
+
+        virtual void setIgnoreDiaNonLttprCrDoneStatus()
+        {
+            bIsIgnoreDiaNonLttprCrDoneStatus = true;
+        }
+
+        virtual void setOverrideExtendedWakeCapsForDpTunneling()
+        {
+            bOverrideExtendedWakeCapsForDpTunneling = true;
+        }
+
+        virtual void setChunkedLttprCapsReadForDpTunneling()
+        {
+            bChunkedLttprCapsReadForDpTunneling = true;
+        }
+
+        virtual void setOverrideDpcdRevFromDia()
+        {
+            bOverrideDpcdRevFromDia = true;
         }
 
         bool getDpTunnelEstimatedBw(NvU8 &estimatedBw);
@@ -1500,8 +1600,12 @@ namespace DisplayPort
         virtual void initialize(){}
         virtual AuxRetry::status setMainLinkChannelCoding(MainLinkChannelCoding channelCoding){ return AuxRetry::ack; }
         virtual MainLinkChannelCoding getMainLinkChannelCoding() { return ChannelCoding8B10B; }
-        virtual void setConnectorTypeC(bool bTypeC) {};
+        virtual void setConnectorTypeC(bool bTypeC) { return; }
         virtual void setUSBCCableIDInfo(NV0073_CTRL_DP_USBC_CABLEID_INFO *cableIDInfo) {}
+        virtual bool isCableIdHandshakeCompleted() { return false; }
+
+        virtual AuxRetry::status readLegacyIrqBlock();
+
     };
 
 }

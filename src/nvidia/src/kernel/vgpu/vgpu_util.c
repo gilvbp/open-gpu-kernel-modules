@@ -29,7 +29,6 @@
 //******************************************************************************
 
 #include "core/core.h"
-#include "os/os.h"
 #include "gpu/gpu.h"
 #include "gpu/device/device.h"
 #include "vgpu/dev_vgpu.h"
@@ -51,7 +50,6 @@ void vgpuFreeSysmemPfnBitMapNode(VGPU_SYSMEM_PFN_BITMAP_NODE_P node)
     {
         memdescUnmapOld(node->pMemDesc_sysmemPfnMap,
                         memdescGetFlag(node->pMemDesc_sysmemPfnMap, MEMDESC_FLAGS_KERNEL_MODE),
-                        osGetCurrentProcess(),
                         (void *)node->sysmemPfnMap,
                         (void *)node->sysmemPfnMap_priv);
 
@@ -215,7 +213,7 @@ NV_STATUS vgpuAllocSysmemPfnBitMapNode(OBJGPU *pGpu, VGPU_SYSMEM_PFN_BITMAP_NODE
     }
 
     // Add pointer to the node in bitmapNodes array at input index for faster lookups
-    vgpuSysmemPfnInfo.bitmapNodes[index] = *node;
+    vgpuSysmemPfnInfo.pBitmapNodes[index] = *node;
 
 done:
     if (status != NV_OK)
@@ -360,7 +358,7 @@ static NV_STATUS _updateSysmemPfnBitMap
 
     if (bitmapNodeIndex < listCount(&(vgpuSysmemPfnInfo.listVgpuSysmemPfnBitmapHead)))
     {
-        node = vgpuSysmemPfnInfo.bitmapNodes[bitmapNodeIndex];
+        node = vgpuSysmemPfnInfo.pBitmapNodes[bitmapNodeIndex];
     }
 
     if (node)

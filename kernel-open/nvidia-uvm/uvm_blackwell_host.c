@@ -1,5 +1,5 @@
 /*******************************************************************************
-    Copyright (c) 2024 NVIDIA Corporation
+    Copyright (c) 2024-2026 NVIDIA Corporation
 
     Permission is hereby granted, free of charge, to any person obtaining a copy
     of this software and associated documentation files (the "Software"), to
@@ -25,6 +25,9 @@
 #include "uvm_push.h"
 #include "uvm_push_macros.h"
 #include "clc96f.h"
+#include "uvm_global.h"
+#include "uvm_user_channel.h"
+#include "hwref/blackwell/gb100/dev_runlist.h"
 
 // TODO: Bug 3210931: Rename HOST references and files to ESCHED.
 
@@ -176,6 +179,26 @@ void uvm_hal_blackwell_host_tlb_invalidate_va(uvm_push_t *push,
                                HWVALUE(C96F, MEM_OP_D, TLB_INVALIDATE_PDB_ADDR_HI, pdb_hi));
 }
 
+void uvm_hal_blackwell_host_tlb_invalidate_phys(uvm_push_t *push)
+{
+    // There is no specific mechanism to invalidate only physical translations,
+    // nor per-address physical translations. The only mechanism is to
+    // invalidate all PDBs and all VAs, which will also wipe out all physical
+    // entries for the GFID.
+    //
+    // NVLINK and GPC clients do not make physical requests, so their TLBs
+    // cannot cache GPAs and we can skip them in the invalidate.
+    NV_PUSH_4U(C96F, MEM_OP_A, HWCONST(C96F, MEM_OP_A, TLB_INVALIDATE_SYSMEMBAR, DIS) |
+                               HWCONST(C96F, MEM_OP_A, TLB_INVALIDATE_INVAL_SCOPE, NON_LINK_TLBS),
+                     MEM_OP_B, 0,
+                     MEM_OP_C, HWCONST(C96F, MEM_OP_C, TLB_INVALIDATE_PDB, ALL) |
+                               HWCONST(C96F, MEM_OP_C, TLB_INVALIDATE_GPC, DISABLE) |
+                               HWCONST(C96F, MEM_OP_C, TLB_INVALIDATE_REPLAY, NONE) |
+                               HWCONST(C96F, MEM_OP_C, TLB_INVALIDATE_ACK_TYPE, NONE) |
+                               HWCONST(C96F, MEM_OP_C, TLB_INVALIDATE_PAGE_TABLE_LEVEL, ALL),
+                     MEM_OP_D, HWCONST(C96F, MEM_OP_D, OPERATION, MMU_TLB_INVALIDATE));
+}
+
 void uvm_hal_blackwell_host_tlb_invalidate_test(uvm_push_t *push,
                                                 uvm_gpu_phys_address_t pdb,
                                                 UVM_TEST_INVALIDATE_TLB_PARAMS *params)
@@ -255,12 +278,57 @@ void uvm_hal_blackwell_host_tlb_invalidate_test(uvm_push_t *push,
     }
 }
 
+void uvm_hal_blackwell_host_tlb_flush_prefetch(uvm_push_t *push)
+{
+    // We don't need to invalidate lines, but we need the invalidate to not be
+    // ignored in order to flush out pending prefetch fills from SYS clients.
+    // That means invalidating a bound PDB with a dummy VA.
+    NvU32 aperture_value;
+    uvm_gpu_t *gpu = uvm_push_get_gpu(push);
+    uvm_gpu_phys_address_t pdb;
+    NvU32 va_lo = 0;
+    NvU32 va_hi = 0;
+    NvU32 pdb_lo;
+    NvU32 pdb_hi;
+
+    // There is no PDB at this point so we must invalidate the entire tlb.
+    if (!gpu->address_space_tree.root)
+        return uvm_hal_blackwell_host_tlb_invalidate_phys(push);
+
+    pdb = uvm_page_tree_pdb_address(&gpu->address_space_tree);
+
+    if (pdb.aperture == UVM_APERTURE_VID)
+        aperture_value = HWCONST(C96F, MEM_OP_C, TLB_INVALIDATE_PDB_APERTURE, VID_MEM);
+    else
+        aperture_value = HWCONST(C96F, MEM_OP_C, TLB_INVALIDATE_PDB_APERTURE, SYS_MEM_COHERENT);
+
+    UVM_ASSERT_MSG(IS_ALIGNED(pdb.address, 1 << 12), "pdb 0x%llx\n", pdb.address);
+    pdb.address >>= 12;
+
+    pdb_lo = pdb.address & HWMASK(C96F, MEM_OP_C, TLB_INVALIDATE_PDB_ADDR_LO);
+    pdb_hi = pdb.address >> HWSIZE(C96F, MEM_OP_C, TLB_INVALIDATE_PDB_ADDR_LO);
+
+    NV_PUSH_4U(C96F, MEM_OP_A, HWCONST(C96F, MEM_OP_A, TLB_INVALIDATE_SYSMEMBAR, DIS) |
+                               HWVALUE(C96F, MEM_OP_A, TLB_INVALIDATE_TARGET_ADDR_LO, va_lo),
+                     MEM_OP_B, HWVALUE(C96F, MEM_OP_B, TLB_INVALIDATE_TARGET_ADDR_HI, va_hi),
+                     MEM_OP_C, HWCONST(C96F, MEM_OP_C, TLB_INVALIDATE_PDB, ONE) |
+                               HWCONST(C96F, MEM_OP_C, TLB_INVALIDATE_GPC, DISABLE) |
+                               HWCONST(C96F, MEM_OP_C, TLB_INVALIDATE_REPLAY, NONE) |
+                               HWCONST(C96F, MEM_OP_C, TLB_INVALIDATE_ACK_TYPE, NONE) |
+                               HWCONST(C96F, MEM_OP_C, TLB_INVALIDATE_PAGE_TABLE_LEVEL, PTE_ONLY) |
+                               aperture_value |
+                               HWVALUE(C96F, MEM_OP_C, TLB_INVALIDATE_PDB_ADDR_LO, pdb_lo),
+                     MEM_OP_D, HWCONST(C96F, MEM_OP_D, OPERATION, MMU_TLB_INVALIDATE_TARGETED) |
+                               HWVALUE(C96F, MEM_OP_D, TLB_INVALIDATE_PDB_ADDR_HI, pdb_hi));
+}
+
 uvm_access_counter_clear_op_t
 uvm_hal_blackwell_access_counter_query_clear_op_gb100(uvm_parent_gpu_t *parent_gpu,
                                                       uvm_access_counter_buffer_entry_t **buffer_entries,
                                                       NvU32 num_entries)
 {
-    if (parent_gpu->rm_info.accessCntrBufferCount > 1) {
+    if (parent_gpu->rm_info.gpuArch == NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_GB100 &&
+        parent_gpu->rm_info.accessCntrBufferCount > 1) {
         NvU32 i;
 
         for (i = 0; i < num_entries; i++) {
@@ -281,4 +349,90 @@ uvm_hal_blackwell_access_counter_query_clear_op_gb20x(uvm_parent_gpu_t *parent_g
                                                       NvU32 num_entries)
 {
     return UVM_ACCESS_COUNTER_CLEAR_OP_TARGETED;
+}
+
+void uvm_hal_blackwell_host_l2_invalidate(uvm_push_t *push, uvm_aperture_t aperture)
+{
+    uvm_gpu_t *gpu = uvm_push_get_gpu(push);
+    NvU32 aperture_value;
+
+    if (!gpu->parent->is_integrated_gpu)
+        return uvm_hal_ampere_host_l2_invalidate(push, aperture);
+
+    switch (aperture) {
+        case UVM_APERTURE_SYS:
+            aperture_value = HWCONST(C96F, MEM_OP_D, OPERATION, L2_SYSMEM_NCOH_INVALIDATE);
+            break;
+        default:
+            UVM_ASSERT_MSG(false, "Invalid aperture_type %d\n", aperture);
+            return;
+    }
+
+    // First sysmembar
+    uvm_hal_membar(gpu, push, UVM_MEMBAR_SYS);
+
+    // Flush dirty
+    NV_PUSH_4U(C96F, MEM_OP_A, 0,
+                     MEM_OP_B, 0,
+                     MEM_OP_C, 0,
+                     MEM_OP_D, HWCONST(C96F, MEM_OP_D, OPERATION, L2_FLUSH_DIRTY));
+
+    // Invalidate
+    NV_PUSH_4U(C96F, MEM_OP_A, 0,
+                     MEM_OP_B, 0,
+                     MEM_OP_C, 0,
+                     MEM_OP_D, aperture_value);
+
+    // Final sysmembar
+    uvm_hal_membar(gpu, push, UVM_MEMBAR_SYS);
+}
+
+// Blackwell+ virtualizes the runlist ID, and therefore the token never changes.
+
+void uvm_hal_blackwell_host_clear_faulted_channel_register(uvm_user_channel_t *user_channel,
+                                                        const uvm_fault_buffer_entry_t *fault)
+{
+    uvm_spin_loop_t spin;
+    NvU32 channel_faulted_mask = 0;
+    NvU32 clear_type_value = 0;
+
+    UVM_ASSERT(!user_channel->gpu->parent->has_clear_faulted_channel_method);
+
+    if (fault->fault_source.mmu_engine_type == UVM_MMU_ENGINE_TYPE_HOST) {
+        clear_type_value = NV_CHRAM_CHANNEL_UPDATE_RESET_PBDMA_FAULTED;
+        channel_faulted_mask = HWCONST(_CHRAM, CHANNEL, PBDMA_FAULTED, TRUE);
+    }
+    else if (fault->fault_source.mmu_engine_type == UVM_MMU_ENGINE_TYPE_CE) {
+        clear_type_value = NV_CHRAM_CHANNEL_UPDATE_RESET_ENG_FAULTED;
+        channel_faulted_mask = HWCONST(_CHRAM, CHANNEL, ENG_FAULTED, TRUE);
+    }
+    else {
+        UVM_ASSERT_MSG(false, "Unsupported MMU engine type %s\n",
+                       uvm_mmu_engine_type_string(fault->fault_source.mmu_engine_type));
+    }
+
+    // Wait for the channel to have the FAULTED bit set as this can race with
+    // interrupt notification
+    UVM_SPIN_WHILE(!(UVM_GPU_READ_ONCE(*user_channel->chram_channel_register) & channel_faulted_mask), &spin);
+
+    UVM_GPU_WRITE_ONCE(*user_channel->chram_channel_register, clear_type_value);
+    wmb();
+
+    UVM_GPU_WRITE_ONCE(*user_channel->work_submission_offset, user_channel->work_submission_token);
+}
+
+void uvm_hal_blackwell_host_write_gpu_put(uvm_channel_t *channel, NvU32 gpu_put)
+{
+    // We need to add a BAR1 read if GPPut is located in sysmem. This
+    // guarantees that any in-flight BAR1 writes from the CPU will have reached
+    // the GPU by the time the GPU reads the updated GPPut. Read the provided
+    // BAR1 mapping in channel_info.
+    if (channel->channel_info.dummyBar1Mapping)
+        UVM_GPU_READ_ONCE(*channel->channel_info.dummyBar1Mapping);
+
+    UVM_GPU_WRITE_ONCE(*channel->channel_info.gpPut, gpu_put);
+
+    wmb();
+
+    UVM_GPU_WRITE_ONCE(*channel->channel_info.workSubmissionOffset, channel->channel_info.workSubmissionToken);
 }

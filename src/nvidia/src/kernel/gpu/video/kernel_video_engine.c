@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -28,6 +28,7 @@
 #include "kernel/os/os.h"
 #include "kernel/virtualization/hypervisor/hypervisor.h"
 #include "nvrm_registry.h"
+#include "ctrl/ctrla080.h"
 #include "vgpu/sdk-structures.h"
 
 KernelVideoEngine *
@@ -53,21 +54,28 @@ kvidengIsVideoTraceLogSupported_IMPL
     OBJGPU *pGpu
 )
 {
-    NvBool bSupported = !hypervisorIsVgxHyper() &&
-                        !gpuIsSriovEnabled(pGpu) &&
-                        !RMCFG_FEATURE_MODS_FEATURES &&
+    NvBool bSupported = !RMCFG_FEATURE_MODS_FEATURES &&
                         !IS_SIMULATION(pGpu);
 
     bSupported &= !gpuIsCCFeatureEnabled(pGpu);
 
     if (IS_VIRTUAL(pGpu))
     {
-        // ensure profiling capability is enabled
+        // ensure profiling or video tracing capability is enabled
         // only full SRIOV platforms is supported
         VGPU_STATIC_INFO *pVSI = GPU_GET_STATIC_INFO(pGpu);
         bSupported &= (pVSI != NULL) &&
-                      pVSI->vgpuStaticProperties.bProfilingTracingEnabled &&
+                      (pVSI->vgpuStaticProperties.bProfilingTracingEnabled ||
+                       FLD_TEST_DRF(A080, _CTRL_CMD_VGPU_GET_CONFIG,
+                                    _PARAMS_VGPU_DEV_CAPS_VIDEO_TRACE_ENABLED,
+                                    _TRUE,
+                                    pVSI->vgpuConfig.vgpuDeviceCapsBits)) &&
                       IS_VIRTUAL_WITH_FULL_SRIOV(pGpu);
+    }
+
+    if (hypervisorIsVgxHyper())
+    {
+        bSupported = NV_FALSE;
     }
 
     if (pGpu->kernelVideoEngines[0] != NULL)
@@ -174,7 +182,7 @@ NV_STATUS kvidengInitLogging_KERNEL
     /*!
      * Random number generator used for generate noisy timestamp
      */
-    seed = osGetCurrentTick();
+    seed = osGetMonotonicTimeNs();
     pKernelVideoEngine->videoTraceInfo.pVideoLogPrng = portCryptoPseudoRandomGeneratorCreate(seed);
 
     pKernelVideoEngine->bVideoTraceEnabled = NV_TRUE;

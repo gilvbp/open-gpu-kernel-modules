@@ -48,7 +48,8 @@ typedef const void *(*MmuTraceCbGetFmtPde)(const void *pFmt, const MMU_FMT_LEVEL
                                            NvU32 sublevel);
 typedef const void *(*MmuTraceCbGetFmtPte)(const void *pFmt);
 typedef NvU64 (*MmuTraceCbGetPdePa)(OBJGPU *pGpu, const void *pFmtPde, const MMU_ENTRY *pPde);
-typedef NvU64 (*MmuTraceCbGetPtePa)(OBJGPU *pGpu, const void *pFmtPte, const MMU_ENTRY *pPte);
+typedef NvU64 (*MmuTraceCbGetPtePa)(OBJGPU *pGpu, const void *pFmtPte,
+                                    const MMU_FMT_LEVEL *pFmtLevel, const MMU_ENTRY *pPte);
 typedef void (*MmuTraceCbPrintPdb)(OBJGPU *pGpu, OBJVASPACE *pVAS, NvU64 va,
                                    NvU64 vaLimit);
 typedef void (*MmuTraceCbPrintPde)(OBJGPU *pGpu, const void *pFmt, const MMU_FMT_LEVEL *pFmtLevel,
@@ -65,11 +66,9 @@ typedef NvU32 (*MmuTraceCbSwToHwLevel)(const void *pFmt, NvU32 level);
 
 typedef enum
 {
-    MMU_TRACE_MODE_TRACE         = 0,
     MMU_TRACE_MODE_TRACE_VERBOSE = 1,
     MMU_TRACE_MODE_TRANSLATE     = 2,
-    MMU_TRACE_MODE_VALIDATE      = 3,
-    MMU_TRACE_MODE_DUMP_RANGE    = 4
+    MMU_TRACE_MODE_DUMP_RANGE    = 3
 } MMU_TRACE_MODE, *PMMU_TRACE_MODE;
 
 typedef struct
@@ -78,7 +77,6 @@ typedef struct
     NvU32                                      aperture;
     NvBool                                     valid;
     NV83DE_CTRL_DEBUG_GET_MAPPINGS_PARAMETERS *pMapParams;
-    NvU64                                      validateCount;
 } MMU_TRACE_ARG, *PMMU_TRACE_ARG;
 
 typedef struct
@@ -89,7 +87,7 @@ typedef struct
     PMMU_TRACE_ARG                     pArg;
 } MMU_TRACE_PARAM, *PMMU_TRACE_PARAM;
 
-typedef struct
+typedef struct MMU_TRACE_CALLBACKS
 {
     MmuTraceCbIsPte          isPte;
     MmuTraceCbGetFmtPde      getFmtPde;

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -20,7 +20,7 @@
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  * DEALINGS IN THE SOFTWARE.
  */
-
+#include "class/cl003e.h"
 #include "class/cl0040.h" /* NV01_MEMORY_LOCAL_USER */
 #include "class/cl84a0.h" /* NV01_MEMORY_LIST_XXX */
 #include "class/cl00b1.h" /* NV01_MEMORY_HW_RESOURCES */
@@ -227,50 +227,165 @@ gpuGetByHandle
     return gpuGetByRef(pResourceRef, pbBroadcast, ppGpu);
 }
 
+static Subdevice **
+_allocSubdevBackRefArray
+(
+    OBJGPU *pGpu,
+    NvU32 newSize,
+    Subdevice **oldArray,
+    NvU32 oldSize
+)
+{
+    Subdevice **newArray;
+
+    // temporarily release spinlock to allocate memory at lower IRQL
+    portSyncSpinlockRelease(pGpu->pSubdeviceBackReferencesLock);
+
+    newArray = portMemAllocNonPaged(newSize);
+    if (newArray == NULL)
+        return NULL;
+
+    // copy old data if expanding an existing array
+    if (oldArray != NULL && oldSize > 0)
+    {
+        portMemCopy(newArray, newSize, oldArray, oldSize);
+    }
+
+    portSyncSpinlockAcquire(pGpu->pSubdeviceBackReferencesLock);
+
+    return newArray;
+}
+
 NV_STATUS gpuRegisterSubdevice_IMPL(OBJGPU *pGpu, Subdevice *pSubdevice)
 {
-    const NvU32 initialSize = 32;
+    const NvU32 initialCount = 32;
     const NvU32 expansionFactor = 2;
+    Subdevice **pArrayToFree = NULL;
+    NV_STATUS status = NV_OK;
 
+    //
+    // the GPU lock should already be held, but we need to synchronize with
+    // lockless notifications from work items
+    //
+    portSyncSpinlockAcquire(pGpu->pSubdeviceBackReferencesLock);
+
+    // first try to find a hole in the existing array to reuse.
+    for (NvU32 i = 0; i < pGpu->numSubdeviceBackReferences; i++)
+    {
+        if (pGpu->pSubdeviceBackReferences[i] == NULL)
+        {
+            pGpu->pSubdeviceBackReferences[i] = pSubdevice;
+            goto done;
+        }
+    }
+
+    //
+    // check if we need to allocate memory
+    // note that _allocSubdevBackRefArray temporarily drops the spinlock and
+    // this function is doing thurough checking after it's re-acquired, but the
+    // checks are a bit overkill because the GPU lock currently protects all
+    // writes to this array anyway (the spinlock is for synchronising with
+    // notifications)
+    //
     if (pGpu->numSubdeviceBackReferences == pGpu->maxSubdeviceBackReferences)
     {
-        if (pGpu->pSubdeviceBackReferences == NULL)
+        Subdevice **newArray;
+        Subdevice **oldArray = pGpu->pSubdeviceBackReferences;
+
+        if (oldArray == NULL)
         {
-            pGpu->pSubdeviceBackReferences = portMemAllocNonPaged(initialSize * sizeof(Subdevice*));
+            const NvU32 newSize = initialCount * sizeof(Subdevice*);
+
+            newArray = _allocSubdevBackRefArray(pGpu, newSize, NULL, 0);
+            if (newArray == NULL)
+            {
+                status = NV_ERR_NO_MEMORY;
+                goto done;
+            }
+
             if (pGpu->pSubdeviceBackReferences == NULL)
-                return NV_ERR_NO_MEMORY;
-            pGpu->maxSubdeviceBackReferences = initialSize;
+            {
+                pGpu->pSubdeviceBackReferences = newArray;
+                pGpu->maxSubdeviceBackReferences = initialCount;
+            }
+            else
+            {
+                // should not happen, but if it does we don't need it anymore
+                pArrayToFree = newArray;
+            }
         }
         else
         {
-            const NvU32 newSize = expansionFactor * pGpu->maxSubdeviceBackReferences * sizeof(Subdevice*);
-            Subdevice **newArray = portMemAllocNonPaged(newSize);
-            if (newArray == NULL)
-                return NV_ERR_NO_MEMORY;
+            const NvU32 oldSize = pGpu->maxSubdeviceBackReferences * sizeof(Subdevice*);
+            const NvU32 newSize = expansionFactor * oldSize;
 
-            portMemCopy(newArray, newSize, pGpu->pSubdeviceBackReferences, pGpu->maxSubdeviceBackReferences * sizeof(Subdevice*));
-            portMemFree(pGpu->pSubdeviceBackReferences);
-            pGpu->pSubdeviceBackReferences = newArray;
-            pGpu->maxSubdeviceBackReferences *= expansionFactor;
+            newArray = _allocSubdevBackRefArray(pGpu, newSize, oldArray, oldSize);
+            if (newArray == NULL)
+            {
+                status = NV_ERR_NO_MEMORY;
+                goto done;
+            }
+
+            if (pGpu->pSubdeviceBackReferences == oldArray)
+            {
+                pGpu->pSubdeviceBackReferences = newArray;
+                pGpu->maxSubdeviceBackReferences *= expansionFactor;
+                pArrayToFree = oldArray;
+            }
+            else
+            {
+                // should not happen, but if it does we don't need it anymore
+                pArrayToFree = newArray;
+            }
         }
+        NV_ASSERT_OR_ELSE(pGpu->numSubdeviceBackReferences < pGpu->maxSubdeviceBackReferences,
+            status = NV_ERR_INSUFFICIENT_RESOURCES; goto done);
     }
+
+    // insert at the end, numSubdeviceBackReferences is the high-water mark
     pGpu->pSubdeviceBackReferences[pGpu->numSubdeviceBackReferences++] = pSubdevice;
-    return NV_OK;
+
+  done:
+    portSyncSpinlockRelease(pGpu->pSubdeviceBackReferencesLock);
+    portMemFree(pArrayToFree);
+
+    return status;
 }
 
 void gpuUnregisterSubdevice_IMPL(OBJGPU *pGpu, Subdevice *pSubdevice)
 {
     NvU32 i;
+
+    if (pGpu->pSubdeviceBackReferencesLock == NULL)
+    {
+        NV_ASSERT_FAILED("GPU is not fully constructed!");
+        return;
+    }
+
+    portSyncSpinlockAcquire(pGpu->pSubdeviceBackReferencesLock);
+
     for (i = 0; i < pGpu->numSubdeviceBackReferences; i++)
     {
         if (pGpu->pSubdeviceBackReferences[i] == pSubdevice)
         {
-            pGpu->numSubdeviceBackReferences--;
-            pGpu->pSubdeviceBackReferences[i] = pGpu->pSubdeviceBackReferences[pGpu->numSubdeviceBackReferences];
-            pGpu->pSubdeviceBackReferences[pGpu->numSubdeviceBackReferences] = NULL;
+            pGpu->pSubdeviceBackReferences[i] = NULL;
+
+            // maintain the high-water mark
+            if (i == pGpu->numSubdeviceBackReferences - 1)
+            {
+                while (pGpu->numSubdeviceBackReferences > 0 &&
+                       pGpu->pSubdeviceBackReferences[pGpu->numSubdeviceBackReferences - 1] == NULL)
+                {
+                    pGpu->numSubdeviceBackReferences--;
+                }
+            }
+
+            portSyncSpinlockRelease(pGpu->pSubdeviceBackReferencesLock);
             return;
         }
     }
+
+    portSyncSpinlockRelease(pGpu->pSubdeviceBackReferencesLock);
     NV_ASSERT_FAILED("Subdevice not found!");
 }
 
@@ -529,24 +644,39 @@ gpuNotifySubDeviceEvent_IMPL
         NV_ASSERT_OR_RETURN_VOID(!(pCurThread->flags & THREAD_STATE_FLAGS_IS_ISR_LOCKLESS));
     }
 
-    NV_ASSERT(notifyIndex < NV2080_NOTIFIERS_MAXCOUNT);
+    NV_ASSERT_OR_RETURN_VOID(notifyIndex < NV2080_NOTIFIERS_MAXCOUNT);
 
     // search notifiers with events hooked up for this gpu
     for (i = 0; i < pGpu->numSubdeviceBackReferences; i++)
     {
-        Subdevice *pSubdevice = pGpu->pSubdeviceBackReferences[i];
+        Subdevice *pSubdevice;
+        INotifier *pNotifier;
 
-        //
-        // We've seen cases where pSubdevice is NULL implying that the
-        // pSubdeviceBackReferences[] array is being modified during this loop.
-        // Adding a NULL pointer check here is only a stopgap. See bug 3892382.
-        //
-        NV_ASSERT_OR_RETURN_VOID(pSubdevice != NULL);
+        // get subdevice pointer and increment refcount while holding array lock
+        portSyncSpinlockAcquire(pGpu->pSubdeviceBackReferencesLock);
+        if (i >= pGpu->numSubdeviceBackReferences)
+        {
+            // index now out of bounds due to concurrent unregister - skip it
+            portSyncSpinlockRelease(pGpu->pSubdeviceBackReferencesLock);
+            continue;
+        }
+        pSubdevice = pGpu->pSubdeviceBackReferences[i];
+        if (pSubdevice != NULL)
+        {
+            portAtomicIncrementU32(&pSubdevice->notificationRefCount);
+        }
+        portSyncSpinlockRelease(pGpu->pSubdeviceBackReferencesLock);
 
-        INotifier *pNotifier = staticCast(pSubdevice, INotifier);
+        if (pSubdevice == NULL)
+            continue;
+
+        pNotifier = staticCast(pSubdevice, INotifier);
 
         if (inotifyGetNotificationShare(pNotifier) == NULL)
+        {
+            portAtomicDecrementU32(&pSubdevice->notificationRefCount);
             continue;
+        }
 
         GPU_RES_SET_THREAD_BC_STATE(pSubdevice);
 
@@ -565,12 +695,14 @@ gpuNotifySubDeviceEvent_IMPL
                                              &localInfo32,
                                              partitionAttributionId) != NV_OK)
             {
+                portAtomicDecrementU32(&pSubdevice->notificationRefCount);
                 continue;
             }
         }
 
         if (pSubdevice->notifyActions[localNotifyType] == NV2080_CTRL_EVENT_SET_NOTIFICATION_ACTION_DISABLE)
         {
+            portAtomicDecrementU32(&pSubdevice->notificationRefCount);
             continue;
         }
 
@@ -592,14 +724,10 @@ gpuNotifySubDeviceEvent_IMPL
         // reset if single shot notify action
         if (pSubdevice->notifyActions[localNotifyType] == NV2080_CTRL_EVENT_SET_NOTIFICATION_ACTION_SINGLE)
         {
-            if (notifyIndex == NV2080_NOTIFIERS_FIFO_EVENT_MTHD)
-            {
-                NV_ASSERT(pGpu->activeFifoEventMthdNotifiers);
-                pGpu->activeFifoEventMthdNotifiers--;
-            }
-
             pSubdevice->notifyActions[localNotifyType] = NV2080_CTRL_EVENT_SET_NOTIFICATION_ACTION_DISABLE;
         }
+
+        portAtomicDecrementU32(&pSubdevice->notificationRefCount);
     }
 }
 
@@ -686,6 +814,7 @@ _gpuConvertPid
     NvU32    *pNsPid
 )
 {
+
     if (pClient->pOsPidInfo != NULL)
         return osFindNsPid(pClient->pOsPidInfo, pNsPid);
 
@@ -875,6 +1004,32 @@ done:
     return NV_OK;
 }
 
+static NvBool _checkVidmemClassValidity(RsResourceRef   *pResourceRef, 
+                                        Memory          *pMemory)
+{ 
+    if ((pResourceRef->externalClassId == NV01_MEMORY_LOCAL_USER ||
+         pResourceRef->externalClassId == NV01_MEMORY_LIST_FBMEM ||
+         pResourceRef->externalClassId == NV01_MEMORY_LIST_OBJECT) &&
+         (pMemory->categoryClassId == NV01_MEMORY_LOCAL_USER)) 
+    {
+        return NV_TRUE;
+    }
+    return NV_FALSE;
+}
+
+static NvBool _checkSysMemClassValidity(RsResourceRef   *pResourceRef,
+                                        Memory          *pMemory)
+{
+    if ((pResourceRef->externalClassId == NV01_MEMORY_SYSTEM ||
+         pResourceRef->externalClassId == NV01_MEMORY_LIST_SYSTEM ||
+         pResourceRef->externalClassId == NV01_MEMORY_LIST_OBJECT) &&
+         (pMemory->categoryClassId == NV01_MEMORY_SYSTEM)) 
+    {
+        return NV_TRUE;
+    }
+    return NV_FALSE;
+}
+
 //
 // _gpuCollectMemInfo
 //
@@ -891,7 +1046,8 @@ _gpuCollectMemInfo
     Heap                                             *pTargetedHeap,
     NV2080_CTRL_GPU_PID_INFO_VIDEO_MEMORY_USAGE_DATA *pData,
     NvBool                                            bIsGuestProcess,
-    NvBool                                            bGlobalInfo
+    NvBool                                            bGlobalInfo,
+    NvBool                                            isZeroFb
 )
 {
     RS_ITERATOR      iter;
@@ -922,19 +1078,17 @@ _gpuCollectMemInfo
         //    type NVOS32_TYPE_UNUSED. So while calculating the per process FB
         //    usage, only consider the allocation if memory type is not
         //    NVOS32_TYPE_UNUSED.
-        if ((pResourceRef->externalClassId == NV01_MEMORY_LOCAL_USER ||
-                pResourceRef->externalClassId == NV01_MEMORY_LIST_FBMEM ||
-                pResourceRef->externalClassId == NV01_MEMORY_LIST_OBJECT ) &&
-            (pMemory->categoryClassId == NV01_MEMORY_LOCAL_USER) &&
-            (bGlobalInfo || (pMemory->pHeap == pTargetedHeap)) &&
-            (RES_GET_HANDLE(pMemory->pDevice) == hDevice) &&
-            (pMemory->pMemDesc != NULL) &&
-            ((!bIsGuestProcess && (!memdescGetFlag(pMemory->pMemDesc, MEMDESC_FLAGS_LIST_MEMORY))) ||
-             (bIsGuestProcess && (memdescGetFlag(pMemory->pMemDesc, MEMDESC_FLAGS_GUEST_ALLOCATED)) && (pMemory->Type != NVOS32_TYPE_UNUSED))))
+
+        if (((isZeroFb && _checkSysMemClassValidity(pResourceRef, pMemory)) || _checkVidmemClassValidity(pResourceRef, pMemory)) &&
+              (bGlobalInfo || (pMemory->pHeap == pTargetedHeap)) &&
+              (RES_GET_HANDLE(pMemory->pDevice) == hDevice) &&
+              (pMemory->pMemDesc != NULL) &&
+              ((!bIsGuestProcess && (!memdescGetFlag(pMemory->pMemDesc, MEMDESC_FLAGS_LIST_MEMORY))) ||
+               (bIsGuestProcess && (memdescGetFlag(pMemory->pMemDesc, MEMDESC_FLAGS_GUEST_ALLOCATED)) && (pMemory->Type != NVOS32_TYPE_UNUSED))))
         {
             NvBool bIsMemProtected = NV_FALSE;
 
-            bIsMemProtected = gpuIsCCorApmFeatureEnabled(pMemory->pMemDesc->pGpu) &&
+            bIsMemProtected = gpuIsCCFeatureEnabled(pMemory->pMemDesc->pGpu) &&
                               (pMemory->Flags & NVOS32_ALLOC_FLAGS_PROTECTED);
             if (bIsMemProtected)
             {
@@ -1088,7 +1242,7 @@ gpuFindClientInfoWithPidIterator_IMPL
                         // clients, RM needs to provide the unique list being used by the client
                         _gpuCollectMemInfo(hClient, hDevice, pHeap,
                                            &pData->vidMemUsage, ((subPid != 0) ? NV_TRUE : NV_FALSE),
-                                           bGlobalInfo);
+                                           bGlobalInfo, pGpu->pGpuArch->bGpuArchIsZeroFb);
                         break;
                     }
                     default:

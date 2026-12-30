@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2018-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -32,6 +32,7 @@
 
 #include "published/ampere/ga100/dev_fault.h"
 #include "published/ampere/ga100/dev_top.h"
+#include "published/ampere/ga100/dev_top_addendum.h"
 #include "published/ampere/ga100/dev_vm.h"
 
 
@@ -76,59 +77,6 @@ kgmmuSetTlbInvalidationScope_GA100
     return NV_OK;
 }
 
-/*!
- * @brief   Validates fabric base address.
- *
- * @param   pKernelGmmu
- * @param   fabricBaseAddr
- *
- * @returns On success, NV_OK.
- *          On failure, returns NV_ERR_XXX.
- */
-NV_STATUS
-kgmmuValidateFabricBaseAddress_GA100
-(
-    KernelGmmu *pKernelGmmu,
-    NvU64       fabricBaseAddr
-)
-{
-    OBJGPU        *pGpu = ENG_GET_GPU(pKernelGmmu);
-    MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
-    NvU64 fbSizeBytes;
-    NvU64 fbUpperLimit;
-
-    fbSizeBytes = pMemoryManager->Ram.fbTotalMemSizeMb << 20;
-
-    //
-    // Ampere SKUs will be paired with NVSwitches (Limerock) supporting 2K
-    // mapslots that can cover 64GB each. Make sure that the fabric base
-    // address being used is valid to cover whole frame buffer.
-    //
-
-    // Check if fabric address is aligned to mapslot size.
-    if (fabricBaseAddr & (NVBIT64(36) - 1))
-    {
-        return NV_ERR_INVALID_ARGUMENT;
-    }
-
-    // Align fbSize to mapslot size.
-    fbSizeBytes = RM_ALIGN_UP(fbSizeBytes, NVBIT64(36));
-
-    // Check for integer overflow
-    if (!portSafeAddU64(fabricBaseAddr, fbSizeBytes, &fbUpperLimit))
-    {
-        return NV_ERR_INVALID_ARGUMENT;
-    }
-
-    // Make sure the address range doesn't go beyond the limit, (2K * 64GB).
-    if (fbUpperLimit > NVBIT64(47))
-    {
-        return NV_ERR_INVALID_ARGUMENT;
-    }
-
-    return NV_OK;
-}
-
 static NV_STATUS
 kgmmuSetupWarForBug2720120FmtFamily_GA100
 (
@@ -166,7 +114,7 @@ kgmmuSetupWarForBug2720120FmtFamily_GA100
                                          kgmmuGetPTEAperture(pKernelGmmu),
                                          kgmmuGetPTEAttr(pKernelGmmu), 0));
 
-    memdescTagAlloc(status, NV_FB_ALLOC_RM_INTERNAL_OWNER_WAR_PT, 
+    memdescTagAlloc(status, NV_FB_ALLOC_RM_INTERNAL_OWNER_WAR_PT,
                     pKernelGmmu->pWarSmallPageTable);
     NV_ASSERT_OK_OR_GOTO(status, status, failed);
 
@@ -185,7 +133,7 @@ kgmmuSetupWarForBug2720120FmtFamily_GA100
                              pFam->bug2720120WarPde0.v8);
         gmmuFieldSetAddress(gmmuFmtPdePhysAddrFld(pPde0Fmt, aperture),
                              kgmmuEncodePhysAddr(pKernelGmmu, aperture,
-                                     memdescGetPhysAddr(pKernelGmmu->pWarSmallPageTable,
+                                     memdescGetPtePhysAddr(pKernelGmmu->pWarSmallPageTable,
                                                         AT_GPU, 0),
                                      NVLINK_INVALID_FABRIC_ADDR),
                              pFam->bug2720120WarPde0.v8);
@@ -201,7 +149,7 @@ kgmmuSetupWarForBug2720120FmtFamily_GA100
                                                kgmmuGetPTEAperture(pKernelGmmu),
                                                kgmmuGetPTEAttr(pKernelGmmu), 0), failed);
 
-    memdescTagAlloc(status, NV_FB_ALLOC_RM_INTERNAL_OWNER_WAR_PD, 
+    memdescTagAlloc(status, NV_FB_ALLOC_RM_INTERNAL_OWNER_WAR_PD,
                     pKernelGmmu->pWarPageDirectory0);
     NV_ASSERT_OK_OR_GOTO(status, status, failed);
 
@@ -227,7 +175,7 @@ kgmmuSetupWarForBug2720120FmtFamily_GA100
                              pFam->bug2720120WarPde1.v8);
         gmmuFieldSetAddress(gmmuFmtPdePhysAddrFld(pPde1Fmt, aperture),
                              kgmmuEncodePhysAddr(pKernelGmmu, aperture,
-                                     memdescGetPhysAddr(pKernelGmmu->pWarPageDirectory0,
+                                     memdescGetPtePhysAddr(pKernelGmmu->pWarPageDirectory0,
                                                         AT_GPU, 0),
                                      NVLINK_INVALID_FABRIC_ADDR),
                              pFam->bug2720120WarPde1.v8);
@@ -272,7 +220,7 @@ kgmmuInitCeMmuFaultIdRange_GA100
 
     for (i = 0; i < pGpu->numDeviceInfoEntries; i++)
     {
-        if (pGpu->pDeviceInfoTable[i].typeEnum == NV_PTOP_DEVICE_INFO2_DEV_TYPE_ENUM_LCE)
+        if (pGpu->pDeviceInfoTable[i].typeEnum == NV_PTOP_ZB_DEVICE_INFO_DEV_TYPE_ENUM_LCE)
         {
             minMmuFaultId = NV_MIN(minMmuFaultId, pGpu->pDeviceInfoTable[i].faultId);
             maxMmuFaultId = NV_MAX(maxMmuFaultId, pGpu->pDeviceInfoTable[i].faultId);
@@ -376,30 +324,50 @@ kgmmuServiceMmuFault_GA100
     FIFO_MMU_EXCEPTION_DATA *pMmuExceptionData
 )
 {
+    NV_STATUS status = NV_OK;
+    NvBool bPoison = NV_FALSE;
+
     MMU_FAULT_BUFFER_ENTRY *pParsedFaultEntry = KERNEL_POINTER_FROM_NvP64(MMU_FAULT_BUFFER_ENTRY *, pParsedFaultInfo);
 
     //  If FLA fault do not reset channel
     if (pParsedFaultEntry->mmuFaultEngineId == NV_PFAULT_MMU_ENG_ID_FLA)
     {
-        if (pKernelGmmu->bReportFlaTranslationXid)
-        {
-            nvErrorLog_va((void *)pGpu,
-                DESTINATION_FLA_TRANSLATION_ERROR,
-                "FLA Fault: inst:0x%x dev:0x%x subdev:0x%x, faulted @ 0x%x_%08x. Fault is of type %s %s",
-                gpuGetInstance(pGpu),
-                gpuGetDeviceInstance(pGpu),
-                pGpu->subdeviceInstance,
-                pMmuExceptionData->addrHi,
-                pMmuExceptionData->addrLo,
-                kgmmuGetFaultTypeString_HAL(pKernelGmmu, pMmuExceptionData->faultType),
-                kfifoGetFaultAccessTypeString_HAL(pGpu, GPU_GET_KERNEL_FIFO(pGpu),
-                    pMmuExceptionData->accessType));
-        }
+        bPoison = pMmuExceptionData->faultType == NV_PFAULT_FAULT_TYPE_POISONED;
 
-        return NV_OK;
+        nvErrorLog_va((void *)pGpu,
+            bPoison ? REMOTE_TRANSLATION_POISON_ERROR : NVLINK_REMOTE_TRANSLATION_ERROR,
+            "NVLink remote translation %serror: faulted @ 0x%x_%08x. Fault is of type %s %s",
+            bPoison ? "poison " : "",
+            pMmuExceptionData->addrHi,
+            pMmuExceptionData->addrLo,
+            kgmmuGetFaultTypeString_HAL(pKernelGmmu, pMmuExceptionData->faultType),
+            kfifoGetFaultAccessTypeString_HAL(pGpu, GPU_GET_KERNEL_FIFO(pGpu),
+                pMmuExceptionData->accessType));
     }
     else
     {
-        return kgmmuServiceMmuFault_GV100(pGpu, pKernelGmmu, pParsedFaultInfo, pMmuExceptionData);
+        if (IS_VIRTUAL_WITH_SRIOV(pGpu))
+            status = kgmmuServiceMmuFault_VF(pGpu, pKernelGmmu, pParsedFaultInfo, pMmuExceptionData);
+
     }
+
+    return status;
+}
+
+/*!
+ * @brief Check if the given MMU fault engine ID is the FLA fault engine.
+ *
+ * @param[in] pKernelGmmu  KernelGmmu object
+ * @param[in] engineID     MMU fault engine ID
+ *
+ * @return NV_TRUE if engineID is the FLA fault engine, NV_FALSE otherwise.
+ */
+NvBool
+kgmmuIsFaultEngineIdFla_GA100
+(
+    KernelGmmu *pKernelGmmu,
+    NvU32       engineID
+)
+{
+    return (engineID == NV_PFAULT_MMU_ENG_ID_FLA);
 }

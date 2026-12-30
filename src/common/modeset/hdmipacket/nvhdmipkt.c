@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2012-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -19,10 +19,10 @@
  * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  * DEALINGS IN THE SOFTWARE.
- *
- * File:      nvhdmipkt.c
- *
- * Purpose:   Provide initialization functions for HDMI library
+ */
+
+/** @file  nvhdmipkt.c
+ ** @brief Provide initialization functions for HDMI library
  */
 
 #include <stddef.h>
@@ -35,14 +35,6 @@
 
 #include "class/cl9170.h"
 #include "class/cl917d.h"
-#include "class/cl9270.h"
-#include "class/cl927d.h"
-#include "class/cl9470.h"
-#include "class/cl947d.h"
-#include "class/cl9570.h"
-#include "class/cl957d.h"
-#include "class/clc370.h"
-#include "class/clc37d.h"
 #include "class/clc570.h"
 #include "class/clc57d.h"
 #include "class/clc670.h"
@@ -56,6 +48,8 @@
 #include "class/clca7d.h"
 #include "class/clcb70.h"
 #include "class/clcb7d.h"
+#include "class/clcc70.h"
+#include "class/clcc7d.h"
 
 #include "hdmi_spec.h"
 
@@ -115,47 +109,7 @@ static const NVHDMIPKT_CLASS_HIERARCHY hierarchy[] =
         NV9170_DISPLAY,                   // displayClass
         NV917D_CORE_CHANNEL_DMA           // coreDmaClass
     },
-    [NVHDMIPKT_9271_CLASS] = {// Index 2==NVHDMIPKT_9271_CLASS
-        NVHDMIPKT_9271_CLASS,             // classId
-        NVHDMIPKT_9171_CLASS,             // parentClassId
-        NV_FALSE,                         // isRootClass
-        initializeHdmiPktInterface9271,   // initInterface
-        hdmiConstructor9271,              // constructor
-        hdmiDestructor9271,               // destructor
-        NV9270_DISPLAY,                   // displayClass
-        NV927D_CORE_CHANNEL_DMA           // coreDmaClass
-    },
-    [NVHDMIPKT_9471_CLASS] = {// Index 3==NVHDMIPKT_9471_CLASS
-        NVHDMIPKT_9471_CLASS,             // classId
-        NVHDMIPKT_9171_CLASS,             // parentClassId
-        NV_FALSE,                         // isRootClass
-        initializeHdmiPktInterface9471,   // initInterface
-        hdmiConstructor9471,              // constructor
-        hdmiDestructor9471,               // destructor
-        NV9470_DISPLAY,                   // displayClass
-        NV947D_CORE_CHANNEL_DMA           // coreDmaClass
-    },
-    [NVHDMIPKT_9571_CLASS] = {// Index 4==NVHDMIPKT_9571_CLASS
-        NVHDMIPKT_9571_CLASS,             // classId
-        NVHDMIPKT_9171_CLASS,             // parentClassId
-        NV_FALSE,                         // isRootClass
-        initializeHdmiPktInterface9571,   // initInterface
-        hdmiConstructor9571,              // constructor
-        hdmiDestructor9571,               // destructor
-        NV9570_DISPLAY,                   // displayClass
-        NV957D_CORE_CHANNEL_DMA           // coreDmaClass
-    },
-    [NVHDMIPKT_C371_CLASS] = {// Index 5==NVHDMIPKT_C371_CLASS
-        NVHDMIPKT_C371_CLASS,             // classId
-        NVHDMIPKT_9171_CLASS,             // parentClassId
-        NV_FALSE,                         // isRootClass
-        initializeHdmiPktInterfaceC371,   // initInterface
-        hdmiConstructorC371,              // constructor
-        hdmiDestructorC371,               // destructor
-        NVC370_DISPLAY,                   // displayClass
-        NVC37D_CORE_CHANNEL_DMA           // coreDmaClass
-    },
-    [NVHDMIPKT_C571_CLASS] = {// Index 6==NVHDMIPKT_C571_CLASS
+    [NVHDMIPKT_C571_CLASS] = {// Index 2==NVHDMIPKT_C571_CLASS
      // Note that Turing (C57x) has a distinct displayClass and coreDmaClass,
      // but it inherits the _DISP_SF_USER class from Volta (C37x).  We call this
      // NVHDMIPKT_C571_CLASS, but reuse initInterface()/constructor()/destructor()
@@ -169,7 +123,7 @@ static const NVHDMIPKT_CLASS_HIERARCHY hierarchy[] =
         NVC570_DISPLAY,                   // displayClass
         NVC57D_CORE_CHANNEL_DMA           // coreDmaClass
     },
-    [NVHDMIPKT_C671_CLASS] = {// Index 7==NVHDMIPKT_C671_CLASS
+    [NVHDMIPKT_C671_CLASS] = {// Index 3==NVHDMIPKT_C671_CLASS
         NVHDMIPKT_C671_CLASS,             // classId
         NVHDMIPKT_9171_CLASS,             // parentClassId
         NV_FALSE,                         // isRootClass
@@ -179,7 +133,7 @@ static const NVHDMIPKT_CLASS_HIERARCHY hierarchy[] =
         NVC670_DISPLAY,                   // displayClass
         NVC67D_CORE_CHANNEL_DMA           // coreDmaClass
     },
-    [NVHDMIPKT_C771_CLASS] = {// Index 8==NVHDMIPKT_C771_CLASS
+    [NVHDMIPKT_C771_CLASS] = {// Index 4==NVHDMIPKT_C771_CLASS
         NVHDMIPKT_C771_CLASS,             // classId
         NVHDMIPKT_C671_CLASS,             // parentClassId
         NV_FALSE,                         // isRootClass
@@ -189,7 +143,7 @@ static const NVHDMIPKT_CLASS_HIERARCHY hierarchy[] =
         NVC770_DISPLAY,                   // displayClass
         NVC67D_CORE_CHANNEL_DMA           // coreDmaClass
     },
-    [NVHDMIPKT_C871_CLASS] = {// Index 9==NVHDMIPKT_C871_CLASS
+    [NVHDMIPKT_C871_CLASS] = {// Index 5==NVHDMIPKT_C871_CLASS
         NVHDMIPKT_C871_CLASS,             // classId
         NVHDMIPKT_C671_CLASS,             // parentClassId
         NV_FALSE,                         // isRootClass
@@ -199,7 +153,7 @@ static const NVHDMIPKT_CLASS_HIERARCHY hierarchy[] =
         NVC870_DISPLAY,                   // displayClass
         NVC87D_CORE_CHANNEL_DMA           // coreDmaClass
     },
-    [NVHDMIPKT_C971_CLASS] = {// Index 10==NVHDMIPKT_C971_CLASS
+    [NVHDMIPKT_C971_CLASS] = {// Index 6==NVHDMIPKT_C971_CLASS
         NVHDMIPKT_C971_CLASS,             // classId
         NVHDMIPKT_C871_CLASS,             // parentClassId
         NV_FALSE,                         // isRootClass
@@ -209,7 +163,7 @@ static const NVHDMIPKT_CLASS_HIERARCHY hierarchy[] =
         NVC970_DISPLAY,                   // displayClass
         NVC97D_CORE_CHANNEL_DMA           // coreDmaClass
     },
-    [NVHDMIPKT_CA71_CLASS] = {// Index 11==NVHDMIPKT_CA71_CLASS
+    [NVHDMIPKT_CA71_CLASS] = {// Index 7==NVHDMIPKT_CA71_CLASS
         NVHDMIPKT_CA71_CLASS,             // classId
         NVHDMIPKT_C971_CLASS,             // parentClassId
         NV_FALSE,                         // isRootClass
@@ -219,15 +173,25 @@ static const NVHDMIPKT_CLASS_HIERARCHY hierarchy[] =
         NVCA70_DISPLAY,                   // displayClass
         NVCA7D_CORE_CHANNEL_DMA           // coreDmaClass
     },
-    [NVHDMIPKT_CB71_CLASS] = {// Index 12==NVHDMIPKT_CB71_CLASS
+    [NVHDMIPKT_CB71_CLASS] = {// Index 8==NVHDMIPKT_CB71_CLASS
         NVHDMIPKT_CB71_CLASS,             // classId
         NVHDMIPKT_C971_CLASS,             // parentClassId
         NV_FALSE,                         // isRootClass
-        initializeHdmiPktInterfaceC971,   // initInterface
+        initializeHdmiPktInterfaceCB71,   // initInterface
         hdmiConstructorC971,              // constructor
         hdmiDestructorC971,               // destructor
         NVCB70_DISPLAY,                   // displayClass
         NVCB7D_CORE_CHANNEL_DMA           // coreDmaClass
+    },
+    [NVHDMIPKT_CC71_CLASS] = {// Index 9==NVHDMIPKT_CC71_CLASS
+        NVHDMIPKT_CC71_CLASS,             // classId
+        NVHDMIPKT_C971_CLASS,             // parentClassId
+        NV_FALSE,                         // isRootClass
+        initializeHdmiPktInterfaceCC71,   // initInterface
+        hdmiConstructorC971,              // constructor
+        hdmiDestructorC971,               // destructor
+        NVCC70_DISPLAY,                   // displayClass
+        NVCC7D_CORE_CHANNEL_DMA           // coreDmaClass
     },
 };
 
@@ -366,12 +330,67 @@ NvHdmiPkt_SetupAdvancedInfoframe(NvHdmiPkt_Handle          libHandle,
 }
 
 NVHDMIPKT_RESULT
+NvHdmiPkt_AdvancedPacketCtrl(NvHdmiPkt_Handle                  libHandle,
+                             NvU32                             subDevice,
+                             NvU32                             head,
+                             NVHDMIPKT_TYPE                    packetType,
+                             ADVANCED_INFOFRAME_CTRL const    *pInfoframeCtrl)
+{
+    if (libHandle == NVHDMIPKT_INVALID_HANDLE)
+    {
+        return NVHDMIPKT_LIBRARY_INIT_FAIL;
+    }
+
+    if (pInfoframeCtrl == NULL)
+    {
+        return NVHDMIPKT_INVALID_ARG;
+    }
+
+    if ((packetType < NVHDMIPKT_TYPE_SHARED_GENERIC1) ||
+        (packetType > NVHDMIPKT_TYPE_SHARED_GENERIC10))
+    {
+        return NVHDMIPKT_INVALID_ARG;
+    }
+
+    NVHDMIPKT_CLASS* pClass = fromHdmiPktHandle(libHandle);
+
+    // Call the C871 hardware-specific function
+    return hdmiAdvancedPacketCtrlC871(pClass,
+                                      subDevice,
+                                      head,
+                                      packetType,
+                                      pInfoframeCtrl);
+}
+
+NVHDMIPKT_RESULT
 NvHdmi_AssessLinkCapabilities(NvHdmiPkt_Handle             libHandle,
                               NvU32                        subDevice,
                               NvU32                        displayId,
                               NVT_EDID_INFO         const * const pSinkEdid,
                               HDMI_SRC_CAPS               *pSrcCaps,
                               HDMI_SINK_CAPS              *pSinkCaps)
+{
+    return NvHdmi_AssessLinkCapabilities2(libHandle,
+                                          subDevice,
+                                          displayId,
+                                          pSinkEdid,
+                                          NV_FALSE /* bPerformLinkTrainingToAssess */,
+                                          NV_FALSE /* bIsDisplayActive */,
+                                          HDMI_FRL_DATA_RATE_NONE /* currFRLRate */,
+                                          pSrcCaps,
+                                          pSinkCaps);
+}
+
+NVHDMIPKT_RESULT
+NvHdmi_AssessLinkCapabilities2(NvHdmiPkt_Handle             libHandle,
+                               NvU32                        subDevice,
+                               NvU32                        displayId,
+                               NVT_EDID_INFO         const * const pSinkEdid,
+                               const NvBool                 bPerformLinkTrainingToAssess,
+                               const NvBool                 bIsDisplayActive,
+                               const HDMI_FRL_DATA_RATE     currFRLRate,
+                               HDMI_SRC_CAPS               *pSrcCaps,
+                               HDMI_SINK_CAPS              *pSinkCaps)
 {
     if (libHandle == NVHDMIPKT_INVALID_HANDLE)
     {
@@ -390,9 +409,13 @@ NvHdmi_AssessLinkCapabilities(NvHdmiPkt_Handle             libHandle,
                                               subDevice,
                                               displayId,
                                               pSinkEdid,
+                                              bPerformLinkTrainingToAssess,
+                                              bIsDisplayActive,
+                                              currFRLRate,
                                               pSrcCaps,
                                               pSinkCaps);
 }
+
 /*
  * NvHdmi_QueryFRLConfig
  */
@@ -490,7 +513,7 @@ NvHdmi_ClearFRLConfig(NvHdmiPkt_Handle     libHandle,
 static NVHDMIPKT_CLASS_ID
 NvHdmiPkt_HwClass2HdmiClass(NvU32 const hwClass)
 {
-    NVHDMIPKT_CLASS_ID hdmiClassId = NVHDMIPKT_9571_CLASS;
+    NVHDMIPKT_CLASS_ID hdmiClassId = NVHDMIPKT_C571_CLASS;
     NvU32 i = 0;
 
     for (i = 0; i < NVHDMIPKT_INVALID_CLASS; i++)
@@ -572,6 +595,14 @@ NvHdmiPkt_CallConstructors(NVHDMIPKT_CLASS_ID const thisClassId,
 
     return NV_TRUE;
 }
+
+static void
+NvHdmiPkt_NullPrint(NvHdmiPkt_CBHandle handle,
+                    const char *format, ...)
+{
+    // Noop implementation.  Avoids having to check for NULL on every call.
+}
+
 
 /******************************** HDMI Library Init functions ***********************************/
 /*
@@ -674,8 +705,16 @@ NvHdmiPkt_InitializeLibrary(NvU32                              const hwClass,
     pClass->callback.checkTimeout    = pCallbacks->checkTimeout;
 #endif
 
+    if (pCallbacks->print == NULL)
+    {
+        pClass->callback.print = NvHdmiPkt_NullPrint;
+    }
+    else
+    {
+        pClass->callback.print = pCallbacks->print;
+    }
+
 #if defined (DEBUG)
-    pClass->callback.print           = pCallbacks->print;
     pClass->callback.assert          = pCallbacks->assert;
 #endif
 

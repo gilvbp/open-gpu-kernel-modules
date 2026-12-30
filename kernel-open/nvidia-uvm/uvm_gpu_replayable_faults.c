@@ -1,5 +1,5 @@
 /*******************************************************************************
-    Copyright (c) 2015-2025 NVIDIA Corporation
+    Copyright (c) 2015-2026 NVIDIA Corporation
 
     Permission is hereby granted, free of charge, to any person obtaining a copy
     of this software and associated documentation files (the "Software"), to
@@ -213,7 +213,7 @@ static NV_STATUS fault_buffer_init_replayable_faults(uvm_parent_gpu_t *parent_gp
     }
 
     // Re-enable fault prefetching just in case it was disabled in a previous run
-    parent_gpu->fault_buffer.prefetch_faults_enabled = parent_gpu->prefetch_fault_supported;
+    parent_gpu->fault_buffer.prefetch_faults_enabled = true;
 
     fault_buffer_reinit_replayable_faults(parent_gpu);
 
@@ -232,7 +232,7 @@ static void fault_buffer_deinit_replayable_faults(uvm_parent_gpu_t *parent_gpu)
 
     if (parent_gpu->fault_buffer.rm_info.faultBufferHandle) {
         // Re-enable prefetch faults in case we disabled them
-        if (parent_gpu->prefetch_fault_supported && !parent_gpu->fault_buffer.prefetch_faults_enabled)
+        if (!parent_gpu->fault_buffer.prefetch_faults_enabled)
             parent_gpu->arch_hal->enable_prefetch_faults(parent_gpu);
     }
 
@@ -249,7 +249,6 @@ NV_STATUS uvm_parent_gpu_fault_buffer_init(uvm_parent_gpu_t *parent_gpu)
     NV_STATUS status = NV_OK;
 
     uvm_assert_mutex_locked(&g_uvm_global.global_lock);
-    UVM_ASSERT(parent_gpu->replayable_faults_supported);
 
     status = uvm_rm_locked_call(nvUvmInterfaceInitFaultInfo(parent_gpu->rm_device,
                                                             &parent_gpu->fault_buffer.rm_info));
@@ -270,11 +269,9 @@ NV_STATUS uvm_parent_gpu_fault_buffer_init(uvm_parent_gpu_t *parent_gpu)
     if (status != NV_OK)
         goto fail;
 
-    if (parent_gpu->non_replayable_faults_supported) {
-        status = uvm_parent_gpu_fault_buffer_init_non_replayable_faults(parent_gpu);
-        if (status != NV_OK)
-            goto fail;
-    }
+    status = uvm_parent_gpu_fault_buffer_init_non_replayable_faults(parent_gpu);
+    if (status != NV_OK)
+        goto fail;
 
     return NV_OK;
 
@@ -288,8 +285,6 @@ fail:
 // from a power management cycle.
 void uvm_parent_gpu_fault_buffer_resume(uvm_parent_gpu_t *parent_gpu)
 {
-    UVM_ASSERT(parent_gpu->replayable_faults_supported);
-
     fault_buffer_reinit_replayable_faults(parent_gpu);
 }
 
@@ -299,8 +294,7 @@ void uvm_parent_gpu_fault_buffer_deinit(uvm_parent_gpu_t *parent_gpu)
 
     uvm_assert_mutex_locked(&g_uvm_global.global_lock);
 
-    if (parent_gpu->non_replayable_faults_supported)
-        uvm_parent_gpu_fault_buffer_deinit_non_replayable_faults(parent_gpu);
+    uvm_parent_gpu_fault_buffer_deinit_non_replayable_faults(parent_gpu);
 
     fault_buffer_deinit_replayable_faults(parent_gpu);
 
@@ -318,8 +312,6 @@ void uvm_parent_gpu_fault_buffer_deinit(uvm_parent_gpu_t *parent_gpu)
 bool uvm_parent_gpu_replayable_faults_pending(uvm_parent_gpu_t *parent_gpu)
 {
     uvm_replayable_fault_buffer_t *replayable_faults = &parent_gpu->fault_buffer.replayable;
-
-    UVM_ASSERT(parent_gpu->replayable_faults_supported);
 
     // Fast path 1: we left some faults unserviced in the buffer in the last
     // pass
@@ -431,10 +423,6 @@ static NV_STATUS push_cancel_on_gpu_global(uvm_gpu_t *gpu, uvm_gpu_phys_address_
     return push_cancel_on_gpu(gpu, instance_ptr, true, 0, 0, tracker);
 }
 
-// Volta implements a targeted VA fault cancel that simplifies the fault cancel
-// process. You only need to specify the address, type, and mmu_engine_id for
-// the access to be cancelled. Caller must hold the VA space lock for the access
-// to be cancelled.
 static NV_STATUS cancel_fault_precise_va(uvm_fault_buffer_entry_t *fault_entry,
                                          uvm_fault_cancel_va_mode_t cancel_va_mode)
 {
@@ -447,7 +435,6 @@ static NV_STATUS cancel_fault_precise_va(uvm_fault_buffer_entry_t *fault_entry,
     uvm_replayable_fault_buffer_t *replayable_faults = &gpu->parent->fault_buffer.replayable;
     NvU64 offset;
 
-    UVM_ASSERT(gpu->parent->replayable_faults_supported);
     UVM_ASSERT(fault_entry->fatal_reason != UvmEventFatalReasonInvalid);
     UVM_ASSERT(!fault_entry->filtered);
 
@@ -623,7 +610,6 @@ static NV_STATUS fault_buffer_flush_locked(uvm_parent_gpu_t *parent_gpu,
     NV_STATUS status;
 
     UVM_ASSERT(uvm_sem_is_locked(&parent_gpu->isr.replayable_faults.service_lock));
-    UVM_ASSERT(parent_gpu->replayable_faults_supported);
 
     // Wait for the prior replay to flush out old fault messages
     if (flush_mode == UVM_GPU_BUFFER_FLUSH_MODE_WAIT_UPDATE_PUT) {
@@ -671,11 +657,9 @@ static NV_STATUS fault_buffer_flush_locked(uvm_parent_gpu_t *parent_gpu,
     return push_replay_on_parent_gpu(parent_gpu, fault_replay, batch_context);
 }
 
-NV_STATUS uvm_gpu_fault_buffer_flush(uvm_gpu_t *gpu)
+NV_STATUS uvm_gpu_replayable_buffer_flush(uvm_gpu_t *gpu)
 {
     NV_STATUS status = NV_OK;
-
-    UVM_ASSERT(gpu->parent->replayable_faults_supported);
 
     // Disables replayable fault interrupts and fault servicing
     uvm_parent_gpu_replayable_faults_isr_lock(gpu->parent);
@@ -696,8 +680,8 @@ static inline int cmp_fault_instance_ptr(const uvm_fault_buffer_entry_t *a,
                                          const uvm_fault_buffer_entry_t *b)
 {
     int result = uvm_gpu_phys_addr_cmp(a->instance_ptr, b->instance_ptr);
-    // On Volta+ we need to sort by {instance_ptr + subctx_id} pair since it can
-    // map to a different VA space
+    // We need to sort by {instance_ptr + subctx_id} pair since it can
+    // map to a different VA space.
     if (result != 0)
         return result;
     return UVM_CMP_DEFAULT(a->fault_source.ve_id, b->fault_source.ve_id);
@@ -837,10 +821,6 @@ static bool fetch_fault_buffer_try_merge_entry(uvm_fault_buffer_entry_t *current
 //
 // *We only merge faults from different uTLBs if the new fault has an access
 // type with the same or lower level of intrusiveness.
-//
-// This optimization cannot be performed during fault cancel on Pascal GPUs
-// (fetch_mode == FAULT_FETCH_MODE_ALL) since we need accurate tracking of all
-// the faults in each uTLB in order to guarantee precise fault attribution.
 static NV_STATUS fetch_fault_buffer_entries(uvm_parent_gpu_t *parent_gpu,
                                             uvm_fault_service_batch_context_t *batch_context,
                                             fault_fetch_mode_t fetch_mode)
@@ -854,11 +834,9 @@ static NV_STATUS fetch_fault_buffer_entries(uvm_parent_gpu_t *parent_gpu,
     uvm_spin_loop_t spin;
     NV_STATUS status = NV_OK;
     uvm_replayable_fault_buffer_t *replayable_faults = &parent_gpu->fault_buffer.replayable;
-    const bool in_pascal_cancel_path = (!parent_gpu->fault_cancel_va_supported && fetch_mode == FAULT_FETCH_MODE_ALL);
-    const bool may_filter = uvm_perf_fault_coalesce && !in_pascal_cancel_path;
+    const bool may_filter = uvm_perf_fault_coalesce;
 
     UVM_ASSERT(uvm_sem_is_locked(&parent_gpu->isr.replayable_faults.service_lock));
-    UVM_ASSERT(parent_gpu->replayable_faults_supported);
 
     fault_cache = batch_context->fault_cache;
 
@@ -918,8 +896,37 @@ static NV_STATUS fetch_fault_buffer_entries(uvm_parent_gpu_t *parent_gpu,
         // done in PAGE_SIZE chunks which might be larger.
         current_entry->fault_address = UVM_PAGE_ALIGN_DOWN(current_entry->fault_address);
 
-        // Make sure that all fields in the entry are properly initialized
-        current_entry->is_fatal = (current_entry->fault_type >= UVM_FAULT_TYPE_FATAL);
+        // Prefetch faults can't be cancelled, so don't mark them as fatal.
+        // Doing so can lead to random application crashes. This is because
+        // pushing a cancel for the faulting VA only has an effect if there
+        // happens to be a real (ie. non-prefetch) fault present in the replay
+        // buffer. Often that isn't the case, and even if it is the case
+        // cancelling the actual access is unlikely to be correct.
+        current_entry->is_fatal = (current_entry->fault_type >= UVM_FAULT_TYPE_FATAL) &&
+                                  (current_entry->fault_access_type != UVM_FAULT_ACCESS_TYPE_PREFETCH);
+
+        // We expect to get some types of prefetch fault that are normally
+        // considered fatal. This is because a non-prefetch access will succeed
+        // even though a prefetch doesn't. This occurs when for example a
+        // particular HW unit doesn't support prefetch or HW/SW resolves the
+        // problem only for an actual access.
+        //
+        // However we still report unexpected prefetch faults, as this could
+        // indicate some kind of unexpected problem such as a corrupted PTE.
+        // We can't easily kill the application, and doing so could well be
+        // incorrect anyway, so just log an error. An actual non-prefetch access
+        // will cause a fatal application error anyway if it really needs the
+        // mapping.
+        if (current_entry->fault_type >= UVM_FAULT_TYPE_FATAL &&
+            current_entry->fault_access_type == UVM_FAULT_ACCESS_TYPE_PREFETCH &&
+            current_entry->fault_type != UVM_FAULT_TYPE_UNSUPPORTED_APERTURE &&
+            current_entry->fault_type != UVM_FAULT_TYPE_CC_VIOLATION &&
+            current_entry->fault_type != UVM_FAULT_TYPE_REGION_VIOLATION &&
+            current_entry->fault_type != UVM_FAULT_TYPE_POISONED &&
+            current_entry->fault_type != UVM_FAULT_TYPE_WORK_CREATION) {
+            UVM_ERR_PRINT_ALWAYS_RL("Unexpected fatal prefetch fault type %s for address 0x%llx\n",
+                                    uvm_fault_type_string(current_entry->fault_type), current_entry->fault_address);
+        }
 
         if (current_entry->is_fatal) {
             // Record the fatal fault event later as we need the va_space locked
@@ -1241,6 +1248,12 @@ static void mark_fault_fatal(uvm_fault_service_batch_context_t *batch_context,
 {
     uvm_fault_utlb_info_t *utlb = &batch_context->utlbs[fault_entry->fault_source.utlb_id];
 
+    // Prefetch faults must never be marked fatal: they are speculative and are
+    // not reported again after a replay, so the cancel sequence would have
+    // nothing to find. Callers route them to mark_fault_invalid_prefetch()
+    // instead.
+    UVM_ASSERT(fault_entry->fault_access_type != UVM_FAULT_ACCESS_TYPE_PREFETCH);
+
     fault_entry->is_fatal = true;
     fault_entry->fatal_reason = fatal_reason;
     fault_entry->replayable.cancel_va_mode = cancel_va_mode;
@@ -1281,12 +1294,11 @@ static void fault_entry_duplicate_flags(uvm_fault_service_batch_context_t *batch
 // need to be cancelled since they disappear on replay.
 //
 // The UVM driver considers two scenarios for logical permissions violation:
-// - All access types are invalid. For example, when faulting from a processor
-// that doesn't have access to the preferred location of a range group when it
-// is not migratable. In this case all accesses to the page must be cancelled.
+// - Access types are invalid, see:
+//   uvm_va_block.h:uvm_va_block_check_logical_permissions()
 // - Write/atomic accesses are invalid. Basically, when trying to modify a
-// read-only VA range. In this case we restrict fault cancelling to those types
-// of accesses.
+//   read-only VA range. In this case we restrict fault cancelling to those
+//   types of accesses.
 //
 // Return values:
 // - service_access_type: highest access type that can be serviced.
@@ -1294,8 +1306,7 @@ static uvm_fault_access_type_t check_fault_access_permissions(uvm_gpu_t *gpu,
                                                               uvm_fault_service_batch_context_t *batch_context,
                                                               uvm_va_block_t *va_block,
                                                               uvm_service_block_context_t *service_block_context,
-                                                              uvm_fault_buffer_entry_t *fault_entry,
-                                                              bool allow_migration)
+                                                              uvm_fault_buffer_entry_t *fault_entry)
 {
     NV_STATUS perm_status;
     UvmEventFatalReason fatal_reason;
@@ -1308,8 +1319,7 @@ static uvm_fault_access_type_t check_fault_access_permissions(uvm_gpu_t *gpu,
                                                          gpu->id,
                                                          uvm_va_block_cpu_page_index(va_block,
                                                                                      fault_entry->fault_address),
-                                                         fault_entry->fault_access_type,
-                                                         allow_migration);
+                                                         fault_entry->fault_access_type);
     if (perm_status == NV_OK)
         return fault_entry->fault_access_type;
 
@@ -1338,8 +1348,7 @@ static uvm_fault_access_type_t check_fault_access_permissions(uvm_gpu_t *gpu,
                                                                  gpu->id,
                                                                  uvm_va_block_cpu_page_index(va_block,
                                                                                              fault_entry->fault_address),
-                                                                 UVM_FAULT_ACCESS_TYPE_READ,
-                                                                 allow_migration);
+                                                                 UVM_FAULT_ACCESS_TYPE_READ);
             if (perm_status == NV_OK) {
                 ret = UVM_FAULT_ACCESS_TYPE_READ;
             }
@@ -1372,7 +1381,7 @@ static uvm_fault_access_type_t check_fault_access_permissions(uvm_gpu_t *gpu,
 // - NV_ERR_MORE_PROCESSING_REQUIRED if servicing needs allocation retry
 // - NV_ERR_NO_MEMORY if the faults could not be serviced due to OOM
 // - Any other value is a UVM-global error
-static NV_STATUS service_fault_batch_block_locked(uvm_gpu_t *gpu,
+static NV_STATUS service_fault_batch_block_locked(uvm_gpu_va_space_t *gpu_va_space,
                                                   uvm_va_block_t *va_block,
                                                   uvm_va_block_retry_t *va_block_retry,
                                                   uvm_fault_service_batch_context_t *batch_context,
@@ -1385,7 +1394,7 @@ static NV_STATUS service_fault_batch_block_locked(uvm_gpu_t *gpu,
     uvm_page_index_t first_page_index;
     uvm_page_index_t last_page_index;
     NvU32 page_fault_count = 0;
-    uvm_range_group_range_iter_t iter;
+    uvm_gpu_t *gpu = gpu_va_space->gpu;
     uvm_replayable_fault_buffer_t *replayable_faults = &gpu->parent->fault_buffer.replayable;
     uvm_fault_buffer_entry_t **ordered_fault_cache = batch_context->ordered_fault_cache;
     uvm_fault_buffer_entry_t *first_fault_entry = ordered_fault_cache[first_fault_index];
@@ -1408,8 +1417,8 @@ static NV_STATUS service_fault_batch_block_locked(uvm_gpu_t *gpu,
     uvm_processor_mask_zero(&block_context->resident_processors);
     block_context->thrashing_pin_count = 0;
     block_context->read_duplicate_count = 0;
-
-    uvm_range_group_range_migratability_iter_first(va_space, va_block->start, va_block->end, &iter);
+    uvm_page_mask_zero(&block_context->ats_pte_fixup_mask);
+    uvm_page_mask_zero(&block_context->ats_pte_write_mask);
 
     // The first entry is guaranteed to fall within this block
     UVM_ASSERT(first_fault_entry->va_space == va_space);
@@ -1445,6 +1454,7 @@ static NV_STATUS service_fault_batch_block_locked(uvm_gpu_t *gpu,
         bool is_duplicate = false;
         uvm_fault_access_type_t service_access_type;
         NvU32 service_access_type_mask;
+        bool ats_pte_fixup;
 
         UVM_ASSERT(current_entry->fault_access_type ==
                    uvm_fault_access_type_mask_highest(current_entry->access_type_mask));
@@ -1483,19 +1493,11 @@ static NV_STATUS service_fault_batch_block_locked(uvm_gpu_t *gpu,
                 continue;
         }
 
-        // Ensure that the migratability iterator covers the current fault
-        // address
-        while (iter.end < current_entry->fault_address)
-            uvm_range_group_range_migratability_iter_next(va_space, &iter, va_block->end);
-
-        UVM_ASSERT(iter.start <= current_entry->fault_address && iter.end >= current_entry->fault_address);
-
         service_access_type = check_fault_access_permissions(gpu,
                                                              batch_context,
                                                              va_block,
                                                              block_context,
-                                                             current_entry,
-                                                             iter.migratable);
+                                                             current_entry);
 
         // Do not exit early due to logical errors such as access permission
         // violation.
@@ -1519,6 +1521,25 @@ static NV_STATUS service_fault_batch_block_locked(uvm_gpu_t *gpu,
                                                 page_index,
                                                 gpu->id,
                                                 uvm_fault_access_type_to_prot(service_access_type)))
+            continue;
+
+        // If this is an ATS processor and the CPU PTE is present, the ATS
+        // translation failed on the CPU PTE itself (an access flag or dirty-bit
+        // fault, or a write to a PTE without write permission such as CoW).
+        // Block servicing cannot fix the CPU PTE, so fix it up once the
+        // va_block lock has been dropped instead. Note that this drops the
+        // va_block lock to snapshot the CPU PTE, and asks for a retry if the
+        // block changed.
+        status = uvm_hmm_ats_pte_fixup_check_and_record(va_block,
+                                                        gpu,
+                                                        page_index,
+                                                        service_access_type,
+                                                        block_context,
+                                                        &ats_pte_fixup);
+        if (status != NV_OK)
+            return status;
+
+        if (ats_pte_fixup)
             continue;
 
         thrashing_hint = uvm_perf_thrashing_get_hint(va_block,
@@ -1573,6 +1594,14 @@ static NV_STATUS service_fault_batch_block_locked(uvm_gpu_t *gpu,
 
         block_context->access_type[page_index] = service_access_type;
 
+        // Since mixed-coherency now involves the va_block to handle pageable
+        // memory ats faults, we need to ensure that 4K pages are handled the
+        // same way as in the ats faulting path for numa. See the comment at the
+        // end of uvm_ats_service_faults_region() in the numa path for why this
+        // flush is necessary.
+        if (PAGE_SIZE == UVM_PAGE_SIZE_4K && gpu->parent->ats_supported && uvm_va_block_is_hmm(va_block))
+            uvm_flush_tlb_va_region(gpu_va_space, current_entry->fault_address, UVM_PAGE_SIZE_4K, UVM_FAULT_CLIENT_TYPE_GPC);
+
         if (page_index < first_page_index)
             first_page_index = page_index;
         if (page_index > last_page_index)
@@ -1583,15 +1612,12 @@ static NV_STATUS service_fault_batch_block_locked(uvm_gpu_t *gpu,
     // are pages to be serviced
     if (page_fault_count > 0) {
         block_context->region = uvm_va_block_region(first_page_index, last_page_index + 1);
-        status = uvm_va_block_service_locked(gpu->id, va_block, va_block_retry, block_context);
+        status = uvm_va_block_service_locked(gpu, va_block, va_block_retry, block_context);
     }
 
     *block_faults = i - first_fault_index;
 
     ++block_context->num_retries;
-
-    if (status == NV_OK && batch_context->fatal_va_space)
-        status = uvm_va_block_set_cancel(va_block, block_context->block_context, gpu);
 
     return status;
 }
@@ -1603,7 +1629,7 @@ static NV_STATUS service_fault_batch_block_locked(uvm_gpu_t *gpu,
 //
 // See the comments for function service_fault_batch_block_locked for
 // implementation details and error codes.
-static NV_STATUS service_fault_batch_block(uvm_gpu_t *gpu,
+static NV_STATUS service_fault_batch_block(uvm_gpu_va_space_t *gpu_va_space,
                                            uvm_va_block_t *va_block,
                                            uvm_fault_service_batch_context_t *batch_context,
                                            NvU32 first_fault_index,
@@ -1613,6 +1639,7 @@ static NV_STATUS service_fault_batch_block(uvm_gpu_t *gpu,
     NV_STATUS status;
     uvm_va_block_retry_t va_block_retry;
     NV_STATUS tracker_status;
+    uvm_gpu_t *gpu = gpu_va_space->gpu;
     uvm_replayable_fault_buffer_t *replayable_faults = &gpu->parent->fault_buffer.replayable;
     uvm_service_block_context_t *fault_block_context = &replayable_faults->block_service_context;
 
@@ -1625,7 +1652,7 @@ static NV_STATUS service_fault_batch_block(uvm_gpu_t *gpu,
     uvm_mutex_lock(&va_block->lock);
 
     status = UVM_VA_BLOCK_RETRY_LOCKED(va_block, &va_block_retry,
-                                       service_fault_batch_block_locked(gpu,
+                                       service_fault_batch_block_locked(gpu_va_space,
                                                                         va_block,
                                                                         &va_block_retry,
                                                                         batch_context,
@@ -1637,8 +1664,61 @@ static NV_STATUS service_fault_batch_block(uvm_gpu_t *gpu,
 
     uvm_mutex_unlock(&va_block->lock);
 
-    if (uvm_va_block_is_hmm(va_block))
+    if (uvm_va_block_is_hmm(va_block)) {
+        NvU32 i;
+
+        // Fix up the CPU PTEs of the pages recorded for fixup. The access
+        // type has to come from the fault entries: recorded pages skip the
+        // store to access_type[], and prefetch can overwrite that array for
+        // pages that did not change residency.
+        for (i = first_fault_index; i < first_fault_index + *block_faults; i++) {
+            uvm_fault_buffer_entry_t *entry = batch_context->ordered_fault_cache[i];
+            NV_STATUS fixup_status = uvm_hmm_ats_pte_fixup(va_block,
+                                                           fault_block_context,
+                                                           entry->fault_address,
+                                                           entry->fault_access_type);
+
+            if (fixup_status == NV_ERR_INVALID_ADDRESS) {
+                // The CPU PTE could not be fixed up. Cancel the fault instead
+                // of replaying it forever. Marking this one entry is enough:
+                // the precise cancel RCs the fault channel, and the fault
+                // cancelling loop re-services whatever the replay brings back,
+                // so duplicates on the same page from this or another fault
+                // channel are cancelled there when the fixup fails again.
+                if (entry->fault_access_type == UVM_FAULT_ACCESS_TYPE_PREFETCH)
+                    mark_fault_invalid_prefetch(batch_context, entry);
+                else
+                    mark_fault_fatal(batch_context,
+                                     entry,
+                                     uvm_tools_status_to_fatal_fault_reason(fixup_status),
+                                     UVM_FAULT_CANCEL_VA_MODE_ALL);
+
+                continue;
+            }
+
+            if (fixup_status != NV_OK) {
+                // NV_ERR_NO_MEMORY: report it like an allocation failure in
+                // uvm_va_block_service_locked(). Keep servicing the other
+                // recorded pages; they are independent.
+                if (status == NV_OK)
+                    status = fixup_status;
+
+                continue;
+            }
+
+            // On 4K, the GPU does not re-fetch a cached invalid ATS PTE after
+            // the fixup makes the CPU PTE valid, and Linux does not
+            // invalidate that transition. See uvm_ats_service_faults_region()
+            // in the numa path.
+            if (gpu->parent->ats_supported && PAGE_SIZE == UVM_PAGE_SIZE_4K)
+                uvm_flush_tlb_va_region(gpu_va_space,
+                                        entry->fault_address,
+                                        UVM_PAGE_SIZE_4K,
+                                        UVM_FAULT_CLIENT_TYPE_GPC);
+        }
+
         uvm_hmm_migrate_finish(va_block);
+    }
 
     return status == NV_OK? tracker_status: status;
 }
@@ -1821,6 +1901,7 @@ static NV_STATUS service_fault_batch_ats_sub(uvm_gpu_va_space_t *gpu_va_space,
         // ATS faults can't be unserviceable, since unserviceable faults require
         // GMMU PTEs.
         UVM_ASSERT(!current_entry->is_fatal);
+        UVM_ASSERT(current_entry->gpu == gpu);
 
         i++;
 
@@ -1870,6 +1951,7 @@ static NV_STATUS service_fault_batch_ats_sub(uvm_gpu_va_space_t *gpu_va_space,
 
     } while (current_entry &&
              (current_entry->fault_address < outer) &&
+             (previous_entry->gpu == current_entry->gpu) &&
              (previous_entry->va_space == current_entry->va_space));
 
     // Service the last sub-batch.
@@ -1980,7 +2062,21 @@ static NV_STATUS service_fault_batch_dispatch(uvm_va_space_t *va_space,
         status = NV_ERR_INVALID_ADDRESS;
 
     if (status == NV_OK) {
-        status = service_fault_batch_block(gpu, va_block, batch_context, fault_index, hmm_migratable, block_faults);
+        if (uvm_va_block_is_hmm(va_block) &&
+            gpu->parent->ats_supported &&
+            uvm_ats_check_in_gmmu_region(va_space, fault_address, va_range_next)) {
+
+            service_fault_batch_fatal_notify(gpu,
+                                             batch_context,
+                                             fault_index,
+                                             NV_ERR_INVALID_ADDRESS,
+                                             UVM_FAULT_CANCEL_VA_MODE_ALL,
+                                             block_faults);
+            status = NV_OK;
+        }
+        else {
+            status = service_fault_batch_block(gpu_va_space, va_block, batch_context, fault_index, hmm_migratable, block_faults);
+        }
     }
     else if ((status == NV_ERR_INVALID_ADDRESS) && uvm_ats_can_service_faults(gpu_va_space, mm)) {
         NvU64 outer = ~0ULL;
@@ -2053,7 +2149,6 @@ static NV_STATUS service_fault_batch_for_cancel(uvm_fault_service_batch_context_
 
     UVM_ASSERT(va_space);
     UVM_ASSERT(gpu);
-    UVM_ASSERT(gpu->parent->replayable_faults_supported);
 
     // Perform the flush and re-fetch while holding the mmap_lock and the
     // VA space lock. This avoids stale faults because it prevents any vma
@@ -2245,8 +2340,6 @@ static NV_STATUS service_fault_batch(uvm_parent_gpu_t *parent_gpu,
         &parent_gpu->fault_buffer.replayable.block_service_context;
     uvm_va_block_context_t *va_block_context = service_context->block_context;
     bool hmm_migratable = true;
-
-    UVM_ASSERT(parent_gpu->replayable_faults_supported);
 
     ats_invalidate->tlb_batch_pending = false;
 
@@ -2693,10 +2786,7 @@ static void cancel_fault_batch(uvm_parent_gpu_t *parent_gpu,
 {
     // Return code is ignored since we're on a global error path and wouldn't be
     // able to recover anyway.
-    if (parent_gpu->fault_cancel_va_supported)
-        cancel_faults_all(batch_context, reason);
-    else
-        cancel_fault_batch_tlb(batch_context, reason);
+    cancel_faults_all(batch_context, reason);
 }
 
 
@@ -2730,8 +2820,6 @@ static NV_STATUS cancel_faults_precise_tlb(uvm_gpu_t *gpu, uvm_fault_service_bat
     NV_STATUS tracker_status;
     uvm_replayable_fault_buffer_t *replayable_faults = &gpu->parent->fault_buffer.replayable;
     bool first = true;
-
-    UVM_ASSERT(gpu->parent->replayable_faults_supported);
 
     // 1) Disable prefetching to avoid new requests keep coming and flooding
     //    the buffer
@@ -2868,18 +2956,12 @@ static NV_STATUS cancel_faults_precise(uvm_fault_service_batch_context_t *batch_
     UVM_ASSERT(batch_context->fatal_gpu);
 
     gpu = batch_context->fatal_gpu;
-    if (gpu->parent->fault_cancel_va_supported)
-        return service_fault_batch_for_cancel(batch_context);
-
-    return cancel_faults_precise_tlb(gpu, batch_context);
+    return service_fault_batch_for_cancel(batch_context);
 }
 
 static void enable_disable_prefetch_faults(uvm_parent_gpu_t *parent_gpu,
                                            uvm_fault_service_batch_context_t *batch_context)
 {
-    if (!parent_gpu->prefetch_fault_supported)
-        return;
-
     // If more than 66% of faults are invalid prefetch accesses, disable
     // prefetch faults for a while.
     // num_invalid_prefetch_faults may be higher than the actual count. See the
@@ -2911,8 +2993,6 @@ void uvm_parent_gpu_service_replayable_faults(uvm_parent_gpu_t *parent_gpu)
     NV_STATUS status = NV_OK;
     uvm_replayable_fault_buffer_t *replayable_faults = &parent_gpu->fault_buffer.replayable;
     uvm_fault_service_batch_context_t *batch_context = &replayable_faults->batch_service_context;
-
-    UVM_ASSERT(parent_gpu->replayable_faults_supported);
 
     uvm_tracker_init(&batch_context->tracker);
 
@@ -3030,7 +3110,6 @@ void uvm_parent_gpu_service_replayable_faults(uvm_parent_gpu_t *parent_gpu)
 void uvm_parent_gpu_enable_prefetch_faults(uvm_parent_gpu_t *parent_gpu)
 {
     UVM_ASSERT(parent_gpu->isr.replayable_faults.handling);
-    UVM_ASSERT(parent_gpu->prefetch_fault_supported);
 
     if (!parent_gpu->fault_buffer.prefetch_faults_enabled) {
         parent_gpu->arch_hal->enable_prefetch_faults(parent_gpu);
@@ -3041,7 +3120,6 @@ void uvm_parent_gpu_enable_prefetch_faults(uvm_parent_gpu_t *parent_gpu)
 void uvm_parent_gpu_disable_prefetch_faults(uvm_parent_gpu_t *parent_gpu)
 {
     UVM_ASSERT(parent_gpu->isr.replayable_faults.handling);
-    UVM_ASSERT(parent_gpu->prefetch_fault_supported);
 
     if (parent_gpu->fault_buffer.prefetch_faults_enabled) {
         parent_gpu->arch_hal->disable_prefetch_faults(parent_gpu);

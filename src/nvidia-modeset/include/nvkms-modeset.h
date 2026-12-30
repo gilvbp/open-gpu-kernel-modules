@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2014-2015 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2014-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -33,11 +33,12 @@ extern "C" {
 
 NvBool
 nvGetHwModeTimings(const NVDispEvoRec *pDispEvo,
-                   const NvU32 apiHead,
                    const struct NvKmsSetModeOneHeadRequest *pRequestHead,
                    NVHwModeTimingsEvo *pTimings,
                    NVDpyAttributeColor *pDpyColor,
-                   NVT_VIDEO_INFOFRAME_CTRL *pInfoFrameCtrl);
+                   NVT_VIDEO_INFOFRAME_CTRL *pInfoFrameCtrl,
+                   NVT_VENDOR_SPECIFIC_INFOFRAME_CTRL *pVSInfoFrameCtrl,
+                   NVT_EXTENDED_METADATA_PACKET_INFOFRAME_CTRL *pEmpInfoFrameCtrl);
 
 NvBool nvGetAllowHeadSurfaceInNvKms(const NVDevEvoRec *pDevEvo,
                                     const struct NvKmsPerOpenDev *pOpenDev,
@@ -81,6 +82,15 @@ void nvApiHeadGetScanLine(const NVDispEvoRec *pDispEvo,
                           const NvU32 apiHead,
                           NvU16 *pScanLine,
                           NvBool *pInBlankingPeriod);
+
+NVRgInterruptCallbackRec*
+nvApiHeadRegisterRgInterruptCallback(NVDispEvoPtr pDispEvo,
+                                     const NvU32 apiHead,
+                                     NVRgInterruptCallbackProc pCallback,
+                                     NvU64 param);
+
+void nvApiHeadUnregisterRgInterruptCallback(NVDispEvoPtr pDispEvo,
+                                            NVRgInterruptCallbackRec *pCallback);
 
 #ifdef __cplusplus
 };

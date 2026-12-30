@@ -41,10 +41,13 @@
 #include "kernel/gpu/mig_mgr/gpu_instance_subscription.h"
 #include "kernel/gpu/mig_mgr/compute_instance_subscription.h"
 #include "kernel/gpu/mig_mgr/kernel_mig_manager.h"
+#include "kernel/gpu/gr/kernel_watchdog.h"
+#include "kernel/gpu/rc/kernel_rc.h"
 
 #include "ctrl/ctrlc637.h"
 #include "core/locks.h"
 #include "rmapi/rs_utils.h"
+#include "rmapi/resource_fwd_decls.h"
 #include "gpu/gpu_uuid.h"
 #include "vgpu/rpc.h"
 #include "rmapi/control.h"
@@ -162,22 +165,19 @@ gisubscriptionConstruct_IMPL
     if (swizzId == NVC637_DEVICE_PROFILING_SWIZZID)
     {
         // Check if this is a root-client or un-privileged device profiling is allowed
-        if (gpuIsRmProfilingPrivileged(pGpu) &&
-            !rmclientIsAdmin(pRmClient, pCallContext->secInfo.privLevel))
+        if (gpuIsRmProfilingPrivileged(pGpu)
+            && !rmclientIsCapable(pRmClient, NV_RM_CAP_SYS_PROFILER_DEVICE)
+            && !rmclientIsCapable(pRmClient, NV_RM_CAP_SYS_TRACE_DEVICE)
+            && !rmclientIsAdmin(pRmClient, pCallContext->secInfo.privLevel))
         {
             return NV_ERR_INSUFFICIENT_PERMISSIONS;
         }
 
-        if (kmigmgrIsDeviceProfilingInUse(pGpu, pKernelMIGManager))
-        {
-            // Only one DeviceProfiling session is allowed to be used with-in a system
-            NV_PRINTF(LEVEL_ERROR,
-                      "Subscription failed: Device-Level-Monitoring already in use\n");
-            return NV_ERR_INVALID_STATE;
-        }
-
-        // Mark the root swizzID in use and return
-        NV_ASSERT_OK_OR_RETURN(kmigmgrSetDeviceProfilingInUse(pGpu, pKernelMIGManager));
+        // Root-SwizzID subscriptions may coexist. Track the subscription type
+        // explicitly, while profiling remains serialized by the profiler
+        // reservation logic.
+        NV_ASSERT_OK_OR_RETURN(
+            kmigmgrIncDeviceProfilingSubscriptionRefCount(pGpu, pKernelMIGManager));
         pGPUInstanceSubscription->bDeviceProfiling = NV_TRUE;
         goto done;
     }
@@ -195,7 +195,7 @@ gisubscriptionConstruct_IMPL
     if (!kmigmgrIsSwizzIdInUse(pGpu, pKernelMIGManager, swizzId))
     {
         NV_PRINTF(LEVEL_ERROR,
-                  "Subscription failed: swizzid 0x%0x doesn't exist!\n",
+                  "Subscription failed: swizzid 0x%08x doesn't exist!\n",
                   swizzId);
         return NV_ERR_INVALID_ARGUMENT;
     }
@@ -221,7 +221,7 @@ gisubscriptionConstruct_IMPL
         if ((status != NV_ERR_NOT_SUPPORTED) && (status != NV_OK))
         {
             NV_PRINTF(LEVEL_ERROR,
-                      "Capability validation failed: swizzid 0x%0x!\n",
+                      "Capability validation failed: swizzid 0x%08x!\n",
                       swizzId);
             return status;
         }
@@ -231,13 +231,13 @@ gisubscriptionConstruct_IMPL
     if (status != NV_OK)
     {
         NV_PRINTF(LEVEL_ERROR,
-                  "GPU instance ref-counting failed: swizzid 0x%0x!\n",
+                  "GPU instance ref-counting failed: swizzid 0x%08x!\n",
                   swizzId);
         goto cleanup_duped_desc;
     }
 
 done:
-    NV_PRINTF(LEVEL_INFO, "Client 0x%x subscribed to swizzid 0x%0x.\n",
+    NV_PRINTF(LEVEL_INFO, "Client 0x%x subscribed to swizzid 0x%08x.\n",
               pRmAllocParams->hClient, swizzId);
 
     return NV_OK;
@@ -315,7 +315,7 @@ gisubscriptionDestruct_IMPL
 
     if (pGPUInstanceSubscription->bDeviceProfiling)
     {
-        kmigmgrClearDeviceProfilingInUse(pGpu, pKernelMIGManager);
+        kmigmgrDecDeviceProfilingSubscriptionRefCount(pGpu, pKernelMIGManager);
         pGPUInstanceSubscription->bDeviceProfiling = NV_FALSE;
         return;
     }
@@ -327,7 +327,7 @@ gisubscriptionDestruct_IMPL
 
     gisubscriptionCleanupOnUnsubscribe(pCallContext);
 
-    NV_PRINTF(LEVEL_INFO, "Client 0x%x unsubscribed from swizzid 0x%0x.\n",
+    NV_PRINTF(LEVEL_INFO, "Client 0x%x unsubscribed from swizzid 0x%08x.\n",
               RES_GET_CLIENT(pGPUInstanceSubscription)->hClient, pGPUInstanceSubscription->pKernelMIGGpuInstance->swizzId);
 }
 
@@ -389,6 +389,7 @@ gisubscriptionCtrlCmdExecPartitionsCreate_IMPL
     OBJGPU *pGpu = GPU_RES_GET_GPU(pGPUInstanceSubscription);
     KernelMIGManager *pKernelMIGManager = GPU_GET_KERNEL_MIG_MANAGER(pGpu);
     KERNEL_MIG_GPU_INSTANCE *pKernelMIGGpuInstance = pGPUInstanceSubscription->pKernelMIGGpuInstance;
+    NvU32 i;
 
     NV_ASSERT_OR_RETURN(rmapiLockIsOwner() && rmGpuLockIsOwner(), NV_ERR_INVALID_LOCK_STATE);
 
@@ -413,17 +414,17 @@ gisubscriptionCtrlCmdExecPartitionsCreate_IMPL
     NV_ASSERT_OR_RETURN(IS_MIG_IN_USE(pGpu), NV_ERR_INVALID_STATE);
 
     // Check whether CI Manipulation is disabled for vGPU.
-    if (IS_VIRTUAL(pGpu)) 
-    { 
+    if (IS_VIRTUAL(pGpu))
+    {
         VGPU_STATIC_INFO *pVSI = GPU_GET_STATIC_INFO(pGpu);
- 
-        NV_ASSERT_OR_RETURN(pVSI != NULL, NV_ERR_INVALID_ARGUMENT); 
+
+        NV_ASSERT_OR_RETURN(pVSI != NULL, NV_ERR_INVALID_ARGUMENT);
 
         if (FLD_TEST_DRF(A080, _CTRL_CMD_VGPU_GET_CONFIG, _PARAMS_VGPU_DEV_CAPS_CI_MANIPULATION_ENABLED, _FALSE,
-                         pVSI->vgpuConfig.vgpuDeviceCapsBits)) 
-        { 
-            return NV_ERR_NOT_SUPPORTED; 
-        } 
+                         pVSI->vgpuConfig.vgpuDeviceCapsBits))
+        {
+            return NV_ERR_NOT_SUPPORTED;
+        }
     }
 
     NV_CHECK_OR_RETURN(LEVEL_SILENT, (pParams->execPartCount <= NVC637_CTRL_MAX_EXEC_PARTITIONS),
@@ -444,6 +445,14 @@ gisubscriptionCtrlCmdExecPartitionsCreate_IMPL
 
         // Only continue if execution partition creation succeeded in the host
         NV_ASSERT_OK_OR_RETURN(status);
+
+        // Validate execPartId values returned by RPC before using as array indices
+        for (i = 0; i < pParams->execPartCount; i++)
+        {
+            NV_CHECK_OR_RETURN(LEVEL_ERROR,
+                pParams->execPartId[i] < KMIGMGR_MAX_COMPUTE_INSTANCES,
+                NV_ERR_INVALID_DATA);
+        }
     }
 
     if (!IS_GSP_CLIENT(pGpu))
@@ -465,7 +474,6 @@ gisubscriptionCtrlCmdExecPartitionsCreate_IMPL
         {
             if (pGpu->getProperty(pGpu, PDB_PROP_GPU_MIG_MIRROR_HOST_CI_ON_GUEST))
             {
-                NvU32 i;
                 NVC637_CTRL_EXEC_PARTITIONS_IMPORT_EXPORT_PARAMS export;
                 GPUMGR_SAVE_COMPUTE_INSTANCE save;
 
@@ -512,8 +520,6 @@ gisubscriptionCtrlCmdExecPartitionsCreate_IMPL
         }
 
         {
-            NvU32 i;
-
             for (i = 0; i < pParams->execPartCount; i++)
             {
                 gpumgrCacheCreateComputeInstance(pGpu, pKernelMIGGpuInstance->swizzId,
@@ -523,8 +529,6 @@ gisubscriptionCtrlCmdExecPartitionsCreate_IMPL
     }
     else
     {
-        NvU32 i;
-
         for (i = 0; i < pParams->execPartCount; i++)
         {
             RM_API *pRmApi = GPU_GET_PHYSICAL_RMAPI(pGpu);
@@ -621,14 +625,14 @@ gisubscriptionCtrlCmdExecPartitionsDelete_IMPL
     if (IS_VIRTUAL(pGpu))
     {
         VGPU_STATIC_INFO *pVSI = GPU_GET_STATIC_INFO(pGpu);
-        
+
         NV_ASSERT_OR_RETURN(pVSI != NULL, NV_ERR_INVALID_ARGUMENT);
-        
-        if (FLD_TEST_DRF(A080, _CTRL_CMD_VGPU_GET_CONFIG, _PARAMS_VGPU_DEV_CAPS_CI_MANIPULATION_ENABLED, _FALSE, 
+
+        if (FLD_TEST_DRF(A080, _CTRL_CMD_VGPU_GET_CONFIG, _PARAMS_VGPU_DEV_CAPS_CI_MANIPULATION_ENABLED, _FALSE,
                          pVSI->vgpuConfig.vgpuDeviceCapsBits))
-        {   
+        {
             return NV_ERR_NOT_SUPPORTED;
-        }   
+        }
     }
 
     NV_CHECK_OR_RETURN(LEVEL_SILENT, pParams->execPartCount <= NVC637_CTRL_MAX_EXEC_PARTITIONS,
@@ -651,9 +655,10 @@ gisubscriptionCtrlCmdExecPartitionsDelete_IMPL
 
     for (execPartIdx = 0; execPartIdx < pParams->execPartCount; ++execPartIdx)
     {
+        KernelMIGManager *pKernelMIGManager = GPU_GET_KERNEL_MIG_MANAGER(pGpu);
+
         if (IS_VIRTUAL(pGpu) || IS_GSP_CLIENT(pGpu))
         {
-            KernelMIGManager *pKernelMIGManager = GPU_GET_KERNEL_MIG_MANAGER(pGpu);
             NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
                 kmigmgrDeleteComputeInstance(pGpu, pKernelMIGManager, pKernelMIGGpuInstance,
                                              pParams->execPartId[execPartIdx],
@@ -795,6 +800,7 @@ gisubscriptionCtrlCmdExecPartitionsGet_IMPL
         pOutInfo->smCount = pMIGComputeInstance->resourceAllocation.smCount;
         pOutInfo->computeSize = pMIGComputeInstance->computeSize;
         pOutInfo->spanStart = pMIGComputeInstance->spanStart;
+        pOutInfo->execPartFlags = pMIGComputeInstance->execPartFlags;
     }
 
     return status;
@@ -922,6 +928,7 @@ gisubscriptionCtrlCmdExecPartitionsExport_IMPL
     pParams->info.smCount        = pMIGComputeInstance->resourceAllocation.smCount;
     pParams->info.spanStart      = pMIGComputeInstance->spanStart;
     pParams->info.computeSize    = pMIGComputeInstance->computeSize;
+    pParams->info.execPartFlags  = pMIGComputeInstance->execPartFlags;
 
     for (gpcIdx = 0; gpcIdx < pMIGComputeInstance->resourceAllocation.gpcCount; ++gpcIdx)
     {
@@ -1061,6 +1068,12 @@ gisubscriptionShouldClassBeFreedOnUnsubscribe_IMPL
         case (classId(GPUInstanceSubscription)):
             // fall-through
         case (classId(ComputeInstanceSubscription)):
+            // fall-through
+        case (classId(ProfilerDeviceEvent)):
+            // fall-through
+        case (classId(ProfilerContextEvent)):
+            // fall-through
+        case (classId(TraceDeviceEvent)):
             bShouldFree = NV_FALSE;
             break;
         default:
@@ -1170,9 +1183,11 @@ gisubscriptionCtrlCmdExecPartitionsGetProfileCapacity_IMPL
     OBJGPU *pGpu = GPU_RES_GET_GPU(pGPUInstanceSubscription);
     KERNEL_MIG_GPU_INSTANCE *pKernelMIGGpuInstance = pGPUInstanceSubscription->pKernelMIGGpuInstance;
     KernelMIGManager *pKernelMIGManager = GPU_GET_KERNEL_MIG_MANAGER(pGpu);
+    Subdevice *pSubdevice = GPU_RES_GET_SUBDEVICE(pGPUInstanceSubscription);
 
     return kmigmgrComputeProfileGetCapacity(pGpu, pKernelMIGManager, pKernelMIGGpuInstance->pProfile,
-                                            pKernelMIGGpuInstance, pParams);
+                                            pKernelMIGGpuInstance, RES_GET_CLIENT_HANDLE(pGPUInstanceSubscription),
+                                            RES_GET_HANDLE(pSubdevice), pParams);
 }
 
 NV_STATUS

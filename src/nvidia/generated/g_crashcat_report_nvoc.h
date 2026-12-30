@@ -50,16 +50,11 @@ extern "C" {
 #include "nvlog/nvlog_printf.h"
 #include "lib/protobuf/prb.h"
 
-
 struct CrashCatEngine;
 
-#ifndef __NVOC_CLASS_CrashCatEngine_TYPEDEF__
-#define __NVOC_CLASS_CrashCatEngine_TYPEDEF__
-typedef struct CrashCatEngine CrashCatEngine;
-#endif /* __NVOC_CLASS_CrashCatEngine_TYPEDEF__ */
-
 #ifndef __nvoc_class_id_CrashCatEngine
-#define __nvoc_class_id_CrashCatEngine 0x654166
+#define __nvoc_class_id_CrashCatEngine 0x654166u
+typedef struct CrashCatEngine CrashCatEngine;
 #endif /* __nvoc_class_id_CrashCatEngine */
 
 
@@ -69,12 +64,33 @@ typedef NvU64 CrashCatImplementer;
 #define CRASHCAT_IMPLEMENTER_UNSPECIFIED    0ull
 #define CRASHCAT_IMPLEMENTER_LIBOS2         0x4C49424F53322E30ull   // "LIBOS2.0"
 #define CRASHCAT_IMPLEMENTER_LIBOS3         0x4C49424F53332E31ull   // "LIBOS3.1"
+#define CRASHCAT_DEFAULT_XID                120ull
+
+#define CRASHCAT_EXCERPT_MAX_ENTRIES        10
+#define CRASHCAT_EXCERPT_MAX_SIZE           (sizeof(NvCrashCatPacketHeader_V1) + (CRASHCAT_EXCERPT_MAX_ENTRIES * sizeof(NvU64)))
+typedef struct CrashCatExcerpt
+{
+    NvCrashCatReport_V1             report;
+    NvCrashCatRiscv64CsrState_V1    riscv64CsrState;
+    NvCrashCatRiscv64GprState_V1    riscv64GprState;
+
+    // Sections with variable-sized data provide limited snapshot
+    NvU8 riscv64StackTrace_V1[CRASHCAT_EXCERPT_MAX_SIZE];
+    NvLength riscv64StackTraceSize;
+
+    NvU8 riscv64PcTrace_V1[CRASHCAT_EXCERPT_MAX_SIZE];
+    NvLength riscv64PcTraceSize;
+
+    NvU8 io32State_V1[CRASHCAT_EXCERPT_MAX_SIZE];
+    NvLength io32StateSize;
+} CrashCatExcerpt;
 
 struct CrashCatReportHal {
     unsigned short __nvoc_HalVarIdx;
 };
 typedef struct CrashCatReportHal CrashCatReportHal;
 void __nvoc_init_halspec_CrashCatReportHal(CrashCatReportHal*, NV_CRASHCAT_PACKET_FORMAT_VERSION, CrashCatImplementer);
+
 
 
 // Private field names are wrapped in PRIVATE_FIELD, which does nothing for
@@ -118,7 +134,7 @@ struct CrashCatReport {
     struct CrashCatReport *__nvoc_pbase_CrashCatReport;    // crashcatReport
 
     // Vtable with 4 per-object function pointers
-    NV_CRASHCAT_CONTAINMENT (*__crashcatReportSourceContainment__)(struct CrashCatReport * /*this*/);  // halified (2 hals)
+    NV_CRASHCAT_CONTAINMENT (*__crashcatReportSourceContainment__)(struct CrashCatReport * /*this*/);  // halified (2 hals) body
     void (*__crashcatReportLogReporter__)(struct CrashCatReport * /*this*/);  // halified (3 hals)
     void (*__crashcatReportLogSource__)(struct CrashCatReport * /*this*/);  // halified (3 hals)
     void (*__crashcatReportLogVersionProtobuf__)(struct CrashCatReport * /*this*/, PRB_ENCODER *);  // halified (3 hals)
@@ -137,13 +153,9 @@ struct NVOC_METADATA__CrashCatReport {
     const struct NVOC_METADATA__Object metadata__Object;
 };
 
-#ifndef __NVOC_CLASS_CrashCatReport_TYPEDEF__
-#define __NVOC_CLASS_CrashCatReport_TYPEDEF__
-typedef struct CrashCatReport CrashCatReport;
-#endif /* __NVOC_CLASS_CrashCatReport_TYPEDEF__ */
-
 #ifndef __nvoc_class_id_CrashCatReport
-#define __nvoc_class_id_CrashCatReport 0xde4777
+#define __nvoc_class_id_CrashCatReport 0xde4777u
+typedef struct CrashCatReport CrashCatReport;
 #endif /* __nvoc_class_id_CrashCatReport */
 
 // Casting support
@@ -159,24 +171,194 @@ extern const struct NVOC_CLASS_DEF __nvoc_class_def_CrashCatReport;
     ((CrashCatReport*) __nvoc_dynamicCast(staticCast((pThis), Dynamic), classInfo(CrashCatReport)))
 #endif //__nvoc_crashcat_report_h_disabled
 
-NV_STATUS __nvoc_objCreateDynamic_CrashCatReport(CrashCatReport**, Dynamic*, NvU32, va_list);
+NV_STATUS __nvoc_objCreateDynamic_CrashCatReport(Dynamic**, Dynamic*, NvU32, va_list);
 
 NV_STATUS __nvoc_objCreate_CrashCatReport(CrashCatReport**, Dynamic*, NvU32,
-        NV_CRASHCAT_PACKET_FORMAT_VERSION CrashCatReportHal_version, CrashCatImplementer CrashCatReportHal_implementer, void **arg_ppReportBytes, NvLength arg_bytesRemaining);
-#define __objCreate_CrashCatReport(ppNewObj, pParent, createFlags, CrashCatReportHal_version, CrashCatReportHal_implementer, arg_ppReportBytes, arg_bytesRemaining) \
-    __nvoc_objCreate_CrashCatReport((ppNewObj), staticCast((pParent), Dynamic), (createFlags), CrashCatReportHal_version, CrashCatReportHal_implementer, arg_ppReportBytes, arg_bytesRemaining)
+        NV_CRASHCAT_PACKET_FORMAT_VERSION CrashCatReportHal_version, CrashCatImplementer CrashCatReportHal_implementer, void **ppReportBytes, NvLength bytesRemaining);
+#define __objCreate_CrashCatReport(__nvoc_ppNewObj, __nvoc_pParent, __nvoc_createFlags, CrashCatReportHal_version, CrashCatReportHal_implementer, ppReportBytes, bytesRemaining) \
+    __nvoc_objCreate_CrashCatReport((__nvoc_ppNewObj), staticCast((__nvoc_pParent), Dynamic), (__nvoc_createFlags), CrashCatReportHal_version, CrashCatReportHal_implementer, ppReportBytes, bytesRemaining)
 
 
-// Wrapper macros
+// Wrapper macros for implementation functions
+NV_STATUS crashcatReportConstruct_IMPL(struct CrashCatReport *arg_this, void **ppReportBytes, NvLength bytesRemaining);
+#define __nvoc_crashcatReportConstruct(arg_this, ppReportBytes, bytesRemaining) crashcatReportConstruct_IMPL(arg_this, ppReportBytes, bytesRemaining)
+
+#define __nvoc_crashcatReportDestruct(arg_this) crashcatReportDestruct_V1(arg_this)
+
+void crashcatReportLog_IMPL(struct CrashCatReport *arg_this);
+#ifdef __nvoc_crashcat_report_h_disabled
+static inline void crashcatReportLog(struct CrashCatReport *arg_this) {
+    NV_ASSERT_FAILED_PRECOMP("CrashCatReport was disabled!");
+}
+#else // __nvoc_crashcat_report_h_disabled
+#define crashcatReportLog(arg_this) crashcatReportLog_IMPL(arg_this)
+#endif // __nvoc_crashcat_report_h_disabled
+
+#ifdef __nvoc_crashcat_report_h_disabled
+static inline NvBool crashcatReportIsWatchdog(struct CrashCatReport *arg_this) {
+    NV_ASSERT_FAILED_PRECOMP("CrashCatReport was disabled!");
+    return NV_FALSE;
+}
+#else // __nvoc_crashcat_report_h_disabled
+#define crashcatReportIsWatchdog(arg_this) crashcatReportIsWatchdog_V1(arg_this)
+#endif // __nvoc_crashcat_report_h_disabled
+
+#ifdef __nvoc_crashcat_report_h_disabled
+static inline void crashcatReportLogToProtobuf(struct CrashCatReport *arg_this, PRB_ENCODER *pCrashcatProtobufData) {
+    NV_ASSERT_FAILED_PRECOMP("CrashCatReport was disabled!");
+}
+#else // __nvoc_crashcat_report_h_disabled
+#define crashcatReportLogToProtobuf(arg_this, pCrashcatProtobufData) crashcatReportLogToProtobuf_V1(arg_this, pCrashcatProtobufData)
+#endif // __nvoc_crashcat_report_h_disabled
+
+#ifdef __nvoc_crashcat_report_h_disabled
+static inline NvU64 crashcatReportRa(struct CrashCatReport *arg_this) {
+    NV_ASSERT_FAILED_PRECOMP("CrashCatReport was disabled!");
+    return 0;
+}
+#else // __nvoc_crashcat_report_h_disabled
+#define crashcatReportRa(arg_this) crashcatReportRa_V1(arg_this)
+#endif // __nvoc_crashcat_report_h_disabled
+
+#ifdef __nvoc_crashcat_report_h_disabled
+static inline NvU64 crashcatReportXcause(struct CrashCatReport *arg_this) {
+    NV_ASSERT_FAILED_PRECOMP("CrashCatReport was disabled!");
+    return 0;
+}
+#else // __nvoc_crashcat_report_h_disabled
+#define crashcatReportXcause(arg_this) crashcatReportXcause_V1(arg_this)
+#endif // __nvoc_crashcat_report_h_disabled
+
+#ifdef __nvoc_crashcat_report_h_disabled
+static inline NvU64 crashcatReportXtval(struct CrashCatReport *arg_this) {
+    NV_ASSERT_FAILED_PRECOMP("CrashCatReport was disabled!");
+    return 0;
+}
+#else // __nvoc_crashcat_report_h_disabled
+#define crashcatReportXtval(arg_this) crashcatReportXtval_V1(arg_this)
+#endif // __nvoc_crashcat_report_h_disabled
+
+#ifdef __nvoc_crashcat_report_h_disabled
+static inline void crashcatReportExcerpt(struct CrashCatReport *arg_this, CrashCatExcerpt *pExcerpt) {
+    NV_ASSERT_FAILED_PRECOMP("CrashCatReport was disabled!");
+}
+#else // __nvoc_crashcat_report_h_disabled
+#define crashcatReportExcerpt(arg_this, pExcerpt) crashcatReportExcerpt_V1(arg_this, pExcerpt)
+#endif // __nvoc_crashcat_report_h_disabled
+
+#ifdef __nvoc_crashcat_report_h_disabled
+static inline void * crashcatReportExtract(struct CrashCatReport *arg_this, void *pReportBytes, NvLength bytesRemaining) {
+    NV_ASSERT_FAILED_PRECOMP("CrashCatReport was disabled!");
+    return NULL;
+}
+#else // __nvoc_crashcat_report_h_disabled
+#define crashcatReportExtract(arg_this, pReportBytes, bytesRemaining) crashcatReportExtract_V1(arg_this, pReportBytes, bytesRemaining)
+#endif // __nvoc_crashcat_report_h_disabled
+
+#ifdef __nvoc_crashcat_report_h_disabled
+static inline void * crashcatReportExtractReport(struct CrashCatReport *arg_this, void *pReportBytes, NvLength bytesRemaining) {
+    NV_ASSERT_FAILED_PRECOMP("CrashCatReport was disabled!");
+    return NULL;
+}
+#else // __nvoc_crashcat_report_h_disabled
+#define crashcatReportExtractReport(arg_this, pReportBytes, bytesRemaining) crashcatReportExtractReport_V1(arg_this, pReportBytes, bytesRemaining)
+#endif // __nvoc_crashcat_report_h_disabled
+
+#ifdef __nvoc_crashcat_report_h_disabled
+static inline void * crashcatReportExtractRiscv64CsrState(struct CrashCatReport *arg_this, void *pReportBytes, NvLength bytesRemaining) {
+    NV_ASSERT_FAILED_PRECOMP("CrashCatReport was disabled!");
+    return NULL;
+}
+#else // __nvoc_crashcat_report_h_disabled
+#define crashcatReportExtractRiscv64CsrState(arg_this, pReportBytes, bytesRemaining) crashcatReportExtractRiscv64CsrState_V1(arg_this, pReportBytes, bytesRemaining)
+#endif // __nvoc_crashcat_report_h_disabled
+
+#ifdef __nvoc_crashcat_report_h_disabled
+static inline void * crashcatReportExtractRiscv64GprState(struct CrashCatReport *arg_this, void *pReportBytes, NvLength bytesRemaining) {
+    NV_ASSERT_FAILED_PRECOMP("CrashCatReport was disabled!");
+    return NULL;
+}
+#else // __nvoc_crashcat_report_h_disabled
+#define crashcatReportExtractRiscv64GprState(arg_this, pReportBytes, bytesRemaining) crashcatReportExtractRiscv64GprState_V1(arg_this, pReportBytes, bytesRemaining)
+#endif // __nvoc_crashcat_report_h_disabled
+
+#ifdef __nvoc_crashcat_report_h_disabled
+static inline void * crashcatReportExtractRiscv64Trace(struct CrashCatReport *arg_this, void *pReportBytes, NvLength bytesRemaining) {
+    NV_ASSERT_FAILED_PRECOMP("CrashCatReport was disabled!");
+    return NULL;
+}
+#else // __nvoc_crashcat_report_h_disabled
+#define crashcatReportExtractRiscv64Trace(arg_this, pReportBytes, bytesRemaining) crashcatReportExtractRiscv64Trace_V1(arg_this, pReportBytes, bytesRemaining)
+#endif // __nvoc_crashcat_report_h_disabled
+
+#ifdef __nvoc_crashcat_report_h_disabled
+static inline void * crashcatReportExtractIo32State(struct CrashCatReport *arg_this, void *pReportBytes, NvLength bytesRemaining) {
+    NV_ASSERT_FAILED_PRECOMP("CrashCatReport was disabled!");
+    return NULL;
+}
+#else // __nvoc_crashcat_report_h_disabled
+#define crashcatReportExtractIo32State(arg_this, pReportBytes, bytesRemaining) crashcatReportExtractIo32State_V1(arg_this, pReportBytes, bytesRemaining)
+#endif // __nvoc_crashcat_report_h_disabled
+
+#ifdef __nvoc_crashcat_report_h_disabled
+static inline void crashcatReportLogRiscv64CsrState(struct CrashCatReport *arg_this) {
+    NV_ASSERT_FAILED_PRECOMP("CrashCatReport was disabled!");
+}
+#else // __nvoc_crashcat_report_h_disabled
+#define crashcatReportLogRiscv64CsrState(arg_this) crashcatReportLogRiscv64CsrState_V1(arg_this)
+#endif // __nvoc_crashcat_report_h_disabled
+
+#ifdef __nvoc_crashcat_report_h_disabled
+static inline void crashcatReportLogRiscv64GprState(struct CrashCatReport *arg_this) {
+    NV_ASSERT_FAILED_PRECOMP("CrashCatReport was disabled!");
+}
+#else // __nvoc_crashcat_report_h_disabled
+#define crashcatReportLogRiscv64GprState(arg_this) crashcatReportLogRiscv64GprState_V1(arg_this)
+#endif // __nvoc_crashcat_report_h_disabled
+
+#ifdef __nvoc_crashcat_report_h_disabled
+static inline void crashcatReportLogRiscv64Traces(struct CrashCatReport *arg_this) {
+    NV_ASSERT_FAILED_PRECOMP("CrashCatReport was disabled!");
+}
+#else // __nvoc_crashcat_report_h_disabled
+#define crashcatReportLogRiscv64Traces(arg_this) crashcatReportLogRiscv64Traces_V1(arg_this)
+#endif // __nvoc_crashcat_report_h_disabled
+
+#ifdef __nvoc_crashcat_report_h_disabled
+static inline void crashcatReportLogIo32State(struct CrashCatReport *arg_this) {
+    NV_ASSERT_FAILED_PRECOMP("CrashCatReport was disabled!");
+}
+#else // __nvoc_crashcat_report_h_disabled
+#define crashcatReportLogIo32State(arg_this) crashcatReportLogIo32State_V1(arg_this)
+#endif // __nvoc_crashcat_report_h_disabled
+
+
+// Wrapper macros for halified functions
+#define crashcatReportIsWatchdog_HAL(arg_this) crashcatReportIsWatchdog(arg_this)
 #define crashcatReportSourceContainment_FNPTR(arg_this) arg_this->__crashcatReportSourceContainment__
 #define crashcatReportSourceContainment(arg_this) crashcatReportSourceContainment_DISPATCH(arg_this)
 #define crashcatReportSourceContainment_HAL(arg_this) crashcatReportSourceContainment_DISPATCH(arg_this)
+#define crashcatReportLogToProtobuf_HAL(arg_this, pCrashcatProtobufData) crashcatReportLogToProtobuf(arg_this, pCrashcatProtobufData)
+#define crashcatReportRa_HAL(arg_this) crashcatReportRa(arg_this)
+#define crashcatReportXcause_HAL(arg_this) crashcatReportXcause(arg_this)
+#define crashcatReportXtval_HAL(arg_this) crashcatReportXtval(arg_this)
+#define crashcatReportExcerpt_HAL(arg_this, pExcerpt) crashcatReportExcerpt(arg_this, pExcerpt)
+#define crashcatReportExtract_HAL(arg_this, pReportBytes, bytesRemaining) crashcatReportExtract(arg_this, pReportBytes, bytesRemaining)
+#define crashcatReportExtractReport_HAL(arg_this, pReportBytes, bytesRemaining) crashcatReportExtractReport(arg_this, pReportBytes, bytesRemaining)
+#define crashcatReportExtractRiscv64CsrState_HAL(arg_this, pReportBytes, bytesRemaining) crashcatReportExtractRiscv64CsrState(arg_this, pReportBytes, bytesRemaining)
+#define crashcatReportExtractRiscv64GprState_HAL(arg_this, pReportBytes, bytesRemaining) crashcatReportExtractRiscv64GprState(arg_this, pReportBytes, bytesRemaining)
+#define crashcatReportExtractRiscv64Trace_HAL(arg_this, pReportBytes, bytesRemaining) crashcatReportExtractRiscv64Trace(arg_this, pReportBytes, bytesRemaining)
+#define crashcatReportExtractIo32State_HAL(arg_this, pReportBytes, bytesRemaining) crashcatReportExtractIo32State(arg_this, pReportBytes, bytesRemaining)
 #define crashcatReportLogReporter_FNPTR(arg_this) arg_this->__crashcatReportLogReporter__
 #define crashcatReportLogReporter(arg_this) crashcatReportLogReporter_DISPATCH(arg_this)
 #define crashcatReportLogReporter_HAL(arg_this) crashcatReportLogReporter_DISPATCH(arg_this)
 #define crashcatReportLogSource_FNPTR(arg_this) arg_this->__crashcatReportLogSource__
 #define crashcatReportLogSource(arg_this) crashcatReportLogSource_DISPATCH(arg_this)
 #define crashcatReportLogSource_HAL(arg_this) crashcatReportLogSource_DISPATCH(arg_this)
+#define crashcatReportLogRiscv64CsrState_HAL(arg_this) crashcatReportLogRiscv64CsrState(arg_this)
+#define crashcatReportLogRiscv64GprState_HAL(arg_this) crashcatReportLogRiscv64GprState(arg_this)
+#define crashcatReportLogRiscv64Traces_HAL(arg_this) crashcatReportLogRiscv64Traces(arg_this)
+#define crashcatReportLogIo32State_HAL(arg_this) crashcatReportLogIo32State(arg_this)
 #define crashcatReportLogVersionProtobuf_FNPTR(arg_this) arg_this->__crashcatReportLogVersionProtobuf__
 #define crashcatReportLogVersionProtobuf(arg_this, pCrashcatProtobufData) crashcatReportLogVersionProtobuf_DISPATCH(arg_this, pCrashcatProtobufData)
 #define crashcatReportLogVersionProtobuf_HAL(arg_this, pCrashcatProtobufData) crashcatReportLogVersionProtobuf_DISPATCH(arg_this, pCrashcatProtobufData)
@@ -198,238 +380,70 @@ static inline void crashcatReportLogVersionProtobuf_DISPATCH(struct CrashCatRepo
     arg_this->__crashcatReportLogVersionProtobuf__(arg_this, pCrashcatProtobufData);
 }
 
-void crashcatReportDestruct_V1(struct CrashCatReport *arg1);
+// Virtual method declarations and/or inline definitions
+// Exported method declarations and/or inline definitions
+// HAL method declarations without bodies
+void crashcatReportDestruct_V1(struct CrashCatReport *arg_this);
 
+NvBool crashcatReportIsWatchdog_V1(struct CrashCatReport *arg_this);
 
-#define __nvoc_crashcatReportDestruct(arg1) crashcatReportDestruct_V1(arg1)
-void crashcatReportLogToProtobuf_V1(struct CrashCatReport *arg1, PRB_ENCODER *pCrashcatProtobufData);
+NV_CRASHCAT_CONTAINMENT crashcatReportSourceContainment_V1_LIBOS3(struct CrashCatReport *arg_this);
 
+void crashcatReportLogToProtobuf_V1(struct CrashCatReport *arg_this, PRB_ENCODER *pCrashcatProtobufData);
 
-#ifdef __nvoc_crashcat_report_h_disabled
-static inline void crashcatReportLogToProtobuf(struct CrashCatReport *arg1, PRB_ENCODER *pCrashcatProtobufData) {
-    NV_ASSERT_FAILED_PRECOMP("CrashCatReport was disabled!");
-}
-#else //__nvoc_crashcat_report_h_disabled
-#define crashcatReportLogToProtobuf(arg1, pCrashcatProtobufData) crashcatReportLogToProtobuf_V1(arg1, pCrashcatProtobufData)
-#endif //__nvoc_crashcat_report_h_disabled
+NvU64 crashcatReportRa_V1(struct CrashCatReport *arg_this);
 
-#define crashcatReportLogToProtobuf_HAL(arg1, pCrashcatProtobufData) crashcatReportLogToProtobuf(arg1, pCrashcatProtobufData)
+NvU64 crashcatReportXcause_V1(struct CrashCatReport *arg_this);
 
-NvU64 crashcatReportRa_V1(struct CrashCatReport *arg1);
+NvU64 crashcatReportXtval_V1(struct CrashCatReport *arg_this);
 
+void crashcatReportExcerpt_V1(struct CrashCatReport *arg_this, CrashCatExcerpt *pExcerpt);
 
-#ifdef __nvoc_crashcat_report_h_disabled
-static inline NvU64 crashcatReportRa(struct CrashCatReport *arg1) {
-    NV_ASSERT_FAILED_PRECOMP("CrashCatReport was disabled!");
-    return 0;
-}
-#else //__nvoc_crashcat_report_h_disabled
-#define crashcatReportRa(arg1) crashcatReportRa_V1(arg1)
-#endif //__nvoc_crashcat_report_h_disabled
+void * crashcatReportExtract_V1(struct CrashCatReport *arg_this, void *pReportBytes, NvLength bytesRemaining);
 
-#define crashcatReportRa_HAL(arg1) crashcatReportRa(arg1)
+void * crashcatReportExtractReport_V1(struct CrashCatReport *arg_this, void *pReportBytes, NvLength bytesRemaining);
 
-NvU64 crashcatReportXcause_V1(struct CrashCatReport *arg1);
+void * crashcatReportExtractRiscv64CsrState_V1(struct CrashCatReport *arg_this, void *pReportBytes, NvLength bytesRemaining);
 
+void * crashcatReportExtractRiscv64GprState_V1(struct CrashCatReport *arg_this, void *pReportBytes, NvLength bytesRemaining);
 
-#ifdef __nvoc_crashcat_report_h_disabled
-static inline NvU64 crashcatReportXcause(struct CrashCatReport *arg1) {
-    NV_ASSERT_FAILED_PRECOMP("CrashCatReport was disabled!");
-    return 0;
-}
-#else //__nvoc_crashcat_report_h_disabled
-#define crashcatReportXcause(arg1) crashcatReportXcause_V1(arg1)
-#endif //__nvoc_crashcat_report_h_disabled
+void * crashcatReportExtractRiscv64Trace_V1(struct CrashCatReport *arg_this, void *pReportBytes, NvLength bytesRemaining);
 
-#define crashcatReportXcause_HAL(arg1) crashcatReportXcause(arg1)
+void * crashcatReportExtractIo32State_V1(struct CrashCatReport *arg_this, void *pReportBytes, NvLength bytesRemaining);
 
-NvU64 crashcatReportXtval_V1(struct CrashCatReport *arg1);
+void crashcatReportLogReporter_V1_LIBOS2(struct CrashCatReport *arg_this);
 
+void crashcatReportLogReporter_V1_LIBOS3(struct CrashCatReport *arg_this);
 
-#ifdef __nvoc_crashcat_report_h_disabled
-static inline NvU64 crashcatReportXtval(struct CrashCatReport *arg1) {
-    NV_ASSERT_FAILED_PRECOMP("CrashCatReport was disabled!");
-    return 0;
-}
-#else //__nvoc_crashcat_report_h_disabled
-#define crashcatReportXtval(arg1) crashcatReportXtval_V1(arg1)
-#endif //__nvoc_crashcat_report_h_disabled
+void crashcatReportLogReporter_V1_GENERIC(struct CrashCatReport *arg_this);
 
-#define crashcatReportXtval_HAL(arg1) crashcatReportXtval(arg1)
+void crashcatReportLogSource_V1_LIBOS2(struct CrashCatReport *arg_this);
 
-void *crashcatReportExtract_V1(struct CrashCatReport *arg1, void *pReportBytes, NvLength bytesRemaining);
+void crashcatReportLogSource_V1_LIBOS3(struct CrashCatReport *arg_this);
 
+void crashcatReportLogSource_V1_GENERIC(struct CrashCatReport *arg_this);
 
-#ifdef __nvoc_crashcat_report_h_disabled
-static inline void *crashcatReportExtract(struct CrashCatReport *arg1, void *pReportBytes, NvLength bytesRemaining) {
-    NV_ASSERT_FAILED_PRECOMP("CrashCatReport was disabled!");
-    return NULL;
-}
-#else //__nvoc_crashcat_report_h_disabled
-#define crashcatReportExtract(arg1, pReportBytes, bytesRemaining) crashcatReportExtract_V1(arg1, pReportBytes, bytesRemaining)
-#endif //__nvoc_crashcat_report_h_disabled
+void crashcatReportLogRiscv64CsrState_V1(struct CrashCatReport *arg_this);
 
-#define crashcatReportExtract_HAL(arg1, pReportBytes, bytesRemaining) crashcatReportExtract(arg1, pReportBytes, bytesRemaining)
+void crashcatReportLogRiscv64GprState_V1(struct CrashCatReport *arg_this);
 
-void *crashcatReportExtractReport_V1(struct CrashCatReport *arg1, void *pReportBytes, NvLength bytesRemaining);
+void crashcatReportLogRiscv64Traces_V1(struct CrashCatReport *arg_this);
 
+void crashcatReportLogIo32State_V1(struct CrashCatReport *arg_this);
 
-#ifdef __nvoc_crashcat_report_h_disabled
-static inline void *crashcatReportExtractReport(struct CrashCatReport *arg1, void *pReportBytes, NvLength bytesRemaining) {
-    NV_ASSERT_FAILED_PRECOMP("CrashCatReport was disabled!");
-    return NULL;
-}
-#else //__nvoc_crashcat_report_h_disabled
-#define crashcatReportExtractReport(arg1, pReportBytes, bytesRemaining) crashcatReportExtractReport_V1(arg1, pReportBytes, bytesRemaining)
-#endif //__nvoc_crashcat_report_h_disabled
+void crashcatReportLogVersionProtobuf_V1_LIBOS2(struct CrashCatReport *arg_this, PRB_ENCODER *pCrashcatProtobufData);
 
-#define crashcatReportExtractReport_HAL(arg1, pReportBytes, bytesRemaining) crashcatReportExtractReport(arg1, pReportBytes, bytesRemaining)
+void crashcatReportLogVersionProtobuf_V1_LIBOS3(struct CrashCatReport *arg_this, PRB_ENCODER *pCrashcatProtobufData);
 
-void *crashcatReportExtractRiscv64CsrState_V1(struct CrashCatReport *arg1, void *pReportBytes, NvLength bytesRemaining);
+void crashcatReportLogVersionProtobuf_V1_GENERIC(struct CrashCatReport *arg_this, PRB_ENCODER *pCrashcatProtobufData);
 
-
-#ifdef __nvoc_crashcat_report_h_disabled
-static inline void *crashcatReportExtractRiscv64CsrState(struct CrashCatReport *arg1, void *pReportBytes, NvLength bytesRemaining) {
-    NV_ASSERT_FAILED_PRECOMP("CrashCatReport was disabled!");
-    return NULL;
-}
-#else //__nvoc_crashcat_report_h_disabled
-#define crashcatReportExtractRiscv64CsrState(arg1, pReportBytes, bytesRemaining) crashcatReportExtractRiscv64CsrState_V1(arg1, pReportBytes, bytesRemaining)
-#endif //__nvoc_crashcat_report_h_disabled
-
-#define crashcatReportExtractRiscv64CsrState_HAL(arg1, pReportBytes, bytesRemaining) crashcatReportExtractRiscv64CsrState(arg1, pReportBytes, bytesRemaining)
-
-void *crashcatReportExtractRiscv64GprState_V1(struct CrashCatReport *arg1, void *pReportBytes, NvLength bytesRemaining);
-
-
-#ifdef __nvoc_crashcat_report_h_disabled
-static inline void *crashcatReportExtractRiscv64GprState(struct CrashCatReport *arg1, void *pReportBytes, NvLength bytesRemaining) {
-    NV_ASSERT_FAILED_PRECOMP("CrashCatReport was disabled!");
-    return NULL;
-}
-#else //__nvoc_crashcat_report_h_disabled
-#define crashcatReportExtractRiscv64GprState(arg1, pReportBytes, bytesRemaining) crashcatReportExtractRiscv64GprState_V1(arg1, pReportBytes, bytesRemaining)
-#endif //__nvoc_crashcat_report_h_disabled
-
-#define crashcatReportExtractRiscv64GprState_HAL(arg1, pReportBytes, bytesRemaining) crashcatReportExtractRiscv64GprState(arg1, pReportBytes, bytesRemaining)
-
-void *crashcatReportExtractRiscv64Trace_V1(struct CrashCatReport *arg1, void *pReportBytes, NvLength bytesRemaining);
-
-
-#ifdef __nvoc_crashcat_report_h_disabled
-static inline void *crashcatReportExtractRiscv64Trace(struct CrashCatReport *arg1, void *pReportBytes, NvLength bytesRemaining) {
-    NV_ASSERT_FAILED_PRECOMP("CrashCatReport was disabled!");
-    return NULL;
-}
-#else //__nvoc_crashcat_report_h_disabled
-#define crashcatReportExtractRiscv64Trace(arg1, pReportBytes, bytesRemaining) crashcatReportExtractRiscv64Trace_V1(arg1, pReportBytes, bytesRemaining)
-#endif //__nvoc_crashcat_report_h_disabled
-
-#define crashcatReportExtractRiscv64Trace_HAL(arg1, pReportBytes, bytesRemaining) crashcatReportExtractRiscv64Trace(arg1, pReportBytes, bytesRemaining)
-
-void *crashcatReportExtractIo32State_V1(struct CrashCatReport *arg1, void *pReportBytes, NvLength bytesRemaining);
-
-
-#ifdef __nvoc_crashcat_report_h_disabled
-static inline void *crashcatReportExtractIo32State(struct CrashCatReport *arg1, void *pReportBytes, NvLength bytesRemaining) {
-    NV_ASSERT_FAILED_PRECOMP("CrashCatReport was disabled!");
-    return NULL;
-}
-#else //__nvoc_crashcat_report_h_disabled
-#define crashcatReportExtractIo32State(arg1, pReportBytes, bytesRemaining) crashcatReportExtractIo32State_V1(arg1, pReportBytes, bytesRemaining)
-#endif //__nvoc_crashcat_report_h_disabled
-
-#define crashcatReportExtractIo32State_HAL(arg1, pReportBytes, bytesRemaining) crashcatReportExtractIo32State(arg1, pReportBytes, bytesRemaining)
-
-void crashcatReportLogRiscv64CsrState_V1(struct CrashCatReport *arg1);
-
-
-#ifdef __nvoc_crashcat_report_h_disabled
-static inline void crashcatReportLogRiscv64CsrState(struct CrashCatReport *arg1) {
-    NV_ASSERT_FAILED_PRECOMP("CrashCatReport was disabled!");
-}
-#else //__nvoc_crashcat_report_h_disabled
-#define crashcatReportLogRiscv64CsrState(arg1) crashcatReportLogRiscv64CsrState_V1(arg1)
-#endif //__nvoc_crashcat_report_h_disabled
-
-#define crashcatReportLogRiscv64CsrState_HAL(arg1) crashcatReportLogRiscv64CsrState(arg1)
-
-void crashcatReportLogRiscv64GprState_V1(struct CrashCatReport *arg1);
-
-
-#ifdef __nvoc_crashcat_report_h_disabled
-static inline void crashcatReportLogRiscv64GprState(struct CrashCatReport *arg1) {
-    NV_ASSERT_FAILED_PRECOMP("CrashCatReport was disabled!");
-}
-#else //__nvoc_crashcat_report_h_disabled
-#define crashcatReportLogRiscv64GprState(arg1) crashcatReportLogRiscv64GprState_V1(arg1)
-#endif //__nvoc_crashcat_report_h_disabled
-
-#define crashcatReportLogRiscv64GprState_HAL(arg1) crashcatReportLogRiscv64GprState(arg1)
-
-void crashcatReportLogRiscv64Traces_V1(struct CrashCatReport *arg1);
-
-
-#ifdef __nvoc_crashcat_report_h_disabled
-static inline void crashcatReportLogRiscv64Traces(struct CrashCatReport *arg1) {
-    NV_ASSERT_FAILED_PRECOMP("CrashCatReport was disabled!");
-}
-#else //__nvoc_crashcat_report_h_disabled
-#define crashcatReportLogRiscv64Traces(arg1) crashcatReportLogRiscv64Traces_V1(arg1)
-#endif //__nvoc_crashcat_report_h_disabled
-
-#define crashcatReportLogRiscv64Traces_HAL(arg1) crashcatReportLogRiscv64Traces(arg1)
-
-void crashcatReportLogIo32State_V1(struct CrashCatReport *arg1);
-
-
-#ifdef __nvoc_crashcat_report_h_disabled
-static inline void crashcatReportLogIo32State(struct CrashCatReport *arg1) {
-    NV_ASSERT_FAILED_PRECOMP("CrashCatReport was disabled!");
-}
-#else //__nvoc_crashcat_report_h_disabled
-#define crashcatReportLogIo32State(arg1) crashcatReportLogIo32State_V1(arg1)
-#endif //__nvoc_crashcat_report_h_disabled
-
-#define crashcatReportLogIo32State_HAL(arg1) crashcatReportLogIo32State(arg1)
-
-static inline NV_CRASHCAT_CONTAINMENT crashcatReportSourceContainment_3e9f29(struct CrashCatReport *arg1) {
+// Inline HAL method definitions
+static inline NV_CRASHCAT_CONTAINMENT crashcatReportSourceContainment_3e9f29(struct CrashCatReport *arg_this){
     return NV_CRASHCAT_CONTAINMENT_UNSPECIFIED;
 }
 
-NV_CRASHCAT_CONTAINMENT crashcatReportSourceContainment_V1_LIBOS3(struct CrashCatReport *arg1);
-
-void crashcatReportLogReporter_V1_GENERIC(struct CrashCatReport *arg1);
-
-void crashcatReportLogReporter_V1_LIBOS2(struct CrashCatReport *arg1);
-
-void crashcatReportLogReporter_V1_LIBOS3(struct CrashCatReport *arg1);
-
-void crashcatReportLogSource_V1_GENERIC(struct CrashCatReport *arg1);
-
-void crashcatReportLogSource_V1_LIBOS2(struct CrashCatReport *arg1);
-
-void crashcatReportLogSource_V1_LIBOS3(struct CrashCatReport *arg1);
-
-void crashcatReportLogVersionProtobuf_V1_GENERIC(struct CrashCatReport *arg1, PRB_ENCODER *pCrashcatProtobufData);
-
-void crashcatReportLogVersionProtobuf_V1_LIBOS2(struct CrashCatReport *arg1, PRB_ENCODER *pCrashcatProtobufData);
-
-void crashcatReportLogVersionProtobuf_V1_LIBOS3(struct CrashCatReport *arg1, PRB_ENCODER *pCrashcatProtobufData);
-
-NV_STATUS crashcatReportConstruct_IMPL(struct CrashCatReport *arg_, void **arg_ppReportBytes, NvLength arg_bytesRemaining);
-
-#define __nvoc_crashcatReportConstruct(arg_, arg_ppReportBytes, arg_bytesRemaining) crashcatReportConstruct_IMPL(arg_, arg_ppReportBytes, arg_bytesRemaining)
-void crashcatReportLog_IMPL(struct CrashCatReport *arg1);
-
-#ifdef __nvoc_crashcat_report_h_disabled
-static inline void crashcatReportLog(struct CrashCatReport *arg1) {
-    NV_ASSERT_FAILED_PRECOMP("CrashCatReport was disabled!");
-}
-#else //__nvoc_crashcat_report_h_disabled
-#define crashcatReportLog(arg1) crashcatReportLog_IMPL(arg1)
-#endif //__nvoc_crashcat_report_h_disabled
-
+// Static dispatch method declarations
+// Static inline method definitions
 #undef PRIVATE_FIELD
 
 #ifndef NVOC_CRASHCAT_REPORT_H_PRIVATE_ACCESS_ALLOWED
@@ -518,14 +532,18 @@ const char *crashcatReportRiscvCauseToString(NvU64 xcause);
 #endif
 
 #define CRASHCAT_REPORT_LOG_PACKET_TYPE(pReport, fmt, ...)                  \
-    portDbgPrintf(CRASHCAT_LOG_PREFIX CRASHCAT_LOG_INDENT fmt, ##__VA_ARGS__);            \
-    NVLOG_PRINTF(NV_PRINTF_MODULE, NVLOG_ROUTE_RM, LEVEL_ERROR,         \
-                CRASHCAT_LOG_PREFIX CRASHCAT_LOG_INDENT fmt, ##__VA_ARGS__)
+    do {\
+        portDbgPrintf(CRASHCAT_LOG_PREFIX CRASHCAT_LOG_INDENT fmt, ##__VA_ARGS__);            \
+        NVLOG_PRINTF(NV_PRINTF_MODULE, NVLOG_ROUTE_RM, LEVEL_ERROR,         \
+                    CRASHCAT_LOG_PREFIX CRASHCAT_LOG_INDENT fmt, ##__VA_ARGS__);         \
+    } while (0)
 
 #define CRASHCAT_REPORT_LOG_DATA(pReport, fmt, ...)                         \
-    portDbgPrintf(CRASHCAT_LOG_PREFIX CRASHCAT_LOG_INDENT CRASHCAT_LOG_INDENT fmt, ##__VA_ARGS__);            \
-    NVLOG_PRINTF(NV_PRINTF_MODULE, NVLOG_ROUTE_RM, LEVEL_ERROR,         \
-                CRASHCAT_LOG_PREFIX CRASHCAT_LOG_INDENT CRASHCAT_LOG_INDENT fmt, ##__VA_ARGS__)
+    do {\
+        portDbgPrintf(CRASHCAT_LOG_PREFIX CRASHCAT_LOG_INDENT CRASHCAT_LOG_INDENT fmt, ##__VA_ARGS__);            \
+        NVLOG_PRINTF(NV_PRINTF_MODULE, NVLOG_ROUTE_RM, LEVEL_ERROR,         \
+                    CRASHCAT_LOG_PREFIX CRASHCAT_LOG_INDENT CRASHCAT_LOG_INDENT fmt, ##__VA_ARGS__);         \
+    } while (0)
 
 #endif // CRASHCAT_REPORT_H
 

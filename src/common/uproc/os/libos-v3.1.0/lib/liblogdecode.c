@@ -1,7 +1,7 @@
 /*
  * ----------------------------------------------------------------------
  * Copyright (c) 2005-2014 Rich Felker, et al.
- * Copyright (c) 2019-2024, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining
  * a copy of this software and associated documentation files (the
@@ -27,7 +27,7 @@
 #ifdef NVRM
 
 #    include <core/core.h>
-#    include <stddef.h> // size_t
+#    include <nv_stddef.h> // size_t
 
 #define LIBOS_LOG_DECODE_PRINTF(level, fmt, ...) portDbgExPrintfLevel(level, fmt, ##__VA_ARGS__)
 
@@ -43,6 +43,7 @@
 #    include <stdlib.h>
 #    include <ctype.h>
 #    include <string.h>
+#    include <assert.h>
 
 #    define portStringCopy(d, ld, s, ls) strncpy(d, s, ld)
 #    define portStringLength(s)          strlen(s)
@@ -54,6 +55,7 @@
 #    define portMemCmp(d, s, l)       memcmp(d, s, l)
 #    define portMemAllocNonPaged(l)   malloc(l)
 #    define portMemFree(p)            free(p)
+#    define NV_ASSERT                 assert
 
 #    if defined(NVWATCH)
 #        pragma warning(push)
@@ -73,33 +75,34 @@
 #define LIBOS_LOG_DECODE_PRINTF(level, fmt, ...) printf(fmt, ...)
 #endif
 
-#include <stddef.h>
+#include <nv_stddef.h>
 
 #include "nvtypes.h"
 #include "nvstatus.h"
 #include "liblogdecode.h"
 #include "utils/nvprintf_level.h"
+#include "nv-firmware-chip-family-select.h"
 
 #if LIBOS_LOG_DECODE_ENABLE
 
 #    define SYM_DECODED_LINE_MAX_SIZE 1024
 
+// The nowrap nvlog buffer only captures the first records, so cap it at 64KB.
+#    define LIBOS_LOG_NOWRAP_MAX_SIZE 0x10000
+
 // These defines assume RISCV with -mabi=lp64/lp64f/lp64d
 #    define LOG_INT_MAX     NV_S32_MAX
 #    define LOG_UINT_MAX    NV_U32_MAX
-#    define LOG_LONG_MAX    NV_S64_MAX
-#    define LOG_ULONG_MAX   NV_U64_MAX
 #    define LOG_INTMAX_MAX  NV_S64_MAX
 #    define LOG_UINTMAX_MAX NV_U64_MAX
 #    define LOG_LLONG_MAX   NV_S64_MAX
 #    define LOG_ULLONG_MAX  NV_U64_MAX
 #    define LOG_SIZE_MAX    NV_U64_MAX
+
+// Note: this is a WAR and not really used.
 #    define NL_ARGMAX  32
 
 /* Some useful macros */
-#    define MAX(a, b) ((int)(a) > (int)(b) ? (int)(a) : (int)(b))
-#    define MIN(a, b) ((int)(a) < (int)(b) ? (int)(a) : (int)(b))
-
 #    define IS_DIGIT(c) (((c) >= '0') && ((c) <= '9'))
 
 /* Convenient bit representation for modifier flags, which all fall
@@ -111,16 +114,6 @@
 #    define MARK_POS (1U << ('+' - ' '))
 #    define GROUPED  (1U << ('\'' - ' '))
 #    define FLAGMASK (ALT_FORM | ZERO_PAD | LEFT_ADJ | PAD_POS | MARK_POS | GROUPED)
-#    if LOG_UINT_MAX == LOG_ULONG_MAX
-#        define LOG_LONG_IS_INT
-#    endif
-#    if LOG_SIZE_MAX != LOG_ULONG_MAX || LOG_UINTMAX_MAX != LOG_ULLONG_MAX
-#        define LOG_ODD_TYPES
-#    endif
-
-#if defined(LOG_LONG_IS_INT) || defined(LOG_ODD_TYPES)
-#error "Type sizes don't match RISCV lp64 ABI!"
-#endif // defined(LOG_LONG_IS_INT) || defined(LOG_ODD_TYPES)
 
 /* State machine to accept length modifiers + conversion specifiers.
  * Result is 0 on failure, or an argument type to pop on success. */
@@ -135,41 +128,34 @@ enum
     LOG_ZTPRE,
     LOG_JPRE,
     LOG_STOP,
+
+    //
+    // Note: for our use-case (no va_args processing),
+    // LOG_PTR through LOG_UIPTR could be merged into a
+    // single LOG_SPECIFIER state.
+    //
     LOG_PTR,
     LOG_INT,
     LOG_UINT,
     LOG_ULLONG,
-#    ifndef LOG_LONG_IS_INT
     LOG_LONG,
     LOG_ULONG,
-#    else
-#        define LOG_LONG  LOG_INT
-#        define LOG_ULONG LOG_UINT
-#    endif
     LOG_SHORT,
     LOG_USHORT,
     LOG_CHAR,
     LOG_UCHAR,
-#    ifdef LOG_ODD_TYPES
     LOG_LLONG,
     LOG_SIZET,
     LOG_IMAX,
     LOG_UMAX,
     LOG_PDIFF,
     LOG_UIPTR,
-#    else
-#        define LOG_LLONG LOG_ULLONG
-#        define LOG_SIZET LOG_ULONG
-#        define LOG_IMAX  LOG_LLONG
-#        define LOG_UMAX  LOG_ULLONG
-#        define LOG_PDIFF LOG_LONG
-#        define LOG_UIPTR LOG_ULONG
-#    endif
+
     LOG_NOARG,
     LOG_MAXSTATE
 };
-#    define S(i,x) states[i][(x) - 'A']
-static unsigned char states[]['z' - 'A' + 1] = {
+#    define S(i,x) states[(NvU32)i][(x) - 'A']
+static NvU8 states[]['z' - 'A' + 1] = {
     {
         0,
     },
@@ -194,7 +180,7 @@ static unsigned char states[]['z' - 'A' + 1] = {
     {
         0,
     },};
-#    define OOB(x) ((unsigned)(x) - 'A' > 'z' - 'A')
+#    define OOB(x) ((NvU32)(x) - 'A' > 'z' - 'A')
 union arg
 {
     NvU64 i;
@@ -208,79 +194,79 @@ static void states_init(void)
 {
     {
         /* 0: bare types */
-        S(0,'d') = LOG_INT,   S(0,'i') = LOG_INT,   S(0,'o') = LOG_UINT,  S(0,'u') = LOG_UINT,    S(0,'x') = LOG_UINT,
-        S(0,'X') = LOG_UINT,  S(0,'c') = LOG_CHAR,  S(0,'C') = LOG_INT,   S(0,'s') = LOG_PTR,     S(0,'S') = LOG_PTR,
-        S(0,'p') = LOG_UIPTR, S(0,'n') = LOG_PTR,   S(0,'a') = LOG_UIPTR, /* NVIDIA decoded address extension */
-        S(0,'m') = LOG_NOARG, S(0,'l') = LOG_LPRE,  S(0,'h') = LOG_HPRE,  S(0,'L') = LOG_BIGLPRE, S(0,'z') = LOG_ZTPRE,
-        S(0,'j') = LOG_JPRE,  S(0,'t') = LOG_ZTPRE;
+        S(LOG_BARE,'d') = LOG_INT,   S(LOG_BARE,'i') = LOG_INT,   S(LOG_BARE,'o') = LOG_UINT,  S(LOG_BARE,'u') = LOG_UINT,    S(LOG_BARE,'x') = LOG_UINT,
+        S(LOG_BARE,'X') = LOG_UINT,  S(LOG_BARE,'c') = LOG_CHAR,  S(LOG_BARE,'C') = LOG_INT,   S(LOG_BARE,'s') = LOG_PTR,     S(LOG_BARE,'S') = LOG_PTR,
+        S(LOG_BARE,'p') = LOG_UIPTR, S(LOG_BARE,'n') = LOG_PTR,   S(LOG_BARE,'a') = LOG_UIPTR, /* NVIDIA decoded address extension */
+        S(LOG_BARE,'m') = LOG_NOARG, S(LOG_BARE,'l') = LOG_LPRE,  S(LOG_BARE,'h') = LOG_HPRE,  S(LOG_BARE,'L') = LOG_BIGLPRE, S(LOG_BARE,'z') = LOG_ZTPRE,
+        S(LOG_BARE,'j') = LOG_JPRE,  S(LOG_BARE,'t') = LOG_ZTPRE;
     }
     {
         /* 1: l-prefixed */
-        S(1,'d') = LOG_LONG,
-        S(1,'i') = LOG_LONG,
-        S(1,'o') = LOG_ULONG,
-        S(1,'u') = LOG_ULONG,
-        S(1,'x') = LOG_ULONG,
-        S(1,'X') = LOG_ULONG,
-        S(1,'c') = LOG_INT,
-        S(1,'s') = LOG_PTR,
-        S(1,'n') = LOG_PTR,
-        S(1,'l') = LOG_LLPRE;
+        S(LOG_LPRE,'d') = LOG_LONG,
+        S(LOG_LPRE,'i') = LOG_LONG,
+        S(LOG_LPRE,'o') = LOG_ULONG,
+        S(LOG_LPRE,'u') = LOG_ULONG,
+        S(LOG_LPRE,'x') = LOG_ULONG,
+        S(LOG_LPRE,'X') = LOG_ULONG,
+        S(LOG_LPRE,'c') = LOG_INT,
+        S(LOG_LPRE,'s') = LOG_PTR,
+        S(LOG_LPRE,'n') = LOG_PTR,
+        S(LOG_LPRE,'l') = LOG_LLPRE;
     }
     {
         /* 2: ll-prefixed */
-        S(2,'d') = LOG_LLONG,
-        S(2,'i') = LOG_LLONG,
-        S(2,'o') = LOG_ULLONG,
-        S(2,'u') = LOG_ULLONG,
-        S(2,'x') = LOG_ULLONG,
-        S(2,'X') = LOG_ULLONG,
-        S(2,'n') = LOG_PTR;
+        S(LOG_LLPRE,'d') = LOG_LLONG,
+        S(LOG_LLPRE,'i') = LOG_LLONG,
+        S(LOG_LLPRE,'o') = LOG_ULLONG,
+        S(LOG_LLPRE,'u') = LOG_ULLONG,
+        S(LOG_LLPRE,'x') = LOG_ULLONG,
+        S(LOG_LLPRE,'X') = LOG_ULLONG,
+        S(LOG_LLPRE,'n') = LOG_PTR;
     }
     {
         /* 3: h-prefixed */
-        S(3,'d') = LOG_SHORT,
-        S(3,'i') = LOG_SHORT,
-        S(3,'o') = LOG_USHORT,
-        S(3,'u') = LOG_USHORT,
-        S(3,'x') = LOG_USHORT,
-        S(3,'X') = LOG_USHORT,
-        S(3,'n') = LOG_PTR,
-        S(3,'h') = LOG_HHPRE;
+        S(LOG_HPRE,'d') = LOG_SHORT,
+        S(LOG_HPRE,'i') = LOG_SHORT,
+        S(LOG_HPRE,'o') = LOG_USHORT,
+        S(LOG_HPRE,'u') = LOG_USHORT,
+        S(LOG_HPRE,'x') = LOG_USHORT,
+        S(LOG_HPRE,'X') = LOG_USHORT,
+        S(LOG_HPRE,'n') = LOG_PTR,
+        S(LOG_HPRE,'h') = LOG_HHPRE;
     }
     {
         /* 4: hh-prefixed */
-        S(4,'d') = LOG_CHAR,
-        S(4,'i') = LOG_CHAR,
-        S(4,'o') = LOG_UCHAR,
-        S(4,'u') = LOG_UCHAR,
-        S(4,'x') = LOG_UCHAR,
-        S(4,'X') = LOG_UCHAR,
-        S(4,'n') = LOG_PTR;
+        S(LOG_HHPRE,'d') = LOG_CHAR,
+        S(LOG_HHPRE,'i') = LOG_CHAR,
+        S(LOG_HHPRE,'o') = LOG_UCHAR,
+        S(LOG_HHPRE,'u') = LOG_UCHAR,
+        S(LOG_HHPRE,'x') = LOG_UCHAR,
+        S(LOG_HHPRE,'X') = LOG_UCHAR,
+        S(LOG_HHPRE,'n') = LOG_PTR;
     }
     {
         /* 5: L-prefixed */
-        S(5,'n') = LOG_PTR;
+        S(LOG_BIGLPRE,'n') = LOG_PTR;
     }
     {
         /* 6: z- or t-prefixed (assumed to be same size) */
-        S(6,'d') = LOG_PDIFF,
-        S(6,'i') = LOG_PDIFF,
-        S(6,'o') = LOG_SIZET,
-        S(6,'u') = LOG_SIZET,
-        S(6,'x') = LOG_SIZET,
-        S(6,'X') = LOG_SIZET,
-        S(6,'n') = LOG_PTR;
+        S(LOG_ZTPRE,'d') = LOG_PDIFF,
+        S(LOG_ZTPRE,'i') = LOG_PDIFF,
+        S(LOG_ZTPRE,'o') = LOG_SIZET,
+        S(LOG_ZTPRE,'u') = LOG_SIZET,
+        S(LOG_ZTPRE,'x') = LOG_SIZET,
+        S(LOG_ZTPRE,'X') = LOG_SIZET,
+        S(LOG_ZTPRE,'n') = LOG_PTR;
     }
     {
         /* 7: j-prefixed */
-        S(7,'d') = LOG_IMAX,
-        S(7,'i') = LOG_IMAX,
-        S(7,'o') = LOG_UMAX,
-        S(7,'u') = LOG_UMAX,
-        S(7,'x') = LOG_UMAX,
-        S(7,'X') = LOG_UMAX,
-        S(7,'n') = LOG_PTR;
+        S(LOG_JPRE,'d') = LOG_IMAX,
+        S(LOG_JPRE,'i') = LOG_IMAX,
+        S(LOG_JPRE,'o') = LOG_UMAX,
+        S(LOG_JPRE,'u') = LOG_UMAX,
+        S(LOG_JPRE,'x') = LOG_UMAX,
+        S(LOG_JPRE,'X') = LOG_UMAX,
+        S(LOG_JPRE,'n') = LOG_PTR;
     }
 }
 
@@ -296,6 +282,15 @@ static LIBOS_LOG_DECODE_LOG *_findLogBufferFromSectionName(LIBOS_LOG_DECODE *log
         if (portStringCompare(pLog->elfSectionName, elfSectionName, sizeof(pLog->elfSectionName)) == 0)
             return pLog;
     }
+#if defined(LIBOS_LOG_OFFLINE_DECODER)
+    for (i = 0; i < LIBOS_LOG_TASK_MAX_ID; i++)
+    {
+        LIBOS_LOG_DECODE_LOG *pLog = &logDecode->mergedLogResolver[i];
+        if ((pLog->elfSectionName) &&
+            (portStringCompare(pLog->elfSectionName, elfSectionName, sizeof(pLog->elfSectionName)) == 0))
+            return pLog;
+    }
+#endif
     return NULL;
 }
 
@@ -379,8 +374,6 @@ static NvBool s_getSymbolDataStr(LibosDebugResolver *resolver, char *decodedLine
         name = NULL;
     }
 
-    decodedLine[decodedLineSize - 1U] = '\0';
-
     bResolved = LibosDwarfResolveLine(resolver, addr, &directory, &filename, &outputLine,
                                       &outputColumn, &matchedAddress);
 
@@ -405,6 +398,10 @@ static NvBool s_getSymbolDataStr(LibosDebugResolver *resolver, char *decodedLine
     else if (name)
     {
         snprintf(decodedLine, decodedLineSize - 1, "%s+%lld", name, offset);
+    }
+    else
+    {
+        portStringCopy(decodedLine, decodedLineSize, "???", decodedLineSize);
     }
 
     bResolved |= (name != NULL);
@@ -464,11 +461,8 @@ static char *fmt_o(NvU64 x, char *s)
 }
 static char *fmt_u(NvU64 x, char *s)
 {
-    unsigned long y;
-    for (; x > LOG_ULONG_MAX; x /= 10)
+    for (; x > 0; x /= 10)
         *--s = '0' + x % 10;
-    for (y = x; y; y /= 10)
-        *--s = '0' + y % 10;
     return s;
 }
 static int getint(char **s)
@@ -480,7 +474,7 @@ static int getint(char **s)
 }
 
 #if !defined(NVRM)
-static const char* printfLevelToString(NvU32 level)
+static const char *printfLevelToString(NvU32 level)
 {
     switch (level)
     {
@@ -546,10 +540,24 @@ static int libos_printf_a(
 
 #    if defined(NVRM)
             // Prefix every line with NVRM: GPUn Ucode-task: filename(lineNumber):
+            char *taskPrefix = pRec->log->taskPrefix;
+#if defined(LIBOS_LOG_OFFLINE_DECODER)
+            char taskPrefixString[8];
+
+            if ((pRec->log->libosLogFlags & LIBOS_LOG_NVLOG_BUFFER_FLAG_MERGED_NVLOG_BUFFER)
+                && (pRec->taskId != LIBOS_LOG_TASK_UNKNOWN))
+            {
+                const char *base = logDecode->mergedLogResolver[pRec->taskId].taskPrefix;
+
+                snprintf(taskPrefixString, sizeof(taskPrefixString), "%s%s", base, &pRec->log->taskPrefix[portStringLength(base)]);
+                taskPrefix = &taskPrefixString[0];
+            }
+#endif
             len = snprintf(
                 logDecode->curLineBufPtr, remain,
                 NV_PRINTF_ADD_PREFIX("GPU%u %s-%s: %s(%u): "), pRec->log->gpuInstance,
-                logDecode->sourceName, pRec->log->taskPrefix, filename, pRec->meta->lineNumber);
+                logDecode->sourceName, taskPrefix, filename, pRec->meta->lineNumber);
+
             if (len < 0)
             {
                 return -1;
@@ -601,7 +609,7 @@ static int libos_printf_a(
                 if (err == 0)
                 {
                     len = snprintf(logDecode->curLineBufPtr, remain,
-                                   "%04d-%02d-%02d %d:%02d:%02d ",
+                                   "%04d-%02d-%02d %02d:%02d:%02d ",
                                    tmStruct.tm_year + 1900,    // years since 1900
                                    tmStruct.tm_mon + 1,        // months since January - [0,11]
                                    tmStruct.tm_mday,           // day of the month - [1,31]
@@ -626,12 +634,24 @@ static int libos_printf_a(
                 }
         }
 #endif
+            char *taskPrefix = pRec->log->taskPrefix;
+#if defined(LIBOS_LOG_OFFLINE_DECODER)
+            char taskPrefixString[8];
 
+            if ((pRec->log->libosLogFlags & LIBOS_LOG_NVLOG_BUFFER_FLAG_MERGED_NVLOG_BUFFER)
+                && (pRec->taskId != LIBOS_LOG_TASK_UNKNOWN))
+            {
+                const char *base = logDecode->mergedLogResolver[pRec->taskId].taskPrefix;
+
+                snprintf(taskPrefixString, sizeof(taskPrefixString), "%s%s", base, &pRec->log->taskPrefix[portStringLength(base)]);
+                taskPrefix = &taskPrefixString[0];
+            }
+#endif
             len = snprintf(
                 logDecode->curLineBufPtr, remain,
                 "GPU%u%s%s-%s: %s(%u): ",
                 pRec->log->gpuInstance, printfLevelToString(pRec->meta->printLevel),
-                 logDecode->sourceName, pRec->log->taskPrefix,
+                 logDecode->sourceName, taskPrefix,
                 filename, pRec->meta->lineNumber);
             if (len < 0)
             {
@@ -862,33 +882,7 @@ static int libos_printf_a(
         switch (t)
         {
         case 'n':
-#if !LIBOS_LOG_DECODE_ENABLE
             // We can't support %n when decoding, these pointers do not exist here!
-            switch (ps)
-            {
-            case LOG_BARE:
-                *(int *)arg.p = cnt;
-                break;
-            case LOG_LPRE:
-                *(long *)arg.p = cnt;
-                break;
-            case LOG_LLPRE:
-                *(long long *)arg.p = cnt;
-                break;
-            case LOG_HPRE:
-                *(unsigned short *)arg.p = cnt;
-                break;
-            case LOG_HHPRE:
-                *(unsigned char *)arg.p = cnt;
-                break;
-            case LOG_ZTPRE:
-                *(size_t *)arg.p = cnt;
-                break;
-            case LOG_JPRE:
-                *(NvU64 *)arg.p = cnt;
-                break;
-            }
-#endif // !LIBOS_LOG_DECODE_ENABLE
             continue;
         case 'p':
             t = 'x';
@@ -939,7 +933,7 @@ static int libos_printf_a(
                 a = z;
                 break;
             }
-            p = MAX(p, z - a + !arg.i);
+            p = NV_MAX(p, (int)(NvSPtr)(z - a + !arg.i));
             break;
         case 'c':
             *(a = z - (p = 1)) = arg.i;
@@ -957,7 +951,19 @@ static int libos_printf_a(
             }
             goto print_string;
         case 's':
-            a = (char *)LibosElfMapVirtualString(&pRec->log->elfImage, (NvUPtr)arg.p, logDecode->bDecodeStrShdr);
+#if defined(LIBOS_LOG_OFFLINE_DECODER)
+            if ((pRec->log->libosLogFlags & LIBOS_LOG_NVLOG_BUFFER_FLAG_MERGED_NVLOG_BUFFER)
+                && (pRec->taskId != LIBOS_LOG_TASK_UNKNOWN))
+            {
+                a = (char *)LibosElfMapVirtualString(&logDecode->mergedLogResolver[pRec->taskId].elfImage,
+                                                        (NvUPtr)arg.p, logDecode->bDecodeStrShdr);
+            }
+            else
+#endif
+            {
+                a = (char *)LibosElfMapVirtualString(&pRec->log->elfImage, (NvUPtr)arg.p, logDecode->bDecodeStrShdr);
+            }
+
             if (!a)
                 a = (char *)"(bad-pointer)";
         print_string:
@@ -1001,10 +1007,21 @@ static int libos_printf_a(
             symDecodedLine[prefixLen++] = '<';
 #endif // NVWATCH
 
-            s_getSymbolDataStr(&pRec->log->resolver, symDecodedLine + prefixLen, sizeof(symDecodedLine) - prefixLen, (NvUPtr)arg.i, NV_FALSE);
+#if defined(LIBOS_LOG_OFFLINE_DECODER)
+            if ((pRec->log->libosLogFlags & LIBOS_LOG_NVLOG_BUFFER_FLAG_MERGED_NVLOG_BUFFER)
+                && (pRec->taskId != LIBOS_LOG_TASK_UNKNOWN))
+            {
+                s_getSymbolDataStr(&logDecode->mergedLogResolver[pRec->taskId].resolver, symDecodedLine + prefixLen, sizeof(symDecodedLine) - prefixLen, (NvUPtr)arg.i, NV_FALSE);
+            }
+            else
+#endif
+            {
+                s_getSymbolDataStr(&pRec->log->resolver, symDecodedLine + prefixLen, sizeof(symDecodedLine) - prefixLen, (NvUPtr)arg.i, NV_FALSE);
+            }
+
 
             symDecodedLineLen = portStringLength(symDecodedLine);
-            symDecodedLineLen = MIN(symDecodedLineLen, sizeof(symDecodedLine) - 1); // just in case
+            symDecodedLineLen = NV_MIN(symDecodedLineLen, sizeof(symDecodedLine) - 1); // just in case
 
 #ifdef NVWATCH
             // Windbg nvwatch uses DML, so > becomes &gt;
@@ -1065,13 +1082,38 @@ static void libosPrintLogRecords(LIBOS_LOG_DECODE *logDecode, NvU64 *scratchBuff
 
         logDecode->lineLogLevel = pRec->meta->printLevel;
 
-        // Locate format string
-        format = LibosElfMapVirtualString(&pRec->log->elfImage, (NvU64)(NvUPtr)pRec->meta->format, NV_TRUE);
+
+#if defined(LIBOS_LOG_OFFLINE_DECODER)
+        if ((pRec->log->libosLogFlags & LIBOS_LOG_NVLOG_BUFFER_FLAG_MERGED_NVLOG_BUFFER)
+            && (pRec->taskId != LIBOS_LOG_TASK_UNKNOWN))
+        {
+            format = LibosElfMapVirtualString(&logDecode->mergedLogResolver[pRec->taskId].elfImage,
+                                                (NvU64)(NvUPtr)pRec->meta->format, NV_TRUE);
+        }
+        else
+#endif
+        {
+            // Locate format string
+            format = LibosElfMapVirtualString(&pRec->log->elfImage, (NvU64)(NvUPtr)pRec->meta->format, NV_TRUE);
+        }
+
         if (!format)
             break;
 
-        // Locate filename
-        filename = LibosElfMapVirtualString(&pRec->log->elfImage, (NvU64)(NvUPtr)pRec->meta->filename, NV_TRUE);
+#if defined(LIBOS_LOG_OFFLINE_DECODER)
+        if ((pRec->log->libosLogFlags & LIBOS_LOG_NVLOG_BUFFER_FLAG_MERGED_NVLOG_BUFFER)
+            && (pRec->taskId != LIBOS_LOG_TASK_UNKNOWN))
+        {
+            filename = LibosElfMapVirtualString(&logDecode->mergedLogResolver[pRec->taskId].elfImage,
+                                                (NvU64)(NvUPtr)pRec->meta->filename, NV_TRUE);
+        }
+        else
+#endif
+        {
+            // Locate filename
+            filename = LibosElfMapVirtualString(&pRec->log->elfImage, (NvU64)(NvUPtr)pRec->meta->filename, NV_TRUE);
+        }
+
         if (!filename || !filename[0])
             filename = "unknown";
 
@@ -1098,35 +1140,77 @@ static void libosPrintLogRecords(LIBOS_LOG_DECODE *logDecode, NvU64 *scratchBuff
  * @brief Fetch the correct metadata from the given index in the physical buffer.
  *        Initialize elfSectionName appropriately in case extended version of metadata is found.
  */
-static libosLogMetadata *_getLoggingMetadata(LIBOS_LOG_DECODE_LOG *pLog, NvU64 idx, const char **elfSectionName)
+static libosLogMetadata *_getLoggingMetadata(LIBOS_LOG_DECODE *logDecode, LIBOS_LOG_DECODE_LOG *pLog, NvU64 idx, NvBool bLogMetadataErrors, const char **elfSectionName, NvU32 *logEntrySize, NvU32 *taskId, NvBool *pHasPackedMeta)
 {
-    libosLogMetadata *meta = NULL;
-    libosLogMetadata_extended *metaEx = NULL;
+    libosLogMetadata *pMetadata = NULL;
+    libosLogMetadata_extended *pMetadataEx = NULL;
     const char *filename = NULL;
     *elfSectionName = NULL;
+    NvU64 metadataVA; 
+    NvU64 meta = pLog->physicLogBuffer[idx];
+    LIBOS_LOG_DECODE_LOG *pLogLocal = pLog;
 
-    meta = (libosLogMetadata *) LibosElfMapVirtual(&pLog->elfImage, pLog->physicLogBuffer[idx], sizeof(libosLogMetadata));
-    if (meta == NULL)
+    if ((pLog->libosLogNvlogBufferVersion >= LIBOS_LOG_NVLOG_BUFFER_VERSION_2) &&
+        ((pLog->libosLogFlags & LIBOS_LOG_NVLOG_BUFFER_FLAG_PACKED_METADATA) != 0) &&
+        (REF_VAL64(LIBOS_LOG_METADATA_TOTAL_ARGS, meta) >= LIBOS_LOG_ENTRY_MIN_SIZE) &&
+        (REF_VAL64(LIBOS_LOG_METADATA_TOTAL_ARGS, meta) <= LIBOS_LOG_ENTRY_MAX_SIZE) &&
+        (REF_VAL64(LIBOS_LOG_METADATA_TASK_ID, meta) != LIBOS_LOG_TASK_UNKNOWN))
+    {
+        *logEntrySize = REF_VAL64(LIBOS_LOG_METADATA_TOTAL_ARGS, meta);
+        *taskId = REF_VAL64(LIBOS_LOG_METADATA_TASK_ID, meta);
+        *pHasPackedMeta = NV_TRUE;
+
+#if defined(LIBOS_LOG_OFFLINE_DECODER)
+        if (pLog->libosLogFlags & LIBOS_LOG_NVLOG_BUFFER_FLAG_MERGED_NVLOG_BUFFER)
+            pLogLocal = &logDecode->mergedLogResolver[*taskId];
+#endif
+
+        metadataVA = REF_VAL64(LIBOS_LOG_METADATA_VA, meta) + pLogLocal->loggingBaseAddress;
+    }
+    else
+    {
+        metadataVA = pLogLocal->physicLogBuffer[idx];
+        *taskId = LIBOS_LOG_TASK_UNKNOWN;
+        *pHasPackedMeta = NV_FALSE;
+    }
+
+    if (metadataVA < pLogLocal->loggingBaseAddress ||
+        metadataVA >= pLogLocal->loggingBaseAddress + pLogLocal->loggingSize)
+    {
+        if (bLogMetadataErrors)
+            LIBOS_LOG_DECODE_PRINTF(LEVEL_ERROR,
+                    "**** Meta VA out of bounds.  MetaVA: 0x%llx loggingBeginVA: 0x%llx loggingEndVA: 0x%llx ****\n",
+                    metadataVA, pLogLocal->loggingBaseAddress, pLogLocal->loggingBaseAddress + pLogLocal->loggingSize);
         return NULL;
+    }
+
+    pMetadata = (libosLogMetadata *) LibosElfMapVirtual(&pLogLocal->elfImage, metadataVA, sizeof(libosLogMetadata));
+    if (pMetadata == NULL)
+    {
+        if (bLogMetadataErrors)
+            LIBOS_LOG_DECODE_PRINTF(LEVEL_ERROR,
+                    "**** Meta not found.  MetaVA: 0x%llx ****\n", metadataVA);
+        return NULL;
+    }
 
     // Try to fetch filename to check if we received an extended metadata
-    filename = LibosElfMapVirtualString(&pLog->elfImage, (NvU64)(NvUPtr)meta->filename, NV_TRUE);
-    if ((filename == NULL) && ((NvU64) meta->filename == 0x8000000000000000ULL))
+    filename = LibosElfMapVirtualString(&pLogLocal->elfImage, (NvU64)(NvUPtr)pMetadata->filename, NV_TRUE);
+    if ((filename == NULL) && ((NvU64) pMetadata->filename == 0x8000000000000000ULL))
     {
         // Filename wasn't mapped correctly. That means this is an extended metadata.
-        metaEx = (libosLogMetadata_extended *) LibosElfMapVirtual(&pLog->elfImage, pLog->physicLogBuffer[idx], sizeof(libosLogMetadata_extended));
-        if (metaEx == NULL)
+        pMetadataEx = (libosLogMetadata_extended *) LibosElfMapVirtual(&pLogLocal->elfImage, metadataVA, sizeof(libosLogMetadata_extended));
+        if (pMetadataEx == NULL)
             return NULL;
-        meta = &metaEx->meta;
+        pMetadata = &pMetadataEx->meta;
 
         // Fetch the remote task's elf section name string.
-        if (metaEx->elfSectionName != NULL)
+        if (pMetadataEx->elfSectionName != NULL)
         {
-            *elfSectionName = LibosElfMapVirtualString(&pLog->elfImage, (NvU64)(NvUPtr)metaEx->elfSectionName, NV_TRUE);
+            *elfSectionName = LibosElfMapVirtualString(&pLogLocal->elfImage, (NvU64)(NvUPtr)pMetadataEx->elfSectionName, NV_TRUE);
         }
     }
 
-    return meta;
+    return pMetadata;
 }
 
 #    define LIBOS_LOG_TIMESTAMP_END  0
@@ -1155,55 +1239,126 @@ static void libosExtractLog_ReadRecord(LIBOS_LOG_DECODE *logDecode, LIBOS_LOG_DE
 {
     NvU64 log_entries = pLog->logBufferSize / sizeof(NvU64) - 1 /* -1 for PUT pointer */;
     NvU64 previousPut = pLog->previousPut;
-    NvU64 i           = pLog->putIter;
+    NvU64 i;
     NvU64 argCount;
     NvU64 j;
     const char *elfSectionName;
+    NvU64 recoveryStepCounter = 0;
 
-    if (pLog->putIter == pLog->previousPut)
+    while (1)
     {
-        pLog->record.timeStamp = LIBOS_LOG_TIMESTAMP_END;
-        return;
-    }
-    if (pLog->elf == NULL) // Can't decode if task ELF isn't initialized
-    {
-        pLog->record.timeStamp = LIBOS_LOG_TIMESTAMP_END;
-        return;
-    }
+        // Number of NvU64 entries for this record
+        NvU32 logEntrySize = 0;
+        NvU32 taskId = 0;
+        NvBool bHasPackedMeta = NV_FALSE;
+        NvBool bFailed = NV_FALSE;
+        NvBool const bLogMetadataErrors = (recoveryStepCounter == 0);
 
-    // If we wrapped, adjust local copy of previousPut.
-    if (previousPut + log_entries < pLog->putCopy)
-        previousPut = pLog->putCopy - log_entries;
+        i = pLog->putIter;
 
-    pLog->record.log = pLog;
+        if (pLog->putIter == pLog->previousPut)
+        {
+            pLog->record.timeStamp = LIBOS_LOG_TIMESTAMP_END;
+            return;
+        }
+        if (pLog->elf == NULL) // Can't decode if task ELF isn't initialized
+        {
+#if defined(LIBOS_LOG_OFFLINE_DECODER)
+            if ((pLog->libosLogFlags & LIBOS_LOG_NVLOG_BUFFER_FLAG_MERGED_NVLOG_BUFFER) == 0)
+#endif
+            {
+                pLog->record.timeStamp = LIBOS_LOG_TIMESTAMP_END;
+                return;
+            }
+        }
 
-    if (logDecode->bSynchronousBuffer)
-    {
-        // Fake timestamp for sync buffer, marked as different from the "end" timestamp
-        pLog->record.timeStamp = LIBOS_LOG_TIMESTAMP_MAX;
-    }
-    else
-    {
+        // If we wrapped, adjust local copy of previousPut.
+        if (previousPut + log_entries < pLog->putCopy)
+            previousPut = pLog->putCopy - log_entries;
+
+        if (logDecode->bSynchronousBuffer)
+        {
+            // Fake timestamp for sync buffer, marked as different from the "end" timestamp
+            pLog->record.timeStamp = LIBOS_LOG_TIMESTAMP_MAX;
+        }
+        else
+        {
+            // Check whether record goes past previous put (buffer wrapped).
+            if (i < previousPut + 1)
+                goto buffer_wrapped;
+
+            pLog->record.timeStamp = pLog->physicLogBuffer[1 + (--i % log_entries)];
+        }
+
         // Check whether record goes past previous put (buffer wrapped).
         if (i < previousPut + 1)
             goto buffer_wrapped;
 
-        pLog->record.timeStamp = pLog->physicLogBuffer[1 + (--i % log_entries)];
+        pLog->record.meta = _getLoggingMetadata(logDecode, pLog, 1 + (--i % log_entries), bLogMetadataErrors,
+            &elfSectionName, &logEntrySize, &taskId, &bHasPackedMeta);
+
+        pLog->record.log = pLog;
+        pLog->record.taskId = taskId;
+
+        // Sanity check meta data.
+        if (pLog->record.meta == NULL)
+        {
+            bFailed = NV_TRUE;
+            if (bLogMetadataErrors)
+                LIBOS_LOG_DECODE_PRINTF(LEVEL_WARNING, "**** Meta not found. ****\n");
+        }
+        else if (pLog->record.meta->argumentCount > LIBOS_LOG_MAX_ARGS)
+        {
+            bFailed = NV_TRUE;
+            if (bLogMetadataErrors)
+                LIBOS_LOG_DECODE_PRINTF(LEVEL_WARNING, "**** Invalid args count %u ****\n",
+                    pLog->record.meta->argumentCount);
+        }
+        else if (bHasPackedMeta && (LIBOS_LOG_ENTRY_V2_SIZE(pLog->record.meta->argumentCount) != (NvU8) logEntrySize))
+        {
+            bFailed = NV_TRUE;
+            if (bLogMetadataErrors)
+                LIBOS_LOG_DECODE_PRINTF(LEVEL_WARNING, "**** Invalid entry size. actual: %u expected: %u ****\n",
+                    logEntrySize, LIBOS_LOG_ENTRY_V2_SIZE(pLog->record.meta->argumentCount));
+        }
+
+        if (!bFailed)
+        {
+            // Found valid record
+            break;
+        }
+
+        if (logDecode->bSynchronousBuffer)
+        {
+            // No timestamps to resync on - cannot safely skip forward.
+            LIBOS_LOG_DECODE_PRINTF(LEVEL_WARNING,
+                "**** Bad metadata, FATAL!  Lost %lld entries from GPU %d %s-%s. putIter: 0x%llx previousPut: 0x%llx ****\n",
+                pLog->putIter - previousPut, pLog->gpuInstance, logDecode->sourceName,
+                pLog->taskPrefix, pLog->putIter, pLog->previousPut);
+            goto error_ret;
+        }
+
+        /* Cap recovery scan to LIBOS_LOG_ENTRY_MAX_SIZE (worst-case packed record length in NvU64 slots). */
+        if (recoveryStepCounter >= LIBOS_LOG_ENTRY_MAX_SIZE)
+        {
+            LIBOS_LOG_DECODE_PRINTF(LEVEL_WARNING,
+                "**** Bad metadata recovery stopped after %llu skips (limit %u). Lost %lld entries from GPU %d %s-%s. putIter: 0x%llx previousPut: 0x%llx ****\n",
+                recoveryStepCounter, (NvU32)LIBOS_LOG_ENTRY_MAX_SIZE,
+                (pLog->putIter - previousPut) + recoveryStepCounter,
+                pLog->gpuInstance, logDecode->sourceName,
+                pLog->taskPrefix, pLog->putIter, pLog->previousPut);
+            goto error_ret;
+        }
+
+        recoveryStepCounter++;
+        pLog->putIter -= 1;
     }
 
-    // Check whether record goes past previous put (buffer wrapped).
-    if (i < previousPut + 1)
-        goto buffer_wrapped;
-
-    pLog->record.meta = _getLoggingMetadata(pLog, 1 + (--i % log_entries), &elfSectionName);
-
-    // Sanity check meta data.
-    if (pLog->record.meta == NULL || pLog->record.meta->argumentCount > LIBOS_LOG_MAX_ARGS)
+    if (recoveryStepCounter > 0)
     {
         LIBOS_LOG_DECODE_PRINTF(LEVEL_WARNING,
-            "**** Bad metadata.  Lost %lld entries from %s-%s ****\n", pLog->putIter - previousPut,
-            logDecode->sourceName, pLog->taskPrefix);
-        goto error_ret;
+            "**** Bad metadata detected. Recovered after skipping %llu entries from GPU %d %s-%s. ****\n",
+            recoveryStepCounter, pLog->gpuInstance, logDecode->sourceName, pLog->taskPrefix);
     }
 
     pLog->record.logSymbolResolver = pLog;
@@ -1236,9 +1391,16 @@ static void libosExtractLog_ReadRecord(LIBOS_LOG_DECODE *logDecode, LIBOS_LOG_DE
 
 buffer_wrapped:
     // Put pointer wrapped and caught up to us.  This means we lost entries.
+    if (recoveryStepCounter > 0)
+    {
+        LIBOS_LOG_DECODE_PRINTF(LEVEL_WARNING,
+            "**** Bad metadata detected. Skipped %llu entries in recovery attempt. ****\n",
+            recoveryStepCounter);
+    }
     LIBOS_LOG_DECODE_PRINTF(LEVEL_WARNING,
-        "**** Buffer wrapped. Lost %lld entries from %s-%s ****\n", pLog->putIter - pLog->previousPut,
-        logDecode->sourceName, pLog->taskPrefix);
+        "**** Buffer wrapped. Lost %lld entries from GPU %d %s-%s ****\n",
+        (pLog->putIter - pLog->previousPut) + recoveryStepCounter,
+        pLog->gpuInstance, logDecode->sourceName, pLog->taskPrefix);
 
 error_ret:
     pLog->record.timeStamp = LIBOS_LOG_TIMESTAMP_END;
@@ -1275,7 +1437,6 @@ static void libosExtractLogs_decode(LIBOS_LOG_DECODE *logDecode)
             return;
         }
 
-        pLog->putCopy = pLog->physicLogBuffer[0];
         pLog->putIter = pLog->putCopy;
         libosExtractLog_ReadRecord(logDecode, pLog);
     }
@@ -1330,10 +1491,6 @@ static void libosExtractLogs_decode(LIBOS_LOG_DECODE *logDecode)
         libosExtractLog_ReadRecord(logDecode, pLog);
     }
 
-    // Update the previous put pointers.
-    for (i = 0; i < logDecode->numLogBuffers; i++)
-        logDecode->log[i].previousPut = logDecode->log[i].putCopy;
-
     // Print out the copied records.
     if (dst != scratchSize)
         libosPrintLogRecords(logDecode, &logDecode->scratchBuffer[dst], scratchSize - dst);
@@ -1343,7 +1500,7 @@ static void libosExtractLogs_decode(LIBOS_LOG_DECODE *logDecode)
 
 #if LIBOS_LOG_TO_NVLOG
 
-#    define LIBOS_LOG_NVLOG_BUFFER_TAG(_name, _i) NvU32_BUILD((_name)[2], (_name)[1], (_name)[0], (NvU8)('1' + _i))
+#    define LIBOS_LOG_NVLOG_BUFFER_TAG(_name, _i) NvU32_BUILD((_name)[2], (_name)[1], (_name)[0], (_i < 9) ? (NvU8)('1' + _i) : (NvU8)('a' + _i - 9))
 
 static NvBool libosCopyLogToNvlog_nowrap(LIBOS_LOG_DECODE_LOG *pLog)
 {
@@ -1351,8 +1508,7 @@ static NvBool libosCopyLogToNvlog_nowrap(LIBOS_LOG_DECODE_LOG *pLog)
     NV_ASSERT_OR_RETURN((pLog->hNvLogNoWrap != 0) && (pNvLogBuffer != NULL), NV_FALSE);
 
     LIBOS_LOG_NVLOG_BUFFER *pNoWrapBuf = (LIBOS_LOG_NVLOG_BUFFER *)pNvLogBuffer->data;
-    NvU64 putCopy                      = pLog->physicLogBuffer[0];
-    NvU64 putOffset                    = putCopy * sizeof(NvU64) + sizeof(NvU64);
+    NvU64 putOffset                    = pLog->putCopy * sizeof(NvU64) + sizeof(NvU64);
 
     //
     // If RM was not unloaded, we will reuse a preserved nowrap nvlog buffer with the fresh
@@ -1383,7 +1539,6 @@ static NvBool libosCopyLogToNvlog_nowrap(LIBOS_LOG_DECODE_LOG *pLog)
         return NV_FALSE;
     }
 
-
     NvU8 *pSrc = ((NvU8 *)pLog->physicLogBuffer) + nvlogPos;
     NvU8 *pDst = pNoWrapBuf->data + pNvLogBuffer->pos - NV_OFFSETOF(LIBOS_LOG_NVLOG_BUFFER, data);
 
@@ -1393,7 +1548,7 @@ static NvBool libosCopyLogToNvlog_nowrap(LIBOS_LOG_DECODE_LOG *pLog)
 
     // preservedNoWrapPos already accounted for both LIBOS buffer header and put pointer
     pNvLogBuffer->pos            = putOffset + pLog->preservedNoWrapPos - sizeof(NvU64);
-    *(NvU64 *)(pNoWrapBuf->data) = putCopy + (pLog->preservedNoWrapPos-NV_OFFSETOF(LIBOS_LOG_NVLOG_BUFFER, data)-sizeof(NvU64)) / sizeof(NvU64);
+    *(NvU64 *)(pNoWrapBuf->data) = pLog->putCopy + (pLog->preservedNoWrapPos-NV_OFFSETOF(LIBOS_LOG_NVLOG_BUFFER, data)-sizeof(NvU64)) / sizeof(NvU64);
 
     return NV_TRUE;
 }
@@ -1405,12 +1560,11 @@ static NvBool libosCopyLogToNvlog_wrap(LIBOS_LOG_DECODE_LOG *pLog)
 
     LIBOS_LOG_NVLOG_BUFFER *pWrapBuf = (LIBOS_LOG_NVLOG_BUFFER *)pNvLogBuffer->data;
     NvU64 logEntries                 = pLog->logBufferSize / sizeof(NvU64) - 1 /* -1 for PUT pointer */;
-    NvU64 putCopy                    = pLog->physicLogBuffer[0];
-    NvU64 putOffset                  = putCopy * sizeof(NvU64) + sizeof(NvU64);
+    NvU64 putOffset                  = pLog->putCopy * sizeof(NvU64) + sizeof(NvU64);
 
     NvU64 prevPutOffset              = pNvLogBuffer->pos - NV_OFFSETOF(LIBOS_LOG_NVLOG_BUFFER, data);
     NvU64 nvlogPos                   = (prevPutOffset - sizeof(NvU64)) % (logEntries * sizeof(NvU64)) + sizeof(NvU64);
-    NvU64 putOffsetWrapped           = (putCopy % logEntries) * sizeof(NvU64) + sizeof(NvU64);
+    NvU64 putOffsetWrapped           = (pLog->putCopy % logEntries) * sizeof(NvU64) + sizeof(NvU64);
 
     if (putOffsetWrapped == nvlogPos)
     {
@@ -1438,7 +1592,7 @@ static NvBool libosCopyLogToNvlog_wrap(LIBOS_LOG_DECODE_LOG *pLog)
     }
 
     pNvLogBuffer->pos = NV_OFFSETOF(LIBOS_LOG_NVLOG_BUFFER, data) + putOffset;
-    *(NvU64 *)(pWrapBuf->data) = putCopy;
+    *(NvU64 *)(pWrapBuf->data) = pLog->putCopy;
 
     return NV_TRUE;
 }
@@ -1449,23 +1603,254 @@ static NvBool libosSyncNvlog(LIBOS_LOG_DECODE_LOG *pLog)
     NV_ASSERT_OR_RETURN((pLog->hNvLogWrap != 0) && (pNvLogBuffer != NULL), NV_FALSE);
 
     LIBOS_LOG_NVLOG_BUFFER *pWrapBuf = (LIBOS_LOG_NVLOG_BUFFER *)pNvLogBuffer->data;
-    NvU64 putCopy                    = pLog->physicLogBuffer[0];
-    NvU64 putOffset                  = putCopy * sizeof(NvU64) + sizeof(NvU64);
+    NvU64 putOffset                  = pLog->putCopy * sizeof(NvU64) + sizeof(NvU64);
 
     portMemCopy(pWrapBuf->data, pLog->logBufferSize, (void *)pLog->physicLogBuffer, pLog->logBufferSize);
     pNvLogBuffer->pos = NV_OFFSETOF(LIBOS_LOG_NVLOG_BUFFER, data) + putOffset;
     return NV_TRUE;
 }
 
+/**
+ *
+ * @brief Functions for merge log entries from multiple libos log buffers
+ *
+ */
+static void libosMergeNvlog(LIBOS_LOG_DECODE *logDecode, NvU64 *totalNumNewEntries)
+{
+    NvU64 mergedBufferSize = logDecode->mergedBufferSize / sizeof(NvU64);
+    NvU64 dst         = mergedBufferSize;
+    NvU64 numNewEntries = 0;
+
+    if (logDecode->mergedBuffer == NULL)
+        return;
+
+    // Copy records in order of highest time stamp.
+    for (;;)
+    {
+        LIBOS_LOG_DECODE_LOG *pLog      = NULL; // for debugging.
+        NvU64 timeStamp = LIBOS_LOG_TIMESTAMP_END;
+        NvU64 previousPut;
+        NvU64 numLogEntries;
+
+        // Find log with the highest timestamp.
+        for (NvU64 i = 0; i < logDecode->numLogBuffers; i++)
+        {
+            LIBOS_LOG_DECODE_LOG *pLogLocal = &logDecode->log[i];
+            NvU64 previousPutLocal = pLogLocal->previousPut;
+            NvU64 numLogEntriesLocal = pLogLocal->logBufferSize / sizeof(NvU64) - 1;
+
+            if (pLogLocal->libosLogDecodeFlags & LIBOS_LOG_DECODE_LOG_FLAG_NVLOG_DISABLED)
+                continue;
+            if ((pLogLocal->libosLogFlags & LIBOS_LOG_NVLOG_BUFFER_FLAG_MERGED_NVLOG_BUFFER) == 0)
+                continue;
+
+            // If we wrapped, adjust local copy of previousPut.
+            if (previousPutLocal + numLogEntriesLocal < pLogLocal->putCopy)
+                previousPutLocal = pLogLocal->putCopy - numLogEntriesLocal;
+
+            if (pLogLocal->putIter <= previousPutLocal)
+                continue;
+
+            NvU64 lastEntryTimestampIndex = (pLogLocal->putIter - 1) % numLogEntriesLocal + 1;
+
+            NvU64 localTimeStamp = logDecode->log[i].physicLogBuffer[lastEntryTimestampIndex];
+            if (timeStamp < localTimeStamp)
+            {
+                timeStamp = localTimeStamp;
+                pLog      = &logDecode->log[i];
+                previousPut = previousPutLocal;
+                numLogEntries = numLogEntriesLocal;
+            }
+        }
+
+        if (timeStamp == LIBOS_LOG_TIMESTAMP_END)
+            break;
+
+        NvU64 lastEntryMetaIndex = (pLog->putIter - 2) % numLogEntries + 1;
+        NvU32 logEntrySize = REF_VAL64(LIBOS_LOG_METADATA_TOTAL_ARGS, pLog->physicLogBuffer[lastEntryMetaIndex]);
+
+        if ((logEntrySize < LIBOS_LOG_ENTRY_MIN_SIZE) ||
+            (logEntrySize > LIBOS_LOG_ENTRY_MAX_SIZE))
+        {
+            LIBOS_LOG_DECODE_PRINTF(LEVEL_ERROR, "libosMergeNvlog: Invalid logEntrySize: %d, merged buffer configured incorrectly!\n", logEntrySize);
+            break;
+        }
+
+        if (dst <= logEntrySize)
+        {
+            break;
+        }
+
+        pLog->putIter -= logEntrySize;
+
+        if (pLog->putIter <= previousPut)
+            continue;
+
+        dst -= logEntrySize;
+        pLog->bDidPush = NV_TRUE;
+        NvU64 lastEntryStartOffset = (pLog->putIter % numLogEntries + 1) * sizeof(NvU64);
+
+        NvU8 *pSrc = ((NvU8 *)pLog->physicLogBuffer) + lastEntryStartOffset;
+        NvU8 *pDst = (NvU8 *)&logDecode->mergedBuffer[dst];
+        NvU64 len = logEntrySize * sizeof(NvU64);
+
+        if (lastEntryStartOffset + logEntrySize * sizeof(NvU64) >= pLog->logBufferSize)
+        {
+            portMemCopy(pDst, pLog->logBufferSize - lastEntryStartOffset, pSrc, pLog->logBufferSize - lastEntryStartOffset);
+            len -= pLog->logBufferSize - lastEntryStartOffset;
+            pSrc = ((NvU8 *)pLog->physicLogBuffer) + sizeof(NvU64);
+            pDst = ((NvU8 *)&logDecode->mergedBuffer[dst]) + pLog->logBufferSize - lastEntryStartOffset;
+        }
+
+        portMemCopy(pDst, len, pSrc, len);
+
+        numNewEntries += logEntrySize;
+    }
+
+    *totalNumNewEntries = numNewEntries;
+}
+
+/**
+ *
+ * @brief Functions for copying log entries to merged nvlog buffers
+ *
+ * Similar to libosCopyLogToNvlog_nowrap and libosCopyLogToNvlog_wrap
+ * But this function handles merged log instead of coping from single libos log buffer
+ */
+
+static NvBool libosCopyLogToMergeNvlog_Nowrap(LIBOS_LOG_DECODE *logDecode, NVLOG_BUFFER *pNvLogBuffer, NvU64 totalNumNewEntries)
+{
+    LIBOS_LOG_NVLOG_BUFFER *pNoWrapBuf = (LIBOS_LOG_NVLOG_BUFFER *)pNvLogBuffer->data;
+    NvU64 newEntriesSize  = totalNumNewEntries * sizeof(NvU64);
+
+    if (totalNumNewEntries == 0)
+        return NV_TRUE;
+
+    if (pNvLogBuffer->pos + newEntriesSize > pNvLogBuffer->size)
+    {
+        // we are done filling nowrap
+        return NV_FALSE;
+    }
+
+    NvU64 mergedBufferTotalEntries = logDecode->mergedBufferSize / sizeof(NvU64);
+
+    NvU8 *pSrc = (NvU8 *)&logDecode->mergedBuffer[mergedBufferTotalEntries - totalNumNewEntries];
+    NvU8 *pDst = pNvLogBuffer->data + pNvLogBuffer->pos;
+
+
+    portMemCopy(pDst, newEntriesSize, pSrc, newEntriesSize);
+
+    // preservedNoWrapPos already accounted for both LIBOS buffer header and put pointer
+    pNvLogBuffer->pos += newEntriesSize;
+    *(NvU64 *)(pNoWrapBuf->data) += totalNumNewEntries;
+
+    return NV_TRUE;
+}
+static void libosCopyLogToMergeNvlog_Wrap(LIBOS_LOG_DECODE *logDecode, NVLOG_BUFFER *pNvLogBuffer, NvU64 totalNumNewEntries)
+{
+    LIBOS_LOG_NVLOG_BUFFER *pWrapBuf = (LIBOS_LOG_NVLOG_BUFFER *)pNvLogBuffer->data;
+    NvU64 numNewEntries = totalNumNewEntries;
+    NvU64 newEntriesSize  = totalNumNewEntries * sizeof(NvU64);
+    NvU64 mergedBufferTotalEntries = logDecode->mergedBufferSize / sizeof(NvU64);
+
+    if (numNewEntries == 0)
+        return;
+
+    while (pNvLogBuffer->pos + newEntriesSize >= pNvLogBuffer->size)
+    {
+        NvU8 *pSrc = (NvU8 *)&logDecode->mergedBuffer[mergedBufferTotalEntries - numNewEntries];
+        NvU8 *pDst = pNvLogBuffer->data + pNvLogBuffer->pos;
+        NvU64 len  = pNvLogBuffer->size - pNvLogBuffer->pos;
+
+        portMemCopy(pDst, len, pSrc, len);
+
+        newEntriesSize -= len;
+        numNewEntries -= len / sizeof(NvU64);
+        pNvLogBuffer->pos = NV_OFFSETOF(LIBOS_LOG_NVLOG_BUFFER, data) + sizeof(NvU64);
+
+    }
+
+    if (numNewEntries > 0)
+    {
+        NvU8 *pSrc = (NvU8 *)&logDecode->mergedBuffer[mergedBufferTotalEntries - numNewEntries];
+        NvU8 *pDst = pNvLogBuffer->data + pNvLogBuffer->pos;
+        NvU64 len  = newEntriesSize;
+
+        portMemCopy(pDst, len, pSrc, len);
+        pNvLogBuffer->pos += newEntriesSize;
+
+    }
+
+    *(NvU64 *)(pWrapBuf->data) += totalNumNewEntries;
+}
+
+static void libosExtractLogs_mergeNvlog(LIBOS_LOG_DECODE *logDecode)
+{
+    NvU64 totalNumNewEntries = 0;
+    NvBool bNvLogNoWrap = NV_FALSE;
+    NvU64 hNvLogNoWrap = 0;
+    NvU64 hNvLogWrap = 0;
+
+    for (NvU64 i = 0; i < logDecode->numLogBuffers; i++)
+    {
+        LIBOS_LOG_DECODE_LOG *pLog = &logDecode->log[i];
+        if (pLog->libosLogDecodeFlags & LIBOS_LOG_DECODE_LOG_FLAG_NVLOG_DISABLED)
+            continue;
+        if ((pLog->libosLogFlags & LIBOS_LOG_NVLOG_BUFFER_FLAG_MERGED_NVLOG_BUFFER) == 0)
+            continue;
+
+        pLog->putIter = pLog->putCopy;
+
+        if (hNvLogNoWrap == 0)
+        {
+            hNvLogNoWrap = pLog->hNvLogNoWrap;
+            hNvLogWrap = pLog->hNvLogWrap;
+            bNvLogNoWrap = pLog->bNvLogNoWrap;
+        }
+    }
+
+    libosMergeNvlog(logDecode, &totalNumNewEntries);
+
+    if (bNvLogNoWrap)
+    {
+        bNvLogNoWrap = libosCopyLogToMergeNvlog_Nowrap(logDecode, NvLogLogger.pBuffers[hNvLogNoWrap], totalNumNewEntries);
+        if (!bNvLogNoWrap)
+        {
+            for (NvU64 i = 0; i < logDecode->numLogBuffers; i++)
+            {
+                LIBOS_LOG_DECODE_LOG *pLog = &logDecode->log[i];
+
+                if ((pLog->libosLogDecodeFlags & LIBOS_LOG_DECODE_LOG_FLAG_NVLOG_DISABLED) ||
+                    (pLog->libosLogFlags & LIBOS_LOG_NVLOG_BUFFER_FLAG_MERGED_NVLOG_BUFFER) == 0)
+                    continue;
+
+                pLog->bNvLogNoWrap = NV_FALSE;
+            }
+        }
+    }
+
+    if (!bNvLogNoWrap)
+    {
+        libosCopyLogToMergeNvlog_Wrap(logDecode, NvLogLogger.pBuffers[hNvLogWrap], totalNumNewEntries);
+    }
+}
+
 static void libosExtractLogs_nvlog(LIBOS_LOG_DECODE *logDecode, NvBool bSyncNvLog)
 {
     NvU64 i;
+    NvBool hasMergedNvlogBuffers = NV_FALSE;
     for (i = 0; i < logDecode->numLogBuffers; i++)
     {
         LIBOS_LOG_DECODE_LOG *pLog = &logDecode->log[i];
 
-        if (pLog->flags & LIBOS_LOG_DECODE_LOG_FLAG_NVLOG_DISABLED)
+        if (pLog->libosLogDecodeFlags & LIBOS_LOG_DECODE_LOG_FLAG_NVLOG_DISABLED)
             continue;
+
+        if (pLog->libosLogFlags & LIBOS_LOG_NVLOG_BUFFER_FLAG_MERGED_NVLOG_BUFFER)
+        {
+            hasMergedNvlogBuffers = NV_TRUE;
+            continue;
+        }
 
         if (pLog->bNvLogNoWrap)
         {
@@ -1482,19 +1867,49 @@ static void libosExtractLogs_nvlog(LIBOS_LOG_DECODE *logDecode, NvBool bSyncNvLo
             libosSyncNvlog(pLog);
         }
     }
+
+    if (hasMergedNvlogBuffers)
+        libosExtractLogs_mergeNvlog(logDecode);
 }
 
-void libosPreserveLogs(LIBOS_LOG_DECODE *pLogDecode)
+static NvBool findPreservedNvlogBuffer(NvU32 tag, NvU32 gpuInstance, NVLOG_BUFFER_HANDLE *pHandle)
+{
+    NvU64 i;
+
+    //
+    // Cannot use nvlogGetBufferHandleFromTag here since in multi GPU case,
+    // we can have multiple buffers with exact same tag, only differentiable
+    // from gpuInstance
+    //
+    for (i = 0; i < NVLOG_MAX_BUFFERS; i++)
+    {
+        if (NvLogLogger.pBuffers[i] != NULL)
+        {
+            NVLOG_BUFFER *pNvLogBuffer = NvLogLogger.pBuffers[i];
+            if ((pNvLogBuffer->tag == tag) &&
+                (DRF_VAL(LOG, _BUFFER_FLAGS, _GPU_INSTANCE, pNvLogBuffer->flags) == gpuInstance) &&
+                FLD_TEST_DRF(LOG_BUFFER, _FLAGS, _PRESERVE, _YES, pNvLogBuffer->flags))
+            {
+                *pHandle = i;
+                return NV_TRUE;
+            }
+        }
+    }
+
+    return NV_FALSE;
+}
+
+void libosPreserveLogs(LIBOS_LOG_DECODE *pLogDecode, NvBool bPreserveNoWrap, NvBool bPreserveWrap)
 {
     NvU64 i;
     for (i = 0; i < pLogDecode->numLogBuffers; i++)
     {
         LIBOS_LOG_DECODE_LOG *pLog = &pLogDecode->log[i];
 
-        if (pLog->flags & LIBOS_LOG_DECODE_LOG_FLAG_NVLOG_DISABLED)
+        if (pLog->libosLogDecodeFlags & LIBOS_LOG_DECODE_LOG_FLAG_NVLOG_DISABLED)
             continue;
 
-        if (pLog->bDidPush)
+        if (pLog->bDidPush && bPreserveNoWrap)
         {
             NvHandle hNvlog = pLog->hNvLogNoWrap;
             NVLOG_BUFFER *pNvLogBuffer = NvLogLogger.pBuffers[hNvlog];
@@ -1504,55 +1919,34 @@ void libosPreserveLogs(LIBOS_LOG_DECODE *pLogDecode)
 
             pNvLogBuffer->flags |= DRF_DEF(LOG, _BUFFER_FLAGS, _PRESERVE, _YES);
         }
+
+        //
+        // WAR: This is not a full implementation of preserve wrap and only preserves one wrap buffer at at time.
+        //      It is a necessary WAR for capturing the end of the RM log when nowrap buffer is already full.
+        //      (e.g. in order to capture malloc heap reports on unload)
+        // Note: nvidia-bug-report.sh with no args triggers RM unload several times. To avoid overwriting desired
+        //       logs with logs from bug report collection, use nvidia-bug-report.sh --safe-mode or
+        //       nvidia-debugdump --ioctl --nvlogonly for best results.
+        //
+        if (bPreserveWrap)
+        {
+            NvHandle hNvlog = pLog->hNvLogWrap;
+            NVLOG_BUFFER *pNvLogBuffer = NvLogLogger.pBuffers[hNvlog];
+
+            if (hNvlog == 0 || pNvLogBuffer == NULL)
+                continue;
+
+            NvHandle hNvlogExistingPreservedWrap;
+            if (findPreservedNvlogBuffer(pNvLogBuffer->tag,
+                                         DRF_VAL(LOG, _BUFFER_FLAGS, _GPU_INSTANCE, pNvLogBuffer->flags),
+                                         &hNvlogExistingPreservedWrap))
+            {
+                nvlogDeallocBuffer(hNvlogExistingPreservedWrap, NV_TRUE);
+            }
+
+            pNvLogBuffer->flags |= DRF_DEF(LOG, _BUFFER_FLAGS, _PRESERVE, _YES);
+        }
     }
-}
-
-NvBool isLibosPreserveLogBufferFull(LIBOS_LOG_DECODE *pLogDecode, NvU32 gpuInstance)
-{
-    NvU64 i = (NvU32)(pLogDecode->numLogBuffers);
-    NvU32 tag = LIBOS_LOG_NVLOG_BUFFER_TAG(pLogDecode->sourceName, i * 2);
-    NVLOG_BUFFER_HANDLE handle = 0;
-    NV_STATUS status = nvlogGetBufferHandleFromTag(tag, &handle);
-
-    if (status != NV_OK)
-    {
-        return NV_FALSE;
-    }
-
-    NVLOG_BUFFER *pNvLogBuffer = NvLogLogger.pBuffers[handle];
-    if (pNvLogBuffer == NULL)
-    {
-        return NV_FALSE;
-    }
-
-    if (FLD_TEST_DRF(LOG_BUFFER, _FLAGS, _PRESERVE, _YES, pNvLogBuffer->flags) &&
-        DRF_VAL(LOG, _BUFFER_FLAGS, _GPU_INSTANCE, pNvLogBuffer->flags) == gpuInstance &&
-        (pNvLogBuffer->pos >= pNvLogBuffer->size - NV_OFFSETOF(LIBOS_LOG_NVLOG_BUFFER, data) - sizeof(NvU64)))
-    {
-        return NV_TRUE;
-    }
-
-    return NV_FALSE;
-}
-
-static NvBool findPreservedNvlogBuffer(NvU32 tag, NvU32 gpuInstance, NVLOG_BUFFER_HANDLE *pHandle)
-{
-    NVLOG_BUFFER_HANDLE handle = 0;
-    NV_STATUS status = nvlogGetBufferHandleFromTag(tag, &handle);
-
-    if (status != NV_OK)
-        return NV_FALSE;
-
-    NVLOG_BUFFER *pNvLogBuffer = NvLogLogger.pBuffers[handle];
-    if (FLD_TEST_DRF(LOG_BUFFER, _FLAGS, _PRESERVE, _YES, pNvLogBuffer->flags) &&
-        DRF_VAL(LOG, _BUFFER_FLAGS, _GPU_INSTANCE, pNvLogBuffer->flags) == gpuInstance &&
-        (pNvLogBuffer->pos < pNvLogBuffer->size - NV_OFFSETOF(LIBOS_LOG_NVLOG_BUFFER, data) - sizeof(NvU64)))
-    {
-        *pHandle = handle;
-        return NV_TRUE;
-    }
-
-    return NV_FALSE;
 }
 
 #endif // LIBOS_LOG_TO_NVLOG
@@ -1614,7 +2008,163 @@ void libosLogCreateEx(LIBOS_LOG_DECODE *logDecode, const char *pSourceName)
 }
 #endif
 
-void libosLogAddLogEx(LIBOS_LOG_DECODE *logDecode, void *buffer, NvU64 bufferSize, NvU32 gpuInstance, NvU32 gpuArch, NvU32 gpuImpl, const char *name, const char *elfSectionName, NvU32 libosLogFlags, void *buildId)
+static void libosLogInitHeader(
+    LIBOS_LOG_NVLOG_BUFFER *pBuf,
+    const char *taskPrefix,
+    NvU32 gpuArch,
+    NvU32 gpuImpl,
+    NvU32 libosLogFlags,
+    LibosElfNoteHeader *buildIdSection
+)
+{
+    if (taskPrefix)
+    {
+        portStringCopy(pBuf->taskPrefix, sizeof(pBuf->taskPrefix), taskPrefix, sizeof(pBuf->taskPrefix));
+    }
+
+    pBuf->gpuArch = gpuArch;
+    pBuf->gpuImpl = gpuImpl;
+    pBuf->version = LIBOS_LOG_NVLOG_BUFFER_VERSION;
+    pBuf->flags   = libosLogFlags;
+
+    if (buildIdSection != NULL)
+    {
+        pBuf->buildIdLength = buildIdSection->descsz;
+        portMemCopy(&pBuf->buildId[0], sizeof(pBuf->buildId), 
+                    buildIdSection->data + buildIdSection->namesz, buildIdSection->descsz);
+    }
+}
+
+/**
+ *
+ * @brief Functions for allocating merged nvlog buffers
+ *
+ * When nvlog buffer are not merged for different GSP task, libosLogAddLog would initialize the
+ * libos log buffer and allocate 2 nvlog buffers for wrap and no wrap
+ *
+ * When merge nvlog flag is set, libosLogAddLog will skip nvlog allocation. Instead this function
+ * will allocate the merged nvlog buffer after every libos log has been initilized
+ */
+void libosLogSetupMergedNvlog(
+    LIBOS_LOG_DECODE *logDecode,
+    NvU32 gpuInstance,
+    NvU64 mergedBufferSize,
+    const char *name,
+    NvU32 gpuArch,
+    NvU32 gpuImpl,
+    void *buildId)
+{
+#if LIBOS_LOG_TO_NVLOG
+    NV_STATUS status;
+
+    const NvU32 libosNoWrapBufferFlags =
+        DRF_DEF(LOG, _BUFFER_FLAGS, _DISABLED, _NO)      | DRF_DEF(LOG, _BUFFER_FLAGS, _TYPE, _NOWRAP)  |
+        DRF_DEF(LOG, _BUFFER_FLAGS, _EXPANDABLE, _NO)    | DRF_DEF(LOG, _BUFFER_FLAGS, _NONPAGED, _YES) |
+        DRF_DEF(LOG, _BUFFER_FLAGS, _LOCKING, _NONE)     | DRF_DEF(LOG, _BUFFER_FLAGS, _OCA, _YES)      |
+        DRF_DEF(LOG, _BUFFER_FLAGS, _FORMAT, _LIBOS_LOG) |
+        DRF_NUM(LOG, _BUFFER_FLAGS, _GPU_INSTANCE, gpuInstance);
+
+    const NvU32 libosWrapBufferFlags =
+        DRF_DEF(LOG, _BUFFER_FLAGS, _DISABLED, _NO)      | DRF_DEF(LOG, _BUFFER_FLAGS, _TYPE, _RING)    |
+        DRF_DEF(LOG, _BUFFER_FLAGS, _EXPANDABLE, _NO)    | DRF_DEF(LOG, _BUFFER_FLAGS, _NONPAGED, _YES) |
+        DRF_DEF(LOG, _BUFFER_FLAGS, _LOCKING, _NONE)     | DRF_DEF(LOG, _BUFFER_FLAGS, _OCA, _YES)      |
+        DRF_DEF(LOG, _BUFFER_FLAGS, _FORMAT, _LIBOS_LOG) |
+        DRF_NUM(LOG, _BUFFER_FLAGS, _GPU_INSTANCE, gpuInstance);
+
+    if (mergedBufferSize == 0)
+        return;
+
+    if (logDecode->mergedBuffer == NULL)
+    {
+        logDecode->mergedBuffer     = portMemAllocNonPaged(mergedBufferSize);
+        logDecode->mergedBufferSize = mergedBufferSize;
+    }
+
+    NvU32 hNvLogNoWrap = 0;
+    NvU32 hNvLogWrap   = 0;
+    NvU64 preservedNoWrapPos = 0;
+
+    NvU32 tag = LIBOS_LOG_NVLOG_BUFFER_TAG(logDecode->sourceName, logDecode->numLogBuffers*2);
+    NvBool bFoundPreserved = findPreservedNvlogBuffer(tag, gpuInstance, &hNvLogNoWrap);
+    NvU32 libosLogFlags = 0;
+
+    libosLogFlags |= LIBOS_LOG_NVLOG_BUFFER_FLAG_PACKED_METADATA;
+    libosLogFlags |= LIBOS_LOG_NVLOG_BUFFER_FLAG_MERGED_NVLOG_BUFFER;
+
+    if (!bFoundPreserved)
+    {
+        status = nvlogAllocBuffer(
+            LIBOS_LOG_NVLOG_BUFFER_SIZE(NV_MIN(mergedBufferSize, LIBOS_LOG_NOWRAP_MAX_SIZE)), libosNoWrapBufferFlags,
+            tag,
+            &hNvLogNoWrap);
+
+        if (status == NV_OK)
+        {
+            libosLogInitHeader(
+                (LIBOS_LOG_NVLOG_BUFFER *) NvLogLogger.pBuffers[hNvLogNoWrap]->data,
+                name,
+                gpuArch,
+                gpuImpl,
+                libosLogFlags,
+                buildId
+            );
+
+            NvLogLogger.pBuffers[hNvLogNoWrap]->pos = NV_OFFSETOF(LIBOS_LOG_NVLOG_BUFFER, data) + sizeof(NvU64); // offset to account for LIBOS buffer header and put pointer
+
+        }
+        else
+        {
+            LIBOS_LOG_DECODE_PRINTF(LEVEL_ERROR, "nvlogAllocBuffer nowrap failed\n");
+        }
+    }
+    else
+    {
+        preservedNoWrapPos = NvLogLogger.pBuffers[hNvLogNoWrap]->pos;
+    }
+
+    tag = LIBOS_LOG_NVLOG_BUFFER_TAG(logDecode->sourceName, logDecode->numLogBuffers*2 + 1);
+
+    status = nvlogAllocBuffer(
+        LIBOS_LOG_NVLOG_BUFFER_SIZE(mergedBufferSize), libosWrapBufferFlags,
+        tag, &hNvLogWrap);
+
+    if (status == NV_OK)
+    {
+        libosLogInitHeader(
+            (LIBOS_LOG_NVLOG_BUFFER *) NvLogLogger.pBuffers[hNvLogWrap]->data,
+            name,
+            gpuArch,
+            gpuImpl,
+            libosLogFlags,
+            buildId
+        );
+
+        NvLogLogger.pBuffers[hNvLogWrap]->pos = NV_OFFSETOF(LIBOS_LOG_NVLOG_BUFFER, data) + sizeof(NvU64); // offset to account for LIBOS buffer header and put pointer
+
+    }
+    else
+    {
+        LIBOS_LOG_DECODE_PRINTF(LEVEL_ERROR, "nvlogAllocBuffer wrap failed\n");
+    }
+
+    for (NvU32 i = 0; i < logDecode->numLogBuffers; i++)
+    {
+        if (logDecode->log[i].libosLogFlags & LIBOS_LOG_NVLOG_BUFFER_FLAG_MERGED_NVLOG_BUFFER)
+        {
+            logDecode->log[i].hNvLogNoWrap = hNvLogNoWrap;
+            logDecode->log[i].hNvLogWrap   = hNvLogWrap;
+            logDecode->log[i].bNvLogNoWrap = NV_TRUE;
+            if (preservedNoWrapPos != 0)
+                logDecode->log[i].preservedNoWrapPos = preservedNoWrapPos;
+            else
+                logDecode->log[i].preservedNoWrapPos = NV_OFFSETOF(LIBOS_LOG_NVLOG_BUFFER, data) + sizeof(NvU64);;
+        }
+    }
+        
+#endif // LIBOS_LOG_TO_NVLOG
+}
+
+void libosLogAddLogEx(LIBOS_LOG_DECODE *logDecode, void *buffer, NvU64 bufferSize, NvU32 gpuInstance, NvU32 gpuArch, NvU32 gpuImpl, const char *name, const char *elfSectionName, NvU32 libosLogDecodeFlags, void *buildId, NvU32 libosLogNvlogBufferVersion, NvU32 libosLogFlags)
 {
     NvU32 i;
     LIBOS_LOG_DECODE_LOG *pLog;
@@ -1625,6 +2175,8 @@ void libosLogAddLogEx(LIBOS_LOG_DECODE *logDecode, void *buffer, NvU64 bufferSiz
         return;
     }
 
+    NV_ASSERT(libosLogNvlogBufferVersion >= LIBOS_LOG_NVLOG_BUFFER_VERSION_2 || libosLogFlags == 0);
+
     i                          = (NvU32)(logDecode->numLogBuffers++);
     pLog                       = &logDecode->log[i];
     pLog->physicLogBuffer      = (volatile NvU64 *)buffer;
@@ -1632,8 +2184,9 @@ void libosLogAddLogEx(LIBOS_LOG_DECODE *logDecode, void *buffer, NvU64 bufferSiz
     pLog->previousPut          = 0;
     pLog->putCopy              = 0;
     pLog->putIter              = 0;
-    pLog->flags                = libosLogFlags;
-
+    pLog->libosLogDecodeFlags  = libosLogDecodeFlags;
+    pLog->libosLogFlags        = libosLogFlags;
+    pLog->libosLogNvlogBufferVersion = libosLogNvlogBufferVersion;
     pLog->gpuInstance  = gpuInstance;
 
     if (name)
@@ -1645,7 +2198,10 @@ void libosLogAddLogEx(LIBOS_LOG_DECODE *logDecode, void *buffer, NvU64 bufferSiz
         portStringCopy(pLog->elfSectionName, sizeof(pLog->elfSectionName), "default", sizeof(pLog->elfSectionName));
 
 #if LIBOS_LOG_TO_NVLOG
-    if (pLog->flags & LIBOS_LOG_DECODE_LOG_FLAG_NVLOG_DISABLED)
+    if (pLog->libosLogDecodeFlags & LIBOS_LOG_DECODE_LOG_FLAG_NVLOG_DISABLED)
+        return;
+
+    if (pLog->libosLogFlags & LIBOS_LOG_NVLOG_BUFFER_FLAG_MERGED_NVLOG_BUFFER)
         return;
 
     NV_STATUS status;
@@ -1671,38 +2227,26 @@ void libosLogAddLogEx(LIBOS_LOG_DECODE *logDecode, void *buffer, NvU64 bufferSiz
     pLog->bDidPush             = NV_FALSE;
     pLog->preservedNoWrapPos   = NV_OFFSETOF(LIBOS_LOG_NVLOG_BUFFER, data) + sizeof(NvU64); // offset to account for LIBOS buffer header and put pointer
 
-    LIBOS_LOG_NVLOG_BUFFER *pNoWrapBuf;
     NvU32 tag = LIBOS_LOG_NVLOG_BUFFER_TAG(logDecode->sourceName, i * 2);
     NvBool bFoundPreserved = findPreservedNvlogBuffer(tag, gpuInstance, &pLog->hNvLogNoWrap);
 
     if (!bFoundPreserved)
     {
         status = nvlogAllocBuffer(
-            LIBOS_LOG_NVLOG_BUFFER_SIZE(bufferSize), libosNoWrapBufferFlags,
+            LIBOS_LOG_NVLOG_BUFFER_SIZE(NV_MIN(bufferSize, LIBOS_LOG_NOWRAP_MAX_SIZE)), libosNoWrapBufferFlags,
             tag,
             &pLog->hNvLogNoWrap);
 
         if (status == NV_OK)
         {
-            pNoWrapBuf = (LIBOS_LOG_NVLOG_BUFFER *)NvLogLogger.pBuffers[pLog->hNvLogNoWrap]->data;
-            if (name)
-            {
-                portStringCopy(
-                    pNoWrapBuf->taskPrefix, sizeof pNoWrapBuf->taskPrefix, name, sizeof pNoWrapBuf->taskPrefix);
-            }
-
-            pNoWrapBuf->gpuArch = gpuArch;
-            pNoWrapBuf->gpuImpl = gpuImpl;
-            pNoWrapBuf->version = LIBOS_LOG_NVLOG_BUFFER_VERSION;
-
-            LibosElfNoteHeader *buildIdSection = buildId;
-
-            if (buildIdSection != NULL)
-            {
-                pNoWrapBuf->buildIdLength = buildIdSection->descsz;
-                portMemCopy(&pNoWrapBuf->buildId[0], sizeof(pNoWrapBuf->buildId), 
-                            buildIdSection->data + buildIdSection->namesz, buildIdSection->descsz);
-            }
+            libosLogInitHeader(
+                (LIBOS_LOG_NVLOG_BUFFER *) NvLogLogger.pBuffers[pLog->hNvLogNoWrap]->data,
+                name,
+                gpuArch,
+                gpuImpl,
+                libosLogFlags,
+                buildId
+            );
 
             NvLogLogger.pBuffers[pLog->hNvLogNoWrap]->pos = NV_OFFSETOF(LIBOS_LOG_NVLOG_BUFFER, data) + sizeof(NvU64); // offset to account for LIBOS buffer header and put pointer
             pLog->bNvLogNoWrap                            = NV_TRUE;
@@ -1719,7 +2263,6 @@ void libosLogAddLogEx(LIBOS_LOG_DECODE *logDecode, void *buffer, NvU64 bufferSiz
         pLog->preservedNoWrapPos = NvLogLogger.pBuffers[pLog->hNvLogNoWrap]->pos;
     }
 
-    LIBOS_LOG_NVLOG_BUFFER *pWrapBuf;
     tag = LIBOS_LOG_NVLOG_BUFFER_TAG(logDecode->sourceName, i * 2 + 1);
 
     status = nvlogAllocBuffer(
@@ -1728,27 +2271,17 @@ void libosLogAddLogEx(LIBOS_LOG_DECODE *logDecode, void *buffer, NvU64 bufferSiz
 
     if (status == NV_OK)
     {
-        pWrapBuf = (LIBOS_LOG_NVLOG_BUFFER *)NvLogLogger.pBuffers[pLog->hNvLogWrap]->data;
-        if (name)
-        {
-            portStringCopy(
-                pWrapBuf->taskPrefix, sizeof pWrapBuf->taskPrefix, name, sizeof pWrapBuf->taskPrefix);
-        }
-
-        pWrapBuf->gpuArch = gpuArch;
-        pWrapBuf->gpuImpl = gpuImpl;
-        pWrapBuf->version = LIBOS_LOG_NVLOG_BUFFER_VERSION;
-
-        LibosElfNoteHeader *buildIdSection = buildId;
-
-        if (buildIdSection != NULL)
-        {
-            pWrapBuf->buildIdLength = buildIdSection->descsz;
-            portMemCopy(&pWrapBuf->buildId[0], sizeof(pWrapBuf->buildId), 
-                        buildIdSection->data + buildIdSection->namesz, buildIdSection->descsz);
-        }
+        libosLogInitHeader(
+            (LIBOS_LOG_NVLOG_BUFFER *) NvLogLogger.pBuffers[pLog->hNvLogWrap]->data,
+            name,
+            gpuArch,
+            gpuImpl,
+            libosLogFlags,
+            buildId
+        );
 
         NvLogLogger.pBuffers[pLog->hNvLogWrap]->pos = NV_OFFSETOF(LIBOS_LOG_NVLOG_BUFFER, data) + sizeof(NvU64); // offset to account for LIBOS buffer header and put pointer
+
     }
     else
     {
@@ -1757,10 +2290,10 @@ void libosLogAddLogEx(LIBOS_LOG_DECODE *logDecode, void *buffer, NvU64 bufferSiz
 #endif // LIBOS_LOG_TO_NVLOG
 }
 
-void libosLogAddLog(LIBOS_LOG_DECODE *logDecode, void *buffer, NvU64 bufferSize, NvU32 gpuInstance, const char *name, const char *elfSectionName, NvU32 libosLogFlags)
+void libosLogAddLog(LIBOS_LOG_DECODE *logDecode, void *buffer, NvU64 bufferSize, NvU32 gpuInstance, const char *name, const char *elfSectionName, NvU32 libosLogDecodeFlags, NvU32 libosLogNvlogBufferVersion, NvU32 libosLogFlags)
 {
     // Use defaults for gpuArch and gpuImpl
-    libosLogAddLogEx(logDecode, buffer, bufferSize, gpuInstance, 0, 0, name, elfSectionName, libosLogFlags, NULL);
+    libosLogAddLogEx(logDecode, buffer, bufferSize, gpuInstance, 0, 0, name, elfSectionName, libosLogDecodeFlags, NULL, libosLogNvlogBufferVersion, libosLogFlags);
 }
 
 #if LIBOS_LOG_DECODE_ENABLE
@@ -1768,13 +2301,11 @@ void libosLogAddLog(LIBOS_LOG_DECODE *logDecode, void *buffer, NvU64 bufferSize,
 static NvBool _checkIsElfContainer(LibosElfImage *image)
 {
     // Container ELF will contain a section denoting that it is a container!
-    if (LibosElfFindSectionByName(image, ".fwIsContainerElf") == NULL)
-        return NV_FALSE;
-
-    return NV_TRUE;
+    LibosElfSectionHeaderPtr shdr = LibosElfFindSectionByName(image, ".fwIsContainerElf");
+    return shdr.raw != NULL;
 }
 
-void _libosLogInitLogBuffer(LIBOS_LOG_DECODE_LOG *pLog, LibosElf64Header *elf, NvU64 elfSize)
+static void _libosLogInitLogBuffer(LIBOS_LOG_DECODE_LOG *pLog, void *elf, NvU64 elfSize)
 {
     pLog->elf = elf;
 
@@ -1782,10 +2313,91 @@ void _libosLogInitLogBuffer(LIBOS_LOG_DECODE_LOG *pLog, LibosElf64Header *elf, N
     {
         LibosElfImageConstruct(&pLog->elfImage, elf, elfSize);
         LibosDebugResolverConstruct(&pLog->resolver, &pLog->elfImage);
+
+        // Prioritize .logging_metadata first for clients that don't merge their sections
+        LibosElfSectionHeaderPtr shdr = LibosElfFindSectionByName(&pLog->elfImage, ".logging_metadata");
+
+        if (shdr.raw == NULL)
+        {
+            shdr = LibosElfFindSectionByName(&pLog->elfImage, ".logging");
+        }
+
+        if (shdr.raw != NULL)
+        {
+            if (LibosElfGetClass(&pLog->elfImage) == ELFCLASS32)
+            {
+                pLog->loggingBaseAddress = shdr.shdr32->addr;
+                pLog->loggingSize = shdr.shdr32->size;
+            }
+            else
+            {
+                pLog->loggingBaseAddress = shdr.shdr64->addr;
+                pLog->loggingSize = shdr.shdr64->size;
+            }
+        }
     }
 }
 
-void libosLogInit(LIBOS_LOG_DECODE *logDecode, LibosElf64Header *elf, NvU64 elfSize)
+static void libosLogInitLogBuffer(LIBOS_LOG_DECODE_LOG *pLog, LibosElfImage *pImage, const char *taskPrefix, const char *pElfSectionName)
+{
+    if (taskPrefix)
+        portStringCopy(pLog->taskPrefix, sizeof(pLog->taskPrefix), taskPrefix, sizeof(pLog->taskPrefix));
+
+    if (pElfSectionName)
+        portStringCopy(pLog->elfSectionName, sizeof(pLog->elfSectionName), pElfSectionName, sizeof(pLog->elfSectionName));
+
+    LibosElfSectionHeaderPtr sectionHdr;
+    NvU8 *sectionData = NULL, *sectionDataEnd = NULL;
+    sectionHdr.raw = NULL;
+
+    // Initialize each log buffer with its own task's logging ELF
+    sectionHdr = LibosElfFindSectionByName(pImage, (const char *) pLog->elfSectionName);
+    if (sectionHdr.raw != NULL)
+    {
+        LibosElfMapSection(pImage, sectionHdr, &sectionData, &sectionDataEnd);
+        _libosLogInitLogBuffer(pLog, sectionData, sectionDataEnd - sectionData);
+    }
+}
+
+/**
+ *
+ * @brief Initialize log resolver to handle merged log decoding
+ *
+ * During offline decoding, if log buffers are not merged, we use pLog themselves as the resolver since
+ * the buffer tag/task prefix tells us the corresponding elf sefction.
+ *
+ * In merged log case, the libos log header extracted from the nvlog dump file would be from a merged log
+ * buffer without proper task prefix. So we need resolvers initialized by this function
+ *
+ */
+void libosLogInitGspMergedLogResolver(LIBOS_LOG_DECODE *logDecode, void *elf, NvU64 elfSize, NvU32 gpuArch, NvU32 gpuImpl)
+{
+    NvU32 numTaskLogInfos = 0;
+    const nv_firmware_task_log_info_t *pTaskLogInfos = nv_firmware_get_task_log_infos(&numTaskLogInfos);
+    const nv_firmware_kernel_log_info_t *pkernelLogInfo = nv_firmware_kernel_log_info_for_gpu(gpuArch << NV_FIRMWARE_GPU_ARCH_SHIFT, gpuImpl);
+    LibosElfImage image;
+
+    if (!elf)
+        return;
+
+    // Set up log decoder
+    if (LibosElfImageConstruct(&image, elf, elfSize) != LibosOk)
+        return;
+
+    if (pkernelLogInfo)
+    {
+        libosLogInitLogBuffer(&logDecode->mergedLogResolver[LIBOS_LOG_TASK_GSP_KERNEL],
+                                &image, NV_FIRMWARE_KERNEL_LOG_PREFIX,
+                                pkernelLogInfo->elf_section_name);
+    }
+
+    for (NvU32 i = 0; i < numTaskLogInfos; i++)
+    {
+        libosLogInitLogBuffer(&logDecode->mergedLogResolver[i+2], &image, pTaskLogInfos[i].prefix, pTaskLogInfos[i].elf_section_name);
+    }
+}
+
+void libosLogInit(LIBOS_LOG_DECODE *logDecode, void *elf, NvU64 elfSize)
 {
     NvU64 scratchBufferSize = 0;
     NvU64 i;
@@ -1845,20 +2457,9 @@ void libosLogInit(LIBOS_LOG_DECODE *logDecode, LibosElf64Header *elf, NvU64 elfS
     {
         if (bIsContainer)
         {
-            LibosElf64SectionHeader *sectionHdr;
-            NvU8 *sectionData = NULL, *sectionDataEnd;
-            NvU64 sectionSize = 0;
-
-            // Initialize each log buffer with its own task's logging ELF
-            sectionHdr = LibosElfFindSectionByName(&image, (const char *) logDecode->log[i].elfSectionName);
-            if (sectionHdr != NULL)
-            {
-                LibosElfMapSection(&image, sectionHdr, &sectionData, &sectionDataEnd);
-                sectionSize = sectionHdr->size;
-            }
-            _libosLogInitLogBuffer(&logDecode->log[i], (LibosElf64Header *) sectionData, sectionSize);
+            libosLogInitLogBuffer(&logDecode->log[i], &image, NULL, NULL);
 #if LIBOS_LOG_TO_NVLOG
-            if (logDecode->log[i].flags & LIBOS_LOG_DECODE_LOG_FLAG_NVLOG_DISABLED)
+            if (logDecode->log[i].libosLogDecodeFlags & LIBOS_LOG_DECODE_LOG_FLAG_NVLOG_DISABLED)
                 continue;
 #endif
         }
@@ -1871,7 +2472,7 @@ void libosLogInit(LIBOS_LOG_DECODE *logDecode, LibosElf64Header *elf, NvU64 elfS
 }
 
 void libosLogInitEx(
-    LIBOS_LOG_DECODE *logDecode, LibosElf64Header *elf, NvBool bSynchronousBuffer,
+    LIBOS_LOG_DECODE *logDecode, void *elf, NvBool bSynchronousBuffer,
     NvBool bPtrSymbolResolve, NvBool bDecodeStrShdr, NvU64 elfSize)
 {
     // Set extended config
@@ -1888,7 +2489,7 @@ void libosLogUpdateTimerDelta(LIBOS_LOG_DECODE *logDecode, NvU64 localToGlobalTi
 
     for (NvU64 i = 0; i < logDecode->numLogBuffers; i++)
     {
-        if (logDecode->log[i].flags & LIBOS_LOG_DECODE_LOG_FLAG_NVLOG_DISABLED)
+        if (logDecode->log[i].libosLogDecodeFlags & LIBOS_LOG_DECODE_LOG_FLAG_NVLOG_DISABLED)
             continue;
 
 #if LIBOS_LOG_TO_NVLOG
@@ -1897,6 +2498,7 @@ void libosLogUpdateTimerDelta(LIBOS_LOG_DECODE *logDecode, NvU64 localToGlobalTi
 
         pNoWrapBuf->localToGlobalTimerDelta = localToGlobalTimerDelta;
         pWrapBuf->localToGlobalTimerDelta = localToGlobalTimerDelta;
+
 #endif
         logDecode->log[i].localToGlobalTimerDelta = localToGlobalTimerDelta;
     }
@@ -1914,6 +2516,8 @@ void libosLogInitEx(
     // No extended config to set when decode is disabled
 }
 
+void libosLogInitGspMergedLogResolver(LIBOS_LOG_DECODE *logDecode, void *elf, NvU64 elfSize, NvU32 gpuArch, NvU32 gpuImpl) {}
+
 #endif // LIBOS_LOG_DECODE_ENABLE
 
 void libosLogDestroy(LIBOS_LOG_DECODE *logDecode)
@@ -1924,7 +2528,7 @@ void libosLogDestroy(LIBOS_LOG_DECODE *logDecode)
     {
         LIBOS_LOG_DECODE_LOG *pLog = &logDecode->log[i];
 
-        if (pLog->flags & LIBOS_LOG_DECODE_LOG_FLAG_NVLOG_DISABLED)
+        if (pLog->libosLogDecodeFlags & LIBOS_LOG_DECODE_LOG_FLAG_NVLOG_DISABLED)
             continue;
 
         if (pLog->hNvLogNoWrap != 0)
@@ -1938,6 +2542,13 @@ void libosLogDestroy(LIBOS_LOG_DECODE *logDecode)
             nvlogDeallocBuffer(pLog->hNvLogWrap, NV_FALSE);
             pLog->hNvLogWrap = 0;
         }
+    }
+
+    if (logDecode->mergedBuffer)
+    {
+        portMemFree(logDecode->mergedBuffer);
+        logDecode->mergedBuffer = NULL;
+        logDecode->mergedBufferSize = 0;
     }
 #endif // LIBOS_LOG_TO_NVLOG
 
@@ -1962,14 +2573,26 @@ void libosLogDestroy(LIBOS_LOG_DECODE *logDecode)
 
 void libosExtractLogs(LIBOS_LOG_DECODE *logDecode, NvBool bSyncNvLog)
 {
+    NvU64 i = 0;
+    for (i = 0; i < logDecode->numLogBuffers; i++)
+    {
+        if (logDecode->log[i].physicLogBuffer)
+        {
+            logDecode->log[i].putCopy = logDecode->log[i].physicLogBuffer[0];
+        }
+    }
 #if LIBOS_LOG_DECODE_ENABLE
     if (logDecode->bIsDecodable)
         libosExtractLogs_decode(logDecode);
 #endif
-
 #if LIBOS_LOG_TO_NVLOG
     libosExtractLogs_nvlog(logDecode, bSyncNvLog);
 #endif
+    // Update the previous put pointers.
+    for (i = 0; i < logDecode->numLogBuffers; i++)
+    {
+        logDecode->log[i].previousPut = logDecode->log[i].putCopy;
+    }
 }
 
 /**
@@ -2003,6 +2626,12 @@ void* libosLogGetDataPointer(LIBOS_LOG_NVLOG_BUFFER *pLibosBuf)
             dataPointer = pLibosBufV1->data;
             break;
         }
+        case LIBOS_LOG_NVLOG_BUFFER_VERSION_2:
+        {
+            LIBOS_LOG_NVLOG_BUFFER_V2 *pLibosBufV2 = (LIBOS_LOG_NVLOG_BUFFER_V2 *) pLibosBuf;
+            dataPointer = pLibosBufV2->data;
+            break;
+        }
         default:
             dataPointer = pLibosBuf->data;
             break;
@@ -2024,6 +2653,9 @@ NvU32 libosLogGetDataSize(LIBOS_LOG_NVLOG_BUFFER *pLibosBuf, NVLOG_BUFFER *pBuff
         case LIBOS_LOG_NVLOG_BUFFER_VERSION_1:
             libosLogDataOffset = NV_OFFSETOF(LIBOS_LOG_NVLOG_BUFFER_V1, data);
             break;
+        case LIBOS_LOG_NVLOG_BUFFER_VERSION_2:
+            libosLogDataOffset = NV_OFFSETOF(LIBOS_LOG_NVLOG_BUFFER_V2, data);
+            break;
         default:
             libosLogDataOffset = NV_OFFSETOF(LIBOS_LOG_NVLOG_BUFFER, data);
             break;
@@ -2043,6 +2675,8 @@ NvU32 libosLogGetDataOffset(LIBOS_LOG_NVLOG_BUFFER *pLibosBuf)
             return NV_OFFSETOF(LIBOS_LOG_NVLOG_BUFFER_V0, data);
         case LIBOS_LOG_NVLOG_BUFFER_VERSION_1:
             return NV_OFFSETOF(LIBOS_LOG_NVLOG_BUFFER_V1, data);
+        case LIBOS_LOG_NVLOG_BUFFER_VERSION_2:
+            return NV_OFFSETOF(LIBOS_LOG_NVLOG_BUFFER_V2, data);
         default:
             return NV_OFFSETOF(LIBOS_LOG_NVLOG_BUFFER, data);
     }

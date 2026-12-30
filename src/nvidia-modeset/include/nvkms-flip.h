@@ -31,14 +31,12 @@
 NvBool nvCheckLayerPermissions(
     const struct NvKmsPerOpenDev *pOpenDev,
     const NVDevEvoRec *pDevEvo,
-    const NvU32 sd,
     const NvU32 apiHead,
     const NvU8 changedLayersMask);
 
 NvBool nvCheckFlipPermissions(
     const struct NvKmsPerOpenDev *pOpenDev,
     const NVDevEvoRec *pDevEvo,
-    const NvU32 sd,
     const NvU32 apiHead,
     const struct NvKmsFlipCommonParams *pParams);
 
@@ -70,10 +68,10 @@ NvU32 nvApiHeadGetActiveViewportOffset(NVDispEvoRec *pDispEvo,
                                        NvU32 apiHead);
 
 void nvApiHeadIdleMainLayerChannels(NVDevEvoRec *pDevEvo,
-    const NvU32 apiHeadMaskPerSd[NVKMS_MAX_SUBDEVICES]);
+                                    const NvU32 apiHeadMask);
 
 void nvApiHeadUpdateFlipLock(NVDevEvoRec *pDevEvo,
-                             const NvU32 apiHeadMaskPerSd[NVKMS_MAX_SUBDEVICES],
+                             const NvU32 apiHeadMask,
                              const NvBool enable);
 
 NvBool nvIdleMainLayerChannelCheckIdleOneApiHead(NVDispEvoPtr pDispEvo,
@@ -99,7 +97,7 @@ NvU32 nvCollectSurfaceUsageMaskOneApiHead(const NVDispEvoRec *pDispEvo,
                                           NVSurfaceEvoPtr pSurfaceEvo);
 
 void nvIdleLayerChannels(NVDevEvoRec *pDevEvo,
-    NvU32 layerMaskPerSdApiHead[NVKMS_MAX_SUBDEVICES][NVKMS_MAX_HEADS_PER_DISP]);
+    NvU32 layerMaskPerApiHead[NVKMS_MAX_HEADS_PER_DISP]);
 
 void nvEvoClearSurfaceUsage(NVDevEvoRec *pDevEvo,
                             NVSurfaceEvoPtr pSurfaceEvo,

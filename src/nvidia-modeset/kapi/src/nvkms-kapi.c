@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2015-2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2015-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -50,8 +50,8 @@
 #include <ctrl/ctrl0000/ctrl0000gpu.h> /* NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 */
 #include <ctrl/ctrl0000/ctrl0000unix.h> /* NV0000_CTRL_CMD_OS_UNIX_IMPORT_OBJECT_FROM_FD */
 #include <ctrl/ctrl0000/ctrl0000client.h> /* NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE_VIDMEM */
-#include <ctrl/ctrl0080/ctrl0080gpu.h> /* NV0080_CTRL_CMD_GPU_GET_NUM_SUBDEVICES */
 #include <ctrl/ctrl0080/ctrl0080fb.h> /* NV0080_CTRL_CMD_FB_GET_CAPS_V2 */
+#include <ctrl/ctrl2080/ctrl2080gpu.h> /* NV2080_CTRL_CMD_GPU_GET_INFO_V2 */
 #include <ctrl/ctrl2080/ctrl2080fb.h> /* NV2080_CTRL_CMD_FB_GET_SEMAPHORE_SURFACE_LAYOUT */
 #include <ctrl/ctrl2080/ctrl2080unix.h> /* NV2080_CTRL_CMD_OS_UNIX_GC6_BLOCKER_REFCNT */
 
@@ -69,11 +69,14 @@ ct_assert(NVKMS_KAPI_LAYER_MAX == NVKMS_MAX_LAYERS_PER_HEAD);
 #define NVKMS_KAPI_SUPPORTED_EVENTS_MASK             \
     ((1 << NVKMS_EVENT_TYPE_DPY_CHANGED) |           \
      (1 << NVKMS_EVENT_TYPE_DYNAMIC_DPY_CONNECTED) | \
+     (1 << NVKMS_EVENT_TYPE_DPY_CONTENT_PROTECTION_CHANGED) | \
+     (1 << NVKMS_EVENT_TYPE_DPY_CP_TOPOLOGY_CHANGED) | \
      (1 << NVKMS_EVENT_TYPE_FLIP_OCCURRED))
 
-static NvU32 EnumerateGpus(struct NvKmsKapiGpuInfo *kapiGpuInfo)
+static NvU32 EnumerateGpus(void (*gpuCallback)(const struct NvKmsKapiGpuInfo *info))
 {
     nv_gpu_info_t *gpu_info = NULL;
+    struct NvKmsKapiGpuInfo kapiGpuInfo;
     nvMIGDeviceDescription *activeDevices = NULL;
     NvU32 activeDeviceCount = 0;
     NvU32 gpuCount;
@@ -82,11 +85,13 @@ static NvU32 EnumerateGpus(struct NvKmsKapiGpuInfo *kapiGpuInfo)
     if (NV_OK != nvSMGGetDeviceList(&nvEvoGlobal.rmSmgContext,
                                     &activeDevices,
                                     &activeDeviceCount)) {
+        nvKmsKapiLogDebug("Failed to query SMG device list");
         return 0;
     }
 
     gpu_info = nvkms_alloc(NV_MAX_GPUS * sizeof(*gpu_info), NV_TRUE);
     if (!gpu_info) {
+        nvKmsKapiLogDebug("Out of memory");
         return 0;
     }
 
@@ -101,36 +106,31 @@ static NvU32 EnumerateGpus(struct NvKmsKapiGpuInfo *kapiGpuInfo)
         NvBool foundMig = NV_FALSE;
 
         for (NvU32 j = 0; j < activeDeviceCount; j++) {
-            /* Fail completely if we run out of array space. */
-            if (kapiGpuCount == NV_MAX_GPUS) {
-                nvKmsKapiLogDebug("Failed to enumerate devices: out of memory");
-                kapiGpuCount = 0;
-                break;
-            }
-
             /*
-             * Return an NvKmsKapiGpuInfo for each active device found for
-             * the current gpu_id. For regular GPUs this will only be one
-             * but in MIG mode the same gpu_id can host multiple MIG
-             * devices.
+             * Pass back an NvKmsKapiGpuInfo for each active device found
+             * for the current gpu_id. For regular GPUs this will only be
+             * one but in MIG mode the same gpu_id can host multiple MIG
+             * devices. In MIG mode, only offer graphics capable MIG device
+             * (SMG).
              */
             if (activeDevices[j].gpuId == gpu_info[i].gpu_id) {
-                kapiGpuInfo[kapiGpuCount].gpuInfo = gpu_info[i];
-                kapiGpuInfo[kapiGpuCount].migDevice = activeDevices[j].migDeviceId;
-                kapiGpuCount++;
                 foundMig = NV_TRUE;
+
+                if (activeDevices[j].smgAccessOk) {
+                    kapiGpuInfo.gpuInfo = gpu_info[i];
+                    kapiGpuInfo.migDevice = activeDevices[j].migDeviceId;
+                    gpuCallback(&kapiGpuInfo);
+
+                    kapiGpuCount++;
+                }
             }
         }
 
         if (!foundMig) {
-            if (kapiGpuCount == NV_MAX_GPUS) {
-                nvKmsKapiLogDebug("Failed to enumerate devices: out of memory");
-                kapiGpuCount = 0;
-                break;
-            }
+            kapiGpuInfo.gpuInfo = gpu_info[i];
+            kapiGpuInfo.migDevice = NO_MIG_DEVICE;
+            gpuCallback(&kapiGpuInfo);
 
-            kapiGpuInfo[kapiGpuCount].gpuInfo = gpu_info[i];
-            kapiGpuInfo[kapiGpuCount].migDevice = NO_MIG_DEVICE;
             kapiGpuCount++;
         }
     }
@@ -211,8 +211,8 @@ static NvU32 NvKmsKapiRMFree(nvRMContextPtr rmctx, NvU32 client, NvHandle parent
  */
 static NvBool RmAllocateDevice(struct NvKmsKapiDevice *device)
 {
-    NV0080_CTRL_GPU_GET_NUM_SUBDEVICES_PARAMS getNumSubDevicesParams = { 0 };
     NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS idInfoParams = { };
+    NV2080_CTRL_GPU_GET_INFO_V2_PARAMS infoParams = { };
     NV2080_ALLOC_PARAMETERS subdevAllocParams = { 0 };
     NV0080_ALLOC_PARAMETERS allocParams = { };
     NV0080_CTRL_FB_GET_CAPS_V2_PARAMS fbCapsParams = { 0 };
@@ -260,6 +260,9 @@ static NvBool RmAllocateDevice(struct NvKmsKapiDevice *device)
     device->isSOC =
         FLD_TEST_DRF(0000, _CTRL_GPU_ID_INFO, _SOC, _TRUE,
                      idInfoParams.gpuFlags);
+    device->isSOCDisplay =
+        FLD_TEST_DRF(0000, _CTRL_GPU_ID_INFO, _SOC_TYPE, _DISPLAY,
+                     idInfoParams.gpuFlags);
 
     /* Initialize RM handle allocator */
 
@@ -297,28 +300,9 @@ static NvBool RmAllocateDevice(struct NvKmsKapiDevice *device)
 
     device->hRmDevice = hRmDevice;
 
-    ret = nvRmApiControl(device->hRmClient,
-                         device->hRmDevice,
-                         NV0080_CTRL_CMD_GPU_GET_NUM_SUBDEVICES,
-                         &getNumSubDevicesParams,
-                         sizeof(getNumSubDevicesParams));
-
-    if (ret != NVOS_STATUS_SUCCESS) {
-        nvKmsKapiLogDeviceDebug(device, "Failed to determine number of GPUs");
-        goto failed;
-    }
-
-    if (getNumSubDevicesParams.numSubDevices != 1) {
-        nvKmsKapiLogDeviceDebug(
-            device,
-            "Unsupported number of GPUs: %d",
-            getNumSubDevicesParams.numSubDevices);
-        goto failed;
-    }
-
     hRmSubDevice = nvKmsKapiGenerateRmHandle(device);
 
-    if (hRmDevice == 0x0) {
+    if (hRmSubDevice == 0x0) {
         nvKmsKapiLogDeviceDebug(device, "Failed to allocate RM handle");
         goto failed;
     }
@@ -338,6 +322,29 @@ static NvBool RmAllocateDevice(struct NvKmsKapiDevice *device)
     }
 
     device->hRmSubDevice = hRmSubDevice;
+
+    /* Determine if GPU has coherent link */
+
+    if (device->isSOCDisplay) {
+        device->coherentGpuMemory = NV_FALSE;
+    } else {
+        infoParams.gpuInfoListSize = 1;
+        infoParams.gpuInfoList[0].index =
+            NV2080_CTRL_GPU_INFO_INDEX_COHERENT_GPU_MEMORY_MODE;
+        ret = nvRmApiControl(device->hRmClient,
+                             device->hRmSubDevice,
+                             NV2080_CTRL_CMD_GPU_GET_INFO_V2,
+                             &infoParams, sizeof(infoParams));
+        if (ret != NVOS_STATUS_SUCCESS) {
+            nvKmsKapiLogDeviceDebug(device,
+                                    "Failed to determine coherent GPU memory mode");
+            goto failed;
+        } else {
+            device->coherentGpuMemory =
+                (infoParams.gpuInfoList[0].data !=
+                 NV2080_CTRL_GPU_INFO_INDEX_COHERENT_GPU_MEMORY_MODE_NONE);
+        }
+    }
 
     if (device->migDevice != NO_MIG_DEVICE) {
         device->smgGpuInstSubscriptionHdl     = nvKmsKapiGenerateRmHandle(device);
@@ -429,7 +436,6 @@ static NvBool KmsAllocateDevice(struct NvKmsKapiDevice *device)
 {
     struct NvKmsAllocDeviceParams *paramsAlloc;
     NvBool status;
-    NvBool inVideoMemory = FALSE;
     NvU32 head;
     NvBool ret = FALSE;
     NvU32 layer;
@@ -450,14 +456,15 @@ static NvBool KmsAllocateDevice(struct NvKmsKapiDevice *device)
 
     /* Allocate NVKMS device */
 
-    nvkms_strncpy(
+    ct_assert(sizeof(NV_VERSION_STRING) <=
+              sizeof(paramsAlloc->request.versionString));
+    nvkms_memcpy(
         paramsAlloc->request.versionString,
         NV_VERSION_STRING,
-        sizeof(paramsAlloc->request.versionString));
+        sizeof(NV_VERSION_STRING));
 
     paramsAlloc->request.deviceId.rmDeviceId = device->deviceInstance;
     paramsAlloc->request.deviceId.migDevice = device->migDevice;
-    paramsAlloc->request.sliMosaic = NV_FALSE;
     paramsAlloc->request.enableConsoleHotplugHandling = NV_TRUE;
 
     status = nvkms_ioctl_from_kapi(device->pKmsOpen,
@@ -491,6 +498,8 @@ static NvBool KmsAllocateDevice(struct NvKmsKapiDevice *device)
 
     device->hKmsDevice = paramsAlloc->reply.deviceHandle;
 
+    device->isSocDgpuDisplayNeedingWar = paramsAlloc->reply.isSocDgpuDisplayNeedingWar;
+
     device->caps.cursorCompositionCaps =
         paramsAlloc->reply.cursorCompositionCaps;
 
@@ -503,13 +512,11 @@ static NvBool KmsAllocateDevice(struct NvKmsKapiDevice *device)
     device->caps.maxWidthInPixels      = paramsAlloc->reply.maxWidthInPixels;
     device->caps.maxHeightInPixels     = paramsAlloc->reply.maxHeightInPixels;
     device->caps.maxCursorSizeInPixels = paramsAlloc->reply.maxCursorSize;
-    device->caps.requiresVrrSemaphores = paramsAlloc->reply.requiresVrrSemaphores;
+    device->caps.supportsFlipSynchronizedInfoframes =
+        paramsAlloc->reply.supportsFlipSynchronizedInfoframes;
 
-    device->caps.supportsInputColorSpace =
-        paramsAlloc->reply.supportsInputColorSpace;
-    device->caps.supportsInputColorRange =
-        paramsAlloc->reply.supportsInputColorRange;
-
+    device->caps.supportsColorPassthrough =
+        paramsAlloc->reply.supportsColorPassthrough;
 
     /* XXX Add LUT support */
 
@@ -568,19 +575,13 @@ static NvBool KmsAllocateDevice(struct NvKmsKapiDevice *device)
     device->hKmsDisp = paramsAlloc->reply.dispHandles[0];
     device->dispIdx  = 0;
 
-    device->subDeviceMask = paramsAlloc->reply.subDeviceMask;
-
     device->isoIOCoherencyModes = paramsAlloc->reply.isoIOCoherencyModes;
     device->nisoIOCoherencyModes = paramsAlloc->reply.nisoIOCoherencyModes;
 
     device->supportsSyncpts = paramsAlloc->reply.supportsSyncpts;
 
-    if (paramsAlloc->reply.nIsoSurfacesInVidmemOnly) {
-        inVideoMemory = TRUE;
-    }
-
     /* Allocate notifier memory */
-    if (!nvKmsKapiAllocateNotifiers(device, inVideoMemory)) {
+    if (!nvKmsKapiAllocateNotifiers(device)) {
         nvKmsKapiLogDebug(
             "Failed to allocate Notifier objects for GPU ID 0x%08x",
             device->gpuId);
@@ -619,7 +620,7 @@ static void FreeDevice(struct NvKmsKapiDevice *device)
 
     /* Lower the reference count of gpu. */
 
-    nvkms_close_gpu(device->gpuId);
+    nvkms_close_gpu(device->gpuId, NV_TRUE /* reset_aware */);
 
     if (device->pSema != NULL) {
         nvkms_sema_free(device->pSema);
@@ -693,6 +694,8 @@ NvBool nvKmsKapiAllocateSystemMemory(struct NvKmsKapiDevice *device,
 
             pIOCoherencyModes = &device->isoIOCoherencyModes;
 
+            memAllocParams.attr2 = FLD_SET_DRF(OS32, _ATTR2, _ISO,
+                                               _YES, memAllocParams.attr2);
             break;
         case NVKMS_KAPI_ALLOCATION_TYPE_NOTIFIER:
             if (layout == NvKmsSurfaceMemoryLayoutBlockLinear) {
@@ -830,6 +833,9 @@ NvBool nvKmsKapiAllocateVideoMemory(struct NvKmsKapiDevice *device,
                     FLD_SET_DRF(OS32, _ATTR, _PHYSICALITY, _CONTIGUOUS,
                                 memAllocParams.attr);
 
+            memAllocParams.attr2 = FLD_SET_DRF(OS32, _ATTR2, _ISO,
+                                               _YES, memAllocParams.attr2);
+
             /* XXX [JRJ] Note compression and scanout do not work together on
              * any current GPUs.  However, some use cases do involve scanning
              * out a compression-capable surface:
@@ -927,7 +933,7 @@ static struct NvKmsKapiDevice* AllocateDevice
 
     /* Raise the reference count of gpu. */
 
-    if (!nvkms_open_gpu(params->gpuId)) {
+    if (!nvkms_open_gpu(params->gpuId, NV_TRUE /* reset_aware */)) {
         nvKmsKapiLogDebug("Failed to open GPU ID 0x%08x", params->gpuId);
         goto failed;
     }
@@ -1011,10 +1017,8 @@ static NvBool GrantPermissions
 {
     struct NvKmsGrantPermissionsParams paramsGrant = { };
     struct NvKmsPermissions *perm = &paramsGrant.request.permissions;
-    NvU32 dispIdx = device->dispIdx;
 
-    if (dispIdx >= ARRAY_LEN(perm->modeset.disp) ||
-        head >= ARRAY_LEN(perm->modeset.disp[0].head) || device == NULL) {
+    if (head >= ARRAY_LEN(perm->modeset.head) || device == NULL) {
         return NV_FALSE;
     }
 
@@ -1023,7 +1027,7 @@ static NvBool GrantPermissions
     }
 
     perm->type = NV_KMS_PERMISSIONS_TYPE_MODESET;
-    perm->modeset.disp[dispIdx].head[head].dpyIdList =
+    perm->modeset.head[head].dpyIdList =
         nvAddDpyIdToEmptyDpyIdList(nvNvU32ToDpyId(display));
 
     paramsGrant.request.fd = fd;
@@ -1043,11 +1047,9 @@ static NvBool RevokePermissions
 {
     struct NvKmsRevokePermissionsParams paramsRevoke = { };
     struct NvKmsPermissions *perm = &paramsRevoke.request.permissions;
-    NvU32 dispIdx = device->dispIdx;
 
 
-    if (dispIdx >= ARRAY_LEN(perm->modeset.disp) ||
-        head >= ARRAY_LEN(perm->modeset.disp[0].head) || device == NULL) {
+    if (head >= ARRAY_LEN(perm->modeset.head) || device == NULL) {
         return NV_FALSE;
     }
 
@@ -1056,7 +1058,7 @@ static NvBool RevokePermissions
     }
 
     perm->type = NV_KMS_PERMISSIONS_TYPE_MODESET;
-    perm->modeset.disp[dispIdx].head[head].dpyIdList =
+    perm->modeset.head[head].dpyIdList =
         nvAddDpyIdToEmptyDpyIdList(nvNvU32ToDpyId(display));
 
     paramsRevoke.request.deviceHandle = device->hKmsDevice;
@@ -1163,8 +1165,9 @@ static NvBool GetDeviceResourcesInfo
     }
 
     info->caps.hasVideoMemory = !device->isSOC;
+    info->caps.isSocDgpuDisplayNeedingWar = device->isSocDgpuDisplayNeedingWar;
     info->caps.genericPageKind = device->caps.genericPageKind;
-    info->caps.requiresVrrSemaphores = device->caps.requiresVrrSemaphores;
+    info->caps.contiguousPhysicalMappings = !device->coherentGpuMemory;
 
     info->vtFbBaseAddress = device->vtFbBaseAddress;
     info->vtFbSize = device->vtFbSize;
@@ -1236,11 +1239,11 @@ static NvBool GetDeviceResourcesInfo
     info->caps.maxHeightInPixels     = device->caps.maxHeightInPixels;
     info->caps.maxCursorSizeInPixels = device->caps.maxCursorSizeInPixels;
 
+    info->caps.supportsColorPassthrough = device->caps.supportsColorPassthrough;
+
     info->caps.pitchAlignment = NV_EVO_PITCH_ALIGNMENT;
 
     info->caps.supportsSyncpts = device->supportsSyncpts;
-    info->caps.supportsInputColorRange = device->caps.supportsInputColorRange;
-    info->caps.supportsInputColorSpace = device->caps.supportsInputColorSpace;
 
     info->caps.supportedCursorSurfaceMemoryFormats =
         NVBIT(NvKmsSurfaceMemoryFormatA8R8G8B8);
@@ -1335,7 +1338,6 @@ static NvBool GetConnectorInfo
     struct NvKmsQueryConnectorDynamicDataParams paramsDynamicConnector = { };
     NvBool status = NV_FALSE;
     NvU64 startTime = 0;
-    NvBool timeout;
 
     if (device == NULL || info == NULL) {
         goto done;
@@ -1366,7 +1368,12 @@ static NvBool GetConnectorInfo
 
     info->type = paramsConnector.reply.type;
 
-
+    /*
+     * Attempt to query dynamic dpy ID list.
+     *
+     * If this fails, still return success, but specify that the dynamic dpy ID
+     * list is not valid.
+     */
     startTime = nvkms_get_usec();
     do {
         nvkms_memset(&paramsDynamicConnector, 0, sizeof(paramsDynamicConnector));
@@ -1378,31 +1385,35 @@ static NvBool GetConnectorInfo
                                    NVKMS_IOCTL_QUERY_CONNECTOR_DYNAMIC_DATA,
                                    &paramsDynamicConnector,
                                    sizeof(paramsDynamicConnector))) {
-
             nvKmsKapiLogDeviceDebug(
                     device,
                     "Failed to query dynamic data of connector 0x%08x",
                     connector);
-            status = NV_FALSE;
-
-            goto done;
+            break;
         }
 
-        timeout = nvkms_get_usec() - startTime >
-            NVKMS_DP_DETECT_COMPLETE_TIMEOUT_USEC;
-
-        if (!paramsDynamicConnector.reply.detectComplete && !timeout) {
-            nvkms_usleep(NVKMS_DP_DETECT_COMPLETE_POLL_INTERVAL_USEC);
+        if (paramsDynamicConnector.reply.detectComplete) {
+            /* Success */
+            break;
         }
-    } while (!paramsDynamicConnector.reply.detectComplete && !timeout);
+
+        if ((nvkms_get_usec() - startTime) >
+            NVKMS_DP_DETECT_COMPLETE_TIMEOUT_USEC) {
+
+            nvKmsKapiLogDeviceDebug(device, "Timed out waiting for DisplayPort"
+                   " device detection to complete.");
+            break;
+        }
+
+        nvkms_usleep(NVKMS_DP_DETECT_COMPLETE_POLL_INTERVAL_USEC);
+    } while (TRUE);
 
     if (!paramsDynamicConnector.reply.detectComplete) {
-        nvKmsKapiLogDeviceDebug(device, "Timed out waiting for DisplayPort"
-               " device detection to complete.");
-        status = NV_FALSE;
+        info->dynamicDpyIdListValid = FALSE;
+    } else {
+        info->dynamicDpyIdListValid = TRUE;
+        info->dynamicDpyIdList = paramsDynamicConnector.reply.dynamicDpyIdList;
     }
-
-    info->dynamicDpyIdList = paramsDynamicConnector.reply.dynamicDpyIdList;
 
 done:
 
@@ -1494,7 +1505,7 @@ static NvBool GetDynamicDisplayInfo(
 
         pParamsDpyDynamic->request.edid.bufferSize = params->edid.bufferSize;
 
-        pParamsDpyDynamic->request.overrideEdid = NV_TRUE;
+        pParamsDpyDynamic->request.overrideMetadata = TRUE;
     }
 
     pParamsDpyDynamic->request.forceConnected = params->forceConnected;
@@ -1516,7 +1527,13 @@ static NvBool GetDynamicDisplayInfo(
 
     params->connected = pParamsDpyDynamic->reply.connected;
 
-    if (pParamsDpyDynamic->reply.connected && !params->overrideEdid) {
+    params->maxWidthInPixels  = pParamsDpyDynamic->reply.maxWidthInPixels;
+    params->maxHeightInPixels = pParamsDpyDynamic->reply.maxHeightInPixels;
+    device->caps.maxWidthInPixels  = params->maxWidthInPixels;
+    device->caps.maxHeightInPixels = params->maxHeightInPixels;
+
+    if ((pParamsDpyDynamic->reply.connected && !pParamsDpyDynamic->reply.edid.isNativeDID) &&
+        !params->overrideEdid) {
 
         nvkms_memcpy(
             params->edid.buffer,
@@ -1530,6 +1547,7 @@ static NvBool GetDynamicDisplayInfo(
         NvBool vrrSupported =
             (pParamsDpyDynamic->reply.vrrType != NVKMS_DPY_VRR_TYPE_NONE) ? NV_TRUE : NV_FALSE;
         params->vrrSupported = vrrSupported;
+        params->allmCapable = pParamsDpyDynamic->reply.allmCapable;
     }
 
 done:
@@ -1605,17 +1623,15 @@ static struct NvKmsKapiMemory *AllocMemoryObjectAndHandle(
     return memory;
 }
 
-static struct NvKmsKapiMemory* AllocateVideoMemory
+static struct NvKmsKapiMemory* AllocateMemory
 (
     struct NvKmsKapiDevice *device,
-    enum NvKmsSurfaceMemoryLayout layout,
-    enum NvKmsKapiAllocationType type,
-    NvU64 size,
-    NvU8 *compressible
+    struct NvKmsKapiAllocateMemoryParams *params
 )
 {
     struct NvKmsKapiMemory *memory = NULL;
     NvU32 hRmHandle;
+    NvBool allocSucceeded;
 
     memory = AllocMemoryObjectAndHandle(device, &hRmHandle);
 
@@ -1623,64 +1639,35 @@ static struct NvKmsKapiMemory* AllocateVideoMemory
         return NULL;
     }
 
-    if (!nvKmsKapiAllocateVideoMemory(device,
-                                      hRmHandle,
-                                      layout,
-                                      size,
-                                      type,
-                                      compressible)) {
+    nvkms_lock_pm_from_kapi();
+
+    allocSucceeded =
+        params->useVideoMemory
+            ? nvKmsKapiAllocateVideoMemory(device, hRmHandle, params->layout,
+                                           params->size, params->type,
+                                           params->compressible)
+            : nvKmsKapiAllocateSystemMemory(device, hRmHandle, params->layout,
+                                            params->size, params->type,
+                                            params->compressible);
+
+    nvkms_unlock_pm_from_kapi();
+
+    if (!allocSucceeded) {
         nvKmsKapiFreeRmHandle(device, hRmHandle);
         FreeMemory(device, memory);
         return NULL;
     }
 
     memory->hRmHandle = hRmHandle;
-    memory->size = size;
-    memory->surfaceParams.layout = layout;
-    memory->isVidmem = NV_TRUE;
+    memory->size = params->size;
+    memory->surfaceParams.layout = params->layout;
+    memory->noDisplayCaching = params->noDisplayCaching;
+    memory->isVidmem = params->useVideoMemory;
+    memory->isContiguous =
+        (params->useVideoMemory &&
+         (params->type == NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT));
 
-    if (layout == NvKmsSurfaceMemoryLayoutBlockLinear) {
-        memory->surfaceParams.blockLinear.genericMemory = NV_TRUE;
-    }
-
-    return memory;
-}
-
-static struct NvKmsKapiMemory* AllocateSystemMemory
-(
-    struct NvKmsKapiDevice *device,
-    enum NvKmsSurfaceMemoryLayout layout,
-    enum NvKmsKapiAllocationType type,
-    NvU64 size,
-    NvU8 *compressible
-)
-{
-    struct NvKmsKapiMemory *memory = NULL;
-    NvU32 hRmHandle;
-
-    memory = AllocMemoryObjectAndHandle(device, &hRmHandle);
-
-    if (!memory) {
-        return NULL;
-    }
-
-    if (!nvKmsKapiAllocateSystemMemory(device,
-                                       hRmHandle,
-                                       layout,
-                                       size,
-                                       type,
-                                       compressible)) {
-        nvKmsKapiFreeRmHandle(device, hRmHandle);
-        FreeMemory(device, memory);
-        return NULL;
-    }
-
-    memory->hRmHandle = hRmHandle;
-    memory->size = size;
-    memory->surfaceParams.layout = layout;
-    memory->isVidmem = NV_FALSE;
-
-    if (layout == NvKmsSurfaceMemoryLayoutBlockLinear) {
+    if (params->layout == NvKmsSurfaceMemoryLayoutBlockLinear) {
         memory->surfaceParams.blockLinear.genericMemory = NV_TRUE;
     }
 
@@ -1753,11 +1740,15 @@ static struct NvKmsKapiMemory* ImportMemory
     importParams.object.data.rmObject.hParent = device->hRmDevice;
     importParams.object.data.rmObject.hObject = hMemory;
 
+    nvkms_lock_pm_from_kapi();
+
     ret = nvRmApiControl(device->hRmClient,
                          device->hRmClient,
                          NV0000_CTRL_CMD_OS_UNIX_IMPORT_OBJECT_FROM_FD,
                          &importParams,
                          sizeof(importParams));
+
+    nvkms_unlock_pm_from_kapi();
 
     if (ret != NVOS_STATUS_SUCCESS) {
         nvKmsKapiLogDeviceDebug(
@@ -1786,11 +1777,15 @@ static struct NvKmsKapiMemory* ImportMemory
         surfaceInfoParams.surfaceInfoListSize = 1;
         surfaceInfoParams.surfaceInfoList = (NvP64)&surfaceInfo;
 
+        nvkms_lock_pm_from_kapi();
+
         ret = nvRmApiControl(device->hRmClient,
                              memory->hRmHandle,
                              NV0041_CTRL_CMD_GET_SURFACE_INFO,
                              &surfaceInfoParams,
                              sizeof(surfaceInfoParams));
+
+        nvkms_unlock_pm_from_kapi();
 
         if (ret != NVOS_STATUS_SUCCESS) {
             nvKmsKapiLogDeviceDebug(
@@ -1863,6 +1858,7 @@ static struct NvKmsKapiMemory* DupMemory
     memory->size = srcMemory->size;
     memory->surfaceParams = srcMemory->surfaceParams;
     memory->isVidmem = srcMemory->isVidmem;
+    memory->isContiguous = srcMemory->isContiguous;
 
     return memory;
 
@@ -1935,11 +1931,15 @@ static NvBool ExportMemory
     exportParams.object.data.rmObject.hParent = device->hRmDevice;
     exportParams.object.data.rmObject.hObject = memory->hRmHandle;
 
+    nvkms_lock_pm_from_kapi();
+
     ret = nvRmApiControl(device->hRmClient,
                          device->hRmClient,
                          NV0000_CTRL_CMD_OS_UNIX_EXPORT_OBJECT_TO_FD,
                          &exportParams,
                          sizeof(exportParams));
+
+    nvkms_unlock_pm_from_kapi();
 
     if (ret != NVOS_STATUS_SUCCESS) {
         nvKmsKapiLogDeviceDebug(
@@ -2168,13 +2168,11 @@ static NvBool MapMemory
         case NVKMS_KAPI_MAPPING_TYPE_USER:
             /*
              * Usermode clients can't be trusted not to access mappings while
-             * the GPU is in GC6.
+             * the GPU is in GC6. It's up to the caller to increment the GC6
+             * refcount when necessary.
              *
              * TODO: Revoke/restore mappings rather than blocking GC6
              */
-            if (!RmGc6BlockerRefCntInc(device)) {
-                return NV_FALSE;
-            }
             flags |= DRF_DEF(OS33, _FLAGS, _MEM_SPACE, _USER);
             break;
         case NVKMS_KAPI_MAPPING_TYPE_KERNEL:
@@ -2199,9 +2197,6 @@ static NvBool MapMemory
             device,
             "Failed to Map RM memory object 0x%x allocated for NVKMemory 0x%p",
             memory->hRmHandle, memory);
-        if (type == NVKMS_KAPI_MAPPING_TYPE_USER) {
-            RmGc6BlockerRefCntDec(device); // XXX Can't handle failure.
-        }
         return NV_FALSE;
     }
 
@@ -2243,10 +2238,6 @@ static void UnmapMemory
             "Failed to Ummap RM memory object 0x%x allocated for NVKMemory 0x%p",
             memory->hRmHandle, memory);
     }
-
-    if (type == NVKMS_KAPI_MAPPING_TYPE_USER) {
-        RmGc6BlockerRefCntDec(device); // XXX Can't handle failure.
-    }
 }
 
 static NvBool IsVidmem(
@@ -2255,12 +2246,17 @@ static NvBool IsVidmem(
     return memory->isVidmem;
 }
 
+static NvBool IsContiguous(
+    const struct NvKmsKapiMemory *memory)
+{
+    return memory->isContiguous;
+}
+
 static NvBool GetSurfaceParams(
     struct NvKmsKapiCreateSurfaceParams *params,
     NvU32 *pNumPlanes,
     enum NvKmsSurfaceMemoryLayout *pLayout,
     NvU32 *pLog2GobsPerBlockY,
-    NvBool *pNoDisplayCaching,
     NvU32 pitch[])
 {
     const NvKmsSurfaceMemoryFormatInfo *pFormatInfo =
@@ -2354,7 +2350,6 @@ static NvBool GetSurfaceParams(
     *pNumPlanes = pFormatInfo->numPlanes;
     *pLayout = layout;
     *pLog2GobsPerBlockY = log2GobsPerBlockY;
-    *pNoDisplayCaching = params->noDisplayCaching;
 
     return NV_TRUE;
 }
@@ -2373,14 +2368,12 @@ static struct NvKmsKapiSurface* CreateSurface
     NvU32 log2GobsPerBlockY = 0;
     NvU32 numPlanes = 0;
     NvU32 pitch[NVKMS_MAX_PLANES_PER_SURFACE] = { 0 };
-    NvBool noDisplayCaching = NV_FALSE;
     NvU32 i;
 
     if (!GetSurfaceParams(params,
                           &numPlanes,
                           &layout,
                           &log2GobsPerBlockY,
-                          &noDisplayCaching,
                           pitch))
     {
         goto failed;
@@ -2423,9 +2416,9 @@ static struct NvKmsKapiSurface* CreateSurface
         paramsReg.request.planes[i].rmObjectSizeInBytes = memory->size;
         paramsReg.request.planes[i].offset = params->planes[i].offset;
         paramsReg.request.planes[i].pitch = pitch[i];
-    }
 
-    paramsReg.request.noDisplayCaching = noDisplayCaching;
+        paramsReg.request.noDisplayCaching |= memory->noDisplayCaching;
+    }
 
     status = nvkms_ioctl_from_kapi(device->pKmsOpen,
                                    NVKMS_IOCTL_REGISTER_SURFACE,
@@ -2725,7 +2718,6 @@ static NvBool AssignSyncObjectConfig(
         pSyncObject->u.semaphores.release.surface.offsetInWords =
             pSyncObject->u.semaphores.acquire.surface.offsetInWords =
             nvKmsKapiGetDisplaySemaphoreOffset(
-                device,
                 pLayerConfig->syncParams.u.semaphore.index) >> 2;
         pSyncObject->u.semaphores.acquire.value =
             NVKMS_KAPI_SEMAPHORE_VALUE_READY;
@@ -2807,6 +2799,8 @@ static NvBool AssignLayerLutConfig(
             layerConfig->tmo.vssSegments;
         params->layer[layer].tmo.lut.lutEntries =
             layerConfig->tmo.lutEntries;
+        params->layer[layer].tmo.satCorrEnable =
+            layerConfig->tmo.satCorrEnable;
 
         changed = TRUE;
     }
@@ -2855,6 +2849,7 @@ static NvBool NvKmsKapiOverlayLayerConfigToKms(
     NvBool ret = NV_FALSE;
     const struct NvKmsKapiLayerConfig *layerConfig =
         &layerRequestedConfig->config;
+    NvBool changed = FALSE;
 
     if (layerRequestedConfig->flags.surfaceChanged || bFromKmsSetMode) {
        params->layer[layer].syncObjects.specified = NV_TRUE;
@@ -2878,6 +2873,8 @@ static NvBool NvKmsKapiOverlayLayerConfigToKms(
         params->layer[layer].compositionParams.specified = TRUE;
         params->layer[layer].minPresentInterval =
             layerConfig->minPresentInterval;
+
+        changed = TRUE;
     }
 
     if (layerRequestedConfig->flags.cscChanged ||
@@ -2889,24 +2886,23 @@ static NvBool NvKmsKapiOverlayLayerConfigToKms(
             params->layer[layer].csc.matrix = layerConfig->csc;
         }
 
-        // 'blendCtm' overrides 'csc', but provides a 3x4 matrix.
-        if (layerConfig->matrixOverrides.enabled.blendCtm) {
-            params->layer[layer].csc.useMain = FALSE;
-            params->layer[layer].csc.matrix =
-                layerConfig->matrixOverrides.blendCtm;
-        }
+        changed = TRUE;
     }
 
     if (layerRequestedConfig->flags.srcWHChanged || bFromKmsSetMode) {
         params->layer[layer].sizeIn.val.width = layerConfig->srcWidth;
         params->layer[layer].sizeIn.val.height = layerConfig->srcHeight;
         params->layer[layer].sizeIn.specified = TRUE;
+
+        changed = TRUE;
     }
 
     if (layerRequestedConfig->flags.dstWHChanged || bFromKmsSetMode) {
         params->layer[layer].sizeOut.val.width = layerConfig->dstWidth;
         params->layer[layer].sizeOut.val.height = layerConfig->dstHeight;
         params->layer[layer].sizeOut.specified = TRUE;
+
+        changed = TRUE;
     }
 
     if (layerRequestedConfig->flags.dstXYChanged || bFromKmsSetMode) {
@@ -2914,27 +2910,47 @@ static NvBool NvKmsKapiOverlayLayerConfigToKms(
         params->layer[layer].outputPosition.val.y = layerConfig->dstY;
 
         params->layer[layer].outputPosition.specified = NV_TRUE;
+
+        changed = TRUE;
     }
 
     if (layerRequestedConfig->flags.inputColorSpaceChanged || bFromKmsSetMode) {
         params->layer[layer].colorSpace.val = layerConfig->inputColorSpace;
         params->layer[layer].colorSpace.specified = TRUE;
+
+        changed = TRUE;
     }
 
     if (layerRequestedConfig->flags.inputTfChanged || bFromKmsSetMode) {
         params->layer[layer].tf.val = layerConfig->inputTf;
         params->layer[layer].tf.specified = TRUE;
+
+        changed = TRUE;
     }
 
     if (layerRequestedConfig->flags.inputColorRangeChanged || bFromKmsSetMode) {
         params->layer[layer].colorRange.val = layerConfig->inputColorRange;
         params->layer[layer].colorSpace.specified = TRUE;
+
+        changed = TRUE;
     }
 
-    AssignHDRMetadataConfig(layerConfig, layerRequestedConfig, layer,
-                            params, bFromKmsSetMode);
+    if (AssignHDRMetadataConfig(layerConfig, layerRequestedConfig, layer,
+                                params, bFromKmsSetMode)) {
+        changed = TRUE;
+    }
 
     if (layerRequestedConfig->flags.matrixOverridesChanged || bFromKmsSetMode) {
+        // 'fmtCtm' explicitly provides a matrix to program FMT.
+        if (layerConfig->matrixOverrides.enabled.fmtCtm) {
+            params->layer[layer].fmtOverride.matrix =
+                layerConfig->matrixOverrides.fmtCtm;
+            params->layer[layer].fmtOverride.enabled = TRUE;
+        } else {
+            params->layer[layer].fmtOverride.enabled = FALSE;
+        }
+        params->layer[layer].fmtOverride.specified = TRUE;
+
         // 'lmsCtm' explicitly provides a matrix to program CSC00.
         if (layerConfig->matrixOverrides.enabled.lmsCtm) {
             params->layer[layer].csc00Override.matrix =
@@ -2974,12 +2990,24 @@ static NvBool NvKmsKapiOverlayLayerConfigToKms(
             params->layer[layer].csc11Override.enabled = FALSE;
         }
         params->layer[layer].csc11Override.specified = TRUE;
+
+        changed = TRUE;
     }
 
-    AssignLayerLutConfig(device, layerConfig, layerRequestedConfig, layer,
-                         params, bFromKmsSetMode);
+    if (layerRequestedConfig->flags.precompColorPassthroughChanged || bFromKmsSetMode) {
+        params->layer[layer].precompColorPassthrough.enabled =
+            layerConfig->precompColorPassthrough;
+        params->layer[layer].precompColorPassthrough.specified = TRUE;
 
-    if (commit) {
+        changed = TRUE;
+    }
+
+    if (AssignLayerLutConfig(device, layerConfig, layerRequestedConfig, layer,
+                             params, bFromKmsSetMode)) {
+        changed = TRUE;
+    }
+
+    if (commit && changed) {
         NvU32 nextIndex = NVKMS_KAPI_INC_NOTIFIER_INDEX(
                 device->layerState[head][layer].
                 currFlipNotifierIndex);
@@ -3074,6 +3102,14 @@ static NvBool NvKmsKapiPrimaryLayerConfigToKms(
         changed = TRUE;
     }
 
+    if (layerRequestedConfig->flags.dstXYChanged || bFromKmsSetMode) {
+        params->layer[NVKMS_MAIN_LAYER].outputPosition.val.x = layerConfig->dstX;
+        params->layer[NVKMS_MAIN_LAYER].outputPosition.val.y = layerConfig->dstY;
+        params->layer[NVKMS_MAIN_LAYER].outputPosition.specified = NV_TRUE;
+
+        changed = TRUE;
+    }
+
     if (layerRequestedConfig->flags.cscChanged ||
         layerRequestedConfig->flags.matrixOverridesChanged ||
         bFromKmsSetMode) {
@@ -3082,12 +3118,6 @@ static NvBool NvKmsKapiPrimaryLayerConfigToKms(
         params->layer[NVKMS_MAIN_LAYER].csc.specified = NV_TRUE;
         params->layer[NVKMS_MAIN_LAYER].csc.useMain = FALSE;
         params->layer[NVKMS_MAIN_LAYER].csc.matrix = layerConfig->csc;
-
-        // 'blendCtm' overrides 'csc', but provides a 3x4 matrix.
-        if (layerConfig->matrixOverrides.enabled.blendCtm) {
-            params->layer[NVKMS_MAIN_LAYER].csc.matrix =
-                layerConfig->matrixOverrides.blendCtm;
-        }
 
         changed = TRUE;
     }
@@ -3119,6 +3149,16 @@ static NvBool NvKmsKapiPrimaryLayerConfigToKms(
     }
 
     if (layerRequestedConfig->flags.matrixOverridesChanged || bFromKmsSetMode) {
+        // 'fmtCtm' explicitly provides a matrix to program FMT.
+        if (layerConfig->matrixOverrides.enabled.fmtCtm) {
+            params->layer[NVKMS_MAIN_LAYER].fmtOverride.matrix =
+                layerConfig->matrixOverrides.fmtCtm;
+            params->layer[NVKMS_MAIN_LAYER].fmtOverride.enabled = TRUE;
+        } else {
+            params->layer[NVKMS_MAIN_LAYER].fmtOverride.enabled = FALSE;
+        }
+        params->layer[NVKMS_MAIN_LAYER].fmtOverride.specified = TRUE;
+
         // 'lmsCtm' explicitly provides a matrix to program CSC00.
         if (layerConfig->matrixOverrides.enabled.lmsCtm) {
             params->layer[NVKMS_MAIN_LAYER].csc00Override.matrix =
@@ -3158,6 +3198,14 @@ static NvBool NvKmsKapiPrimaryLayerConfigToKms(
             params->layer[NVKMS_MAIN_LAYER].csc11Override.enabled = FALSE;
         }
         params->layer[NVKMS_MAIN_LAYER].csc11Override.specified = TRUE;
+
+        changed = TRUE;
+    }
+
+    if (layerRequestedConfig->flags.precompColorPassthroughChanged || bFromKmsSetMode) {
+        params->layer[NVKMS_MAIN_LAYER].precompColorPassthrough.enabled =
+            layerConfig->precompColorPassthrough;
+        params->layer[NVKMS_MAIN_LAYER].precompColorPassthrough.specified = TRUE;
 
         changed = TRUE;
     }
@@ -3239,35 +3287,6 @@ static NvBool NvKmsKapiLayerConfigToKms(
                                             bFromKmsSetMode);
 }
 
-static void NvKmsKapiHeadLutConfigToKms(
-    const struct NvKmsKapiHeadRequestedConfig *headRequestedConfig,
-    struct NvKmsSetLutCommonParams *lutParams,
-    NvBool bFromKmsSetMode)
-{
-    const struct NvKmsKapiHeadModeSetConfig *modeSetConfig =
-        &headRequestedConfig->modeSetConfig;
-    struct NvKmsSetInputLutParams  *input  = &lutParams->input;
-    struct NvKmsSetOutputLutParams *output = &lutParams->output;
-
-    /* input LUT */
-    if (headRequestedConfig->flags.legacyIlutChanged || bFromKmsSetMode) {
-        input->specified = NV_TRUE;
-        input->depth     = modeSetConfig->lut.input.depth;
-        input->start     = modeSetConfig->lut.input.start;
-        input->end       = modeSetConfig->lut.input.end;
-
-        input->pRamps = nvKmsPointerToNvU64(modeSetConfig->lut.input.pRamps);
-    }
-
-    /* output LUT */
-    if (headRequestedConfig->flags.legacyOlutChanged || bFromKmsSetMode) {
-        output->specified = NV_TRUE;
-        output->enabled   = modeSetConfig->lut.output.enabled;
-
-        output->pRamps = nvKmsPointerToNvU64(modeSetConfig->lut.output.pRamps);
-    }
-}
-
 static NvBool AnyLayerOutputTransferFunctionChanged(
     const struct NvKmsKapiHeadRequestedConfig *headRequestedConfig)
 {
@@ -3337,6 +3356,7 @@ static NvBool NvKmsKapiRequestedModeSetConfigToKms(
     params->request.commit = commit;
     params->request.deviceHandle = device->hKmsDevice;
     params->request.requestedDispsBitMask = 1 << dispIdx;
+    params->request.allowHeadSurfaceInNvKms = TRUE;
 
     for (head = 0;
          head < ARRAY_LEN(requestedConfig->headRequestedConfig); head++) {
@@ -3376,10 +3396,6 @@ static NvBool NvKmsKapiRequestedModeSetConfigToKms(
         }
 
         NvKmsKapiDisplayModeToKapi(&headModeSetConfig->mode, &paramsHead->mode);
-
-        NvKmsKapiHeadLutConfigToKms(headRequestedConfig,
-                                    &paramsHead->flip.lut,
-                                    NV_TRUE /* bFromKmsSetMode */);
 
         if (device->lutCaps.olut.supported) {
             paramsHead->flip.olut.specified = TRUE;
@@ -3440,6 +3456,13 @@ static NvBool NvKmsKapiRequestedModeSetConfigToKms(
                 headModeSetConfig->hdrInfoFrame.staticMetadata;
         }
 
+        paramsHead->flip.hdmiVsifMetadata.specified = NV_TRUE;
+        paramsHead->flip.hdmiVsifMetadata.vsifMetadata =
+            headModeSetConfig->hdmiVsifMetadata;
+
+        paramsHead->flip.allmMode.specified = NV_TRUE;
+        paramsHead->flip.allmMode.mode = headModeSetConfig->allmMode;
+
         paramsHead->flip.colorimetry.specified = NV_TRUE;
         paramsHead->flip.colorimetry.val = headModeSetConfig->colorimetry;
 
@@ -3450,6 +3473,31 @@ static NvBool NvKmsKapiRequestedModeSetConfigToKms(
 
         paramsHead->allowGsync = NV_TRUE;
         paramsHead->allowAdaptiveSync = NVKMS_ALLOW_ADAPTIVE_SYNC_ALL;
+
+        /* Apply dithering settings */
+        paramsHead->flip.dithering.state = headModeSetConfig->dithering.state;
+        paramsHead->flip.dithering.mode = headModeSetConfig->dithering.mode;
+        paramsHead->flip.dithering.specified =
+            headRequestedConfig->flags.ditheringChanged;
+
+        paramsHead->flip.postcompColorPassthrough.specified = TRUE;
+        paramsHead->flip.postcompColorPassthrough.enabled =
+            headModeSetConfig->postcompColorPassthrough;
+        /* 
+         * Always specify the color format so that an existing setting is
+         * not used; that could break the reproducibility of atomic commits. 
+         */
+        paramsHead->colorFormat =
+            (enum NvKmsDpyAttributeRequestedColorFormatValue)
+                headModeSetConfig->colorFormat;
+        paramsHead->colorFormatSpecified = TRUE;
+
+        paramsHead->colorBpc =
+            (enum NvKmsDpyAttributeColorBpcValue)
+                headModeSetConfig->colorBpc;
+        paramsHead->colorBpcSpecified =
+            (headModeSetConfig->colorBpc !=
+             NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN);
     }
 
     return NV_TRUE;
@@ -3593,7 +3641,6 @@ static NvBool KmsFlip(
             continue;
         }
 
-        pFlipHead[params->request.numFlipHeads].sd = 0;
         pFlipHead[params->request.numFlipHeads].head = head;
         flipParams = &pFlipHead[params->request.numFlipHeads].flip;
         params->request.numFlipHeads++;
@@ -3647,19 +3694,35 @@ static NvBool KmsFlip(
             }
         }
 
+        flipParams->hdmiVsifMetadata.specified =
+            headRequestedConfig->flags.hdmiVsifMetadataChanged;
+        if (flipParams->hdmiVsifMetadata.specified) {
+            flipParams->hdmiVsifMetadata.vsifMetadata =
+                headModeSetConfig->hdmiVsifMetadata;
+        }
+
+        flipParams->allmMode.specified =
+            headRequestedConfig->flags.allmModeChanged;
+        if (flipParams->allmMode.specified) {
+            flipParams->allmMode.mode = headModeSetConfig->allmMode;
+        }
+
         flipParams->colorimetry.specified =
             headRequestedConfig->flags.colorimetryChanged;
         if (flipParams->colorimetry.specified) {
             flipParams->colorimetry.val = headModeSetConfig->colorimetry;
         }
 
+        flipParams->dithering.specified =
+            headRequestedConfig->flags.ditheringChanged;
+        if (flipParams->dithering.specified) {
+            flipParams->dithering.state = headModeSetConfig->dithering.state;
+            flipParams->dithering.mode = headModeSetConfig->dithering.mode;
+        }
+
         if (headModeSetConfig->vrrEnabled) {
             flipParams->allowVrr = NV_TRUE;
         }
-
-        NvKmsKapiHeadLutConfigToKms(headRequestedConfig,
-                                    &flipParams->lut,
-                                    NV_FALSE /* bFromKmsSetMode */);
 
         if (device->lutCaps.olut.supported && headRequestedConfig->flags.olutChanged) {
             flipParams->olut.specified = TRUE;
@@ -3683,6 +3746,12 @@ static NvBool KmsFlip(
 
             flipParams->olutFpNormScale.specified = TRUE;
             flipParams->olutFpNormScale.val = headModeSetConfig->olutFpNormScale;
+        }
+
+        if (headRequestedConfig->flags.postcompColorPassthroughChanged) {
+            flipParams->postcompColorPassthrough.specified = TRUE;
+            flipParams->postcompColorPassthrough.enabled =
+                headModeSetConfig->postcompColorPassthrough;
         }
     }
 
@@ -3708,8 +3777,7 @@ static NvBool KmsFlip(
     }
 
     /*! fill back flip reply */
-    replyConfig->vrrFlip = params->reply.vrrFlipType;
-    replyConfig->vrrSemaphoreIndex = params->reply.vrrSemaphoreIndex;
+    replyConfig->vrrFlip = params->reply.vrrFlip;
 
     for (i = 0; i < params->request.numFlipHeads; i++) {
          const struct NvKmsKapiHeadRequestedConfig *headRequestedConfig =
@@ -3784,9 +3852,19 @@ static NvBool ApplyModeSetConfig(
             headRequestedConfig->flags.activeChanged       ||
             headRequestedConfig->flags.displaysChanged     ||
             headRequestedConfig->flags.modeChanged         ||
-            headRequestedConfig->flags.hdrInfoFrameChanged ||
-            headRequestedConfig->flags.colorimetryChanged;
+            headRequestedConfig->flags.colorFormatChanged  ||
+            headRequestedConfig->flags.colorBpcChanged;
 
+        if (!device->caps.supportsFlipSynchronizedInfoframes) {
+            bRequiredModeset |=
+                headRequestedConfig->flags.hdrInfoFrameChanged ||
+                headRequestedConfig->flags.colorimetryChanged  ||
+                headRequestedConfig->flags.hdmiVsifMetadataChanged ||
+                headRequestedConfig->flags.allmModeChanged ||
+                ((headModeSetConfig->allmMode ==
+                    NVKMS_ALLM_MODE_ENABLED_DYNAMIC) &&
+                 headRequestedConfig->flags.vrrEnabledChanged);
+        }
         /*
          * NVKMS flip ioctl could not validate flip configuration for an
          * inactive head, therefore use modeset ioctl if configuration contain
@@ -3854,6 +3932,20 @@ void nvKmsKapiHandleEventQueueChange
                 kapiEvent.u.displayChanged.display =
                     nvDpyIdToNvU32(kmsEventParams.
                                    reply.event.u.dpyChanged.dpyId);
+                break;
+            case NVKMS_EVENT_TYPE_DPY_CONTENT_PROTECTION_CHANGED:
+                kapiEvent.u.displayCpChanged.display =
+                    nvDpyIdToNvU32(kmsEventParams.
+                                   reply.event.u.dpyCpChanged.dpyId);
+                kapiEvent.u.displayCpChanged.cp =
+                    kmsEventParams.reply.event.u.dpyCpChanged.cp;
+                break;
+            case NVKMS_EVENT_TYPE_DPY_CP_TOPOLOGY_CHANGED:
+                kapiEvent.u.displayCpTopologyChanged.display =
+                    nvDpyIdToNvU32(kmsEventParams.
+                                   reply.event.u.dpyCpTopologyChanged.dpyId);
+                kapiEvent.u.displayCpTopologyChanged.topology =
+                    kmsEventParams.reply.event.u.dpyCpTopologyChanged.topology;
                 break;
             case NVKMS_EVENT_TYPE_DYNAMIC_DPY_CONNECTED:
                 kapiEvent.u.dynamicDisplayConnected.display =
@@ -3930,72 +4022,53 @@ static NvBool GetCRC32
     return NV_TRUE;
 }
 
-static NvKmsKapiSuspendResumeCallbackFunc *pSuspendResumeFunc;
+static const struct NvKmsKapiCallbacks *pCallbacks;
 
 void nvKmsKapiSuspendResume
 (
     NvBool suspend
 )
 {
-    if (pSuspendResumeFunc) {
-        pSuspendResumeFunc(suspend);
+    if (pCallbacks) {
+        pCallbacks->suspendResume(suspend);
     }
 }
 
-static void nvKmsKapiSetSuspendResumeCallback
+static void nvKmsKapiSetCallbacks
 (
-    NvKmsKapiSuspendResumeCallbackFunc *function
+    const struct NvKmsKapiCallbacks *callbacks
 )
 {
-    if (pSuspendResumeFunc && function) {
-        nvKmsKapiLogDebug("Kapi suspend/resume callback function already registered");
+    if (pCallbacks && callbacks) {
+        nvKmsKapiLogDebug("Kapi callback functions already registered");
     }
 
-    pSuspendResumeFunc = function;
+    pCallbacks = callbacks;
 }
 
-static NvBool SignalVrrSemaphore
+void nvKmsKapiRemove
 (
-    struct NvKmsKapiDevice *device,
-    NvS32 index
+    NvU32 gpuId
 )
 {
-    NvBool status = NV_TRUE;
-    struct NvKmsVrrSignalSemaphoreParams params = { };
-    params.request.deviceHandle = device->hKmsDevice;
-    params.request.vrrSemaphoreIndex = index;
-    status = nvkms_ioctl_from_kapi(device->pKmsOpen,
-                                   NVKMS_IOCTL_VRR_SIGNAL_SEMAPHORE,
-                                   &params, sizeof(params));
-    if (!status) {
-        nvKmsKapiLogDeviceDebug(device, "NVKMS VrrSignalSemaphore failed");
+    if (pCallbacks) {
+        pCallbacks->remove(gpuId);
     }
-    return status;
 }
 
-static NvBool CheckLutNotifier
+void nvKmsKapiProbe
 (
-    struct NvKmsKapiDevice *device,
-    NvU32 head,
-    NvBool waitForCompletion
+    const nv_gpu_info_t *gpu_info
 )
 {
-    NvBool status = NV_TRUE;
-    struct NvKmsCheckLutNotifierParams params = { };
-    params.request.deviceHandle = device->hKmsDevice;
-    params.request.dispHandle = device->hKmsDisp;
-    params.request.head = head;
-    params.request.waitForCompletion = waitForCompletion;
-    status = nvkms_ioctl_from_kapi(device->pKmsOpen,
-                                   NVKMS_IOCTL_CHECK_LUT_NOTIFIER,
-                                   &params, sizeof(params));
+    if (pCallbacks) {
+        const struct NvKmsKapiGpuInfo kapi_gpu_info = {
+            .gpuInfo = *gpu_info,
+            .migDevice = NO_MIG_DEVICE,
+        };
 
-    /*
-     * In cases where we're first enabling a head, we would expect status to be
-     * false, but in that case, there's no LUT notifier to wait for, so treat
-     * that case as complete.
-     */
-    return !status || params.reply.complete;
+        pCallbacks->probe(&kapi_gpu_info);
+    }
 }
 
 static void FramebufferConsoleDisabled
@@ -4019,6 +4092,88 @@ static void FramebufferConsoleDisabled
         nvKmsKapiLogDeviceDebug(device, "NVKMS FramebufferConsoleDisabled failed");
     }
 }
+
+static struct NvKmsKapiVblankIntrCallback*
+RegisterVblankIntrCallback(struct NvKmsKapiDevice *device,
+                           const NvU32 head,
+                           NVRgInterruptCallbackProc pCallbackProc,
+                           NvU64 param)
+{
+    struct NvKmsRegisterVblankIntrCallbackParams params = { };
+    NvBool status;
+
+    struct NvKmsKapiVblankIntrCallback *pCallback =
+        nvKmsKapiCalloc(1, sizeof(*pCallback));
+
+    if (pCallback == NULL) {
+        nvKmsKapiLogDebug("Failed to allocate memory for NVKMS vblank callback object on NvKmsKapiDevice 0x%p",
+                          device);
+        goto failed;
+    }
+
+    if (device->hKmsDevice == 0x0) {
+        goto done;
+    }
+
+    /* Create NVKMS surface */
+
+    params.request.deviceHandle = device->hKmsDevice;
+    params.request.dispHandle = device->hKmsDisp;
+    params.request.head = head;
+    params.request.pCallback = pCallbackProc;
+    params.request.param = param;
+
+    status = nvkms_ioctl_from_kapi(device->pKmsOpen,
+                                   NVKMS_IOCTL_REGISTER_VBLANK_INTR_CALLBACK,
+                                   &params, sizeof(params));
+    if (!status) {
+        nvKmsKapiLogDeviceDebug(device,
+                                "Failed to register NVKMS vblank callback");
+        goto failed;
+    }
+
+    pCallback->hKmsHandle = params.reply.callbackHandle;
+
+done:
+    return pCallback;
+
+failed:
+    nvKmsKapiFree(pCallback);
+
+    return NULL;
+}
+
+static void UnregisterVblankIntrCallback(
+    struct NvKmsKapiDevice *device,
+    const NvU32 head,
+    struct NvKmsKapiVblankIntrCallback *pCallback)
+{
+    struct NvKmsUnregisterVblankIntrCallbackParams params = { };
+    NvBool status;
+
+    if (device->hKmsDevice == 0x0) {
+        goto done;
+    }
+
+    params.request.deviceHandle  = device->hKmsDevice;
+    params.request.dispHandle = device->hKmsDisp;
+    params.request.head = head;
+    params.request.callbackHandle = pCallback->hKmsHandle;
+
+    status = nvkms_ioctl_from_kapi(device->pKmsOpen,
+                                   NVKMS_IOCTL_UNREGISTER_VBLANK_INTR_CALLBACK,
+                                   &params, sizeof(params));
+
+    if (!status) {
+        nvKmsKapiLogDeviceDebug(device,
+                                "Failed to unregister NVKMS vblank callback registered for NvKmsKapiVblankIntrCallback 0x%p",
+                                pCallback);
+    }
+
+done:
+    nvKmsKapiFree(pCallback);
+}
+
 
 NvBool nvKmsKapiGetFunctionsTableInternal
 (
@@ -4059,8 +4214,7 @@ NvBool nvKmsKapiGetFunctionsTableInternal
     funcsTable->getStaticDisplayInfo   = GetStaticDisplayInfo;
     funcsTable->getDynamicDisplayInfo  = GetDynamicDisplayInfo;
 
-    funcsTable->allocateVideoMemory  = AllocateVideoMemory;
-    funcsTable->allocateSystemMemory = AllocateSystemMemory;
+    funcsTable->allocateMemory       = AllocateMemory;
     funcsTable->importMemory         = ImportMemory;
     funcsTable->dupMemory            = DupMemory;
     funcsTable->exportMemory         = ExportMemory;
@@ -4072,6 +4226,9 @@ NvBool nvKmsKapiGetFunctionsTableInternal
     funcsTable->mapMemory   = MapMemory;
     funcsTable->unmapMemory = UnmapMemory;
     funcsTable->isVidmem    = IsVidmem;
+    funcsTable->isContiguous = IsContiguous;
+    funcsTable->gc6BlockerRefCntInc = RmGc6BlockerRefCntInc;
+    funcsTable->gc6BlockerRefCntDec = RmGc6BlockerRefCntDec;
 
     funcsTable->createSurface  = CreateSurface;
     funcsTable->destroySurface = DestroySurface;
@@ -4097,14 +4254,15 @@ NvBool nvKmsKapiGetFunctionsTableInternal
         nvKmsKapiUnregisterSemaphoreSurfaceCallback;
     funcsTable->setSemaphoreSurfaceValue =
         nvKmsKapiSetSemaphoreSurfaceValue;
-    funcsTable->setSuspendResumeCallback = nvKmsKapiSetSuspendResumeCallback;
+    funcsTable->setCallbacks = nvKmsKapiSetCallbacks;
     funcsTable->framebufferConsoleDisabled = FramebufferConsoleDisabled;
 
     funcsTable->tryInitDisplaySemaphore = nvKmsKapiTryInitDisplaySemaphore;
     funcsTable->signalDisplaySemaphore = nvKmsKapiSignalDisplaySemaphore;
     funcsTable->cancelDisplaySemaphore = nvKmsKapiCancelDisplaySemaphore;
-    funcsTable->signalVrrSemaphore = SignalVrrSemaphore;
-    funcsTable->checkLutNotifier = CheckLutNotifier;
+
+    funcsTable->registerVblankIntrCallback = RegisterVblankIntrCallback;
+    funcsTable->unregisterVblankIntrCallback = UnregisterVblankIntrCallback;
 
     return NV_TRUE;
 }

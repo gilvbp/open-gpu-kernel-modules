@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2010-2020 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2010-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -66,9 +66,13 @@ extern "C" {
 #include "nv_smg.h"
 
 #if defined(DEBUG) || defined(DEVELOP)
-#define NVKMS_PROCFS_ENABLE 1
+#define NVKMS_HEADSURFACE_STATS 1
+#define NVKMS_PROCFS_OBJECT_DUMP 1
+#define NVKMS_PROCFS_CRCS 1
 #else
-#define NVKMS_PROCFS_ENABLE 0
+#define NVKMS_HEADSURFACE_STATS 0
+#define NVKMS_PROCFS_OBJECT_DUMP 0
+#define NVKMS_PROCFS_CRCS 0
 #endif
 
 #define NV_DMA_EVO_PUSH_BUFFER_SIZE         (4 * 1024)
@@ -81,8 +85,6 @@ extern "C" {
  * (which are 8 bytes each).
  */
 #define NV_LUT_VSS_HEADER_SIZE              4
-
-#define NV_EVO_SUBDEV_STACK_SIZE            10
 
 #define NV_DP_READ_EDID_RETRIES             18
 #define NV_DP_REREAD_EDID_DELAY_USEC        500 /* in microseconds */
@@ -114,6 +116,8 @@ extern "C" {
 #define NVKMS_RM_HEAP_ID                    0xDCBA
 
 #define NVKMS_MAX_WINDOWS_PER_DISP          32
+
+#define NVKMS_MAX_FID_SLOTS                 2
 
 #define NV_SYNCPT_GLOBAL_TABLE_LENGTH      1024
 
@@ -180,10 +184,12 @@ typedef struct _NVEvoApiHandlesRec {
 
 typedef struct _NVSurfaceDescriptor
 {
+    NvU32 memoryHandle;
     NvU32 ctxDmaHandle;
     NvU32 memAperture;
     NvU64 memOffset;
     NvBool bValid;
+    NvBool isMemoryMappedForDisplayAccess;
 } NVSurfaceDescriptor;
 
 typedef struct _NVEvoDma
@@ -191,12 +197,7 @@ typedef struct _NVEvoDma
     NvU32 memoryHandle;
     NVSurfaceDescriptor surfaceDesc;
 
-    NvU64 limit;
-
-    /* Whether this is sysmem, or vidmem accessed through a BAR1 mapping. */
-    NvBool isBar1Mapping;
-
-    void  *subDeviceAddress[NVKMS_MAX_SUBDEVICES];
+    void *cpuAddress;
 } NVEvoDma, *NVEvoDmaPtr;
 
 typedef struct _NVDmaBufferEvoRec
@@ -204,15 +205,13 @@ typedef struct _NVDmaBufferEvoRec
     NVEvoDma        dma;
 
     NvU32           channel_handle;  // handles
-    NvU32           num_channels;
-    void           *control[NVKMS_MAX_SUBDEVICES];
+    void           *control;
     NvU32          *base;  // Push buffer start pointer
     NvU32          *buffer;// Push buffer current pointer
     NvU32          *end;   // Push buffer end pointer
     NvU32           offset_max; // Push buffer max offset (in bytes)
     NvU32           put_offset; // Push buffer last kicked off offset
     NvU32           fifo_free_count; // fifo free space (in words)
-    NvU32           currentSubDevMask;
     NVDevEvoPtr     pDevEvo;
 } NVDmaBufferEvoRec;
 
@@ -225,7 +224,6 @@ typedef struct {
 #define NV_EVO_NUM_LOCK_PIN_CAPS 16
 
 typedef struct {
-    NvBool supportsInterlaced;
     NvBool supportsSemiPlanar;
     NvBool supportsPlanar;
     NvBool supportsHVFlip;
@@ -347,18 +345,8 @@ typedef NvU64 NVEvoChannelMask;
 #define NV_EVO_CHANNEL_MASK_CURSOR__SIZE                    8
 #define NV_EVO_CHANNEL_MASK_CURSOR_ENABLE                   1
 #define NV_EVO_CHANNEL_MASK_CURSOR_DISABLE                  0
-#define NV_EVO_CHANNEL_MASK_BASE_FIELD                  44:41
-#define NV_EVO_CHANNEL_MASK_BASE(_n)      (41+(_n)):(41+(_n))
-#define NV_EVO_CHANNEL_MASK_BASE__SIZE                      4
-#define NV_EVO_CHANNEL_MASK_BASE_ENABLE                     1
-#define NV_EVO_CHANNEL_MASK_BASE_DISABLE                    0
-#define NV_EVO_CHANNEL_MASK_OVERLAY_FIELD               48:45
-#define NV_EVO_CHANNEL_MASK_OVERLAY(_n)   (45+(_n)):(45+(_n))
-#define NV_EVO_CHANNEL_MASK_OVERLAY__SIZE                   4
-#define NV_EVO_CHANNEL_MASK_OVERLAY_ENABLE                  1
-#define NV_EVO_CHANNEL_MASK_OVERLAY_DISABLE                 0
 /* Window Immediate channels get only one bit. */
-#define NV_EVO_CHANNEL_MASK_WINDOW_IMM                  49:49
+#define NV_EVO_CHANNEL_MASK_WINDOW_IMM                  41:41
 #define NV_EVO_CHANNEL_MASK_WINDOW_IMM_ENABLE               1
 #define NV_EVO_CHANNEL_MASK_WINDOW_IMM_DISABLE              0
 
@@ -366,10 +354,6 @@ typedef NvU64 NVEvoChannelMask;
     DRF_SHIFTMASK64(NV_EVO_CHANNEL_MASK_WINDOW_FIELD)
 #define NV_EVO_CHANNEL_MASK_CURSOR_ALL \
     DRF_SHIFTMASK64(NV_EVO_CHANNEL_MASK_CURSOR_FIELD)
-#define NV_EVO_CHANNEL_MASK_BASE_ALL \
-    DRF_SHIFTMASK64(NV_EVO_CHANNEL_MASK_BASE_FIELD)
-#define NV_EVO_CHANNEL_MASK_OVERLAY_ALL \
-    DRF_SHIFTMASK64(NV_EVO_CHANNEL_MASK_OVERLAY_FIELD)
 
 static inline NvU32 NV_EVO_CHANNEL_MASK_POPCOUNT(NvU64 mask)
 {
@@ -378,16 +362,6 @@ static inline NvU32 NV_EVO_CHANNEL_MASK_POPCOUNT(NvU64 mask)
     return nvPopCount64(mask);
 }
 
-static inline NvU32 NV_EVO_CHANNEL_MASK_BASE_HEAD_NUMBER(NvU64 mask)
-{
-    nvAssert(NV_EVO_CHANNEL_MASK_POPCOUNT(mask) == 1);
-    return BIT_IDX_64(DRF_VAL64(_EVO, _CHANNEL_MASK, _BASE_FIELD, mask));
-}
-static inline NvU32 NV_EVO_CHANNEL_MASK_OVERLAY_HEAD_NUMBER(NvU64 mask)
-{
-    nvAssert(NV_EVO_CHANNEL_MASK_POPCOUNT(mask) == 1);
-    return BIT_IDX_64(DRF_VAL64(_EVO, _CHANNEL_MASK, _OVERLAY_FIELD, mask));
-}
 static inline NvU32 NV_EVO_CHANNEL_MASK_WINDOW_NUMBER(NvU64 mask)
 {
     nvAssert(NV_EVO_CHANNEL_MASK_POPCOUNT(mask) == 1);
@@ -444,9 +418,7 @@ struct _NVEvoModesetUpdateState {
 };
 
 typedef struct {
-    struct {
-        NVEvoChannelMask channelMask;
-    } subdev[NVKMS_MAX_SUBDEVICES];
+    NVEvoChannelMask channelMask;
 } NVEvoIdleChannelState;
 
 typedef struct {
@@ -455,17 +427,6 @@ typedef struct {
     NvBool vrrTearingFlips      :1;
     NvBool perEyeStereoFlips    :1;
 } NVEvoChannelCaps;
-
-enum NVEvoImmChannel {
-    NV_EVO_IMM_CHANNEL_NONE,
-    NV_EVO_IMM_CHANNEL_PIO,
-    NV_EVO_IMM_CHANNEL_DMA,
-};
-
-typedef struct {
-    NvU32 handle;
-    void *control[NVKMS_MAX_SUBDEVICES];
-} NVEvoPioChannel;
 
 /*! basic syncpt structure used for pre and post syncpt usage */
 typedef struct _NVEvoSyncpt {
@@ -504,10 +465,9 @@ typedef struct _NVVblankSyncObjectRec {
     NVEvoSyncpt evoSyncpt;
 } NVVblankSyncObjectRec;
 
-/* EVO channel, encompassing multiple subdevices and a single pushbuf */
+/* EVO channel */
 typedef struct _NVEvoChannel {
-    /* Pointer to array of per subdev notifier dma structs */
-    NVEvoDmaPtr                 notifiersDma;
+    NVEvoDma                    notifierDma;
 
     NvU32                       hwclass;
     NvU32                       instance;
@@ -519,24 +479,11 @@ typedef struct _NVEvoChannel {
     const struct nvkms_ref_ptr *completionNotifierEventRefPtr;
     NvU32 completionNotifierEventHandle;
 
-    /*
-     * GV100 timestamped flips need a duplicate update which only changes
-     * TIMESTAMP_MODE and MIN_PRESENT_INTERVAL fields in SET_PRESENT_CONTROL;
-     * to allow updating these fields without changing anything else in
-     * SET_PRESENT_CONTROL, normal updates to SET_PRESENT_CONTROL are cached
-     * here. (bug 1990958)
-     */
-    NvU32 oldPresentControl;
-
     // On Turing, RM wants to be notified when the tearing mode changes.
     NvBool oldTearingMode;
 
     struct {
-        enum NVEvoImmChannel type;
-        union {
-            NVEvoPioChannel *pio;
-            struct _NVEvoChannel *dma;
-        } u;
+        struct _NVEvoChannel *dma;
     } imm;
 
     NVEvoChannelCaps caps;
@@ -546,8 +493,9 @@ typedef struct _NVEvoChannel {
     struct {
         NvBool enabled;
         NvBool clientSpecified;
+        NvBool satCorrEnable;
         NvU32 srcMaxLum;
-        NvU32 targetMaxLums[NVKMS_MAX_SUBDEVICES];
+        NvU32 targetMaxLums;
     } tmoParams;
 } NVEvoChannel;
 
@@ -564,7 +512,6 @@ typedef enum {
 } NVEvoLockPin;
 
 typedef struct _NVEvoHeadControl {
-    NvBool                      interlaced;
     NVEvoLockMode               clientLock;
     NVEvoLockPin                clientLockPin;
     int                         clientLockoutWindow;
@@ -583,7 +530,7 @@ typedef struct _NVEvoHeadControl {
 
     /*
      * Whether or not this GPU is stereo locked.  True if all heads are either
-     * frame or raster locked, and all heads are driving non-interlaced modes.
+     * frame or raster locked.
      */
     NvBool                      stereoLocked;
 
@@ -692,6 +639,7 @@ typedef struct {
     struct NvKmsCompositionParams composition;
 
     NVFlipLutHwState tmoLut;
+    NvBool tmoSatCorrEnable;
     struct {
         struct NvKmsHDRStaticMetadata val;
         NvBool enabled;
@@ -723,6 +671,11 @@ typedef struct {
     struct {
         struct NvKmsCscMatrix matrix;
         NvBool enabled;
+    } fmtOverride;
+
+    struct {
+        struct NvKmsCscMatrix matrix;
+        NvBool enabled;
     } csc00Override;
 
     struct {
@@ -739,6 +692,8 @@ typedef struct {
         struct NvKmsCscMatrix matrix;
         NvBool enabled;
     } csc11Override;
+
+    NvBool precompColorPassthrough;
 } NVFlipChannelEvoHwState;
 
 typedef struct {
@@ -755,18 +710,29 @@ typedef struct {
         struct NvKmsHDRStaticMetadata staticMetadata;
     } hdrInfoFrame;
 
+    struct {
+        NvU64 targetVTotal;
+        NvU16 targetFraction;
+    } vrr;
+
+    struct NvKmsHdmiVsifMetadata hdmiVsifMetadata;
+
     NVFlipLutHwState outputLut;
     NvU32 olutFpNormScale;
 
     NvBool skipLayerPendingFlips[NVKMS_MAX_LAYERS_PER_HEAD];
 
+    NvBool postcompColorPassthrough;
+
     struct {
-        NvBool viewPortPointIn   : 1;
-        NvBool cursorSurface     : 1;
-        NvBool cursorPosition    : 1;
-        NvBool tf                : 1;
-        NvBool hdrStaticMetadata : 1;
-        NvBool olut              : 1;
+        NvBool viewPortPointIn          : 1;
+        NvBool cursorSurface            : 1;
+        NvBool cursorPosition           : 1;
+        NvBool tf                       : 1;
+        NvBool hdrStaticMetadata        : 1;
+        NvBool olut                     : 1;
+        NvBool postcompColorPassthrough : 1;
+        NvBool hdmiVsifMetadata         : 1;
 
         NvBool layerPosition[NVKMS_MAX_LAYERS_PER_HEAD];
         NvBool layerSyncObjects[NVKMS_MAX_LAYERS_PER_HEAD];
@@ -841,23 +807,37 @@ typedef struct {
     NvU32 surfaceCount;
 } NVHsStateOneHeadAllDisps;
 
+typedef enum NVEvoLockAction {
+    NV_EVO_PROHIBIT_LOCK,
+    NV_EVO_PROHIBIT_LOCK_DISABLE,
+    NV_EVO_LOCK_HEADS,
+    NV_EVO_UNLOCK_HEADS,
+    NV_EVO_ADD_FRAME_LOCK_SERVER,
+    NV_EVO_REM_FRAME_LOCK_SERVER,
+    NV_EVO_ADD_FRAME_LOCK_HOUSE_SYNC,
+    NV_EVO_REM_FRAME_LOCK_HOUSE_SYNC,
+    NV_EVO_ADD_FRAME_LOCK_CLIENT,
+    NV_EVO_REM_FRAME_LOCK_CLIENT,
+    NV_EVO_ADD_FRAME_LOCK_REF,
+    NV_EVO_REM_FRAME_LOCK_REF,
+    NV_EVO_ADD_SLI_SECONDARY,
+    NV_EVO_ADD_SLI_LAST_SECONDARY,
+    NV_EVO_ADD_SLI_PRIMARY,
+    NV_EVO_REM_SLI,
+} NVEvoLockAction;
+
 /* Subdevice-specific, channel-independent state */
 typedef struct _NVEvoSubDevRec {
     NvU32                       subDeviceInstance;
 
-    NVEvoCapabilities           capabilities;
-
     NVDispEvoPtr                pDispEvo;
-
-    NvU32                       setSwSpareA[NVKMS_MAX_HEADS_PER_DISP];
 
     NVEvoSubDevHeadStateRec     headState[NVKMS_MAX_HEADS_PER_DISP];
     NVEvoHeadControl            headControl[NVKMS_MAX_HEADS_PER_DISP];
     NVEvoHeadControl            headControlAssy[NVKMS_MAX_HEADS_PER_DISP];
-    void                       *cursorPio[NVKMS_MAX_HEADS_PER_DISP];
     NvBool                      (*scanLockState)(NVDispEvoPtr pDispEvo,
                                                  NVEvoSubDevPtr pEvoSubDev,
-                                                 NvU32 action,
+                                                 NVEvoLockAction action,
                                                  /* NV_INVALID_HEAD-terminated
                                                   * array of head indices */
                                                  const NvU32 *pHeads);
@@ -932,24 +912,22 @@ typedef struct {
 } NVEvoLutDataRec;
 
 typedef struct {
-    NvBool supportsDP13                    :1;
-    NvBool supportsHDMI20                  :1;
-    NvBool supportsYUV2020                 :1;
-    NvBool inputLutAppliesToBase           :1;
-    NvU8   validNIsoFormatMask;
+    NvBool rasterLockAcrossProtocolsAllowed :1;
+    NvBool adaptiveSyncSdpSupported         :1;
+    NvBool supportsGenericSharedInfoFrames  :1;
+    NvBool supportsVirtualRefreshRate       :1;
     NvU32  maxPitchValue;
     int    maxWidthInBytes;
     int    maxWidthInPixels;
     int    maxHeight;
     NvU32  maxRasterWidth;
     NvU32  maxRasterHeight;
+    NvU32  maxViewportDimension;
     struct NvKmsCompositionCapabilities cursorCompositionCaps;
     NvU16  validLayerRRTransforms;
     struct NvKmsLayerCapabilities layerCaps[NVKMS_MAX_LAYERS_PER_HEAD];
     struct NvKmsLUTCaps olut;
-    NvU8 legacyNotifierFormatSizeBytes[NVKMS_MAX_LAYERS_PER_HEAD];
-    NvU8 dpYCbCr422MaxBpc;
-    NvU8 hdmiYCbCr422MaxBpc;
+    NvU16 hdmiTmds10BpcMaxPClkMHz;
 } NVEvoCapsRec;
 
 typedef struct {
@@ -1004,6 +982,29 @@ enum NvKmsLUTState {
     NvKmsLUTStatePQ            = 2,
 };
 
+#define DISPLAYLESS_MAX_PENDING_FLIPS 32
+
+typedef struct _NVDisplaylessPendingFlipRec {
+    NvBool usingSema;
+    NvU32 acquireValue;
+    NvU32 releaseValue;
+    NVFlipNIsoSurfaceEvoHwState semaSurface;
+    NVSurfaceEvoPtr pScanoutSurface;
+} NVDisplaylessPendingFlipRec;
+
+typedef struct _NVDisplaylessWorkerRec {
+    nvkms_timer_handle_t *timer;
+    NvU32 hVgpuDevice;
+    struct {
+        NvU8 head;
+        NvU8 tail;
+        NVDisplaylessPendingFlipRec q[DISPLAYLESS_MAX_PENDING_FLIPS];
+        NVFlipNIsoSurfaceEvoHwState lastSemaSurface;
+        NvU32 lastReleaseValue;
+        NVSurfaceEvoPtr lastScanoutSurface;
+    } head[NVKMS_MAX_HEADS_PER_DISP];
+} NVDisplaylessWorkerRec;
+
 /* Device-specific EVO state (subdevice- and channel-independent) */
 typedef struct _NVEvoDevRec {
 
@@ -1032,20 +1033,7 @@ typedef struct _NVEvoDevRec {
         NvU32 handlePool[NV_PUSH_DEVICE_HANDLE_POOL_NUM];
     } nvPush;
 
-    /* SLI Info */
-    struct {
-        NvBool          mosaic;
-        struct {
-            NvBool      present                     :1;
-
-            /* Current hardware state */
-            NvBool      powered                     :1;
-
-            /* Software state tracking needs from hardware */
-            NvBool      powerNeededForRasterLock    :1;
-        } bridge;
-    } sli;
-
+    NVEvoCapabilities   capabilities;
     NvU32               numHeads;
     NvU32               numWindows; /* NVDisplay only. */
     /*
@@ -1065,10 +1053,10 @@ typedef struct _NVEvoDevRec {
     const struct NvKmsPerOpenDev *modesetOwner;
 
     /*!
-     * Indicates whether modeset ownership is changed since
+     * Indicates whether modeset ownership or sub-ownership has changed since
      * last modeset.
      */
-    NvBool modesetOwnerChanged;
+    NvBool modesetOwnerOrSubOwnerChanged;
 
     /*!
      * modesetSubOwner points to the pOpenDev of the client that called
@@ -1102,9 +1090,7 @@ typedef struct _NVEvoDevRec {
     unsigned int        nDispEvo;
     NVDispEvoPtr        pDispEvo[NVKMS_MAX_SUBDEVICES];
 
-    NVEvoChannelPtr     base[NVKMS_MAX_HEADS_PER_DISP];
     NVEvoChannelPtr     core;
-    NVEvoChannelPtr     overlay[NVKMS_MAX_HEADS_PER_DISP];
     NVEvoChannelPtr     window[NVKMS_MAX_WINDOWS_PER_DISP];
 
     /* NVDisplay head<->window mapping */
@@ -1118,10 +1104,8 @@ typedef struct _NVEvoDevRec {
     /* Pointer to array of subdev structs */
     NVEvoSubDevPtr      gpus;
 
-    NvU32               subDevMaskStack[NV_EVO_SUBDEV_STACK_SIZE];
-    NvU32               subDevMaskStackDepth;
-
     NvU32               cursorHandle[NVKMS_MAX_HEADS_PER_DISP];
+    void               *cursorPio[NVKMS_MAX_HEADS_PER_DISP];
 
     NVDPLibTimerPtr     dpTimer;
 
@@ -1147,6 +1131,13 @@ typedef struct _NVEvoDevRec {
      * hardware during core channel allocation are still pending.
      */
     NvBool              coreInitMethodsPending   : 1;
+
+    /*
+     * Indicates that RG semaphore DMA allocation failed for at least one head.
+     * If TRUE, vblank interrupt callback registration will fail.
+     */
+    NvBool              rgSemaDmaAvailable       : 1;
+
     /*
      * Indicates that NVKMS restored the console and freeing the core channel
      * should leave the display configuration alone.
@@ -1184,6 +1175,11 @@ typedef struct _NVEvoDevRec {
     NvBool              supportsSyncpts : 1;
 
     /*
+     * Indicates whether flip-synchronized InfoFrame updates are supported.
+     */
+    NvBool              supportsFlipSynchronizedInfoframes : 1;
+
+    /*
      * Indicates whether the display device that NVKMS is driving requires all
      * memory allocations that display will access to come from sysmem.
      *
@@ -1201,12 +1197,6 @@ typedef struct _NVEvoDevRec {
      */
     NvBool              isHeadSurfaceSupported : 1;
 
-    /*
-     * vblank Sem Control requires support in resman; that support is not
-     * currently available on Tegra.
-     */
-    NvBool              supportsVblankSemControl : 1;
-
     nvkms_timer_handle_t *postFlipIMPTimer;
     nvkms_timer_handle_t *consoleRestoreTimer;
 
@@ -1216,6 +1206,10 @@ typedef struct _NVEvoDevRec {
 
     NvU32               numClasses;
     NvU32              *supportedClasses;
+    NvBool              displaylessHw;
+    NvU32               displaylessHandle;
+
+    NVDisplaylessWorkerRec displaylessWorker;
 
     struct {
         /* name[0] == '\0' for unused registryKeys[] array elements. */
@@ -1245,10 +1239,7 @@ typedef struct _NVEvoDevRec {
     } hdmiLib;
 
     struct {
-        NvU32 semaphoreHandle;
-        void *pSemaphores;
         NvBool enabled;
-        NvU32 flipCounter;
     } vrr;
 
     /*
@@ -1268,6 +1259,8 @@ typedef struct _NVEvoDevRec {
     /* The current headSurface configuration. */
     NVHsStateOneHeadAllDisps apiHeadSurfaceAllDisps[NVKMS_MAX_HEADS_PER_DISP];
 
+    NvU32 setSwSpareA[NVKMS_MAX_HEADS_PER_DISP];
+
     struct NVDevPreallocRec prealloc;
 
     struct {
@@ -1276,12 +1269,8 @@ typedef struct _NVEvoDevRec {
     } nonStallInterrupt;
 
     /*
-     * Track the LUT with per-head, per-pDisp scope.  The LUT itself
+     * Track the LUT with per-head scope.  The LUT itself
      * is triple buffered.
-     *
-     * RM surface allocations are broadcast in SLI, so LUT is allocated with
-     * per-device scope.  However, writes into the LUT are unicast with
-     * per-pDisp scope.
      *
      * The LUT surface in the core channel contains both the base and output
      * LUTs.
@@ -1289,17 +1278,15 @@ typedef struct _NVEvoDevRec {
     struct {
         struct {
             NVSurfaceEvoPtr      LUT[3];
-            struct {
-                NvBool           waitForPreviousUpdate;
-                NvBool           curBaseLutEnabled;
-                NvBool           curOutputLutEnabled;
-                NvU8             curLUTIndex;
-                nvkms_timer_handle_t *updateTimer;
-            } disp[NVKMS_MAX_SUBDEVICES];
+            NvBool               waitForPreviousUpdate;
+            NvBool               curBaseLutEnabled;
+            NvBool               curOutputLutEnabled;
+            NvU8                 curLUTIndex;
+            nvkms_timer_handle_t *updateTimer;
         } apiHead[NVKMS_MAX_HEADS_PER_DISP];
         NVSurfaceEvoPtr    defaultLut;
-        enum NvKmsLUTState defaultBaseLUTState[NVKMS_MAX_SUBDEVICES];
-        enum NvKmsLUTState defaultOutputLUTState[NVKMS_MAX_SUBDEVICES];
+        enum NvKmsLUTState defaultBaseLUTState;
+        enum NvKmsLUTState defaultOutputLUTState;
 
         /*
          * Track outstanding LUT notifiers. Each notifier can have any number
@@ -1314,15 +1301,13 @@ typedef struct _NVEvoDevRec {
          * in notifiers[i].apiHeadMask are waiting on notifiers[i].notifier.
          */
         struct {
+            NvU32 waitingApiHeadMask;
+            NvU32 stagedApiHeadMask;
             struct {
-                NvU32 waitingApiHeadMask;
-                NvU32 stagedApiHeadMask;
-                struct {
-                    int notifier;
-                    NvU32 apiHeadMask;
-                    NvBool waiting;
-                } notifiers[NVKMS_MAX_HEADS_PER_DISP];
-            } sd[NVKMS_MAX_SUBDEVICES];
+                int notifier;
+                NvU32 apiHeadMask;
+                NvBool waiting;
+            } notifiers[NVKMS_MAX_HEADS_PER_DISP];
         } notifierState;
     } lut;
 
@@ -1342,6 +1327,20 @@ typedef struct _NVEvoDevRec {
     struct {
         NvU32 numLayers;
     } apiHead[NVKMS_MAX_HEADS_PER_DISP];
+
+    /* GPU-CPU timer difference (gpuTime - cpuTime) */
+    NvS64 gpuCpuTimeDiff;
+
+    /* Timer to periodically refresh gpuCpuTimeDiff to handle timer drift */
+    nvkms_timer_handle_t *gpuCpuTimeDiffRefreshTimer;
+
+    /*
+     * Per-head DMA for RG semaphore vblank interrupts.
+     * Indexed by hwHead.
+     */
+    struct {
+        NVEvoDma dma;
+    } rgSemaDma[NV_MAX_HEADS];
 } NVDevEvoRec;
 
 /*
@@ -1385,24 +1384,17 @@ typedef struct _NVHwModeViewPortEvo {
     struct NvKmsUsageBounds guaranteedUsage;
 } NVHwModeViewPortEvo;
 
-static inline NvBool nvIsImageSharpeningAvailable(
-        const NVHwModeViewPortEvo *pViewPort)
-{
-    return (pViewPort->out.width != pViewPort->in.width) ||
-           (pViewPort->out.height != pViewPort->in.height);
-}
-
 enum nvKmsPixelDepth {
     NVKMS_PIXEL_DEPTH_18_444,
     NVKMS_PIXEL_DEPTH_24_444,
     NVKMS_PIXEL_DEPTH_30_444,
-    NVKMS_PIXEL_DEPTH_20_422,
+    NVKMS_PIXEL_DEPTH_36_444,
     NVKMS_PIXEL_DEPTH_16_422,
+    NVKMS_PIXEL_DEPTH_20_422,
+    NVKMS_PIXEL_DEPTH_24_422,
 };
 
 enum nvKmsTimingsProtocol {
-    NVKMS_PROTOCOL_DAC_RGB,
-
     NVKMS_PROTOCOL_SOR_SINGLE_TMDS_A,
     NVKMS_PROTOCOL_SOR_SINGLE_TMDS_B,
     NVKMS_PROTOCOL_SOR_DUAL_TMDS,
@@ -1465,6 +1457,12 @@ typedef struct _NVDscInfoEvoRec {
     enum NVDscInfoEvoType type;
 } NVDscInfoEvoRec;
 
+enum NvKmsCurrentVrrType {
+    NVKMS_VRR_TYPE_NONE = 0,
+    NVKMS_VRR_TYPE_GAMING,
+    NVKMS_VRR_TYPE_MEDIA
+};
+
 /*
  * This structure defines all of the values necessary to program mode timings
  * on EVO hardware.
@@ -1476,10 +1474,8 @@ typedef struct _NVHwModeTimingsEvo {
     struct NvKmsPoint rasterSyncEnd;
     struct NvKmsPoint rasterBlankEnd;
     struct NvKmsPoint rasterBlankStart;
-    NvU32 rasterVertBlank2Start;
-    NvU32 rasterVertBlank2End;
 
-    NvU32 pixelClock; /* in kHz */
+    NvU64 pixelClockHz;
     enum nvKmsTimingsProtocol protocol;
     /*
      * yuv420Mode reflects whether this mode requires YUV 4:2:0 decimation into
@@ -1501,7 +1497,6 @@ typedef struct _NVHwModeTimingsEvo {
     /* *SyncPol is TRUE if negative */
     NvBool hSyncPol   : 1;
     NvBool vSyncPol   : 1;
-    NvBool interlaced : 1;
     NvBool doubleScan : 1;
     /*
      * hdmi3D reflects whether this mode is a HDMI 3D frame packed mode. True
@@ -1509,11 +1504,11 @@ typedef struct _NVHwModeTimingsEvo {
      * If true, then pixelClock is doubled.
      */
     NvBool hdmi3D     : 1;
-
+    NvBool dscPassThrough : 1;
     struct {
         /* The vrr type for which this mode is adjusted. */
-        enum NvKmsDpyVRRType type;
-        NvU32 timeoutMicroseconds;
+        enum NvKmsCurrentVrrType type;
+        NvU32 minRefreshRate;
     } vrr;
 
     NVHwModeViewPortEvo viewPort;
@@ -1522,7 +1517,8 @@ typedef struct _NVHwModeTimingsEvo {
 static inline NvBool nvIsAdaptiveSyncDpyVrrType(enum NvKmsDpyVRRType type)
 {
     return ((type == NVKMS_DPY_VRR_TYPE_ADAPTIVE_SYNC_DEFAULTLISTED) ||
-            (type == NVKMS_DPY_VRR_TYPE_ADAPTIVE_SYNC_NON_DEFAULTLISTED));
+            (type == NVKMS_DPY_VRR_TYPE_ADAPTIVE_SYNC_NON_DEFAULTLISTED) ||
+            (type == NVKMS_DPY_VRR_TYPE_GSYNC_V2));
 }
 
 static inline NvBool nvIsGsyncDpyVrrType(enum NvKmsDpyVRRType type)
@@ -1530,10 +1526,15 @@ static inline NvBool nvIsGsyncDpyVrrType(enum NvKmsDpyVRRType type)
     return (type == NVKMS_DPY_VRR_TYPE_GSYNC);
 }
 
+static inline NvBool nvIsGsyncV2DpyVrrType(enum NvKmsDpyVRRType type)
+{
+    return (type == NVKMS_DPY_VRR_TYPE_GSYNC_V2);
+}
+
 static inline NvU64 nvEvoFrametimeUsFromTimings(const NVHwModeTimingsEvo *pTimings)
 {
     NvU64 pixelsPerFrame = pTimings->rasterSize.x * pTimings->rasterSize.y;
-    NvU64 pixelsPerSecond = KHzToHz(pTimings->pixelClock);
+    NvU64 pixelsPerSecond = pTimings->pixelClockHz;
     NvU64 framesPerSecond = pixelsPerSecond / pixelsPerFrame;
 
     return 1000000ULL / framesPerSecond;
@@ -1546,13 +1547,7 @@ static inline NvU16 nvEvoVisibleWidth(const NVHwModeTimingsEvo *pTimings)
 
 static inline NvU16 nvEvoVisibleHeight(const NVHwModeTimingsEvo *pTimings)
 {
-    /* rasterVertBlank2{Start,End} should only be != 0 for interlaced modes. */
-    nvAssert(pTimings->interlaced ||
-             ((pTimings->rasterVertBlank2Start == 0) &&
-              (pTimings->rasterVertBlank2End == 0)));
-
-    return pTimings->rasterBlankStart.y - pTimings->rasterBlankEnd.y +
-           pTimings->rasterVertBlank2Start - pTimings->rasterVertBlank2End;
+    return pTimings->rasterBlankStart.y - pTimings->rasterBlankEnd.y;
 }
 
 /*
@@ -1690,6 +1685,8 @@ typedef struct _NVConnectorEvoRec {
 
     NvEldCase audioDevEldCase[NV_MAX_AUDIO_DEVICE_ENTRIES];
 
+    NvU8 cpTopology[NVKMS_HDCP_TOPOLOGY_SIZE];
+
     NvBool isHdmiEnabled;
 } NVConnectorEvoRec;
 
@@ -1734,7 +1731,7 @@ typedef struct _NVDpLibIsModePossibleParamsRec {
     struct {
         NvU32 displayId;
         NVDpyIdList dpyIdList;
-        enum NvKmsDpyAttributeCurrentColorSpaceValue colorSpace;
+        enum NvKmsDpyAttributeCurrentColorFormatValue colorFormat;
         enum NvKmsDpyAttributeColorBpcValue colorBpc;
         const struct NvKmsModeValidationParams *pModeValidationParams;
         const NVHwModeTimingsEvo *pTimings;
@@ -1751,26 +1748,24 @@ typedef struct _NVDpyAttributeCurrentDitheringConfigRec {
 
 typedef struct __NVDpyAttributeColorRec {
     /*
-     * For both colorSpace and colorRange, the value for
-     * NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_{SPACE,RANGE} sent by the client is
-     * stored in NVDpyEvoRec::requestedColor(Space, Range}. The structure stores
-     * the actual color space and color range in use.
+     * For both colorFormat and colorRange, the value for
+     * NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT sent by the client is
+     * stored in NVDpyEvoRec::requestedColorFormat. The structure stores
+     * the actual color format and color range in use.
      *
-     * nvChooseCurrentColorSpaceAndRangeEvo() chooses the actual color
-     * space, color bpc, and color range, for a dpy.  It sets colorBpc
+     * nvChooseCurrentColorFormatAndRangeEvo() chooses the actual color
+     * format, color bpc, and color range, for a dpy.  It sets colorBpc
      * to the max bpc supported by the given dpy.
      *
      * Since YUV444 mode only allows limited color range, changes to the
-     * current color space may trigger changes to the current color
-     * range (see nvChooseCurrentColorSpaceAndRangeEvo()).
+     * current color format may trigger changes to the current color
+     * range (see nvChooseCurrentColorFormatAndRangeEvo()).
      *
      * For SW YUV420 mode, these values are ignored in
      * HEAD_SET_PROCAMP and applied in the headSurface composite shader.
      *
-     * XXX Rename NvKmsDpyAttributeCurrentColorSpaceValue to
-     * NvKmsDpyAttributeCurrentFormatValue.
      */
-    enum NvKmsDpyAttributeCurrentColorSpaceValue format;
+    enum NvKmsDpyAttributeCurrentColorFormatValue format;
     enum NvKmsDpyAttributeColorBpcValue bpc;
     enum NvKmsDpyAttributeColorRangeValue range;
 
@@ -1789,15 +1784,6 @@ typedef struct __NVAttributesSetEvoRec {
 
     NVDpyAttributeCurrentDitheringConfig dithering;
 
-#define NV_EVO_IMAGE_SHARPENING_MIN 0
-#define NV_EVO_IMAGE_SHARPENING_MAX 255
-#define NV_EVO_IMAGE_SHARPENING_DEFAULT 127
-
-    struct {
-        NvBool available;
-        NvU32 value;
-    } imageSharpening;
-
     enum NvKmsDpyAttributeDigitalSignalValue digitalSignal;
 
     NvU8 numberOfHardwareHeadsUsed;
@@ -1807,16 +1793,13 @@ typedef struct __NVAttributesSetEvoRec {
     (NVAttributesSetEvoRec) {                                             \
         .dvc =        NV_EVO_DVC_DEFAULT,                                 \
         .color = {                                                        \
-            .format = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_RGB,       \
+            .format = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB,      \
             .range = NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_FULL,               \
         },                                                                \
         .dithering = {                                                    \
             .enabled = FALSE,                                             \
             .mode    = NV_KMS_DPY_ATTRIBUTE_CURRENT_DITHERING_MODE_NONE,  \
             .depth   = NV_KMS_DPY_ATTRIBUTE_CURRENT_DITHERING_DEPTH_NONE, \
-        },                                                                \
-        .imageSharpening = {                                              \
-            .value = NV_EVO_IMAGE_SHARPENING_DEFAULT,                     \
         },                                                                \
         .numberOfHardwareHeadsUsed = 0,                                   \
     }
@@ -1838,9 +1821,37 @@ typedef struct _NVDispHeadAudioStateEvoRec {
     NvBool enabled         : 1;
 } NVDispHeadAudioStateEvoRec;
 
+typedef enum {
+    NV_EVO_INFOFRAME_TRANSMIT_FREQUENCY_EVERY_FRAME,
+    NV_EVO_INFOFRAME_TRANSMIT_FREQUENCY_INIT =
+        NV_EVO_INFOFRAME_TRANSMIT_FREQUENCY_EVERY_FRAME,
+    NV_EVO_INFOFRAME_TRANSMIT_FREQUENCY_SINGLE_FRAME,
+} NvEvoInfoFrameTransmitFrequency;
+
+typedef struct {
+    NvEvoInfoFrameTransmitFrequency frequency;
+    NvU8 curFid;
+    NvU8 newFid;
+    NvU8 activeSlot;
+    NvBool curFlipSynchronized;
+    NvBool newFlipSynchronized;
+    NvBool curEnabled;
+    NvBool newEnabled;
+} NvEvoInfoFrameTransmitControl;
+
+
+typedef struct {
+    NvEvoInfoFrameTransmitControl videoInfoframeTransmitCtrl;
+    NvEvoInfoFrameTransmitControl vendorSpecificInfoframeTransmitCtrl;
+    NvEvoInfoFrameTransmitControl hdrStaticMetadataTransmitCtrl;
+} NvEvoInfoframeFlipState;
+
 typedef struct _NVDispHeadInfoFrameStateEvoRec {
     NVT_VIDEO_INFOFRAME_CTRL ctrl;
+    NVT_VENDOR_SPECIFIC_INFOFRAME_CTRL vendorSpecificCtrl;
+    NVT_EXTENDED_METADATA_PACKET_INFOFRAME_CTRL empCtrl;
     NvBool hdTimings;
+    NvEvoInfoframeFlipState flipState;
 } NVDispHeadInfoFrameStateEvoRec;
 
 typedef enum _NVEvoMergeMode {
@@ -1878,15 +1889,14 @@ typedef struct _NVDispHeadStateEvoRec {
 
     NvU32 displayRate;
 
-    /*! Cached, to preserve across modesets. */
-    struct NvKmsModeValidationParams modeValidationParams;
-
     /*
      * For Turing and newer, enable display composition bypass mode.
      *
      * This is intended to be used by console restore to avoid bug 2168873.
      */
     NvBool bypassComposition        : 1;
+
+    NvBool postcompColorPassthrough : 1;
 
     struct {
         NVT_COLOR_FORMAT colorFormat;
@@ -1930,11 +1940,18 @@ typedef struct _NVDispHeadStateEvoRec {
         struct NvKmsHDRStaticMetadata staticMetadata;
     } hdrInfoFrame;
 
+    struct NvKmsHdmiVsifMetadata hdmiVsifMetadata;
+
     struct {
         NVSurfaceEvoPtr pCurrSurface;
         NvBool outputLutEnabled : 1;
         NvBool baseLutEnabled   : 1;
     } lut;
+
+    struct {
+        NvU64 targetVTotal;
+        NvU16 targetFraction;
+    } vrr;
 
     /*
      * The api head can be mapped onto the N harware heads, a frame presented
@@ -1966,13 +1983,25 @@ typedef struct _NVDispApiHeadStateEvoRec {
      */
     NvU32 hwHeadsMask;
 
+    /*! Cached, to preserve across modesets. */
+    struct NvKmsModeValidationParams modeValidationParams;
+
+
     NVDpyIdList activeDpys; /* Empty if the head is not active */
     NVAttributesSetEvoRec attributes;
 
     enum NvKmsOutputTf tf;
 
     NvBool hdrInfoFrameOverride;
+    NvBool hdmiVsifMetadataEnabled;
     NvU32 hdrStaticMetadataLayerMask;
+
+    /*
+     * Requested ALLM enable mode for this api head.
+     * Set from the flip/modeset path and read by nvUpdateHdmiInfoFrames()
+     * to compute the effective ALLM bit in the HF-VSIF infoframe.
+     */
+    enum NvKmsAllmMode allmMode;
 
     /*
      * Hardware timings which are split across hardware heads.
@@ -1992,15 +2021,18 @@ typedef struct _NVDispApiHeadStateEvoRec {
 
     struct NvKmsPoint viewPortPointIn;
 
+    NvU8 coreFid;
+
     NVDispHeadInfoFrameStateEvoRec infoFrame;
 
     /*
-     * Each head can have up to NVKMS_MAX_VBLANK_SYNC_OBJECTS_PER_HEAD
-     * programmable Core semaphores.
+     * Each head has NVKMS_MAX_RG_SEMAPHORES_PER_HEAD (6) programmable
+     * RG semaphores. We use 5 for vblank sync objects (syncpoints) and
+     * reserve 1 for vblank interrupt (see rgSemaInfo below).
      *
      * The numVblankSyncObjectsCreated will ideally always be equal to
      * NVKMS_MAX_VBLANK_SYNC_OBJECTS_PER_HEAD, but could be lower if errors
-     * occured during syncpt allocation in nvRMSetupEvoCoreChannel().
+     * occurred during syncpt allocation in nvRMSetupEvoCoreChannel().
      */
     NvU8 numVblankSyncObjectsCreated;
     NVVblankSyncObjectRec vblankSyncObjects[NVKMS_MAX_VBLANK_SYNC_OBJECTS_PER_HEAD];
@@ -2013,6 +2045,25 @@ typedef struct _NVDispApiHeadStateEvoRec {
     NvU32 rmVBlankCallbackHandle;
 
     NvBool hs10bpcHint : 1;
+
+    /*
+     * Hardware provides NVKMS_MAX_RG_SEMAPHORES_PER_HEAD (6) programmable
+     * RG semaphores per head. We allocate them as follows:
+     *  - 5 semaphores for vblank sync objects (defined as
+     *    NVKMS_MAX_VBLANK_SYNC_OBJECTS_PER_HEAD in nvkms-api.h)
+     *  - 1 semaphore reserved for vblank interrupt (timestamp + interrupt)
+     *
+     * Reserve last RG semaphore per head for vblank interrupt purpose.
+     */
+#define NVKMS_MAX_RG_SEMAPHORES_PER_HEAD  6
+#define NVKMS_VBLANK_INTR_SEMAPHORE_INDEX (NVKMS_MAX_RG_SEMAPHORES_PER_HEAD - 1)
+
+    struct {
+        NvU64 triggerToActiveOffsetNs; /* Offset from RG trigger to first active line (nanoseconds) */
+        NvBool configured : 1;
+    } rgSemaInfo;
+
+    NvBool postcompColorPassthrough : 1;
 } NVDispApiHeadStateEvoRec;
 
 typedef struct _NVDispVblankApiHeadState {
@@ -2020,8 +2071,15 @@ typedef struct _NVDispVblankApiHeadState {
     NvU64 vblankCount;
 
     /*
+     * The vblank callback lists for NV9010_VBLANK_CALLBACK, backed by
+     * LAST_DATA interrupt.
+     *
      * All entries in vblankCallbackList[0] get called before any entries in
      * vblankCallbackList[1].
+     *
+     * NOTE: This is separate from NVDispEvoRec::rgInterruptCallbackList and
+     * cannot currently be unified. See rgInterruptCallbackList documentation
+     * for details.
      */
     NVListRec vblankCallbackList[2];
 
@@ -2037,8 +2095,12 @@ typedef struct _NVDispEvoRec {
     NVDevEvoPtr pDevEvo;
     NvU32      hotplugEventHandle;
     NvU32      DPIRQEventHandle;
+    NvU32      HDMIFRLRetrainEventHandle;
+    NvU32      cpEventHandle;
     NVOS10_EVENT_KERNEL_CALLBACK_EX rmHotplugCallback;
     NVOS10_EVENT_KERNEL_CALLBACK_EX rmDPIRQCallback;
+    NVOS10_EVENT_KERNEL_CALLBACK_EX rmHDMIFRLRetrainCallback;
+    NVOS10_EVENT_KERNEL_CALLBACK_EX rmCpCallback;
 
     NVDispHeadStateEvoRec headState[NVKMS_MAX_HEADS_PER_DISP];
     NVDispApiHeadStateEvoRec apiHeadState[NVKMS_MAX_HEADS_PER_DISP];
@@ -2141,6 +2203,35 @@ typedef struct _NVDispEvoRec {
     NvBool dpAuxLoggingEnabled;
 
     struct nvkms_backlight_device *backlightDevice;
+
+    /*
+     * Per-API-head RG semaphore callback lists for vblank interrupts with
+     * precise timestamp tracking. This uses RG (Raster Generator) semaphore
+     * which provides deterministic, regular interrupt positioning within each
+     * frame, making it suitable for vblank timestamp use cases on Ampere+.
+     *
+     * For pre-Ampere dGPU platforms that require vblank timestamp support,
+     * RG_LINE_CALLBACK may be used in limited cases. Note that:
+     * - RG_LINE_CALLBACK is NOT planned for use on all dGPU platforms
+     * - It does not provide hardware timestamps
+     *
+     * NOTE: This is separate from NVDispVblankApiHeadState::vblankCallbackList
+     * (which uses LAST_DATA interrupt via NV9010_VBLANK_CALLBACK) and cannot
+     * currently be unified because:
+     * - rgInterruptCallbackList uses RG semaphore for precise positioning but
+     *   requires Ampere+ (RG semaphore not available on pre-Ampere)
+     * - Existing clients rely on vblankCallbackList behavior and cannot be
+     *   easily migrated
+     *
+     * TODO: Investigate unifying these callback mechanisms once all platforms
+     * can support a common solution.
+     *
+     * Indexed by apiHead.
+     */
+    NVListRec rgInterruptCallbackList[NVKMS_MAX_HEADS_PER_DISP];
+    /* Cross-head RG semaphore event notification (shared by all API heads) */
+    NvU32 rmRgInterruptCallbackHandle;
+    NVOS10_EVENT_KERNEL_CALLBACK_EX rgInterruptEventCallback;
 } NVDispEvoRec;
 
 static inline NvU32 GetNextHwHead(NvU32 hwHeadsMask, const NvU32 prevHwHead)
@@ -2184,16 +2275,10 @@ static inline NvU32 nvGetPrimaryHwHead(const NVDispEvoRec *pDispEvo,
             NV_INVALID_HEAD;
 }
 
-typedef enum {
-    NV_EVO_PASSIVE_DP_DONGLE_UNUSED,
-    NV_EVO_PASSIVE_DP_DONGLE_DP2DVI,
-    NV_EVO_PASSIVE_DP_DONGLE_DP2HDMI_TYPE_1,
-    NV_EVO_PASSIVE_DP_DONGLE_DP2HDMI_TYPE_2,
-} NVEvoPassiveDpDongleType;
-
 typedef struct NVEdidRec {
     NvU8 *buffer;
     size_t length;
+    NvBool isNativeDID;
 } NVEdidRec, *NVEdidPtr;
 
 typedef struct _NVParsedEdidEvoRec {
@@ -2213,6 +2298,18 @@ typedef struct _NVVBlankCallbackRec {
     void *pUserData;
     NvU32 apiHead;
 } NVVBlankCallbackRec;
+
+typedef void (*NVRgInterruptCallbackProc)(NvU64 clientData,
+                                          NvU64 timestamp);
+
+typedef struct _NVRgInterruptCallbackRec {
+    NVListRec rgInterruptCallbackListEntry;
+    NVRgInterruptCallbackProc pCallback;
+    NvU32 apiHead;
+    NvU64 param;
+    NVDispEvoPtr pDispEvo;
+} NVRgInterruptCallbackRec;
+
 
 typedef void (*NVRgLine1CallbackProc)(NVDispEvoRec *pDispEvo,
                                       const NvU32 head,
@@ -2246,7 +2343,16 @@ typedef struct _NVDpyEvoRec {
 
     /* whether the connected dpy is HDMI capable */
     NvBool      hdmiCapable              : 1;
+
+    /* whether the connected dpy advertises ALLM support in EDID */
+    NvBool      allmCapable              : 1;
     NvBool      isVrHmd                  : 1;
+
+    /* 
+     * whether the dpy was hotplugged since the last
+     * call to NVKMS_IOCTL_QUERY_DPY_DYNAMIC_DATA
+     */
+    NvBool      hotplugged               : 1;
 
     /*
      * Maximum single link and total allowed pixel clock.  This is first
@@ -2262,7 +2368,7 @@ typedef struct _NVDpyEvoRec {
 
     NVDpyAttributeRequestedDitheringConfig requestedDithering;
 
-    enum NvKmsDpyAttributeRequestedColorSpaceValue requestedColorSpace;
+    enum NvKmsDpyAttributeRequestedColorFormatValue requestedColorFormat;
     enum NvKmsDpyAttributeColorRangeValue requestedColorRange;
 
     NVAttributesSetEvoRec currentAttributes;
@@ -2299,6 +2405,8 @@ typedef struct _NVDpyEvoRec {
     struct {
         HDMI_SRC_CAPS srcCaps;
         HDMI_SINK_CAPS sinkCaps;
+        NvBool reassessFrlLinkCaps             : 1;
+        NvU8 scdcSrcTestConfig;
     } hdmi;
 
     struct {
@@ -2572,6 +2680,15 @@ static inline NvBool nvIs3DVisionStereoEvo(const enum NvKmsStereoMode stereo)
             stereo == NVKMS_STEREO_NVIDIA_3D_VISION_PRO);
 }
 
+static inline NvBool nvGetPreferHdmiFrlMode(
+    const NVDevEvoRec *pDevEvo,
+    const struct NvKmsModeValidationParams *pParams)
+{
+    const NvBool preferHDMIFrlMode =
+        !!(pParams->overrides & NVKMS_MODE_VALIDATION_PREFER_HDMI_FRL_MODE);
+    return preferHDMIFrlMode;
+}
+
 /*
  * Utility macro for iterating over all head bits set in a head bit mask
  */
@@ -2825,7 +2942,7 @@ struct _NVSurfaceEvoRec {
     NvU64 rmRefCnt;
     NvU64 structRefCnt;
 
-#if NVKMS_PROCFS_ENABLE
+#if NVKMS_PROCFS_OBJECT_DUMP
     NvBool procFsFlag;
 #endif
 
@@ -2837,6 +2954,9 @@ struct _NVSurfaceEvoRec {
 
     /* Keep track of prefetched surfaces. */
     NvU32 difrLastPrefetchPass;
+
+    /* Map memory allocation into display GPU's IOMMU space */
+    NvBool mapToDisplayRm;
 };
 
 typedef struct _NVDeferredRequestFifoRec {
@@ -2988,13 +3108,6 @@ typedef struct _CRC32NotifierCrcOut {
 
 } CRC32NotifierCrcOut;
 
-typedef enum {
-    NV_EVO_INFOFRAME_TRANSMIT_CONTROL_EVERY_FRAME,
-    NV_EVO_INFOFRAME_TRANSMIT_CONTROL_INIT =
-        NV_EVO_INFOFRAME_TRANSMIT_CONTROL_EVERY_FRAME,
-    NV_EVO_INFOFRAME_TRANSMIT_CONTROL_SINGLE_FRAME,
-} NvEvoInfoFrameTransmitControl;
-
 typedef const struct _nv_evo_hal {
     void (*SetRasterParams)     (NVDevEvoPtr pDevEvo, int head,
                                  const NVHwModeTimingsEvo *pTimings,
@@ -3032,7 +3145,6 @@ typedef const struct _nv_evo_hal {
     void (*IsModePossible)      (NVDispEvoPtr,
                                  const NVEvoIsModePossibleDispInput *,
                                  NVEvoIsModePossibleDispOutput *);
-    void (*PrePostIMP)          (NVDispEvoPtr, NvBool isPre);
     void (*SetNotifier)         (NVDevEvoRec *pDevEvo,
                                  const NvBool notify,
                                  const NvBool awaken,
@@ -3059,7 +3171,6 @@ typedef const struct _nv_evo_hal {
                                  NVEvoUpdateState *updateState,
                                  NvBool bypassComposition);
     void (*SetOutputScaler)     (const NVDispEvoRec *pDispEvo, const NvU32 head,
-                                 const NvU32 imageSharpeningValue,
                                  NVEvoUpdateState *updateState);
     void (*SetViewportPointIn)  (NVDevEvoPtr pDevEvo, const int head,
                                  NvU16 x, NvU16 y,
@@ -3129,14 +3240,12 @@ typedef const struct _nv_evo_hal {
                                  const enum nvKmsTimingsProtocol protocol,
                                  const NvU32       orIndex,
                                  NvU32             head,
-                                 NvU32             sd,
                                  NVEvoUpdateState *updateState /* out */);
     void (*StopCRC32Capture)    (NVDevEvoPtr       pDevEvo,
                                  NvU32             head,
                                  NVEvoUpdateState *updateState /* out */);
     NvBool (*QueryCRC32)        (NVDevEvoPtr       pDevEvo,
                                  NVEvoDmaPtr       pDma,
-                                 NvU32             sd,
                                  NvU32             entry_count,
                                  CRC32NotifierCrcOut *crc32 /* out */,
                                  NvU32            *numCRC32    /* out */);
@@ -3157,15 +3266,11 @@ typedef const struct _nv_evo_hal {
                                  const enum nvKmsPixelDepth pixelDepth);
 
     void (*EnableMidFrameAndDWCFWatermark)(NVDevEvoPtr pDevEvo,
-                                           NvU32 sd,
                                            NvU32 head,
                                            NvBool enable,
                                            NVEvoUpdateState *pUpdateState);
 
     NvU32 (*GetActiveViewportOffset)(NVDispEvoRec *pDispEvo, NvU32 head);
-
-    void (*ClearSurfaceUsage)   (NVDevEvoPtr pDevEvo,
-                                 NVSurfaceEvoPtr pSurfaceEvo);
 
     NvBool (*ComputeWindowScalingTaps)(const NVDevEvoRec *pDevEvo,
                                        const NVEvoChannel *pChannel,
@@ -3177,19 +3282,26 @@ typedef const struct _nv_evo_hal {
                          const NvU32 head,
                          const NVEvoMergeMode mode,
                          NVEvoUpdateState* pUpdateState);
+    void (*SendHdmiVrrVtem)(NVDevEvoRec *pDevEvo,
+                            const NvU32 head,
+                            NVT_EXTENDED_METADATA_PACKET_INFOFRAME_CTRL *pEmpCtrl,
+                            NVEvoUpdateState *updateState);
     void (*SendHdmiInfoFrame)(const NVDispEvoRec *pDispEvo,
                               const NvU32 head,
-                              const NvEvoInfoFrameTransmitControl transmitCtrl,
+                              const NvEvoInfoFrameTransmitControl *transmitCtrl,
                               const NVT_INFOFRAME_HEADER *pInfoFrameHeader,
                               const NvU32 infoFrameSize,
                               NvBool needChecksum);
     void (*DisableHdmiInfoFrame)(const NVDispEvoRec *pDispEvo,
                                  const NvU32 head,
+                                 const NvEvoInfoFrameTransmitControl *transmitCtrl,
                                  const NvU8 nvtInfoFrameType);
     void (*SendDpInfoFrameSdp)(const NVDispEvoRec *pDispEvo,
                                const NvU32 head,
-                               const NvEvoInfoFrameTransmitControl transmitCtrl,
+                               const NvEvoInfoFrameTransmitControl *transmitCtrl,
                                const DPSDP_DESCRIPTOR *sdp);
+    void (*DisableAdaptiveSyncSdp)(const NVDispEvoRec *pDispEvo,
+                                   const NvU32 head);
     void (*SetDpVscSdp)(const NVDispEvoRec *pDispEvo,
                         const NvU32 head,
                         const DPSDP_DP_VSC_SDP_DESCRIPTOR *sdp,
@@ -3206,7 +3318,8 @@ typedef const struct _nv_evo_hal {
                                      NVSurfaceDescriptor *pSurfaceDesc,
                                      NvU32 memoryHandle,
                                      NvU32 localCtxDmaFlags,
-                                     NvU64 limit);
+                                     NvU64 limit,
+                                     NvBool mapToDisplayRm);
 
     void (*FreeSurfaceDescriptor) (NVDevEvoPtr pDevEvo,
                                    NvU32 deviceHandle,
@@ -3256,32 +3369,33 @@ typedef const struct _nv_evo_hal {
                                                      const NVSurfaceDescriptor *pSurfaceDesc,
                                                      NvU32 semaphoreOffset,
                                                      NvU32 ctrlVal);
+    void (*SetCoreFid)  (NVDispEvoPtr pDispEvo,
+                         const NvU32 apiHead,
+                         NVEvoUpdateState *pUpdateState);
 
+    void (*SetupVBlankRgSemaphoreInterrupt) (NVDispEvoPtr pDispEvo,
+                                             NvU32 head,
+                                             NvU16 rasterLine,
+                                             NVSurfaceDescriptor *pSurfaceDesc,
+                                             NVEvoUpdateState *pUpdateState);
+
+    void (*SetVTotalAndFraction) (NVDevEvoPtr pDevEvo,
+                                  NvU32 head,
+                                  const NVHwModeTimingsEvo *pTimings,
+                                  NvU64 targetVTotal,
+                                  NvU32 targetFraction,
+                                  NVEvoUpdateState *updateState);
     struct {
-        NvU32 supportsNonInterlockedUsageBoundsUpdate   :1;
-        NvU32 supportsDisplayRate                       :1;
-        NvU32 supportsFlipLockRGStatus                  :1;
-        NvU32 needDefaultLutSurface                     :1;
-        NvU32 hasUnorm16OLUT                            :1;
-        NvU32 supportsImageSharpening                   :1;
-        NvU32 supportsHDMIVRR                           :1;
-        NvU32 supportsCoreChannelSurface                :1;
         NvU32 supportsHDMIFRL                           :1;
         NvU32 supportsSetStorageMemoryLayout            :1;
         NvU32 supportsIndependentAcqRelSemaphore        :1;
-        NvU32 supportsCoreLut                           :1;
-        NvU32 supportsSynchronizedOverlayPositionUpdate :1;
         NvU32 supportsVblankSyncObjects                 :1;
-        NvU32 requiresScalingTapsInBothDimensions       :1;
         NvU32 supportsMergeMode                         :1;
         NvU32 supportsHDMI10BPC                         :1;
         NvU32 supportsDPAudio192KHz                     :1;
-        NvU32 supportsInputColorSpace                   :1;
-        NvU32 supportsInputColorRange                   :1;
+        NvU32 supportsYCbCr422OverHDMIFRL               :1;
+        NvU32 supportsColorPassthrough                  :1;
 
-        NvU32 supportedDitheringModes;
-        size_t impStructSize;
-        NVEvoScalerTaps minScalerTaps;
         NvU64 xEmulatedSurfaceMemoryFormats;
     } caps;
 } NVEvoHAL, *NVEvoHALPtr;
@@ -3289,9 +3403,9 @@ typedef const struct _nv_evo_hal {
 typedef const struct _nv_evo_cursor_hal {
     NvU32 klass;
 
-    void (*MoveCursor)          (NVDevEvoPtr, NvU32 sd, NvU32 head,
+    void (*MoveCursor)          (NVDevEvoPtr, NvU32 head,
                                  NvS16 x, NvS16 y);
-    void (*ReleaseElv)          (NVDevEvoPtr, NvU32 sd, NvU32 head);
+    void (*ReleaseElv)          (NVDevEvoPtr, NvU32 head);
 
     struct {
         NvU16 maxSize;
@@ -3301,10 +3415,6 @@ typedef const struct _nv_evo_cursor_hal {
 NvU32 nvEvoGetHeadSetStoragePitchValue(const NVDevEvoRec *pDevEvo,
                                        enum NvKmsSurfaceMemoryLayout layout,
                                        NvU32 pitch);
-
-NvBool nvEvoGetHeadSetControlCursorValue90(const NVDevEvoRec *pDevEvo,
-                                           const NVSurfaceEvoRec *pSurfaceEvo,
-                                           NvU32 *pValue);
 
 static inline NvBool nvEvoScalingUsageBoundsEqual(
     const struct NvKmsScalingUsageBounds *a,

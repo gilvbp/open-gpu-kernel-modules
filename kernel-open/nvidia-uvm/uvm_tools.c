@@ -1,5 +1,5 @@
 /*******************************************************************************
-    Copyright (c) 2016-2024 NVIDIA Corporation
+    Copyright (c) 2016-2025 NVIDIA Corporation
 
     Permission is hereby granted, free of charge, to any person obtaining a copy
     of this software and associated documentation files (the "Software"), to
@@ -34,7 +34,6 @@
 #include "uvm_va_range.h"
 #include "uvm_push.h"
 #include "uvm_forward_decl.h"
-#include "uvm_range_group.h"
 #include "uvm_mem.h"
 #include "nv_speculation_barrier.h"
 
@@ -124,7 +123,6 @@ typedef struct
     NvU64 end_timestamp_cpu;
     NvU64 *start_timestamp_gpu_addr;
     NvU64 start_timestamp_gpu;
-    NvU64 range_group_id;
 } block_migration_data_t;
 
 // This object represents a specific pending migration within a VA block
@@ -306,8 +304,10 @@ static NV_STATUS map_user_pages(NvU64 user_va, NvU64 size, void **addr, struct p
     }
 
     *addr = vmap(*pages, num_pages, VM_MAP, PAGE_KERNEL);
-    if (*addr == NULL)
+    if (*addr == NULL) {
+        status = NV_ERR_NO_MEMORY;
         goto fail;
+    }
 
     return NV_OK;
 
@@ -839,12 +839,12 @@ static void record_cpu_fault(UvmEventCpuFaultInfo *info, uvm_perf_event_data_t *
     info->cpuId = event_data->fault.cpu.cpu_num;
 }
 
-static void uvm_tools_record_fault(uvm_perf_event_t event_id, uvm_perf_event_data_t *event_data)
+static void uvm_tools_record_fault(uvm_va_space_t *va_space,
+                                   uvm_perf_event_t event_id,
+                                   uvm_perf_event_data_t *event_data)
 {
-    uvm_va_space_t *va_space = event_data->fault.space;
-
     UVM_ASSERT(event_id == UVM_PERF_EVENT_FAULT);
-    UVM_ASSERT(event_data->fault.space);
+    UVM_ASSERT(va_space);
 
     uvm_assert_rwsem_locked(&va_space->lock);
     uvm_assert_rwsem_locked(&va_space->perf_events.lock);
@@ -949,7 +949,6 @@ static void record_migration_events(void *args)
             info->dstIndex          = uvm_parent_id_value_from_processor_id(block_mig->dst);
             info->beginTimeStamp    = block_mig->start_timestamp_cpu;
             info->endTimeStamp      = block_mig->end_timestamp_cpu;
-            info->rangeGroupId      = block_mig->range_group_id;
             info->address           = mig->address;
             info->migratedBytes     = mig->bytes;
             info->beginTimeStampGpu = gpu_timestamp;
@@ -972,7 +971,6 @@ static void record_migration_events(void *args)
             info->dstNid            = block_mig->dst_nid;
             info->beginTimeStamp    = block_mig->start_timestamp_cpu;
             info->endTimeStamp      = block_mig->end_timestamp_cpu;
-            info->rangeGroupId      = block_mig->range_group_id;
             info->address           = mig->address;
             info->migratedBytes     = mig->bytes;
             info->beginTimeStampGpu = gpu_timestamp;
@@ -1112,7 +1110,7 @@ static void on_replay_complete(void *ptr)
 
 }
 
-static UvmEventMigrationCause g_make_resident_to_tools_migration_cause[UVM_MAKE_RESIDENT_CAUSE_MAX] = {
+static UvmEventMigrationCause g_make_resident_to_tools_migration_cause[] = {
     [UVM_MAKE_RESIDENT_CAUSE_REPLAYABLE_FAULT]     = UvmEventMigrationCauseCoherence,
     [UVM_MAKE_RESIDENT_CAUSE_NON_REPLAYABLE_FAULT] = UvmEventMigrationCauseCoherence,
     [UVM_MAKE_RESIDENT_CAUSE_ACCESS_COUNTER]       = UvmEventMigrationCauseAccessCounters,
@@ -1120,13 +1118,13 @@ static UvmEventMigrationCause g_make_resident_to_tools_migration_cause[UVM_MAKE_
     [UVM_MAKE_RESIDENT_CAUSE_EVICTION]             = UvmEventMigrationCauseEviction,
     [UVM_MAKE_RESIDENT_CAUSE_API_TOOLS]            = UvmEventMigrationCauseInvalid,
     [UVM_MAKE_RESIDENT_CAUSE_API_MIGRATE]          = UvmEventMigrationCauseUser,
-    [UVM_MAKE_RESIDENT_CAUSE_API_SET_RANGE_GROUP]  = UvmEventMigrationCauseCoherence,
     [UVM_MAKE_RESIDENT_CAUSE_API_HINT]             = UvmEventMigrationCauseUser,
 };
 
-static void uvm_tools_record_migration_cpu_to_cpu(uvm_va_space_t *va_space,
-                                                  uvm_perf_event_data_t *event_data)
+static void uvm_tools_record_migration_cpu_to_cpu(uvm_va_space_t *va_space, uvm_perf_event_data_t *event_data)
 {
+    UVM_ASSERT(va_space);
+
     if (tools_is_event_enabled_v1(va_space, UvmEventTypeMigration)) {
         UvmEventEntry entry;
         UvmEventMigrationInfo *info = &entry.eventData.migration;
@@ -1140,16 +1138,9 @@ static void uvm_tools_record_migration_cpu_to_cpu(uvm_va_space_t *va_space,
         info->migratedBytes = event_data->migration.bytes;
         info->beginTimeStamp = event_data->migration.cpu_start_timestamp;
         info->endTimeStamp = NV_GETTIME();
-        info->migrationCause = event_data->migration.cause;
+        BUILD_BUG_ON(ARRAY_SIZE(g_make_resident_to_tools_migration_cause) != UVM_MAKE_RESIDENT_CAUSE_MAX);
+        info->migrationCause = g_make_resident_to_tools_migration_cause[event_data->migration.cause];
         info->rangeGroupId = UVM_RANGE_GROUP_ID_NONE;
-
-        // During evictions, it is not safe to uvm_range_group_range_find()
-        // because the va_space lock is not held.
-        if (event_data->migration.cause != UVM_MAKE_RESIDENT_CAUSE_EVICTION) {
-            uvm_range_group_range_t *range = uvm_range_group_range_find(va_space, event_data->migration.address);
-            if (range != NULL)
-                info->rangeGroupId = range->range_group->id;
-        }
 
         uvm_tools_record_event(va_space, &entry);
     }
@@ -1168,16 +1159,9 @@ static void uvm_tools_record_migration_cpu_to_cpu(uvm_va_space_t *va_space,
         info->migratedBytes = event_data->migration.bytes;
         info->beginTimeStamp = event_data->migration.cpu_start_timestamp;
         info->endTimeStamp = NV_GETTIME();
-        info->migrationCause = event_data->migration.cause;
+        BUILD_BUG_ON(ARRAY_SIZE(g_make_resident_to_tools_migration_cause) != UVM_MAKE_RESIDENT_CAUSE_MAX);
+        info->migrationCause = g_make_resident_to_tools_migration_cause[event_data->migration.cause];
         info->rangeGroupId = UVM_RANGE_GROUP_ID_NONE;
-
-        // During evictions, it is not safe to uvm_range_group_range_find()
-        // because the va_space lock is not held.
-        if (event_data->migration.cause != UVM_MAKE_RESIDENT_CAUSE_EVICTION) {
-            uvm_range_group_range_t *range = uvm_range_group_range_find(va_space, event_data->migration.address);
-            if (range != NULL)
-                info->rangeGroupId = range->range_group->id;
-        }
 
         uvm_tools_record_event_v2(va_space, &entry);
     }
@@ -1188,14 +1172,18 @@ static void uvm_tools_record_migration_cpu_to_cpu(uvm_va_space_t *va_space,
 // object in a call to block_copy_resident_pages_between have finished.
 // For CPU-to-CPU copies using memcpy, this event is notified when all of the
 // page copies does by block_copy_resident_pages have finished.
-static void uvm_tools_record_migration(uvm_perf_event_t event_id, uvm_perf_event_data_t *event_data)
+static void uvm_tools_record_migration(uvm_va_space_t *va_space,
+                                       uvm_perf_event_t event_id,
+                                       uvm_perf_event_data_t *event_data)
 {
     uvm_va_block_t *va_block = event_data->migration.block;
-    uvm_va_space_t *va_space = uvm_va_block_get_va_space(va_block);
 
+    UVM_ASSERT(va_space);
     UVM_ASSERT(event_id == UVM_PERF_EVENT_MIGRATION);
 
-    uvm_assert_mutex_locked(&va_block->lock);
+    if (va_block)
+        uvm_assert_mutex_locked(&va_block->lock);
+
     uvm_assert_rwsem_locked(&va_space->perf_events.lock);
     UVM_ASSERT(va_space->tools.enabled);
 
@@ -1216,6 +1204,7 @@ static void uvm_tools_record_migration(uvm_perf_event_t event_id, uvm_perf_event
                 mig->address = event_data->migration.address;
                 mig->bytes = event_data->migration.bytes;
                 mig->end_timestamp_gpu_addr = uvm_push_timestamp(event_data->migration.push);
+                BUILD_BUG_ON(ARRAY_SIZE(g_make_resident_to_tools_migration_cause) != UVM_MAKE_RESIDENT_CAUSE_MAX);
                 mig->cause = g_make_resident_to_tools_migration_cause[event_data->migration.cause];
 
                 list_add_tail(&mig->events_node, &block_mig->events);
@@ -1375,22 +1364,16 @@ void uvm_tools_test_hmm_split_invalidate(uvm_va_space_t *va_space)
     uvm_up_read(&va_space->tools.lock);
 }
 
-// This function is used as a begin marker to group all migrations within a VA
-// block that are performed in the same call to
-// block_copy_resident_pages_between. All of these are pushed to the same
-// uvm_push_t object, and will be notified in burst when the last one finishes.
-void uvm_tools_record_block_migration_begin(uvm_va_block_t *va_block,
-                                            uvm_push_t *push,
-                                            uvm_processor_id_t dst_id,
-                                            int dst_nid,
-                                            uvm_processor_id_t src_id,
-                                            int src_nid,
-                                            NvU64 start,
-                                            uvm_make_resident_cause_t cause)
+void uvm_tools_record_migration_begin(uvm_va_space_t *va_space,
+                                      uvm_push_t *push,
+                                      uvm_processor_id_t dst_id,
+                                      int dst_nid,
+                                      uvm_processor_id_t src_id,
+                                      int src_nid,
+                                      NvU64 start,
+                                      uvm_make_resident_cause_t cause,
+                                      uvm_api_range_type_t type)
 {
-    uvm_va_space_t *va_space = uvm_va_block_get_va_space(va_block);
-    uvm_range_group_range_t *range;
-
     // Calls from tools read/write functions to make_resident must not trigger
     // any migration
     UVM_ASSERT(cause != UVM_MAKE_RESIDENT_CAUSE_API_TOOLS);
@@ -1423,14 +1406,7 @@ void uvm_tools_record_block_migration_begin(uvm_va_block_t *va_block,
         block_mig->dst_nid = dst_nid;
         block_mig->src = src_id;
         block_mig->src_nid = src_nid;
-        block_mig->range_group_id = UVM_RANGE_GROUP_ID_NONE;
 
-        // During evictions, it is not safe to uvm_range_group_range_find() because the va_space lock is not held.
-        if (cause != UVM_MAKE_RESIDENT_CAUSE_EVICTION) {
-            range = uvm_range_group_range_find(va_space, start);
-            if (range != NULL)
-                block_mig->range_group_id = range->range_group->id;
-        }
         block_mig->va_space = va_space;
 
         INIT_LIST_HEAD(&block_mig->events);
@@ -2526,7 +2502,14 @@ static NV_STATUS tools_access_process_memory(uvm_va_space_t *va_space,
 
         // Make sure a CPU resident page has an up to date struct page pointer.
         if (uvm_va_block_is_hmm(block)) {
-            status = uvm_hmm_va_block_update_residency_info(block, mm, UVM_PAGE_ALIGN_DOWN(target_va_start), true);
+            // Verify the target address is writable. This isn't needed for
+            // managed ranges since those are always RW. If the target is a
+            // CoW mapping that will be broken below in the residency update.
+            if (is_write && !(block_context->hmm.vma->vm_flags & VM_WRITE)) {
+                status = NV_ERR_INSUFFICIENT_PERMISSIONS;
+                goto unlock_and_exit;
+            }
+            status = uvm_hmm_va_block_update_residency_info_unlocked(block, mm, UVM_PAGE_ALIGN_DOWN(target_va_start), true);
             if (status != NV_OK)
                 goto unlock_and_exit;
         }

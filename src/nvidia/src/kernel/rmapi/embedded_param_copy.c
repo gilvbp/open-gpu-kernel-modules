@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2018-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -34,7 +34,7 @@
 #include "ctrl/ctrl0080/ctrl0080gr.h"
 #include "ctrl/ctrl0080/ctrl0080gpu.h"
 #include "ctrl/ctrl0080/ctrl0080host.h"
-#include "ctrl/ctrl0080/ctrl0080msenc.h"
+#include "ctrl/ctrl0080/ctrl0080nvenc.h"
 #include "ctrl/ctrl0080/ctrl0080perf.h"
 #include "ctrl/ctrl2080/ctrl2080bus.h"
 #include "ctrl/ctrl2080/ctrl2080ce.h"
@@ -53,6 +53,7 @@
 #include "ctrl/ctrla0bc.h"
 #include "ctrl/ctrlb06f.h"
 #include "ctrl/ctrl83de.h"
+#include "ctrl/ctrla083.h"
 #ifdef USE_AMAPLIB
 #include "amap_v1.h"
 #endif
@@ -159,43 +160,13 @@ static NvBool _i2cTransactionCopyIn(RMAPI_PARAM_COPY *paramCopies, RmCtrlParams 
 static NV_STATUS i2cTransactionCopyOut(RMAPI_PARAM_COPY *paramCopies, RmCtrlParams *pRmCtrlParams)
 {
     NV_STATUS status = NV_OK;
-    NV402C_CTRL_I2C_TRANSACTION_PARAMS *pParams = (NV402C_CTRL_I2C_TRANSACTION_PARAMS*)pRmCtrlParams->pParams;
 
-    switch (pParams->transType)
+    (void)pRmCtrlParams;
+
+    status = rmapiParamsRelease(&paramCopies[0]);
+    if (paramCopies[0].ppKernelParams != NULL)
     {
-        case NV402C_CTRL_I2C_TRANSACTION_TYPE_I2C_BLOCK_RW:
-        {
-            status = rmapiParamsRelease(&paramCopies[0]);
-            pParams->transData.i2cBlockData.pMessage = paramCopies[0].pUserParams;
-            break;
-        }
-        case NV402C_CTRL_I2C_TRANSACTION_TYPE_I2C_BUFFER_RW:
-        {
-            status = rmapiParamsRelease(&paramCopies[0]);
-            pParams->transData.i2cBufferData.pMessage = paramCopies[0].pUserParams;
-            break;
-        }
-        case NV402C_CTRL_I2C_TRANSACTION_TYPE_SMBUS_BLOCK_RW:
-        {
-            status = rmapiParamsRelease(&paramCopies[0]);
-            pParams->transData.smbusBlockData.pMessage = paramCopies[0].pUserParams;
-            break;
-        }
-        case NV402C_CTRL_I2C_TRANSACTION_TYPE_SMBUS_MULTIBYTE_REGISTER_BLOCK_RW:
-        {
-            status = rmapiParamsRelease(&paramCopies[0]);
-            pParams->transData.smbusMultibyteRegisterData.pMessage = paramCopies[0].pUserParams;
-            break;
-        }
-        case NV402C_CTRL_I2C_TRANSACTION_TYPE_READ_EDID_DDC:
-        {
-            status = rmapiParamsRelease(&paramCopies[0]);
-            pParams->transData.edidData.pMessage = paramCopies[0].pUserParams;
-            break;
-        }
-
-        default:
-            break;
+        *(NvP64 *)paramCopies[0].ppKernelParams = paramCopies[0].pUserParams;
     }
 
     return status;
@@ -236,6 +207,7 @@ NV_STATUS embeddedParamCopyIn(RMAPI_PARAM_COPY *paramCopies, RmCtrlParams *pRmCt
                             ((NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_INFO_PARAMS*)pParams)->sessionInfoTblEntry,
                             sizeof(NV2080_CTRL_NVENC_SW_SESSION_INFO));
             paramCopies[0].flags |= RMAPI_PARAM_COPY_FLAGS_SKIP_COPYIN;
+            paramCopies[0].flags |= RMAPI_PARAM_COPY_FLAGS_ZERO_BUFFER;
 
             break;
         }
@@ -524,6 +496,8 @@ NV_STATUS embeddedParamCopyIn(RMAPI_PARAM_COPY *paramCopies, RmCtrlParams *pRmCt
                             ((NV2080_CTRL_NVD_GET_DUMP_PARAMS*)pParams)->size, 1);
             paramCopies[0].flags |= RMAPI_PARAM_COPY_FLAGS_SKIP_COPYIN;
             paramCopies[0].flags |= RMAPI_PARAM_COPY_FLAGS_ZERO_BUFFER;
+            // PRIVILEGED ctrl; the journal dump legitimately exceeds the 2 MB default
+            paramCopies[0].flags |= RMAPI_PARAM_COPY_FLAGS_PRIVILEGED_SIZE_LIMIT;
 
             break;
         }
@@ -537,6 +511,8 @@ NV_STATUS embeddedParamCopyIn(RMAPI_PARAM_COPY *paramCopies, RmCtrlParams *pRmCt
                             ((NV0000_CTRL_NVD_GET_DUMP_PARAMS*)pParams)->size, 1);
             paramCopies[0].flags |= RMAPI_PARAM_COPY_FLAGS_SKIP_COPYIN;
             paramCopies[0].flags |= RMAPI_PARAM_COPY_FLAGS_ZERO_BUFFER;
+            // PRIVILEGED ctrl; the journal dump legitimately exceeds the 2 MB default
+            paramCopies[0].flags |= RMAPI_PARAM_COPY_FLAGS_PRIVILEGED_SIZE_LIMIT;
 
             break;
         }
@@ -549,6 +525,19 @@ NV_STATUS embeddedParamCopyIn(RMAPI_PARAM_COPY *paramCopies, RmCtrlParams *pRmCt
                             ((NV0041_CTRL_GET_SURFACE_INFO_PARAMS*)pParams)->surfaceInfoList,
                             ((NV0041_CTRL_GET_SURFACE_INFO_PARAMS*)pParams)->surfaceInfoListSize,
                             sizeof(NV0041_CTRL_SURFACE_INFO));
+            break;
+        }
+        case NVA083_CTRL_CMD_VIRTUAL_DISPLAY_GET_DEFAULT_EDID:
+        {
+            CHECK_PARAMS_OR_RETURN(pRmCtrlParams, NVA083_CTRL_VIRTUAL_DISPLAY_GET_DEFAULT_EDID_PARAMS);
+
+            RMAPI_PARAM_COPY_INIT(paramCopies[0],
+                            ((NVA083_CTRL_VIRTUAL_DISPLAY_GET_DEFAULT_EDID_PARAMS*)pParams)->pEdidBuffer,
+                            ((NVA083_CTRL_VIRTUAL_DISPLAY_GET_DEFAULT_EDID_PARAMS*)pParams)->pEdidBuffer,
+                            ((NVA083_CTRL_VIRTUAL_DISPLAY_GET_DEFAULT_EDID_PARAMS*)pParams)->edidSize, 1);
+            paramCopies[0].flags |= RMAPI_PARAM_COPY_FLAGS_SKIP_COPYIN;
+            paramCopies[0].flags |= RMAPI_PARAM_COPY_FLAGS_ZERO_BUFFER;
+
             break;
         }
 #ifdef NV0000_CTRL_CMD_OS_GET_CAPS
@@ -730,6 +719,33 @@ NV_STATUS embeddedParamCopyIn(RMAPI_PARAM_COPY *paramCopies, RmCtrlParams *pRmCt
                             ((NV2080_CTRL_GPU_RPC_GSP_TEST_PARAMS*)pParams)->data,
                             ((NV2080_CTRL_GPU_RPC_GSP_TEST_PARAMS*)pParams)->dataSize,
                             sizeof(NvU32));
+            break;
+        }
+        case NV2080_CTRL_CMD_GSP_CRYPTO_CONTROL:
+        {
+            CHECK_PARAMS_OR_RETURN(pRmCtrlParams, NV2080_CTRL_GSP_CRYPTO_CONTROL_PARAMS);
+            RMAPI_PARAM_COPY_INIT(paramCopies[0],
+                            ((NV2080_CTRL_GSP_CRYPTO_CONTROL_PARAMS*)pParams)->inputMessage,
+                            ((NV2080_CTRL_GSP_CRYPTO_CONTROL_PARAMS*)pParams)->inputMessage,
+                            ((NV2080_CTRL_GSP_CRYPTO_CONTROL_PARAMS*)pParams)->inputMessageSize,
+                            sizeof(NvU8));
+            RMAPI_PARAM_COPY_INIT(paramCopies[1],
+                            ((NV2080_CTRL_GSP_CRYPTO_CONTROL_PARAMS*)pParams)->outputMessage,
+                            ((NV2080_CTRL_GSP_CRYPTO_CONTROL_PARAMS*)pParams)->outputMessage,
+                            ((NV2080_CTRL_GSP_CRYPTO_CONTROL_PARAMS*)pParams)->outputMessageSize,
+                            sizeof(NvU8));
+            RMAPI_PARAM_COPY_INIT(paramCopies[2],
+                            ((NV2080_CTRL_GSP_CRYPTO_CONTROL_PARAMS*)pParams)->key,
+                            ((NV2080_CTRL_GSP_CRYPTO_CONTROL_PARAMS*)pParams)->key,
+                            ((NV2080_CTRL_GSP_CRYPTO_CONTROL_PARAMS*)pParams)->keySize,
+                            sizeof(NvU8));
+            RMAPI_PARAM_COPY_INIT(paramCopies[3],
+                            ((NV2080_CTRL_GSP_CRYPTO_CONTROL_PARAMS*)pParams)->modulus,
+                            ((NV2080_CTRL_GSP_CRYPTO_CONTROL_PARAMS*)pParams)->modulus,
+                            ((NV2080_CTRL_GSP_CRYPTO_CONTROL_PARAMS*)pParams)->modulusSize,
+                            sizeof(NvU8));
+            
+            paramsCnt+=3;
             break;
         }
 
@@ -1004,6 +1020,14 @@ NV_STATUS embeddedParamCopyOut(RMAPI_PARAM_COPY *paramCopies, RmCtrlParams *pRmC
             ((NV0041_CTRL_GET_SURFACE_INFO_PARAMS*)pParams)->surfaceInfoList = paramCopies[0].pUserParams;
             break;
         }
+        case NVA083_CTRL_CMD_VIRTUAL_DISPLAY_GET_DEFAULT_EDID:
+        {
+            CHECK_PARAMS_OR_RETURN(pRmCtrlParams, NVA083_CTRL_VIRTUAL_DISPLAY_GET_DEFAULT_EDID_PARAMS);
+
+            status = rmapiParamsRelease(&paramCopies[0]);
+            ((NVA083_CTRL_VIRTUAL_DISPLAY_GET_DEFAULT_EDID_PARAMS*)pParams)->pEdidBuffer = paramCopies[0].pUserParams;
+            break;
+        }
 #ifdef NV0000_CTRL_CMD_OS_GET_CAPS
         // Not defined on all platforms
         case NV0000_CTRL_CMD_OS_GET_CAPS:
@@ -1118,6 +1142,32 @@ NV_STATUS embeddedParamCopyOut(RMAPI_PARAM_COPY *paramCopies, RmCtrlParams *pRmC
             CHECK_PARAMS_OR_RETURN(pRmCtrlParams, NV2080_CTRL_GPU_RPC_GSP_TEST_PARAMS);
             status = rmapiParamsRelease(&paramCopies[0]);
             ((NV2080_CTRL_GPU_RPC_GSP_TEST_PARAMS*)pParams)->data = paramCopies[0].pUserParams;
+            break;
+        }
+        case NV2080_CTRL_CMD_GSP_CRYPTO_CONTROL:
+        {
+            CHECK_PARAMS_OR_RETURN(pRmCtrlParams, NV2080_CTRL_GSP_CRYPTO_CONTROL_PARAMS);
+
+            NV_STATUS tempStatus = rmapiParamsRelease(&paramCopies[0]);
+            if (tempStatus != NV_OK)
+                status = tempStatus;
+            ((NV2080_CTRL_GSP_CRYPTO_CONTROL_PARAMS*)pParams)->inputMessage = paramCopies[0].pUserParams;
+
+            tempStatus = rmapiParamsRelease(&paramCopies[1]);
+            if (tempStatus != NV_OK)
+                status = tempStatus;
+            ((NV2080_CTRL_GSP_CRYPTO_CONTROL_PARAMS*)pParams)->outputMessage = paramCopies[1].pUserParams;
+
+            tempStatus = rmapiParamsRelease(&paramCopies[2]);
+            if (tempStatus != NV_OK)
+                status = tempStatus;
+            ((NV2080_CTRL_GSP_CRYPTO_CONTROL_PARAMS*)pParams)->key = paramCopies[2].pUserParams;
+            
+            tempStatus = rmapiParamsRelease(&paramCopies[3]);
+            if (tempStatus != NV_OK)
+                status = tempStatus;
+            ((NV2080_CTRL_GSP_CRYPTO_CONTROL_PARAMS*)pParams)->modulus = paramCopies[3].pUserParams;
+
             break;
         }
 

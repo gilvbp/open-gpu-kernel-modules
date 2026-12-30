@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2015-2022, NVIDIA CORPORATION. All rights reserved.
+ * Copyright (c) 2015-2026, NVIDIA CORPORATION. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -20,9 +20,9 @@
  * DEALINGS IN THE SOFTWARE.
  */
 
-#include "nvidia-drm-conftest.h" /* NV_DRM_ATOMIC_MODESET_AVAILABLE */
+#include "nvidia-drm-conftest.h" /* NV_DRM_AVAILABLE */
 
-#if defined(NV_DRM_ATOMIC_MODESET_AVAILABLE)
+#if defined(NV_DRM_AVAILABLE)
 
 #include "nvidia-drm-helper.h"
 #include "nvidia-drm-priv.h"
@@ -31,8 +31,13 @@
 #include "nvidia-drm-encoder.h"
 #include "nvidia-drm-utils.h"
 #include "nvidia-drm-fb.h"
-#include "nvidia-drm-ioctl.h"
 #include "nvidia-drm-format.h"
+#include "nv_drm_common_ioctl.h"
+
+#if defined(NV_DRM_HAS_COLOROP)
+#include "nvidia-drm-color-pipeline.h"
+#include <drm/drm_atomic_uapi.h>
+#endif
 
 #include "nvmisc.h"
 #include "nv_common_utils.h"
@@ -42,10 +47,53 @@
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
-
-#if defined(NV_DRM_DRM_COLOR_MGMT_H_PRESENT)
 #include <drm/drm_color_mgmt.h>
-#endif
+
+#include <drm/drm_vblank.h>
+
+/**
+ * Helper macros for handling both 16-bit (vendor) and 32-bit (colorop) LUT blobs.
+ * Vendor properties provide 16-bit drm_color_lut, colorops provide 32-bit drm_color_lut32.
+ * These macros detect the format and convert on-the-fly to avoid redundant allocations.
+ */
+
+/* Check if blob is 16-bit format (drm_color_lut) vs 32-bit (drm_color_lut32) */
+#define IS_LUT16_BLOB(blob, num_entries) \
+    ((blob)->length == sizeof(struct drm_color_lut) * (num_entries))
+
+/* Read LUT entry and convert to 32-bit UNORM, detecting format automatically */
+#define READ_LUT_AS_UNORM32(blob, num_entries, idx, channel) \
+    ({ \
+        NvU32 __val; \
+        if (IS_LUT16_BLOB(blob, num_entries)) { \
+            const struct drm_color_lut *__lut16 = \
+                (const struct drm_color_lut *)(blob)->data; \
+            NvU16 __v16 = __lut16[idx].channel; \
+            /* Replicate 16-bit to 32-bit: (x << 16) | x */ \
+            __val = ((NvU32)__v16 << 16) | __v16; \
+        } else { \
+            const struct drm_color_lut32 *__lut32 = \
+                (const struct drm_color_lut32 *)(blob)->data; \
+            __val = __lut32[idx].channel; \
+        } \
+        __val; \
+    })
+
+/* Read LUT entry and convert to 16-bit UNORM, detecting format automatically */
+#define READ_LUT_AS_UNORM16(blob, num_entries, idx, channel) \
+    ({ \
+        NvU16 __val; \
+        if (IS_LUT16_BLOB(blob, num_entries)) { \
+            const struct drm_color_lut *__lut16 = \
+                (const struct drm_color_lut *)(blob)->data; \
+            __val = __lut16[idx].channel; \
+        } else { \
+            const struct drm_color_lut32 *__lut32 = \
+                (const struct drm_color_lut32 *)(blob)->data; \
+            __val = __lut32[idx].channel >> 16; \
+        } \
+        __val; \
+    })
 
 /*
  * The two arrays below specify the PQ EOTF transfer function that's used to
@@ -132,48 +180,14 @@ static const NvU16 __oetf_pq_512_entries[] = {
 
 #define NUM_VSS_HEADER_ENTRIES (NVKMS_LUT_VSS_HEADER_SIZE / NVKMS_LUT_CAPS_LUT_ENTRY_SIZE)
 
-static int
-nv_drm_atomic_replace_property_blob_from_id(struct drm_device *dev,
-                                            struct drm_property_blob **blob,
-                                            uint64_t blob_id,
-                                            ssize_t expected_size,
-                                            NvBool *replaced)
-{
-    struct drm_property_blob *old_blob = *blob;
-    struct drm_property_blob *new_blob = NULL;
-
-    if (blob_id != 0) {
-        new_blob = drm_property_lookup_blob(dev, blob_id);
-        if (new_blob == NULL) {
-            return -EINVAL;
-        }
-
-        if ((expected_size > 0) &&
-            (new_blob->length != expected_size)) {
-            nv_drm_property_blob_put(new_blob);
-            return -EINVAL;
-        }
-    }
-
-    if (old_blob != new_blob) {
-        nv_drm_property_blob_put(old_blob);
-        if (new_blob) {
-            nv_drm_property_blob_get(new_blob);
-        }
-        *blob = new_blob;
-        *replaced = true;
-    } else {
-        *replaced = false;
-    }
-
-    nv_drm_property_blob_put(new_blob);
-
-    return 0;
-}
-
 static void nv_drm_plane_destroy(struct drm_plane *plane)
 {
     struct nv_drm_plane *nv_plane = to_nv_plane(plane);
+
+#if defined(NV_DRM_HAS_COLOROP)
+    /* Clean up color pipeline if it exists */
+    nv_drm_plane_destroy_color_pipelines(plane);
+#endif
 
     /* plane->state gets freed here */
     drm_plane_cleanup(plane);
@@ -204,6 +218,16 @@ plane_req_config_disable(struct NvKmsKapiLayerRequestedConfig *req_config)
     req_config->flags.srcWHChanged = NV_TRUE;
     req_config->flags.dstXYChanged = NV_TRUE;
     req_config->flags.dstWHChanged = NV_TRUE;
+    req_config->flags.cscChanged = NV_TRUE;
+    req_config->flags.inputTfChanged = NV_TRUE;
+    req_config->flags.outputTfChanged = NV_TRUE;
+    req_config->flags.inputColorSpaceChanged = NV_TRUE;
+    req_config->flags.inputColorRangeChanged = NV_TRUE;
+    req_config->flags.hdrMetadataChanged = NV_TRUE;
+    req_config->flags.matrixOverridesChanged = NV_TRUE;
+    req_config->flags.ilutChanged = NV_TRUE;
+    req_config->flags.tmoChanged = NV_TRUE;
+    req_config->flags.precompColorPassthroughChanged = NV_TRUE;
 }
 
 static inline void
@@ -244,7 +268,6 @@ static NvU64 ctm_val_to_csc_val(NvU64 ctm_val)
     return csc_val;
 }
 
-#if defined(NV_DRM_COLOR_MGMT_AVAILABLE)
 static void ctm_to_csc(struct NvKmsCscMatrix *nvkms_csc,
                        struct drm_color_ctm  *drm_ctm)
 {
@@ -261,7 +284,6 @@ static void ctm_to_csc(struct NvKmsCscMatrix *nvkms_csc,
         }
     }
 }
-#endif /* NV_DRM_COLOR_MGMT_AVAILABLE */
 
 static void ctm_3x4_to_csc(struct NvKmsCscMatrix    *nvkms_csc,
                            struct drm_color_ctm_3x4 *drm_ctm_3x4)
@@ -278,7 +300,7 @@ static void ctm_3x4_to_csc(struct NvKmsCscMatrix    *nvkms_csc,
     }
 }
 
-static void
+static int
 cursor_plane_req_config_update(struct drm_plane *plane,
                                struct drm_plane_state *plane_state,
                                struct NvKmsKapiCursorRequestedConfig *req_config)
@@ -288,11 +310,14 @@ cursor_plane_req_config_update(struct drm_plane *plane,
 
     if (plane_state->fb == NULL) {
         cursor_req_config_disable(req_config);
-        return;
+        return 0;
     }
 
     memset(req_config, 0, sizeof(*req_config));
     req_config->surface = to_nv_framebuffer(plane_state->fb)->pSurface;
+    if (req_config->surface == NULL) {
+        return -EINVAL;
+    }
     req_config->dstX = plane_state->crtc_x;
     req_config->dstY = plane_state->crtc_y;
 
@@ -307,6 +332,10 @@ cursor_plane_req_config_update(struct drm_plane *plane,
             case DRM_MODE_BLEND_COVERAGE:
                 req_config->compParams.compMode =
                     NVKMS_COMPOSITION_BLENDING_MODE_NON_PREMULT_SURFACE_ALPHA;
+                break;
+            case DRM_MODE_BLEND_PIXEL_NONE:
+                req_config->compParams.compMode =
+                    NVKMS_COMPOSITION_BLENDING_MODE_OPAQUE;
                 break;
             default:
                 /*
@@ -333,6 +362,10 @@ cursor_plane_req_config_update(struct drm_plane *plane,
             case DRM_MODE_BLEND_COVERAGE:
                 req_config->compParams.compMode =
                     NVKMS_COMPOSITION_BLENDING_MODE_NON_PREMULT_ALPHA;
+                break;
+            case DRM_MODE_BLEND_PIXEL_NONE:
+                req_config->compParams.compMode =
+                    NVKMS_COMPOSITION_BLENDING_MODE_OPAQUE;
                 break;
             default:
                 /*
@@ -364,12 +397,14 @@ cursor_plane_req_config_update(struct drm_plane *plane,
     if (old_config.surface == NULL &&
         old_config.surface != req_config->surface) {
         req_config->flags.dstXYChanged = NV_TRUE;
-        return;
+        return 0;
     }
 
     req_config->flags.dstXYChanged =
         old_config.dstX != req_config->dstX ||
         old_config.dstY != req_config->dstY;
+
+    return 0;
 }
 
 static void release_drm_nvkms_surface(struct nv_drm_nvkms_surface *drm_nvkms_surface)
@@ -394,6 +429,14 @@ static int init_drm_nvkms_surface(struct nv_drm_device *nv_dev,
     struct NvKmsKapiDevice *pDevice = nv_dev->pDevice;
     NvU8 compressible = 0; // No compression
 
+    struct NvKmsKapiAllocateMemoryParams allocParams = {
+        .layout         = NvKmsSurfaceMemoryLayoutPitch,
+        .type           = NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT,
+        .size           = surface_params->surface_size,
+        .useVideoMemory = nv_dev->hasVideoMemory,
+        .compressible   = &compressible,
+    };
+
     struct NvKmsKapiCreateSurfaceParams params = {};
     struct NvKmsKapiMemory *surface_mem;
     struct NvKmsKapiSurface *surface;
@@ -404,21 +447,7 @@ static int init_drm_nvkms_surface(struct nv_drm_device *nv_dev,
     params.height = surface_params->height;
 
     /* Allocate displayable memory. */
-    if (nv_dev->hasVideoMemory) {
-        surface_mem =
-            nvKms->allocateVideoMemory(pDevice,
-                                       NvKmsSurfaceMemoryLayoutPitch,
-                                       NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT,
-                                       surface_params->surface_size,
-                                       &compressible);
-    } else {
-        surface_mem =
-            nvKms->allocateSystemMemory(pDevice,
-                                        NvKmsSurfaceMemoryLayoutPitch,
-                                        NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT,
-                                        surface_params->surface_size,
-                                        &compressible);
-    }
+    surface_mem = nvKms->allocateMemory(nv_dev->pDevice, &allocParams);
     if (surface_mem == NULL) {
         return -ENOMEM;
     }
@@ -456,7 +485,52 @@ static int init_drm_nvkms_surface(struct nv_drm_device *nv_dev,
     return 0;
 }
 
-static struct nv_drm_lut_surface *alloc_drm_lut_surface(
+static struct nv_drm_lut_surface *pool_acquire_drm_lut_surface(
+        struct nv_drm_device *nv_dev,
+        NvU32 num_vss_header_entries,
+        NvU32 num_entries)
+{
+    struct nv_drm_lut_surface *surface, *n;
+
+    mutex_lock(&nv_dev->drm_lut_surface_pool_mutex);
+    list_for_each_entry_safe(surface, n, &nv_dev->drm_lut_surface_pool,
+                             pool_entry) {
+
+        if (surface->properties.vssSegmentEntries == num_vss_header_entries &&
+            surface->properties.lutEntries == num_entries) {
+
+            list_del_init(&surface->pool_entry);
+            kref_init(&surface->base.refcount);
+
+            mutex_unlock(&nv_dev->drm_lut_surface_pool_mutex);
+            return surface;
+        }
+    }
+    mutex_unlock(&nv_dev->drm_lut_surface_pool_mutex);
+
+    return NULL;
+}
+
+static void pool_release_drm_lut_surface(
+        struct nv_drm_lut_surface *surface)
+{
+    struct nv_drm_device *nv_dev;
+    if (surface == NULL) {
+        return;
+    }
+
+    nv_dev = surface->nv_dev;
+
+    // The pool should only hold "freed" lut surfaces
+    WARN_ON_ONCE(kref_read(&surface->base.refcount) != 0);
+
+    mutex_lock(&nv_dev->drm_lut_surface_pool_mutex);
+    list_add_tail(&surface->pool_entry,
+                  &nv_dev->drm_lut_surface_pool);
+    mutex_unlock(&nv_dev->drm_lut_surface_pool_mutex);
+}
+
+static struct nv_drm_lut_surface *acquire_drm_lut_surface(
     struct nv_drm_device *nv_dev,
     enum NvKmsLUTFormat entry_format,
     enum NvKmsLUTVssType vss_type,
@@ -476,16 +550,25 @@ static struct nv_drm_lut_surface *alloc_drm_lut_surface(
     params.height = 1;
     params.surface_size = surface_size;
 
-    drm_lut_surface = nv_drm_calloc(1, sizeof(struct nv_drm_lut_surface));
+    drm_lut_surface = pool_acquire_drm_lut_surface(nv_dev,
+                                                   num_vss_header_entries,
+                                                   num_entries);
     if (drm_lut_surface == NULL) {
-        return NULL;
+        drm_lut_surface = nv_drm_calloc(1, sizeof(struct nv_drm_lut_surface));
+        if (drm_lut_surface == NULL) {
+            return NULL;
+        }
+
+        if (init_drm_nvkms_surface(nv_dev, &drm_lut_surface->base, &params) != 0) {
+            nv_drm_free(drm_lut_surface);
+            return NULL;
+        }
+
+        drm_lut_surface->nv_dev = nv_dev;
+        INIT_LIST_HEAD(&drm_lut_surface->pool_entry);
     }
 
-    if (init_drm_nvkms_surface(nv_dev, &drm_lut_surface->base, &params) != 0) {
-        nv_drm_free(drm_lut_surface);
-        return NULL;
-    }
-
+    drm_lut_surface->properties.vssSegmentEntries = num_vss_header_entries;
     drm_lut_surface->properties.vssSegments = num_vss_header_segments;
     drm_lut_surface->properties.vssType = vss_type;
     drm_lut_surface->properties.lutEntries = num_entries;
@@ -494,27 +577,40 @@ static struct nv_drm_lut_surface *alloc_drm_lut_surface(
     return drm_lut_surface;
 }
 
-static void free_drm_lut_surface(struct kref *ref)
+static void release_drm_lut_surface(struct kref *ref)
 {
     struct nv_drm_nvkms_surface *drm_nvkms_surface =
         container_of(ref, struct nv_drm_nvkms_surface, refcount);
     struct nv_drm_lut_surface *drm_lut_surface =
         container_of(drm_nvkms_surface, struct nv_drm_lut_surface, base);
 
-    // Clean up base
-    release_drm_nvkms_surface(drm_nvkms_surface);
+    pool_release_drm_lut_surface(drm_lut_surface);
+}
 
-    nv_drm_free(drm_lut_surface);
+void nv_free_drm_lut_surface_pool(struct nv_drm_device *nv_dev)
+{
+    struct nv_drm_lut_surface *surface, *n;
+    mutex_lock(&nv_dev->drm_lut_surface_pool_mutex);
+    list_for_each_entry_safe(surface, n,
+                             &nv_dev->drm_lut_surface_pool,
+                             pool_entry) {
+
+        list_del(&surface->pool_entry);
+
+        release_drm_nvkms_surface(&surface->base);
+        nv_drm_free(surface);
+    }
+    mutex_unlock(&nv_dev->drm_lut_surface_pool_mutex);
 }
 
 static NvU32 fp32_lut_interp(
-    NvU16 entry0,
-    NvU16 entry1,
+    NvU32 entry0,
+    NvU32 entry1,
     NvU32 interp,
     NvU32 interp_max)
 {
-    NvU32 fp32_entry0 = nvKmsKapiUI32ToF32((NvU32) entry0);
-    NvU32 fp32_entry1 = nvKmsKapiUI32ToF32((NvU32) entry1);
+    NvU32 fp32_entry0 = nvKmsKapiUI32ToF32(entry0);
+    NvU32 fp32_entry1 = nvKmsKapiUI32ToF32(entry1);
 
     NvU32 fp32_num0  = nvKmsKapiUI32ToF32(interp_max - interp);
     NvU32 fp32_num1  = nvKmsKapiUI32ToF32(interp);
@@ -532,11 +628,11 @@ static NvU32 fp32_lut_interp(
 static struct nv_drm_lut_surface *create_drm_ilut_surface_vss(
     struct nv_drm_device *nv_dev,
     struct nv_drm_plane *nv_plane,
-    struct nv_drm_plane_state *nv_drm_plane_state)
+    struct nv_drm_plane_state *nv_drm_plane_state,
+    const struct drm_crtc_state *crtc_state)
 {
     static const NvU32 fp_norm  = 0x42FA0000; // FP32 125.0
     static const NvU32 u10_norm = 0x447FC000; // FP32 1023.0
-    static const NvU32 u16_norm = 0x477FFF00; // FP32 UINT16_MAX
     // FP32 UINT32_MAX (Precision limited to 2^32)
     static const NvU32 u32_norm = 0x4F800000;
 
@@ -556,16 +652,21 @@ static struct nv_drm_lut_surface *create_drm_ilut_surface_vss(
 
     WARN_ON(!nv_plane->ilut_caps.supported);
     WARN_ON(nv_plane->ilut_caps.entryFormat != NVKMS_LUT_FORMAT_FP16);
-    WARN_ON(nv_plane->ilut_caps.vssSupport != NVKMS_LUT_VSS_SUPPORTED);
     WARN_ON(nv_plane->ilut_caps.vssType != NVKMS_LUT_VSS_TYPE_LINEAR);
 
     /* Convert multiplier from S31.32 Sign-Magnitude format to FP32. */
-    if (nv_drm_plane_state->degamma_multiplier != (((NvU64) 1) << 32)) {
+    if (nv_drm_plane_state->degamma_multiplier != NV_DRM_S31_32_ONE) {
         NvU32 upper = (NvU32) (nv_drm_plane_state->degamma_multiplier >> 32);
         NvU32 lower = (NvU32) nv_drm_plane_state->degamma_multiplier;
 
-        /* Range property is configured to ensure sign bit = 0. */
-        WARN_ON(nv_drm_plane_state->degamma_multiplier & (((NvU64) 1) << 63));
+        /*
+         * Reject negative multipliers (sign bit = 1). Vendor property has
+         * range enforcement, but colorops cannot enforce this via property
+         * ranges, so we validate here.
+         */
+        if (nv_drm_plane_state->degamma_multiplier & (((NvU64) 1) << 63)) {
+            return ERR_PTR(-EINVAL);
+        }
 
         fp32_multiplier =
             nvKmsKapiF32Add(
@@ -600,14 +701,14 @@ static struct nv_drm_lut_surface *create_drm_ilut_surface_vss(
      * Space for the VSS header must be included even for non-VSS LUTs.
      */
     drm_lut_surface =
-        alloc_drm_lut_surface(nv_dev,
-                              NVKMS_LUT_FORMAT_FP16,
-                              vss_type,
-                              num_vss_header_segments,
-                              NUM_VSS_HEADER_ENTRIES,
-                              num_entries);
+        acquire_drm_lut_surface(nv_dev,
+                                NVKMS_LUT_FORMAT_FP16,
+                                vss_type,
+                                num_vss_header_segments,
+                                NUM_VSS_HEADER_ENTRIES,
+                                num_entries);
     if (!drm_lut_surface) {
-        return NULL;
+        return ERR_PTR(-ENOMEM);
     }
 
     lut_data = (NvU16 *) drm_lut_surface->base.buffer;
@@ -633,11 +734,13 @@ static struct nv_drm_lut_surface *create_drm_ilut_surface_vss(
         NvU32 data_idx = entry_idx + NUM_VSS_HEADER_ENTRIES;
 
         if (nv_drm_plane_state->degamma_lut != NULL) {
-            /* Use provided Degamma LUT. */
+            /*
+             * Use provided Degamma LUT. Convert 16-bit vendor format to 32-bit
+             * on-the-fly if needed. Colorop format is already 32-bit.
+             */
             static const NvU32 interp_max = (((NvU32) 1) << (32 - 10)) - 1;
-
-            const struct drm_color_lut *degamma_lut =
-                (struct drm_color_lut *) nv_drm_plane_state->degamma_lut->data;
+            const struct drm_property_blob *degamma_lut =
+                nv_drm_plane_state->degamma_lut;
 
             NvU16 lut_idx;
             NvU32 interp = 0;
@@ -670,30 +773,45 @@ static struct nv_drm_lut_surface *create_drm_ilut_surface_vss(
             /* Perform interpolation or direct indexing. */
             if (interp > 0 && ((lut_idx + 1) < NVKMS_LUT_ARRAY_SIZE)) {
                 fp32_r =
-                    fp32_lut_interp(degamma_lut[lut_idx].red,
-                                    degamma_lut[lut_idx + 1].red,
-                                    interp,
-                                    interp_max);
+                    fp32_lut_interp(
+                        READ_LUT_AS_UNORM32(degamma_lut,
+                                           NVKMS_LUT_ARRAY_SIZE, lut_idx, red),
+                        READ_LUT_AS_UNORM32(degamma_lut,
+                                           NVKMS_LUT_ARRAY_SIZE, lut_idx + 1, red),
+                        interp,
+                        interp_max);
                 fp32_g =
-                    fp32_lut_interp(degamma_lut[lut_idx].green,
-                                    degamma_lut[lut_idx + 1].green,
-                                    interp,
-                                    interp_max);
+                    fp32_lut_interp(
+                        READ_LUT_AS_UNORM32(degamma_lut,
+                                           NVKMS_LUT_ARRAY_SIZE, lut_idx, green),
+                        READ_LUT_AS_UNORM32(degamma_lut,
+                                           NVKMS_LUT_ARRAY_SIZE, lut_idx + 1, green),
+                        interp,
+                        interp_max);
                 fp32_b =
-                    fp32_lut_interp(degamma_lut[lut_idx].blue,
-                                    degamma_lut[lut_idx + 1].blue,
-                                    interp,
-                                    interp_max);
+                    fp32_lut_interp(
+                        READ_LUT_AS_UNORM32(degamma_lut,
+                                           NVKMS_LUT_ARRAY_SIZE, lut_idx, blue),
+                        READ_LUT_AS_UNORM32(degamma_lut,
+                                           NVKMS_LUT_ARRAY_SIZE, lut_idx + 1, blue),
+                        interp,
+                        interp_max);
             } else {
-                fp32_r = nvKmsKapiUI32ToF32((NvU32) degamma_lut[lut_idx].red);
-                fp32_g = nvKmsKapiUI32ToF32((NvU32) degamma_lut[lut_idx].green);
-                fp32_b = nvKmsKapiUI32ToF32((NvU32) degamma_lut[lut_idx].blue);
+                fp32_r = nvKmsKapiUI32ToF32(
+                    READ_LUT_AS_UNORM32(degamma_lut,
+                                       NVKMS_LUT_ARRAY_SIZE, lut_idx, red));
+                fp32_g = nvKmsKapiUI32ToF32(
+                    READ_LUT_AS_UNORM32(degamma_lut,
+                                       NVKMS_LUT_ARRAY_SIZE, lut_idx, green));
+                fp32_b = nvKmsKapiUI32ToF32(
+                    READ_LUT_AS_UNORM32(degamma_lut,
+                                       NVKMS_LUT_ARRAY_SIZE, lut_idx, blue));
             }
 
-            /* Convert UNORM16 to 1.0-normalized FP32. */
-            fp32_r = nvKmsKapiF32Div(fp32_r, u16_norm);
-            fp32_g = nvKmsKapiF32Div(fp32_g, u16_norm);
-            fp32_b = nvKmsKapiF32Div(fp32_b, u16_norm);
+            /* Convert UNORM32 to 1.0-normalized FP32. */
+            fp32_r = nvKmsKapiF32Div(fp32_r, u32_norm);
+            fp32_g = nvKmsKapiF32Div(fp32_g, u32_norm);
+            fp32_b = nvKmsKapiF32Div(fp32_b, u32_norm);
         } else if (vss_entries != NULL) {
             /* Use VSS LUT directly, but normalized to 1.0. */
             // TODO: Use pre-1.0-normalized VSS LUT table?
@@ -701,6 +819,22 @@ static struct nv_drm_lut_surface *create_drm_ilut_surface_vss(
             NvU32 fp32_entry = nvKmsKapiF16ToF32(fp16_entry);
 
             fp32_r = fp32_g = fp32_b = nvKmsKapiF32Div(fp32_entry, fp_norm);
+        } else if (!multiply && (crtc_state->degamma_lut != NULL)) {
+            /* Use legacy DEGAMMA_LUT property if color pipeline not in use. */
+            fp32_r = nvKmsKapiUI32ToF32(
+                READ_LUT_AS_UNORM32(crtc_state->degamma_lut,
+                                    NVKMS_LUT_ARRAY_SIZE, entry_idx, red));
+            fp32_g = nvKmsKapiUI32ToF32(
+                READ_LUT_AS_UNORM32(crtc_state->degamma_lut,
+                                    NVKMS_LUT_ARRAY_SIZE, entry_idx, green));
+            fp32_b = nvKmsKapiUI32ToF32(
+                READ_LUT_AS_UNORM32(crtc_state->degamma_lut,
+                                    NVKMS_LUT_ARRAY_SIZE, entry_idx, blue));
+
+            /* Convert UNORM32 to 1.0-normalized FP32. */
+            fp32_r = nvKmsKapiF32Div(fp32_r, u32_norm);
+            fp32_g = nvKmsKapiF32Div(fp32_g, u32_norm);
+            fp32_b = nvKmsKapiF32Div(fp32_b, u32_norm);
         } else {
             /* Use implicit identity. */
             // TODO: Use LUT table?
@@ -728,56 +862,6 @@ static struct nv_drm_lut_surface *create_drm_ilut_surface_vss(
 
 #define UNORM16_TO_UNORM14_WAR_813188(u16) ((u16 >> 2) & ~7) + 0x6000
 
-static struct nv_drm_lut_surface *create_drm_ilut_surface_legacy(
-    struct nv_drm_device *nv_dev,
-    struct nv_drm_plane *nv_plane,
-    struct nv_drm_plane_state *nv_drm_plane_state)
-
-{
-    struct nv_drm_lut_surface *drm_lut_surface;
-    NvU16 *lut_data;
-    NvU32 entry_idx;
-
-    const struct drm_color_lut *degamma_lut;
-
-    WARN_ON(!nv_plane->ilut_caps.supported);
-    WARN_ON(nv_plane->ilut_caps.entryFormat != NVKMS_LUT_FORMAT_UNORM14_WAR_813188);
-    WARN_ON(nv_plane->ilut_caps.vssSupport == NVKMS_LUT_VSS_REQUIRED);
-    WARN_ON((NVKMS_LUT_ARRAY_SIZE + 1) > nv_plane->ilut_caps.lutEntries);
-
-    BUG_ON(nv_drm_plane_state->degamma_lut == NULL);
-
-    degamma_lut =
-        (struct drm_color_lut *) nv_drm_plane_state->degamma_lut->data;
-
-    /* Allocate displayable LUT surface. */
-    drm_lut_surface =
-        alloc_drm_lut_surface(nv_dev,
-                              NVKMS_LUT_FORMAT_UNORM14_WAR_813188,
-                              NVKMS_LUT_VSS_TYPE_NONE,
-                              0, 0,
-                              NVKMS_LUT_ARRAY_SIZE + 1);
-    if (drm_lut_surface == NULL) {
-        return NULL;
-    }
-
-    lut_data = (NvU16 *) drm_lut_surface->base.buffer;
-
-    /* Fill LUT surface. */
-    for (entry_idx = 0; entry_idx < NVKMS_LUT_ARRAY_SIZE; entry_idx++) {
-        lut_data[(entry_idx * 4) + 0] =
-            UNORM16_TO_UNORM14_WAR_813188(degamma_lut[entry_idx].red);
-        lut_data[(entry_idx * 4) + 1] =
-            UNORM16_TO_UNORM14_WAR_813188(degamma_lut[entry_idx].green);
-        lut_data[(entry_idx * 4) + 2] =
-            UNORM16_TO_UNORM14_WAR_813188(degamma_lut[entry_idx].blue);
-    }
-    ((NvU64 *) lut_data)[NVKMS_LUT_ARRAY_SIZE] =
-        ((NvU64 *) lut_data)[NVKMS_LUT_ARRAY_SIZE - 1];
-
-    return drm_lut_surface;
-}
-
 static struct nv_drm_lut_surface *create_drm_tmo_surface(
     struct nv_drm_device *nv_dev,
     struct nv_drm_plane *nv_plane,
@@ -788,27 +872,28 @@ static struct nv_drm_lut_surface *create_drm_tmo_surface(
     NvU16 *lut_data;
     NvU32 entry_idx;
 
-    const struct drm_color_lut *tmo_lut;
-
     const NvU32 num_vss_header_segments = 64;
     const NvU32 tmo_seg_size_log2 = 4;
 
     WARN_ON(!nv_plane->tmo_caps.supported);
     WARN_ON(nv_plane->tmo_caps.entryFormat != NVKMS_LUT_FORMAT_UNORM16);
-    WARN_ON(nv_plane->tmo_caps.vssSupport != NVKMS_LUT_VSS_REQUIRED);
     WARN_ON(nv_plane->tmo_caps.vssType != NVKMS_LUT_VSS_TYPE_LINEAR);
     WARN_ON(num_vss_header_segments != nv_plane->tmo_caps.vssSegments);
     WARN_ON((NVKMS_LUT_ARRAY_SIZE + 1) > nv_plane->tmo_caps.lutEntries);
 
     BUG_ON(nv_drm_plane_state->tmo_lut == NULL);
 
-    tmo_lut = (struct drm_color_lut *) nv_drm_plane_state->tmo_lut->data;
-
     /* Verify that all channels are equal. */
     for (entry_idx = 0; entry_idx < NVKMS_LUT_ARRAY_SIZE; entry_idx++) {
-        if ((tmo_lut[entry_idx].red != tmo_lut[entry_idx].green) ||
-            (tmo_lut[entry_idx].red != tmo_lut[entry_idx].blue)) {
-            return NULL;
+        NvU16 r = READ_LUT_AS_UNORM16(nv_drm_plane_state->tmo_lut,
+                                      NVKMS_LUT_ARRAY_SIZE, entry_idx, red);
+        NvU16 g = READ_LUT_AS_UNORM16(nv_drm_plane_state->tmo_lut,
+                                      NVKMS_LUT_ARRAY_SIZE, entry_idx, green);
+        NvU16 b = READ_LUT_AS_UNORM16(nv_drm_plane_state->tmo_lut,
+                                      NVKMS_LUT_ARRAY_SIZE, entry_idx, blue);
+
+        if ((r != g) || (r != b)) {
+            return ERR_PTR(-EINVAL);
         }
     }
 
@@ -817,14 +902,14 @@ static struct nv_drm_lut_surface *create_drm_tmo_surface(
      * The TMO LUT always uses VSS.
      */
     drm_lut_surface =
-        alloc_drm_lut_surface(nv_dev,
-                              NVKMS_LUT_FORMAT_UNORM16,
-                              NVKMS_LUT_VSS_TYPE_LINEAR,
-                              num_vss_header_segments,
-                              NUM_VSS_HEADER_ENTRIES,
-                              NVKMS_LUT_ARRAY_SIZE + 1);
+        acquire_drm_lut_surface(nv_dev,
+                                NVKMS_LUT_FORMAT_UNORM16,
+                                NVKMS_LUT_VSS_TYPE_LINEAR,
+                                num_vss_header_segments,
+                                NUM_VSS_HEADER_ENTRIES,
+                                NVKMS_LUT_ARRAY_SIZE + 1);
     if (drm_lut_surface == NULL) {
-        return NULL;
+        return ERR_PTR(-ENOMEM);
     }
 
     lut_data = (NvU16 *) drm_lut_surface->base.buffer;
@@ -841,13 +926,22 @@ static struct nv_drm_lut_surface *create_drm_tmo_surface(
         ((NvU64 *) lut_data)[entry_idx] = vss_header_entry;
     }
 
-    /* Fill LUT surface. */
+    /*
+     * Fill LUT surface. Convert input (16-bit or 32-bit) to 16-bit for hardware.
+     * The helper macro reads 16-bit directly or converts 32-bit down to 16-bit.
+     */
     for (entry_idx = 0; entry_idx < NVKMS_LUT_ARRAY_SIZE; entry_idx++) {
         NvU32 data_idx = entry_idx + NUM_VSS_HEADER_ENTRIES;
 
-        lut_data[(data_idx * 4) + 0] = tmo_lut[entry_idx].red;
-        lut_data[(data_idx * 4) + 1] = tmo_lut[entry_idx].green;
-        lut_data[(data_idx * 4) + 2] = tmo_lut[entry_idx].blue;
+        lut_data[(data_idx * 4) + 0] =
+            READ_LUT_AS_UNORM16(nv_drm_plane_state->tmo_lut,
+                               NVKMS_LUT_ARRAY_SIZE, entry_idx, red);
+        lut_data[(data_idx * 4) + 1] =
+            READ_LUT_AS_UNORM16(nv_drm_plane_state->tmo_lut,
+                               NVKMS_LUT_ARRAY_SIZE, entry_idx, green);
+        lut_data[(data_idx * 4) + 2] =
+            READ_LUT_AS_UNORM16(nv_drm_plane_state->tmo_lut,
+                               NVKMS_LUT_ARRAY_SIZE, entry_idx, blue);
     }
     ((NvU64 *) lut_data)[NUM_VSS_HEADER_ENTRIES + NVKMS_LUT_ARRAY_SIZE] =
         ((NvU64 *) lut_data)[NUM_VSS_HEADER_ENTRIES + NVKMS_LUT_ARRAY_SIZE - 1];
@@ -889,9 +983,15 @@ static struct nv_drm_lut_surface *create_drm_olut_surface_vss(
     const NvU16 *vss_entries = NULL;
     enum NvKmsLUTVssType vss_type = NVKMS_LUT_VSS_TYPE_NONE;
 
+    /*
+     * The regamma_divisor will be handled later via a separate NvKms parameter,
+     * but we don't want to use the legacy GAMMA_LUT if we're supplying a
+     * non-identity regamma_divisor.
+     */
+    NvBool will_divide = (nv_drm_crtc_state->regamma_divisor > NV_DRM_S31_32_ONE);
+
     WARN_ON(!nv_crtc->olut_caps.supported);
     WARN_ON(nv_crtc->olut_caps.entryFormat != NVKMS_LUT_FORMAT_UNORM16);
-    WARN_ON(nv_crtc->olut_caps.vssSupport != NVKMS_LUT_VSS_SUPPORTED);
     WARN_ON(nv_crtc->olut_caps.vssType != NVKMS_LUT_VSS_TYPE_LOGARITHMIC);
 
     /* Determine configuration based on specified OETF. */
@@ -919,12 +1019,12 @@ static struct nv_drm_lut_surface *create_drm_olut_surface_vss(
      * Space for the VSS header must be included even for non-VSS LUTs.
      */
     drm_lut_surface =
-        alloc_drm_lut_surface(nv_dev,
-                              NVKMS_LUT_FORMAT_UNORM16,
-                              vss_type,
-                              num_vss_header_segments,
-                              NUM_VSS_HEADER_ENTRIES,
-                              num_entries);
+        acquire_drm_lut_surface(nv_dev,
+                                NVKMS_LUT_FORMAT_UNORM16,
+                                vss_type,
+                                num_vss_header_segments,
+                                NUM_VSS_HEADER_ENTRIES,
+                                num_entries);
     if (!drm_lut_surface) {
         return NULL;
     }
@@ -999,6 +1099,14 @@ static struct nv_drm_lut_surface *create_drm_olut_surface_vss(
         } else if (vss_entries != NULL) {
             /* Use VSS LUT directly. */
             r = g = b = vss_entries[entry_idx];
+        } else if (!will_divide && (nv_drm_crtc_state->base.gamma_lut != NULL)) {
+            /* Use legacy GAMMA_LUT property if color pipeline not in use. */
+            const struct drm_color_lut *gamma_lut =
+                (struct drm_color_lut *) nv_drm_crtc_state->base.gamma_lut->data;
+
+            r = gamma_lut[entry_idx].red;
+            g = gamma_lut[entry_idx].green;
+            b = gamma_lut[entry_idx].blue;
         } else {
             /* Use implicit identity. */
             WARN_ON_ONCE(num_entries != (NVKMS_LUT_ARRAY_SIZE + 1));
@@ -1016,61 +1124,12 @@ static struct nv_drm_lut_surface *create_drm_olut_surface_vss(
     return drm_lut_surface;
 }
 
-static struct nv_drm_lut_surface *create_drm_olut_surface_legacy(
-    struct nv_drm_device *nv_dev,
-    struct nv_drm_crtc *nv_crtc,
-    struct nv_drm_crtc_state *nv_drm_crtc_state)
-
-{
-    struct nv_drm_lut_surface *drm_lut_surface;
-    NvU16 *lut_data;
-    NvU32 entry_idx;
-
-    const struct drm_color_lut *regamma_lut;
-
-    WARN_ON(!nv_crtc->olut_caps.supported);
-    WARN_ON(nv_crtc->olut_caps.entryFormat != NVKMS_LUT_FORMAT_UNORM14_WAR_813188);
-    WARN_ON(nv_crtc->olut_caps.vssSupport == NVKMS_LUT_VSS_REQUIRED);
-    WARN_ON((NVKMS_LUT_ARRAY_SIZE + 1) > nv_crtc->olut_caps.lutEntries);
-
-    BUG_ON(nv_drm_crtc_state->regamma_lut == NULL);
-
-    regamma_lut =
-        (struct drm_color_lut *) nv_drm_crtc_state->regamma_lut->data;
-
-    /* Allocate displayable LUT surface. */
-    drm_lut_surface =
-        alloc_drm_lut_surface(nv_dev,
-                              NVKMS_LUT_FORMAT_UNORM14_WAR_813188,
-                              NVKMS_LUT_VSS_TYPE_NONE,
-                              0, 0,
-                              NVKMS_LUT_ARRAY_SIZE + 1);
-    if (drm_lut_surface == NULL) {
-        return NULL;
-    }
-
-    lut_data = (NvU16 *) drm_lut_surface->base.buffer;
-
-    /* Fill LUT surface. */
-    for (entry_idx = 0; entry_idx < NVKMS_LUT_ARRAY_SIZE; entry_idx++) {
-        lut_data[(entry_idx * 4) + 0] =
-            UNORM16_TO_UNORM14_WAR_813188(regamma_lut[entry_idx].red);
-        lut_data[(entry_idx * 4) + 1] =
-            UNORM16_TO_UNORM14_WAR_813188(regamma_lut[entry_idx].green);
-        lut_data[(entry_idx * 4) + 2] =
-            UNORM16_TO_UNORM14_WAR_813188(regamma_lut[entry_idx].blue);
-    }
-    ((NvU64 *) lut_data)[NVKMS_LUT_ARRAY_SIZE] =
-        ((NvU64 *) lut_data)[NVKMS_LUT_ARRAY_SIZE - 1];
-
-    return drm_lut_surface;
-}
-
 static bool
 update_matrix_override(struct drm_property_blob *blob,
                        struct NvKmsCscMatrix *new_matrix,
                        const struct NvKmsCscMatrix *old_matrix,
                        bool old_enabled,
+                       bool default_to_identity,
                        bool *changed)
 {
     bool enabled;
@@ -1078,7 +1137,12 @@ update_matrix_override(struct drm_property_blob *blob,
         ctm_3x4_to_csc(new_matrix, (struct drm_color_ctm_3x4 *) blob->data);
         enabled = true;
     } else {
-        enabled = false;
+        if (default_to_identity) {
+            *new_matrix = NVKMS_IDENTITY_CSC_MATRIX;
+            enabled = true;
+        } else {
+            enabled = false;
+        }
     }
     *changed |= (enabled != old_enabled) ||
                 memcmp(new_matrix, old_matrix, sizeof(*old_matrix));
@@ -1156,6 +1220,7 @@ static enum NvKmsInputColorRange nv_drm_color_range_to_nvkms_color_range(
 static int
 plane_req_config_update(struct drm_plane *plane,
                         struct drm_plane_state *plane_state,
+                        const struct drm_crtc_state *crtc_state,
                         struct NvKmsKapiLayerRequestedConfig *req_config)
 {
     struct nv_drm_device *nv_dev = to_nv_device(plane->dev);
@@ -1164,6 +1229,7 @@ plane_req_config_update(struct drm_plane *plane,
     struct nv_drm_plane_state *nv_drm_plane_state =
         to_nv_drm_plane_state(plane_state);
     bool matrix_overrides_changed = 0;
+    bool ilut_rebuilt = false;
 
     if (plane_state->fb == NULL) {
         plane_req_config_disable(req_config);
@@ -1173,6 +1239,9 @@ plane_req_config_update(struct drm_plane *plane,
     memset(req_config, 0, sizeof(*req_config));
 
     req_config->config.surface = to_nv_framebuffer(plane_state->fb)->pSurface;
+    if (req_config->config.surface == NULL) {
+        return -EINVAL;
+    }
 
     /* Source values are 16.16 fixed point */
     req_config->config.srcX = plane_state->src_x >> 16;
@@ -1187,7 +1256,6 @@ plane_req_config_update(struct drm_plane *plane,
 
     req_config->config.csc = old_config.csc;
 
-#if defined(NV_DRM_ROTATION_AVAILABLE)
     /*
      * plane_state->rotation is only valid when plane->rotation_property
      * is non-NULL.
@@ -1225,7 +1293,6 @@ plane_req_config_update(struct drm_plane *plane,
                 break;
         }
     }
-#endif
 
 #if defined(NV_DRM_ALPHA_BLENDING_AVAILABLE)
     if (plane->blend_mode_property != NULL && plane->alpha_property != NULL) {
@@ -1238,6 +1305,10 @@ plane_req_config_update(struct drm_plane *plane,
             case DRM_MODE_BLEND_COVERAGE:
                 req_config->config.compParams.compMode =
                     NVKMS_COMPOSITION_BLENDING_MODE_NON_PREMULT_SURFACE_ALPHA;
+                break;
+            case DRM_MODE_BLEND_PIXEL_NONE:
+                req_config->config.compParams.compMode =
+                    NVKMS_COMPOSITION_BLENDING_MODE_OPAQUE;
                 break;
             default:
                 /*
@@ -1265,6 +1336,10 @@ plane_req_config_update(struct drm_plane *plane,
                 req_config->config.compParams.compMode =
                     NVKMS_COMPOSITION_BLENDING_MODE_NON_PREMULT_ALPHA;
                 break;
+            case DRM_MODE_BLEND_PIXEL_NONE:
+                req_config->config.compParams.compMode =
+                    NVKMS_COMPOSITION_BLENDING_MODE_OPAQUE;
+                break;
             default:
                 /*
                  * We should not hit this, because
@@ -1287,26 +1362,45 @@ plane_req_config_update(struct drm_plane *plane,
 #endif
 
 #if defined(NV_DRM_PLANE_CREATE_COLOR_PROPERTIES_PRESENT)
-    if ((nv_drm_plane_state->input_colorspace == NV_DRM_INPUT_COLOR_SPACE_NONE) &&
-        nv_drm_format_is_yuv(plane_state->fb->format->format)) {
-
-        if (nv_plane->supportsColorProperties) {
-            req_config->config.inputColorSpace =
-                nv_drm_color_encoding_to_nvkms_colorspace(plane_state->color_encoding);
-            req_config->config.inputColorRange =
-                nv_drm_color_range_to_nvkms_color_range(plane_state->color_range);
-        } else {
-            req_config->config.inputColorSpace = NVKMS_INPUT_COLOR_SPACE_NONE;
-            req_config->config.inputColorRange = NVKMS_INPUT_COLOR_RANGE_DEFAULT;
-        }
-        req_config->config.inputTf = NVKMS_INPUT_TF_LINEAR;
-    } else {
-#endif
+    /*
+     * Ignore COLOR_RANGE and COLOR_ENCODING when color pipeline cap is set.
+     * Per upstream spec: "Drivers shall ignore any existing pre-blend color
+     * operations when this cap is set, such as COLOR_RANGE and COLOR_ENCODING."
+     * Instead, the FMT matrix is exposed via the FMT_CTM colorop.
+     *
+     * If colorop creation failed, allow COLOR_RANGE/COLOR_ENCODING to work even if
+     * the cap is set, so clients have some form of color management.
+     */
+#if defined(NV_DRM_HAS_COLOROP)
+    if (plane_state->state->plane_color_pipeline &&
+        (nv_plane->num_color_pipelines > 0)) {
+        /* Color pipeline cap is set and pipelines exist - ignore legacy props */
         req_config->config.inputColorSpace =
             nv_get_nvkms_input_colorspace(nv_drm_plane_state->input_colorspace);
         req_config->config.inputColorRange = NVKMS_INPUT_COLOR_RANGE_DEFAULT;
         req_config->config.inputTf =
             nv_get_nvkms_input_tf(nv_drm_plane_state->input_colorspace);
+    } else
+#endif
+    {
+        /* Use COLOR_RANGE/COLOR_ENCODING if applicable */
+        if ((nv_drm_plane_state->input_colorspace == NV_DRM_INPUT_COLOR_SPACE_NONE) &&
+            nv_drm_format_is_yuv(plane_state->fb->format->format)) {
+
+            req_config->config.inputColorSpace =
+                nv_drm_color_encoding_to_nvkms_colorspace(plane_state->color_encoding);
+            req_config->config.inputColorRange =
+                nv_drm_color_range_to_nvkms_color_range(plane_state->color_range);
+            req_config->config.inputTf = NVKMS_INPUT_TF_LINEAR;
+        } else
+#endif
+        {
+            req_config->config.inputColorSpace =
+                nv_get_nvkms_input_colorspace(nv_drm_plane_state->input_colorspace);
+            req_config->config.inputColorRange = NVKMS_INPUT_COLOR_RANGE_DEFAULT;
+            req_config->config.inputTf =
+                nv_get_nvkms_input_tf(nv_drm_plane_state->input_colorspace);
+        }
 #if defined(NV_DRM_PLANE_CREATE_COLOR_PROPERTIES_PRESENT)
     }
 #endif
@@ -1392,62 +1486,94 @@ plane_req_config_update(struct drm_plane *plane,
     req_config->flags.outputTfChanged = (old_config.outputTf != req_config->config.outputTf);
 #endif
 
+    if (crtc_state->color_mgmt_changed || (plane->state->crtc != plane_state->crtc)) {
+        /*
+         * According to the comment in the Linux kernel's
+         * drivers/gpu/drm/drm_color_mgmt.c, if this property is NULL,
+         * the CTM needs to be changed to the identity matrix
+         */
+        if (crtc_state->ctm) {
+            ctm_to_csc(&req_config->config.csc,
+                       (struct drm_color_ctm *)crtc_state->ctm->data);
+        } else {
+            req_config->config.csc = NVKMS_IDENTITY_CSC_MATRIX;
+        }
+        req_config->config.cscUseMain = NV_FALSE;
+        req_config->flags.cscChanged = NV_TRUE;
+    }
+
+    req_config->config.matrixOverrides.enabled.fmtCtm =
+        update_matrix_override(nv_drm_plane_state->fmt_ctm,
+                               &req_config->config.matrixOverrides.fmtCtm,
+                               &old_config.matrixOverrides.fmtCtm,
+                               old_config.matrixOverrides.enabled.fmtCtm,
+                               nv_drm_plane_state->ctms_default_to_identity,
+                               &matrix_overrides_changed);
     req_config->config.matrixOverrides.enabled.lmsCtm =
         update_matrix_override(nv_drm_plane_state->lms_ctm,
                                &req_config->config.matrixOverrides.lmsCtm,
                                &old_config.matrixOverrides.lmsCtm,
                                old_config.matrixOverrides.enabled.lmsCtm,
+                               nv_drm_plane_state->ctms_default_to_identity,
                                &matrix_overrides_changed);
     req_config->config.matrixOverrides.enabled.lmsToItpCtm =
         update_matrix_override(nv_drm_plane_state->lms_to_itp_ctm,
                                &req_config->config.matrixOverrides.lmsToItpCtm,
                                &old_config.matrixOverrides.lmsToItpCtm,
                                old_config.matrixOverrides.enabled.lmsToItpCtm,
+                               nv_drm_plane_state->ctms_default_to_identity,
                                &matrix_overrides_changed);
     req_config->config.matrixOverrides.enabled.itpToLmsCtm =
         update_matrix_override(nv_drm_plane_state->itp_to_lms_ctm,
                                &req_config->config.matrixOverrides.itpToLmsCtm,
                                &old_config.matrixOverrides.itpToLmsCtm,
                                old_config.matrixOverrides.enabled.itpToLmsCtm,
+                               nv_drm_plane_state->ctms_default_to_identity,
                                &matrix_overrides_changed);
     req_config->config.matrixOverrides.enabled.blendCtm =
         update_matrix_override(nv_drm_plane_state->blend_ctm,
                                &req_config->config.matrixOverrides.blendCtm,
                                &old_config.matrixOverrides.blendCtm,
                                old_config.matrixOverrides.enabled.blendCtm,
+                               nv_drm_plane_state->ctms_default_to_identity,
                                &matrix_overrides_changed);
     req_config->flags.matrixOverridesChanged = matrix_overrides_changed;
 
-    if (nv_drm_plane_state->degamma_changed) {
+    if (nv_drm_plane_state->degamma_changed || crtc_state->color_mgmt_changed) {
+        ilut_rebuilt = true;
         if (nv_drm_plane_state->degamma_drm_lut_surface != NULL) {
             kref_put(&nv_drm_plane_state->degamma_drm_lut_surface->base.refcount,
-                     free_drm_lut_surface);
+                     release_drm_lut_surface);
             nv_drm_plane_state->degamma_drm_lut_surface = NULL;
         }
 
-        if (nv_plane->ilut_caps.vssSupport == NVKMS_LUT_VSS_SUPPORTED) {
-            if ((nv_drm_plane_state->degamma_tf  != NV_DRM_TRANSFER_FUNCTION_DEFAULT) ||
-                (nv_drm_plane_state->degamma_lut != NULL) ||
-                (nv_drm_plane_state->degamma_multiplier != ((uint64_t) 1) << 32)) {
+        if ((nv_drm_plane_state->degamma_tf  != NV_DRM_TRANSFER_FUNCTION_DEFAULT) ||
+            (nv_drm_plane_state->degamma_lut != NULL) ||
+            (nv_drm_plane_state->degamma_multiplier != NV_DRM_S31_32_ONE) ||
+            (crtc_state->degamma_lut != NULL)) {
 
-                nv_drm_plane_state->degamma_drm_lut_surface =
-                    create_drm_ilut_surface_vss(nv_dev, nv_plane,
-                                                nv_drm_plane_state);
-                if (nv_drm_plane_state->degamma_drm_lut_surface == NULL) {
-                    return -1;
-                }
-            }
-        } else {
-            WARN_ON(nv_plane->ilut_caps.vssSupport != NVKMS_LUT_VSS_NOT_SUPPORTED);
-            if (nv_drm_plane_state->degamma_lut != NULL) {
-                nv_drm_plane_state->degamma_drm_lut_surface =
-                    create_drm_ilut_surface_legacy(nv_dev, nv_plane,
-                                                   nv_drm_plane_state);
-                if (nv_drm_plane_state->degamma_drm_lut_surface == NULL) {
-                    return -1;
-                }
+            nv_drm_plane_state->degamma_drm_lut_surface =
+                create_drm_ilut_surface_vss(nv_dev, nv_plane,
+                                            nv_drm_plane_state,
+                                            crtc_state);
+            if (IS_ERR(nv_drm_plane_state->degamma_drm_lut_surface)) {
+                int ret = PTR_ERR(nv_drm_plane_state->degamma_drm_lut_surface);
+                nv_drm_plane_state->degamma_drm_lut_surface = NULL;
+                return ret;
             }
         }
+    }
+
+    /*
+     * Update the ILUT configuration if:
+     * - the ILUT surface was rebuilt above (degamma properties or the CRTC
+     *   color management changed), OR
+     * - plane is being re-enabled and old req_config had ILUT disabled
+     *   but DRM plane state has ILUT (blob ID didn't change, but NVKMS
+     *   needs to be notified)
+     */
+    if (ilut_rebuilt ||
+        (!old_config.ilut.enabled && (nv_drm_plane_state->degamma_drm_lut_surface != NULL))) {
 
         if (nv_drm_plane_state->degamma_drm_lut_surface != NULL) {
             req_config->config.ilut.enabled = NV_TRUE;
@@ -1464,15 +1590,24 @@ plane_req_config_update(struct drm_plane *plane,
             req_config->config.ilut.offset = 0;
             req_config->config.ilut.vssSegments = 0;
             req_config->config.ilut.lutEntries = 0;
-
         }
         req_config->flags.ilutChanged = NV_TRUE;
+    } else {
+        /*
+         * Keep describing the unchanged ILUT: a modeset specifies every layer
+         * field from this request, so leaving it out would disable it.
+         */
+        req_config->config.ilut.enabled     = old_config.ilut.enabled;
+        req_config->config.ilut.lutSurface  = old_config.ilut.lutSurface;
+        req_config->config.ilut.offset      = old_config.ilut.offset;
+        req_config->config.ilut.vssSegments = old_config.ilut.vssSegments;
+        req_config->config.ilut.lutEntries  = old_config.ilut.lutEntries;
     }
 
     if (nv_drm_plane_state->tmo_changed) {
         if (nv_drm_plane_state->tmo_drm_lut_surface != NULL) {
             kref_put(&nv_drm_plane_state->tmo_drm_lut_surface->base.refcount,
-                     free_drm_lut_surface);
+                     release_drm_lut_surface);
             nv_drm_plane_state->tmo_drm_lut_surface = NULL;
         }
 
@@ -1480,10 +1615,25 @@ plane_req_config_update(struct drm_plane *plane,
             nv_drm_plane_state->tmo_drm_lut_surface =
                 create_drm_tmo_surface(nv_dev, nv_plane,
                                        nv_drm_plane_state);
-            if (nv_drm_plane_state->tmo_drm_lut_surface == NULL) {
-                return -1;
+            if (IS_ERR(nv_drm_plane_state->tmo_drm_lut_surface)) {
+                int ret = PTR_ERR(nv_drm_plane_state->tmo_drm_lut_surface);
+                nv_drm_plane_state->tmo_drm_lut_surface = NULL;
+                return ret;
             }
         }
+    }
+    req_config->config.tmo.satCorrEnable =
+        nv_drm_plane_state->tmo_sat_corr_enable;
+
+    /*
+     * Update the TMO configuration if:
+     * - tmo properties changed, OR
+     * - plane is being re-enabled and old req_config had TMO disabled
+     *   but DRM plane state has TMO (blob ID didn't change, but NVKMS
+     *   needs to be notified)
+     */
+    if (nv_drm_plane_state->tmo_changed ||
+        (!old_config.tmo.enabled && (nv_drm_plane_state->tmo_drm_lut_surface != NULL))) {
 
         if (nv_drm_plane_state->tmo_drm_lut_surface != NULL) {
             req_config->config.tmo.enabled = NV_TRUE;
@@ -1502,6 +1652,24 @@ plane_req_config_update(struct drm_plane *plane,
             req_config->config.tmo.lutEntries = 0;
         }
         req_config->flags.tmoChanged = NV_TRUE;
+    } else {
+        /*
+         * Keep describing the unchanged TMO LUT: a modeset specifies every
+         * layer field from this request, so leaving it out would disable it.
+         * Only the LUT description is carried; the SAT-CORR fields above
+         * come from the plane state on every commit.
+         */
+        req_config->config.tmo.enabled     = old_config.tmo.enabled;
+        req_config->config.tmo.lutSurface  = old_config.tmo.lutSurface;
+        req_config->config.tmo.offset      = old_config.tmo.offset;
+        req_config->config.tmo.vssSegments = old_config.tmo.vssSegments;
+        req_config->config.tmo.lutEntries  = old_config.tmo.lutEntries;
+    }
+
+    if (nv_drm_plane_state->precomp_color_passthrough_changed) {
+        req_config->config.precompColorPassthrough =
+            nv_drm_plane_state->precomp_color_passthrough;
+        req_config->flags.precompColorPassthroughChanged = NV_TRUE;
     }
 
     /*
@@ -1557,13 +1725,13 @@ static int __nv_drm_cursor_atomic_check(struct drm_plane *plane,
                                         struct drm_plane_state *plane_state)
 {
     struct nv_drm_plane *nv_plane = to_nv_plane(plane);
-    int i;
+    int i, ret;
     struct drm_crtc *crtc;
     struct drm_crtc_state *crtc_state;
 
     WARN_ON(nv_plane->layer_idx != NVKMS_KAPI_LAYER_INVALID_IDX);
 
-    nv_drm_for_each_crtc_in_state(plane_state->state, crtc, crtc_state, i) {
+    for_each_new_crtc_in_state(plane_state->state, crtc, crtc_state, i) {
         struct nv_drm_crtc_state *nv_crtc_state = to_nv_crtc_state(crtc_state);
         struct NvKmsKapiHeadRequestedConfig *head_req_config =
             &nv_crtc_state->req_config;
@@ -1577,24 +1745,27 @@ static int __nv_drm_cursor_atomic_check(struct drm_plane *plane,
         }
 
         if (plane_state->crtc == crtc) {
-            cursor_plane_req_config_update(plane, plane_state,
-                                           cursor_req_config);
+            ret = cursor_plane_req_config_update(plane, plane_state,
+                                                 cursor_req_config);
+            if (ret != 0) {
+                return ret;
+            }
         }
     }
 
     return 0;
 }
 
-#if defined(NV_DRM_PLANE_ATOMIC_CHECK_HAS_ATOMIC_STATE_ARG)
+#if defined(NV_DRM_PLANE_ATOMIC_CHECK_HAS_FULL_STATE_ARG)
 static int nv_drm_plane_atomic_check(struct drm_plane *plane,
-                                     struct drm_atomic_state *state)
+                                     nv_drm_atomic_state_base_t *state)
 #else
 static int nv_drm_plane_atomic_check(struct drm_plane *plane,
                                      struct drm_plane_state *plane_state)
 #endif
 {
     struct nv_drm_plane *nv_plane = to_nv_plane(plane);
-#if defined(NV_DRM_PLANE_ATOMIC_CHECK_HAS_ATOMIC_STATE_ARG)
+#if defined(NV_DRM_PLANE_ATOMIC_CHECK_HAS_FULL_STATE_ARG)
     struct drm_plane_state *plane_state =
         drm_atomic_get_new_plane_state(state, plane);
 #endif
@@ -1609,7 +1780,7 @@ static int nv_drm_plane_atomic_check(struct drm_plane *plane,
 
     WARN_ON(nv_plane->layer_idx == NVKMS_KAPI_LAYER_INVALID_IDX);
 
-    nv_drm_for_each_crtc_in_state(plane_state->state, crtc, crtc_state, i) {
+    for_each_new_crtc_in_state(plane_state->state, crtc, crtc_state, i) {
         struct nv_drm_crtc_state *nv_crtc_state = to_nv_crtc_state(crtc_state);
         struct NvKmsKapiHeadRequestedConfig *head_req_config =
             &nv_crtc_state->req_config;
@@ -1623,30 +1794,20 @@ static int nv_drm_plane_atomic_check(struct drm_plane *plane,
         }
 
         if (plane_state->crtc == crtc) {
+#if defined(NV_DRM_HAS_COLOROP)
+            /* Process color management state (mutual exclusion + colorop translation) */
+            ret = nv_drm_plane_process_color_mgmt_state(plane, plane_state);
+            if (ret != 0) {
+                return ret;
+            }
+#endif
             ret = plane_req_config_update(plane,
                                           plane_state,
+                                          crtc_state,
                                           plane_requested_config);
             if (ret != 0) {
                 return ret;
             }
-
-#if defined(NV_DRM_COLOR_MGMT_AVAILABLE)
-            if (crtc_state->color_mgmt_changed) {
-                /*
-                 * According to the comment in the Linux kernel's
-                 * drivers/gpu/drm/drm_color_mgmt.c, if this property is NULL,
-                 * the CTM needs to be changed to the identity matrix
-                 */
-                if (crtc_state->ctm) {
-                    ctm_to_csc(&plane_requested_config->config.csc,
-                               (struct drm_color_ctm *)crtc_state->ctm->data);
-                } else {
-                    plane_requested_config->config.csc = NVKMS_IDENTITY_CSC_MATRIX;
-                }
-                plane_requested_config->config.cscUseMain = NV_FALSE;
-                plane_requested_config->flags.cscChanged = NV_TRUE;
-            }
-#endif /* NV_DRM_COLOR_MGMT_AVAILABLE */
 
             if (__is_async_flip_requested(plane, crtc_state)) {
                 /*
@@ -1666,7 +1827,6 @@ static int nv_drm_plane_atomic_check(struct drm_plane *plane,
     return 0;
 }
 
-#if defined(NV_DRM_UNIVERSAL_PLANE_INIT_HAS_FORMAT_MODIFIERS_ARG)
 static bool nv_drm_plane_format_mod_supported(struct drm_plane *plane,
                                               uint32_t format,
                                               uint64_t modifier)
@@ -1674,7 +1834,6 @@ static bool nv_drm_plane_format_mod_supported(struct drm_plane *plane,
     /* All supported modifiers are compatible with all supported formats */
     return true;
 }
-#endif
 
 static int nv_drm_atomic_crtc_get_property(
     struct drm_crtc *crtc,
@@ -1702,6 +1861,9 @@ static int nv_drm_atomic_crtc_get_property(
          * in obj->properties->values[]. To be safe, check for it anyway.
          */
         *val = NVKMS_LUT_ARRAY_SIZE;
+        return 0;
+    } else if (property == nv_dev->nv_crtc_color_passthrough_property) {
+        *val = nv_drm_crtc_state->postcomp_color_passthrough;
         return 0;
     }
 
@@ -1743,12 +1905,28 @@ static int nv_drm_atomic_crtc_set_property(
             nv_drm_crtc_state->regamma_changed = true;
         }
         return 0;
+    } else if (property == nv_dev->nv_crtc_color_passthrough_property) {
+        if (!!val != nv_drm_crtc_state->postcomp_color_passthrough) {
+            nv_drm_crtc_state->postcomp_color_passthrough = !!val;
+            nv_drm_crtc_state->postcomp_color_passthrough_changed = true;
+        }
+        return 0;
     }
 
     return -EINVAL;
 }
 
-static int nv_drm_plane_atomic_set_property(
+/**
+ * nv_drm_plane_set_vendor_color_property - Handle vendor color properties
+ *
+ * Handles setting of vendor-specific color management properties. When
+ * DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE is set and color pipelines exist,
+ * silently ignores these properties per DRM documentation: "Drivers shall
+ * ignore any existing pre-blend color operations when this cap is set."
+ *
+ * Returns: 0 on success, -EINVAL if property is not a vendor color property
+ */
+static int nv_drm_plane_set_vendor_color_property(
     struct drm_plane *plane,
     struct drm_plane_state *state,
     struct drm_property *property,
@@ -1759,24 +1937,33 @@ static int nv_drm_plane_atomic_set_property(
         to_nv_drm_plane_state(state);
     NvBool replaced = false;
 
-    if (property == nv_dev->nv_out_fence_property) {
-        nv_drm_plane_state->fd_user_ptr = (void __user *)(uintptr_t)(val);
-        return 0;
-    } else if (property == nv_dev->nv_input_colorspace_property) {
-        nv_drm_plane_state->input_colorspace = val;
-        return 0;
-    }
-#if defined(NV_DRM_HAS_HDR_OUTPUT_METADATA)
-    else if (property == nv_dev->nv_hdr_output_metadata_property) {
-        return nv_drm_atomic_replace_property_blob_from_id(
-                nv_dev->dev,
-                &nv_drm_plane_state->hdr_output_metadata,
-                val,
-                sizeof(struct hdr_output_metadata),
-                &replaced);
+#if defined(NV_DRM_HAS_COLOROP)
+    struct nv_drm_plane *nv_plane = to_nv_plane(plane);
+
+    /*
+     * Ignore vendor color properties when DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE
+     * is set. Per DRM documentation: "Drivers shall ignore any existing
+     * pre-blend color operations when this cap is set."
+     *
+     * To handle cases where color pipeline creation failed or was disabled,
+     * unconditionally allow vendor color properties to work if no color
+     * pipelines exist.
+     */
+    if (nv_plane->num_color_pipelines > 0) {
+        if (state->state && state->state->plane_color_pipeline) {
+            return 0;
+        }
+
+        /*
+         * Clear DRM core's color_pipeline when vendor properties are used.
+         * This ensures drm_info sees accurate state and prevents colorops
+         * from being processed.
+         */
+        drm_atomic_set_colorop_for_plane(state, NULL);
     }
 #endif
-    else if (property == nv_dev->nv_plane_lms_ctm_property) {
+
+    if (property == nv_dev->nv_plane_lms_ctm_property) {
         return nv_drm_atomic_replace_property_blob_from_id(
                 nv_dev->dev,
                 &nv_drm_plane_state->lms_ctm,
@@ -1838,12 +2025,75 @@ static int nv_drm_plane_atomic_set_property(
             nv_drm_plane_state->tmo_changed = true;
         }
         return ret;
+    } else if (property == nv_dev->nv_plane_tmo_sat_corr_enable_property) {
+        if (!!val != nv_drm_plane_state->tmo_sat_corr_enable) {
+            nv_drm_plane_state->tmo_sat_corr_enable = !!val;
+            nv_drm_plane_state->tmo_changed = true;
+        }
+        return 0;
+    } else if (property == nv_dev->nv_plane_color_passthrough_property) {
+        if (!!val != nv_drm_plane_state->precomp_color_passthrough) {
+            nv_drm_plane_state->precomp_color_passthrough = !!val;
+            nv_drm_plane_state->precomp_color_passthrough_changed = true;
+        }
+        return 0;
+    }
+
+    /* Not a vendor color property */
+    return -EINVAL;
+}
+
+static int nv_drm_plane_atomic_set_property(
+    struct drm_plane *plane,
+    struct drm_plane_state *state,
+    struct drm_property *property,
+    uint64_t val)
+{
+    struct nv_drm_device *nv_dev = to_nv_device(plane->dev);
+    struct nv_drm_plane_state *nv_drm_plane_state =
+        to_nv_drm_plane_state(state);
+
+    if (property == nv_dev->nv_out_fence_property) {
+        nv_drm_plane_state->fd_user_ptr = (void __user *)(uintptr_t)(val);
+        return 0;
+    } else if (property == nv_dev->nv_input_colorspace_property) {
+        nv_drm_plane_state->input_colorspace = val;
+        return 0;
+    }
+#if defined(NV_DRM_HAS_HDR_OUTPUT_METADATA)
+    else if (property == nv_dev->nv_hdr_output_metadata_property) {
+        NvBool replaced = false;
+        return nv_drm_atomic_replace_property_blob_from_id(
+                nv_dev->dev,
+                &nv_drm_plane_state->hdr_output_metadata,
+                val,
+                sizeof(struct hdr_output_metadata),
+                &replaced);
+    }
+#endif
+
+    /* Try vendor color properties */
+    {
+        int ret = nv_drm_plane_set_vendor_color_property(plane, state, property, val);
+        if (ret != -EINVAL) {
+            return ret;
+        }
     }
 
     return -EINVAL;
 }
 
-static int nv_drm_plane_atomic_get_property(
+/**
+ * nv_drm_plane_get_vendor_color_property - Get vendor color property value
+ *
+ * Handles reading of vendor-specific color management properties.
+ * When a color pipeline is active, returns default values instead of actual
+ * values, since colorops and vendor properties share the same nv_plane_state
+ * fields (degamma_lut, lms_ctm, etc.) but represent different APIs.
+ *
+ * Returns: 0 on success, -EINVAL if property is not a vendor color property
+ */
+static int nv_drm_plane_get_vendor_color_property(
     struct drm_plane *plane,
     const struct drm_plane_state *state,
     struct drm_property *property,
@@ -1853,20 +2103,36 @@ static int nv_drm_plane_atomic_get_property(
     const struct nv_drm_plane_state *nv_drm_plane_state =
         to_nv_drm_plane_state_const(state);
 
-    if (property == nv_dev->nv_out_fence_property) {
-        return 0;
-    } else if (property == nv_dev->nv_input_colorspace_property) {
-        *val = nv_drm_plane_state->input_colorspace;
-        return 0;
-    }
-#if defined(NV_DRM_HAS_HDR_OUTPUT_METADATA)
-    else if (property ==  nv_dev->nv_hdr_output_metadata_property) {
-        *val = nv_drm_plane_state->hdr_output_metadata ?
-            nv_drm_plane_state->hdr_output_metadata->base.id : 0;
-        return 0;
+#if defined(NV_DRM_HAS_COLOROP)
+    /*
+     * When a color pipeline is active, return default values for vendor
+     * properties. This prevents exposing colorop values through vendor
+     * property reads, since both APIs write to the same nv_plane_state
+     * fields but color pipeline takes precedence when active.
+     */
+    if (state->color_pipeline) {
+        if (property == nv_dev->nv_plane_lms_ctm_property ||
+            property == nv_dev->nv_plane_lms_to_itp_ctm_property ||
+            property == nv_dev->nv_plane_itp_to_lms_ctm_property ||
+            property == nv_dev->nv_plane_blend_ctm_property ||
+            property == nv_dev->nv_plane_degamma_lut_property ||
+            property == nv_dev->nv_plane_tmo_lut_property) {
+            *val = 0;  /* NULL blob */
+            return 0;
+        } else if (property == nv_dev->nv_plane_degamma_tf_property) {
+            *val = NV_DRM_TRANSFER_FUNCTION_DEFAULT;
+            return 0;
+        } else if (property == nv_dev->nv_plane_degamma_multiplier_property) {
+            *val = 1ULL << 32;  /* Default multiplier (1.0) */
+            return 0;
+        } else if (property == nv_dev->nv_plane_tmo_sat_corr_enable_property) {
+            *val = NV_DRM_TMO_SAT_CORR_ENABLE_DEFAULT;
+            return 0;
+        }
     }
 #endif
-    else if (property == nv_dev->nv_plane_lms_ctm_property) {
+
+    if (property == nv_dev->nv_plane_lms_ctm_property) {
         *val = nv_drm_plane_state->lms_ctm ?
             nv_drm_plane_state->lms_ctm->base.id : 0;
         return 0;
@@ -1896,6 +2162,9 @@ static int nv_drm_plane_atomic_get_property(
         *val = nv_drm_plane_state->tmo_lut ?
             nv_drm_plane_state->tmo_lut->base.id : 0;
         return 0;
+    } else if (property == nv_dev->nv_plane_tmo_sat_corr_enable_property) {
+        *val = nv_drm_plane_state->tmo_sat_corr_enable;
+        return 0;
     } else if ((property == nv_dev->nv_plane_degamma_lut_size_property) ||
                (property == nv_dev->nv_plane_tmo_lut_size_property)) {
         /*
@@ -1904,11 +2173,97 @@ static int nv_drm_plane_atomic_get_property(
          */
         *val = NVKMS_LUT_ARRAY_SIZE;
         return 0;
+    } else if (property == nv_dev->nv_plane_color_passthrough_property) {
+        *val = nv_drm_plane_state->precomp_color_passthrough;
+        return 0;
+    }
+
+    /* Not a vendor color property */
+    return -EINVAL;
+}
+
+static int nv_drm_plane_atomic_get_property(
+    struct drm_plane *plane,
+    const struct drm_plane_state *state,
+    struct drm_property *property,
+    uint64_t *val)
+{
+    struct nv_drm_device *nv_dev = to_nv_device(plane->dev);
+    const struct nv_drm_plane_state *nv_drm_plane_state =
+        to_nv_drm_plane_state_const(state);
+
+    if (property == nv_dev->nv_out_fence_property) {
+        return 0;
+    } else if (property == nv_dev->nv_input_colorspace_property) {
+        *val = nv_drm_plane_state->input_colorspace;
+        return 0;
+    }
+#if defined(NV_DRM_HAS_HDR_OUTPUT_METADATA)
+    else if (property ==  nv_dev->nv_hdr_output_metadata_property) {
+        *val = nv_drm_plane_state->hdr_output_metadata ?
+            nv_drm_plane_state->hdr_output_metadata->base.id : 0;
+        return 0;
+    }
+#endif
+
+    /* Try vendor color properties */
+    {
+        int ret = nv_drm_plane_get_vendor_color_property(plane, state, property, val);
+        if (ret != -EINVAL) {
+            return ret;
+        }
     }
 
     return -EINVAL;
 }
 
+static inline struct nv_drm_plane_state *nv_drm_plane_state_alloc(void)
+{
+    struct nv_drm_plane_state *nv_plane_state =
+        nv_drm_calloc(1, sizeof(*nv_plane_state));
+
+    if (!nv_plane_state) {
+        return NULL;
+    }
+
+    /* Default to 1 in S31.32 Sign-Magnitude Format */
+    nv_plane_state->degamma_multiplier = NV_DRM_S31_32_ONE;
+    nv_plane_state->tmo_sat_corr_enable = NV_DRM_TMO_SAT_CORR_ENABLE_DEFAULT;
+
+    return nv_plane_state;
+}
+
+static void nv_drm_plane_atomic_destroy_state(
+    struct drm_plane *plane, struct drm_plane_state *state);
+
+static void nv_drm_atomic_crtc_destroy_state(struct drm_crtc *crtc,
+                                             struct drm_crtc_state *state);
+
+#if defined(NV_DRM_PLANE_FUNCS_HAS_ATOMIC_CREATE_STATE)
+/**
+ * nv_drm_plane_atomic_create_state - plane state creation hook
+ * @plane: DRM plane
+ *
+ * Allocate an empty DRM plane state.
+ */
+static struct drm_plane_state *nv_drm_plane_atomic_create_state(struct drm_plane *plane)
+{
+    struct nv_drm_plane_state *nv_plane_state =
+        nv_drm_plane_state_alloc();
+
+    if (!nv_plane_state) {
+        return ERR_PTR(-ENOMEM);
+    }
+
+#if defined(NV_DRM_ATOMIC_HELPER_PLANE_STATE_INIT)
+    __drm_atomic_helper_plane_state_init(&nv_plane_state->base, plane);
+#else
+    __drm_atomic_helper_plane_state_reset(&nv_plane_state->base, plane);
+#endif
+
+    return &nv_plane_state->base;
+}
+#else
 /**
  * nv_drm_plane_atomic_reset - plane state reset hook
  * @plane: DRM plane
@@ -1918,10 +2273,15 @@ static int nv_drm_plane_atomic_get_property(
 static void nv_drm_plane_atomic_reset(struct drm_plane *plane)
 {
     struct nv_drm_plane_state *nv_plane_state =
-        nv_drm_calloc(1, sizeof(*nv_plane_state));
+        nv_drm_plane_state_alloc();
 
     if (!nv_plane_state) {
         return;
+    }
+
+    if (plane->state != NULL) {
+        nv_drm_plane_atomic_destroy_state(plane, plane->state);
+        plane->state = NULL;
     }
 
     drm_atomic_helper_plane_reset(plane);
@@ -1939,6 +2299,7 @@ static void nv_drm_plane_atomic_reset(struct drm_plane *plane)
         kfree(nv_plane_state);
     }
 }
+#endif
 
 
 static struct drm_plane_state *
@@ -1961,34 +2322,34 @@ nv_drm_plane_atomic_duplicate_state(struct drm_plane *plane)
 #if defined(NV_DRM_HAS_HDR_OUTPUT_METADATA)
     nv_plane_state->hdr_output_metadata = nv_old_plane_state->hdr_output_metadata;
     if (nv_plane_state->hdr_output_metadata) {
-        nv_drm_property_blob_get(nv_plane_state->hdr_output_metadata);
+        drm_property_blob_get(nv_plane_state->hdr_output_metadata);
     }
 #endif
 
     nv_plane_state->lms_ctm = nv_old_plane_state->lms_ctm;
     if (nv_plane_state->lms_ctm) {
-        nv_drm_property_blob_get(nv_plane_state->lms_ctm);
+        drm_property_blob_get(nv_plane_state->lms_ctm);
     }
 
     nv_plane_state->lms_to_itp_ctm = nv_old_plane_state->lms_to_itp_ctm;
     if (nv_plane_state->lms_to_itp_ctm) {
-        nv_drm_property_blob_get(nv_plane_state->lms_to_itp_ctm);
+        drm_property_blob_get(nv_plane_state->lms_to_itp_ctm);
     }
 
     nv_plane_state->itp_to_lms_ctm = nv_old_plane_state->itp_to_lms_ctm;
     if (nv_plane_state->itp_to_lms_ctm) {
-        nv_drm_property_blob_get(nv_plane_state->itp_to_lms_ctm);
+        drm_property_blob_get(nv_plane_state->itp_to_lms_ctm);
     }
 
     nv_plane_state->blend_ctm = nv_old_plane_state->blend_ctm;
     if (nv_plane_state->blend_ctm) {
-        nv_drm_property_blob_get(nv_plane_state->blend_ctm);
+        drm_property_blob_get(nv_plane_state->blend_ctm);
     }
 
     nv_plane_state->degamma_tf = nv_old_plane_state->degamma_tf;
     nv_plane_state->degamma_lut = nv_old_plane_state->degamma_lut;
     if (nv_plane_state->degamma_lut) {
-        nv_drm_property_blob_get(nv_plane_state->degamma_lut);
+        drm_property_blob_get(nv_plane_state->degamma_lut);
     }
     nv_plane_state->degamma_multiplier = nv_old_plane_state->degamma_multiplier;
     nv_plane_state->degamma_changed = false;
@@ -2000,8 +2361,10 @@ nv_drm_plane_atomic_duplicate_state(struct drm_plane *plane)
 
     nv_plane_state->tmo_lut = nv_old_plane_state->tmo_lut;
     if (nv_plane_state->tmo_lut) {
-        nv_drm_property_blob_get(nv_plane_state->tmo_lut);
+        drm_property_blob_get(nv_plane_state->tmo_lut);
     }
+    nv_plane_state->tmo_sat_corr_enable =
+        nv_old_plane_state->tmo_sat_corr_enable;
     nv_plane_state->tmo_changed = false;
     nv_plane_state->tmo_drm_lut_surface =
         nv_old_plane_state->tmo_drm_lut_surface;
@@ -2009,39 +2372,41 @@ nv_drm_plane_atomic_duplicate_state(struct drm_plane *plane)
         kref_get(&nv_plane_state->tmo_drm_lut_surface->base.refcount);
     }
 
+    nv_plane_state->ctms_default_to_identity =
+        nv_old_plane_state->ctms_default_to_identity;
+
+    nv_plane_state->precomp_color_passthrough =
+        nv_old_plane_state->precomp_color_passthrough;
+    nv_plane_state->precomp_color_passthrough_changed = false;
+
     return &nv_plane_state->base;
 }
 
 static inline void __nv_drm_plane_atomic_destroy_state(
-    struct drm_plane *plane,
     struct drm_plane_state *state)
 {
     struct nv_drm_plane_state *nv_drm_plane_state =
         to_nv_drm_plane_state(state);
-#if defined(NV_DRM_ATOMIC_HELPER_PLANE_DESTROY_STATE_HAS_PLANE_ARG)
-    __drm_atomic_helper_plane_destroy_state(plane, state);
-#else
     __drm_atomic_helper_plane_destroy_state(state);
-#endif
 
 #if defined(NV_DRM_HAS_HDR_OUTPUT_METADATA)
-    nv_drm_property_blob_put(nv_drm_plane_state->hdr_output_metadata);
+    drm_property_blob_put(nv_drm_plane_state->hdr_output_metadata);
 #endif
-    nv_drm_property_blob_put(nv_drm_plane_state->lms_ctm);
-    nv_drm_property_blob_put(nv_drm_plane_state->lms_to_itp_ctm);
-    nv_drm_property_blob_put(nv_drm_plane_state->itp_to_lms_ctm);
-    nv_drm_property_blob_put(nv_drm_plane_state->blend_ctm);
+    drm_property_blob_put(nv_drm_plane_state->lms_ctm);
+    drm_property_blob_put(nv_drm_plane_state->lms_to_itp_ctm);
+    drm_property_blob_put(nv_drm_plane_state->itp_to_lms_ctm);
+    drm_property_blob_put(nv_drm_plane_state->blend_ctm);
 
-    nv_drm_property_blob_put(nv_drm_plane_state->degamma_lut);
+    drm_property_blob_put(nv_drm_plane_state->degamma_lut);
     if (nv_drm_plane_state->degamma_drm_lut_surface != NULL) {
         kref_put(&nv_drm_plane_state->degamma_drm_lut_surface->base.refcount,
-                 free_drm_lut_surface);
+                 release_drm_lut_surface);
     }
 
-    nv_drm_property_blob_put(nv_drm_plane_state->tmo_lut);
+    drm_property_blob_put(nv_drm_plane_state->tmo_lut);
     if (nv_drm_plane_state->tmo_drm_lut_surface != NULL) {
         kref_put(&nv_drm_plane_state->tmo_drm_lut_surface->base.refcount,
-                 free_drm_lut_surface);
+                 release_drm_lut_surface);
     }
 }
 
@@ -2049,7 +2414,7 @@ static void nv_drm_plane_atomic_destroy_state(
     struct drm_plane *plane,
     struct drm_plane_state *state)
 {
-    __nv_drm_plane_atomic_destroy_state(plane, state);
+    __nv_drm_plane_atomic_destroy_state(state);
 
     nv_drm_free(to_nv_drm_plane_state(state));
 }
@@ -2058,14 +2423,16 @@ static const struct drm_plane_funcs nv_plane_funcs = {
     .update_plane           = drm_atomic_helper_update_plane,
     .disable_plane          = drm_atomic_helper_disable_plane,
     .destroy                = nv_drm_plane_destroy,
+#if defined(NV_DRM_PLANE_FUNCS_HAS_ATOMIC_CREATE_STATE)
+    .atomic_create_state    = nv_drm_plane_atomic_create_state,
+#else
     .reset                  = nv_drm_plane_atomic_reset,
+#endif
     .atomic_get_property    = nv_drm_plane_atomic_get_property,
     .atomic_set_property    = nv_drm_plane_atomic_set_property,
     .atomic_duplicate_state = nv_drm_plane_atomic_duplicate_state,
     .atomic_destroy_state   = nv_drm_plane_atomic_destroy_state,
-#if defined(NV_DRM_UNIVERSAL_PLANE_INIT_HAS_FORMAT_MODIFIERS_ARG)
     .format_mod_supported   = nv_drm_plane_format_mod_supported,
-#endif
 };
 
 static const struct drm_plane_helper_funcs nv_plane_helper_funcs = {
@@ -2079,17 +2446,6 @@ static void nv_drm_crtc_destroy(struct drm_crtc *crtc)
     drm_crtc_cleanup(crtc);
 
     nv_drm_free(nv_crtc);
-}
-
-static inline void
-__nv_drm_atomic_helper_crtc_destroy_state(struct drm_crtc *crtc,
-                                          struct drm_crtc_state *crtc_state)
-{
-#if defined(NV_DRM_ATOMIC_HELPER_CRTC_DESTROY_STATE_HAS_CRTC_ARG)
-    __drm_atomic_helper_crtc_destroy_state(crtc, crtc_state);
-#else
-    __drm_atomic_helper_crtc_destroy_state(crtc_state);
-#endif
 }
 
 static inline bool nv_drm_crtc_duplicate_req_head_modeset_config(
@@ -2112,32 +2468,6 @@ static inline bool nv_drm_crtc_duplicate_req_head_modeset_config(
             old->layerRequestedConfig[i].config;
     }
 
-    if (old->modeSetConfig.lut.input.pRamps) {
-        new->modeSetConfig.lut.input.pRamps =
-            nv_drm_calloc(1, sizeof(*new->modeSetConfig.lut.input.pRamps));
-
-        if (!new->modeSetConfig.lut.input.pRamps) {
-            return false;
-        }
-        *new->modeSetConfig.lut.input.pRamps =
-            *old->modeSetConfig.lut.input.pRamps;
-    }
-    if (old->modeSetConfig.lut.output.pRamps) {
-        new->modeSetConfig.lut.output.pRamps =
-            nv_drm_calloc(1, sizeof(*new->modeSetConfig.lut.output.pRamps));
-
-        if (!new->modeSetConfig.lut.output.pRamps) {
-            /*
-             * new->modeSetConfig.lut.input.pRamps is either NULL or it was
-             * just allocated
-             */
-            nv_drm_free(new->modeSetConfig.lut.input.pRamps);
-            new->modeSetConfig.lut.input.pRamps = NULL;
-            return false;
-        }
-        *new->modeSetConfig.lut.output.pRamps =
-            *old->modeSetConfig.lut.output.pRamps;
-    }
     return true;
 }
 
@@ -2154,10 +2484,37 @@ static inline struct nv_drm_crtc_state *nv_drm_crtc_state_alloc(void)
     for (i = 0; i < ARRAY_SIZE(nv_state->req_config.layerRequestedConfig); i++) {
         plane_config_clear(&nv_state->req_config.layerRequestedConfig[i].config);
     }
+
+    /* Default to 1 */
+    nv_state->regamma_divisor = NV_DRM_S31_32_ONE;
+
     return nv_state;
 }
 
+#if defined(NV_DRM_CRTC_FUNCS_HAS_ATOMIC_CREATE_STATE)
+/**
+ * nv_drm_atomic_crtc_atomic_create_state - crtc state creation hook
+ * @crtc: DRM crtc
+ *
+ * Allocate an empty DRM crtc state.
+ */
+static struct drm_crtc_state *nv_drm_atomic_crtc_atomic_create_state(struct drm_crtc *crtc)
+{
+    struct nv_drm_crtc_state *nv_state = nv_drm_crtc_state_alloc();
 
+    if (!nv_state) {
+        return ERR_PTR(-ENOMEM);
+    }
+
+#if defined(NV_DRM_ATOMIC_HELPER_CRTC_STATE_INIT)
+    __drm_atomic_helper_crtc_state_init(&nv_state->base, crtc);
+#else
+    __drm_atomic_helper_crtc_state_reset(&nv_state->base, crtc);
+#endif
+
+    return &nv_state->base;
+}
+#else
 /**
  * nv_drm_atomic_crtc_reset - crtc state reset hook
  * @crtc: DRM crtc
@@ -2170,6 +2527,11 @@ static void nv_drm_atomic_crtc_reset(struct drm_crtc *crtc)
 
     if (!nv_state) {
         return;
+    }
+
+    if (crtc->state != NULL) {
+        nv_drm_atomic_crtc_destroy_state(crtc, crtc->state);
+        crtc->state = NULL;
     }
 
     drm_atomic_helper_crtc_reset(crtc);
@@ -2187,6 +2549,7 @@ static void nv_drm_atomic_crtc_reset(struct drm_crtc *crtc)
         kfree(nv_state);
     }
 }
+#endif
 
 /**
  * nv_drm_atomic_crtc_duplicate_state - crtc state duplicate hook
@@ -2234,13 +2597,18 @@ nv_drm_atomic_crtc_duplicate_state(struct drm_crtc *crtc)
     nv_state->regamma_tf = nv_old_state->regamma_tf;
     nv_state->regamma_lut = nv_old_state->regamma_lut;
     if (nv_state->regamma_lut) {
-        nv_drm_property_blob_get(nv_state->regamma_lut);
+        drm_property_blob_get(nv_state->regamma_lut);
     }
     nv_state->regamma_divisor = nv_old_state->regamma_divisor;
+    nv_state->regamma_drm_lut_surface = nv_old_state->regamma_drm_lut_surface;
     if (nv_state->regamma_drm_lut_surface) {
         kref_get(&nv_state->regamma_drm_lut_surface->base.refcount);
     }
     nv_state->regamma_changed = false;
+
+    nv_state->postcomp_color_passthrough =
+        nv_old_state->postcomp_color_passthrough;
+    nv_state->postcomp_color_passthrough_changed = false;
 
     return &nv_state->base;
 }
@@ -2263,24 +2631,77 @@ static void nv_drm_atomic_crtc_destroy_state(struct drm_crtc *crtc,
         nv_state->nv_flip = NULL;
     }
 
-    __nv_drm_atomic_helper_crtc_destroy_state(crtc, &nv_state->base);
+    __drm_atomic_helper_crtc_destroy_state(&nv_state->base);
 
-    nv_drm_property_blob_put(nv_state->regamma_lut);
+    drm_property_blob_put(nv_state->regamma_lut);
     if (nv_state->regamma_drm_lut_surface != NULL) {
         kref_put(&nv_state->regamma_drm_lut_surface->base.refcount,
-                 free_drm_lut_surface);
+                 release_drm_lut_surface);
     }
-
-    nv_drm_free(nv_state->req_config.modeSetConfig.lut.input.pRamps);
-    nv_drm_free(nv_state->req_config.modeSetConfig.lut.output.pRamps);
 
     nv_drm_free(nv_state);
 }
 
+static int nv_drm_crtc_enable_vblank(struct drm_crtc *crtc)
+{
+    struct nv_drm_crtc *nv_crtc = to_nv_crtc(crtc);
+    struct nv_drm_device *nv_dev = to_nv_device(nv_crtc->base.dev);
+
+    if (!nv_drm_vblank_module_param) {
+        return -ENODEV;
+    }
+
+    nv_drm_workthread_add_work(&nv_dev->vblank_worker, &nv_crtc->enable_vblank_work);
+    return 0;
+}
+
+static void nv_drm_crtc_disable_vblank(struct drm_crtc *crtc)
+{
+    struct nv_drm_crtc *nv_crtc = to_nv_crtc(crtc);
+    struct nv_drm_device *nv_dev = to_nv_device(nv_crtc->base.dev);
+
+    if (!nv_drm_vblank_module_param) {
+        return;
+    }
+
+    nv_drm_workthread_add_work(&nv_dev->vblank_worker, &nv_crtc->disable_vblank_work);
+}
+
+#if defined(NV_DRM_CRTC_FUNCS_HAS_GET_VBLANK_TIMESTAMP)
+static bool nv_drm_crtc_get_vblank_timestamp(
+    struct drm_crtc *crtc,
+    int *max_error,
+    ktime_t *vblank_time,
+    bool in_vblank_irq)
+{
+    struct nv_drm_crtc *nv_crtc = to_nv_crtc(crtc);
+    NvU64 timestamp;
+
+    /*
+     * DRM core calls this hook with locks held. To avoid deadlock, no NvKms
+     * KAPI call that would sleep should be made to get the vblank timestamp.
+     * Use the timestamp stored when the vblank callback occurred instead.
+     */
+    timestamp = nv_crtc->last_vblank_time;
+
+    if (timestamp != 0) {
+        *vblank_time = ns_to_ktime(timestamp);
+        return true;
+    }
+
+    /* fallback to DRM Core timestamp */
+    return false;
+}
+#endif
+
 static struct drm_crtc_funcs nv_crtc_funcs = {
     .set_config             = drm_atomic_helper_set_config,
     .page_flip              = drm_atomic_helper_page_flip,
+#if defined(NV_DRM_CRTC_FUNCS_HAS_ATOMIC_CREATE_STATE)
+    .atomic_create_state    = nv_drm_atomic_crtc_atomic_create_state,
+#else
     .reset                  = nv_drm_atomic_crtc_reset,
+#endif
     .destroy                = nv_drm_crtc_destroy,
     .atomic_get_property    = nv_drm_atomic_crtc_get_property,
     .atomic_set_property    = nv_drm_atomic_crtc_set_property,
@@ -2289,22 +2710,12 @@ static struct drm_crtc_funcs nv_crtc_funcs = {
 #if defined(NV_DRM_ATOMIC_HELPER_LEGACY_GAMMA_SET_PRESENT)
     .gamma_set = drm_atomic_helper_legacy_gamma_set,
 #endif
-};
-
-/*
- * In kernel versions before the addition of
- * drm_crtc_state::connectors_changed, connector changes were
- * reflected in drm_crtc_state::mode_changed.
- */
-static inline bool
-nv_drm_crtc_state_connectors_changed(struct drm_crtc_state *crtc_state)
-{
-#if defined(NV_DRM_CRTC_STATE_HAS_CONNECTORS_CHANGED)
-    return crtc_state->connectors_changed;
-#else
-    return crtc_state->mode_changed;
+    .enable_vblank = nv_drm_crtc_enable_vblank,
+    .disable_vblank = nv_drm_crtc_disable_vblank,
+#if defined(NV_DRM_CRTC_FUNCS_HAS_GET_VBLANK_TIMESTAMP)
+    .get_vblank_timestamp = nv_drm_crtc_get_vblank_timestamp,
 #endif
-}
+};
 
 static int head_modeset_config_attach_connector(
     struct nv_drm_connector *nv_connector,
@@ -2322,136 +2733,28 @@ static int head_modeset_config_attach_connector(
     return 0;
 }
 
-#if defined(NV_DRM_COLOR_MGMT_AVAILABLE)
-static int color_mgmt_config_copy_lut(struct NvKmsLutRamps *nvkms_lut,
-                                      struct drm_color_lut *drm_lut,
-                                      uint64_t lut_len)
-{
-    uint64_t i = 0;
-    if (lut_len != NVKMS_LUT_ARRAY_SIZE) {
-        return -EINVAL;
-    }
-
-    /*
-     * Both NvKms and drm LUT values are 16-bit linear values. NvKms LUT ramps
-     * are in arrays in a single struct while drm LUT ramps are an array of
-     * structs.
-     */
-    for (i = 0; i < lut_len; i++) {
-        nvkms_lut->red[i]   = drm_lut[i].red;
-        nvkms_lut->green[i] = drm_lut[i].green;
-        nvkms_lut->blue[i]  = drm_lut[i].blue;
-    }
-    return 0;
-}
-
-static int color_mgmt_config_set_luts(struct nv_drm_crtc_state *nv_crtc_state,
-                                      struct NvKmsKapiHeadRequestedConfig *req_config)
-{
-    struct NvKmsKapiHeadModeSetConfig *modeset_config =
-        &req_config->modeSetConfig;
-    struct drm_crtc_state *crtc_state = &nv_crtc_state->base;
-    int ret = 0;
-
-    /*
-     * According to the comment in the Linux kernel's
-     * drivers/gpu/drm/drm_color_mgmt.c, if either property is NULL, that LUT
-     * needs to be changed to a linear LUT
-     *
-     * On failure, any LUT ramps allocated in this function are freed when the
-     * subsequent atomic state cleanup calls nv_drm_atomic_crtc_destroy_state.
-     */
-
-    if (crtc_state->degamma_lut) {
-        struct drm_color_lut *degamma_lut = NULL;
-        uint64_t degamma_len = 0;
-
-        if (!modeset_config->lut.input.pRamps) {
-            modeset_config->lut.input.pRamps =
-                nv_drm_calloc(1, sizeof(*modeset_config->lut.input.pRamps));
-            if (!modeset_config->lut.input.pRamps) {
-                return -ENOMEM;
-            }
-        }
-
-        degamma_lut = (struct drm_color_lut *)crtc_state->degamma_lut->data;
-        degamma_len = crtc_state->degamma_lut->length /
-                      sizeof(struct drm_color_lut);
-
-        if ((ret = color_mgmt_config_copy_lut(modeset_config->lut.input.pRamps,
-                                              degamma_lut,
-                                              degamma_len)) != 0) {
-            return ret;
-        }
-
-        modeset_config->lut.input.depth     = 30; /* specify the full LUT */
-        modeset_config->lut.input.start     = 0;
-        modeset_config->lut.input.end       = degamma_len - 1;
-    } else {
-        /* setting input.end to 0 is equivalent to disabling the LUT, which
-         * should be equivalent to a linear LUT */
-        modeset_config->lut.input.depth     = 30; /* specify the full LUT */
-        modeset_config->lut.input.start     = 0;
-        modeset_config->lut.input.end       = 0;
-
-        nv_drm_free(modeset_config->lut.input.pRamps);
-        modeset_config->lut.input.pRamps    = NULL;
-    }
-    req_config->flags.legacyIlutChanged = NV_TRUE;
-
-    if (crtc_state->gamma_lut) {
-        struct drm_color_lut *gamma_lut = NULL;
-        uint64_t gamma_len = 0;
-
-        if (!modeset_config->lut.output.pRamps) {
-            modeset_config->lut.output.pRamps =
-                nv_drm_calloc(1, sizeof(*modeset_config->lut.output.pRamps));
-            if (!modeset_config->lut.output.pRamps) {
-                return -ENOMEM;
-            }
-        }
-
-        gamma_lut = (struct drm_color_lut *)crtc_state->gamma_lut->data;
-        gamma_len = crtc_state->gamma_lut->length /
-                    sizeof(struct drm_color_lut);
-
-        if ((ret = color_mgmt_config_copy_lut(modeset_config->lut.output.pRamps,
-                                              gamma_lut,
-                                              gamma_len)) != 0) {
-            return ret;
-        }
-
-        modeset_config->lut.output.enabled   = NV_TRUE;
-    } else {
-        /* disabling the output LUT should be equivalent to setting a linear
-         * LUT */
-        modeset_config->lut.output.enabled   = NV_FALSE;
-
-        nv_drm_free(modeset_config->lut.output.pRamps);
-        modeset_config->lut.output.pRamps    = NULL;
-    }
-    req_config->flags.legacyOlutChanged = NV_TRUE;
-
-    return 0;
-}
-#endif /* NV_DRM_COLOR_MGMT_AVAILABLE */
-
 /**
  * nv_drm_crtc_atomic_check() can fail after it has modified
  * the 'nv_drm_crtc_state::req_config', that is fine because 'nv_drm_crtc_state'
  * will be discarded if ->atomic_check() fails.
  */
-#if defined(NV_DRM_CRTC_ATOMIC_CHECK_HAS_ATOMIC_STATE_ARG)
+#if defined(NV_DRM_CRTC_ATOMIC_CHECK_HAS_FULL_STATE_ARG)
 static int nv_drm_crtc_atomic_check(struct drm_crtc *crtc,
-                                    struct drm_atomic_state *state)
+                                    nv_drm_atomic_state_base_t *state)
 #else
 static int nv_drm_crtc_atomic_check(struct drm_crtc *crtc,
                                     struct drm_crtc_state *crtc_state)
 #endif
 {
-#if defined(NV_DRM_CRTC_ATOMIC_CHECK_HAS_ATOMIC_STATE_ARG)
+#if defined(NV_DRM_CRTC_ATOMIC_CHECK_HAS_FULL_STATE_ARG)
     struct drm_crtc_state *crtc_state =
         drm_atomic_get_new_crtc_state(state, crtc);
+#if defined(NV_DRM_CRTC_STATE_HAS_VRR_ENABLED)
+    struct drm_crtc_state *old_crtc_state =
+        drm_atomic_get_old_crtc_state(state, crtc);
+#endif
+#elif defined(NV_DRM_CRTC_STATE_HAS_VRR_ENABLED)
+    struct drm_crtc_state *old_crtc_state = crtc->state;
 #endif
     struct nv_drm_crtc *nv_crtc = to_nv_crtc(crtc);
     struct nv_drm_device *nv_dev = to_nv_device(crtc->dev);
@@ -2466,7 +2769,7 @@ static int nv_drm_crtc_atomic_check(struct drm_crtc *crtc,
         req_config->flags.modeChanged = NV_TRUE;
     }
 
-    if (nv_drm_crtc_state_connectors_changed(crtc_state)) {
+    if (crtc_state->connectors_changed) {
         struct NvKmsKapiHeadModeSetConfig *config = &req_config->modeSetConfig;
         struct drm_connector *connector;
         struct drm_connector_state *connector_state;
@@ -2478,7 +2781,7 @@ static int nv_drm_crtc_atomic_check(struct drm_crtc *crtc,
 
         req_config->flags.displaysChanged = NV_TRUE;
 
-        nv_drm_for_each_connector_in_state(crtc_state->state,
+        for_each_new_connector_in_state(crtc_state->state,
                                            connector, connector_state, j) {
             if (connector_state->crtc != crtc) {
                 continue;
@@ -2499,43 +2802,27 @@ static int nv_drm_crtc_atomic_check(struct drm_crtc *crtc,
 
 #if defined(NV_DRM_CRTC_STATE_HAS_VRR_ENABLED)
     req_config->modeSetConfig.vrrEnabled = crtc_state->vrr_enabled;
+    req_config->flags.vrrEnabledChanged =
+        old_crtc_state->vrr_enabled != crtc_state->vrr_enabled;
 #endif
 
-#if defined(NV_DRM_COLOR_MGMT_AVAILABLE)
-    if (crtc_state->color_mgmt_changed) {
-        if ((ret = color_mgmt_config_set_luts(nv_crtc_state, req_config)) != 0) {
-            return ret;
-        }
-    }
-#endif
-
-    if (nv_crtc_state->regamma_changed) {
+    if (nv_crtc_state->regamma_changed || crtc_state->color_mgmt_changed) {
         if (nv_crtc_state->regamma_drm_lut_surface != NULL) {
             kref_put(&nv_crtc_state->regamma_drm_lut_surface->base.refcount,
-                     free_drm_lut_surface);
+                     release_drm_lut_surface);
             nv_crtc_state->regamma_drm_lut_surface = NULL;
         }
 
-        if (nv_crtc->olut_caps.vssSupport == NVKMS_LUT_VSS_SUPPORTED) {
-            if ((nv_crtc_state->regamma_tf  != NV_DRM_TRANSFER_FUNCTION_DEFAULT) ||
-                (nv_crtc_state->regamma_lut != NULL)) {
+        if ((nv_crtc_state->regamma_tf  != NV_DRM_TRANSFER_FUNCTION_DEFAULT) ||
+            (nv_crtc_state->regamma_lut != NULL) ||
+            ((crtc_state->gamma_lut != NULL) &&
+             (nv_crtc_state->regamma_divisor <= NV_DRM_S31_32_ONE))) {
 
-                nv_crtc_state->regamma_drm_lut_surface =
-                    create_drm_olut_surface_vss(nv_dev, nv_crtc,
-                                                nv_crtc_state);
-                if (nv_crtc_state->regamma_drm_lut_surface == NULL) {
-                    return -1;
-                }
-            }
-        } else {
-            WARN_ON(nv_crtc->olut_caps.vssSupport != NVKMS_LUT_VSS_NOT_SUPPORTED);
-            if (nv_crtc_state->regamma_lut != NULL) {
-                nv_crtc_state->regamma_drm_lut_surface =
-                    create_drm_olut_surface_legacy(nv_dev, nv_crtc,
-                                                   nv_crtc_state);
-                if (nv_crtc_state->regamma_drm_lut_surface == NULL) {
-                    return -1;
-                }
+            nv_crtc_state->regamma_drm_lut_surface =
+                create_drm_olut_surface_vss(nv_dev, nv_crtc,
+                                            nv_crtc_state);
+            if (nv_crtc_state->regamma_drm_lut_surface == NULL) {
+                return -1;
             }
         }
 
@@ -2564,7 +2851,7 @@ static int nv_drm_crtc_atomic_check(struct drm_crtc *crtc,
         WARN_ON(nv_crtc_state->regamma_divisor & (((NvU64) 1) << 63));
 
         req_config->flags.olutFpNormScaleChanged = NV_TRUE;
-        if (nv_crtc_state->regamma_divisor < (((NvU64) 1) << 32)) {
+        if (nv_crtc_state->regamma_divisor < NV_DRM_S31_32_ONE) {
             req_config->modeSetConfig.olutFpNormScale =
                 NVKMS_OLUT_FP_NORM_SCALE_DEFAULT;
         } else {
@@ -2577,6 +2864,12 @@ static int nv_drm_crtc_atomic_check(struct drm_crtc *crtc,
                 (NvU32)(((NvU64)NVKMS_OLUT_FP_NORM_SCALE_DEFAULT << 32) /
                         nv_crtc_state->regamma_divisor);
         }
+    }
+
+    if (nv_crtc_state->postcomp_color_passthrough_changed) {
+        req_config->modeSetConfig.postcompColorPassthrough =
+            nv_crtc_state->postcomp_color_passthrough;
+        req_config->flags.postcompColorPassthroughChanged = NV_TRUE;
     }
 
     return ret;
@@ -2603,19 +2896,15 @@ static void nv_drm_crtc_install_properties(
     struct nv_drm_crtc_state *nv_crtc_state = to_nv_crtc_state(crtc->state);
 
     if (nv_crtc->olut_caps.supported) {
-        if (nv_crtc->olut_caps.vssSupport == NVKMS_LUT_VSS_SUPPORTED) {
-            if (nv_dev->nv_crtc_regamma_tf_property) {
-                drm_object_attach_property(
-                    &crtc->base, nv_dev->nv_crtc_regamma_tf_property,
-                    NV_DRM_TRANSFER_FUNCTION_DEFAULT);
-            }
-            if (nv_dev->nv_crtc_regamma_divisor_property) {
-                /* Default to 1 */
-                nv_crtc_state->regamma_divisor = (((NvU64) 1) << 32);
-                drm_object_attach_property(
-                    &crtc->base, nv_dev->nv_crtc_regamma_divisor_property,
-                    nv_crtc_state->regamma_divisor);
-            }
+        if (nv_dev->nv_crtc_regamma_tf_property) {
+            drm_object_attach_property(
+                &crtc->base, nv_dev->nv_crtc_regamma_tf_property,
+                NV_DRM_TRANSFER_FUNCTION_DEFAULT);
+        }
+        if (nv_dev->nv_crtc_regamma_divisor_property) {
+            drm_object_attach_property(
+                &crtc->base, nv_dev->nv_crtc_regamma_divisor_property,
+                nv_crtc_state->regamma_divisor);
         }
         if (nv_dev->nv_crtc_regamma_lut_property) {
             drm_object_attach_property(
@@ -2625,6 +2914,13 @@ static void nv_drm_crtc_install_properties(
             drm_object_attach_property(
                 &crtc->base, nv_dev->nv_crtc_regamma_lut_size_property,
                 NVKMS_LUT_ARRAY_SIZE);
+        }
+    }
+
+    if (nv_dev->supportsColorPassthrough) {
+        if (nv_dev->nv_crtc_color_passthrough_property) {
+            drm_object_attach_property(
+                &crtc->base, nv_dev->nv_crtc_color_passthrough_property, 0);
         }
     }
 }
@@ -2689,6 +2985,12 @@ static void nv_drm_plane_install_properties(
                     &plane->base, nv_dev->nv_plane_tmo_lut_size_property,
                     NVKMS_LUT_ARRAY_SIZE);
             }
+            if (nv_dev->nv_plane_tmo_sat_corr_enable_property) {
+                drm_object_attach_property(
+                    &plane->base,
+                    nv_dev->nv_plane_tmo_sat_corr_enable_property,
+                    NV_DRM_TMO_SAT_CORR_ENABLE_DEFAULT);
+            }
         }
 
         if (nv_dev->nv_plane_blend_ctm_property) {
@@ -2697,19 +2999,15 @@ static void nv_drm_plane_install_properties(
         }
 
         if (nv_plane->ilut_caps.supported) {
-            if (nv_plane->ilut_caps.vssSupport == NVKMS_LUT_VSS_SUPPORTED) {
-                if (nv_dev->nv_plane_degamma_tf_property) {
-                    drm_object_attach_property(
-                        &plane->base, nv_dev->nv_plane_degamma_tf_property,
-                        NV_DRM_TRANSFER_FUNCTION_DEFAULT);
-                }
-                if (nv_dev->nv_plane_degamma_multiplier_property) {
-                    /* Default to 1 in S31.32 Sign-Magnitude Format */
-                    nv_plane_state->degamma_multiplier = ((uint64_t) 1) << 32;
-                    drm_object_attach_property(
-                        &plane->base, nv_dev->nv_plane_degamma_multiplier_property,
-                        nv_plane_state->degamma_multiplier);
-                }
+            if (nv_dev->nv_plane_degamma_tf_property) {
+                drm_object_attach_property(
+                    &plane->base, nv_dev->nv_plane_degamma_tf_property,
+                    NV_DRM_TRANSFER_FUNCTION_DEFAULT);
+            }
+            if (nv_dev->nv_plane_degamma_multiplier_property) {
+                drm_object_attach_property(
+                    &plane->base, nv_dev->nv_plane_degamma_multiplier_property,
+                    nv_plane_state->degamma_multiplier);
             }
             if (nv_dev->nv_plane_degamma_lut_property) {
                 drm_object_attach_property(
@@ -2721,7 +3019,46 @@ static void nv_drm_plane_install_properties(
                     NVKMS_LUT_ARRAY_SIZE);
             }
         }
+
+        if (nv_dev->supportsColorPassthrough) {
+            if (nv_dev->nv_plane_color_passthrough_property) {
+                drm_object_attach_property(
+                        &plane->base, nv_dev->nv_plane_color_passthrough_property, 0);
+            }
+        }
     }
+
+#if defined(NV_DRM_HAS_COLOROP)
+    /* Create color pipeline for upstream color management */
+    if (nv_drm_color_pipeline_module_param) {
+        int ret = nv_drm_plane_create_color_pipelines(plane, supportsICtCp);
+        if (ret != 0) {
+            NV_DRM_DEV_LOG_WARN(
+                nv_dev,
+                "Failed to create color pipeline for plane, error = %d", ret);
+            /*
+             * Non-fatal: NV_PLANE_* properties will still work.
+             * Vendor property setter checks if colorops exist before ignoring
+             * vendor property writes, so clients with the color pipeline cap
+             * set can still use vendor properties as fallback.
+             */
+        } else {
+            /* Create COLOR_PIPELINE property to advertise the pipeline */
+            ret = nv_drm_plane_create_color_pipeline_property(plane);
+            if (ret != 0) {
+                NV_DRM_DEV_LOG_WARN(
+                    nv_dev,
+                    "Failed to create COLOR_PIPELINE property, error = %d", ret);
+                /*
+                 * Clean up colorops since they're unusable without the property.
+                 * This ensures vendor properties work as fallback by setting
+                 * nv_plane->num_color_pipelines to 0.
+                 */
+                nv_drm_plane_destroy_color_pipelines(plane);
+            }
+        }
+    }
+#endif
 }
 
 static void
@@ -2737,7 +3074,8 @@ __nv_drm_plane_create_alpha_blending_properties(struct drm_plane *plane,
         drm_plane_create_alpha_property(plane);
         drm_plane_create_blend_mode_property(plane,
                                              NVBIT(DRM_MODE_BLEND_PREMULTI) |
-                                             NVBIT(DRM_MODE_BLEND_COVERAGE));
+                                             NVBIT(DRM_MODE_BLEND_COVERAGE) |
+                                             NVBIT(DRM_MODE_BLEND_PIXEL_NONE));
     } else if ((validCompModes &
                 NVBIT(NVKMS_COMPOSITION_BLENDING_MODE_PREMULT_ALPHA)) != 0x0 &&
                (validCompModes &
@@ -2745,7 +3083,8 @@ __nv_drm_plane_create_alpha_blending_properties(struct drm_plane *plane,
 
         drm_plane_create_blend_mode_property(plane,
                                              NVBIT(DRM_MODE_BLEND_PREMULTI) |
-                                             NVBIT(DRM_MODE_BLEND_COVERAGE));
+                                             NVBIT(DRM_MODE_BLEND_COVERAGE) |
+                                             NVBIT(DRM_MODE_BLEND_PIXEL_NONE));
    }
 #endif
 }
@@ -2754,7 +3093,6 @@ static void
 __nv_drm_plane_create_rotation_property(struct drm_plane *plane,
                                         NvU16 validLayerRRTransforms)
 {
-#if defined(NV_DRM_ROTATION_AVAILABLE)
     enum NvKmsRotation curRotation;
     NvU32 supported_rotations = 0;
     struct NvKmsRRParams rrParams = {
@@ -2803,7 +3141,6 @@ __nv_drm_plane_create_rotation_property(struct drm_plane *plane,
         drm_plane_create_rotation_property(plane, DRM_MODE_ROTATE_0,
                                            supported_rotations);
     }
-#endif
 }
 
 static struct drm_plane*
@@ -2813,13 +3150,11 @@ nv_drm_plane_create(struct drm_device *dev,
                     NvU32 head,
                     const struct NvKmsKapiDeviceResourcesInfo *pResInfo)
 {
-#if defined(NV_DRM_UNIVERSAL_PLANE_INIT_HAS_FORMAT_MODIFIERS_ARG)
     struct nv_drm_device *nv_dev = to_nv_device(dev);
     const NvU64 linear_modifiers[] = {
         DRM_FORMAT_MOD_LINEAR,
         DRM_FORMAT_MOD_INVALID,
     };
-#endif
     enum NvKmsCompositionBlendingMode defaultCompositionMode;
     struct nv_drm_plane *nv_plane = NULL;
     struct nv_drm_plane_state *nv_plane_state = NULL;
@@ -2839,7 +3174,11 @@ nv_drm_plane_create(struct drm_device *dev,
         (plane_type == DRM_PLANE_TYPE_CURSOR) ?
             0x0 : pResInfo->caps.layer[layer_idx].validRRTransforms;
 
-    if ((validCompositionModes &
+    /* Primary planes should always use OPAQUE mode, while overlay and cursor
+     * planes prefer PREMULT_ALPHA.
+     */
+    if ((plane_type == DRM_PLANE_TYPE_PRIMARY) &&
+        (validCompositionModes &
          NVBIT(NVKMS_COMPOSITION_BLENDING_MODE_OPAQUE)) != 0x0) {
         defaultCompositionMode = NVKMS_COMPOSITION_BLENDING_MODE_OPAQUE;
     } else if ((validCompositionModes &
@@ -2864,8 +3203,7 @@ nv_drm_plane_create(struct drm_device *dev,
     nv_plane->defaultCompositionMode = defaultCompositionMode;
     nv_plane->layer_idx = layer_idx;
 
-    if ((nv_plane_state =
-            nv_drm_calloc(1, sizeof(*nv_plane_state))) == NULL) {
+    if ((nv_plane_state = nv_drm_plane_state_alloc()) == NULL) {
         goto failed_state_alloc;
     }
 
@@ -2884,41 +3222,25 @@ nv_drm_plane_create(struct drm_device *dev,
         (1 << head) : 0,
         &nv_plane_funcs,
         formats, formats_count,
-#if defined(NV_DRM_UNIVERSAL_PLANE_INIT_HAS_FORMAT_MODIFIERS_ARG)
         (plane_type == DRM_PLANE_TYPE_CURSOR) ?
-        linear_modifiers : nv_dev->modifiers,
-#endif
-        plane_type
-#if defined(NV_DRM_UNIVERSAL_PLANE_INIT_HAS_NAME_ARG)
-        , NULL
-#endif
-        );
-
+            linear_modifiers : nv_dev->modifiers,
+        plane_type,
+        NULL);
     if (ret != 0) {
         goto failed_plane_init;
     }
 
 #if defined(NV_DRM_PLANE_CREATE_COLOR_PROPERTIES_PRESENT)
-    if (pResInfo->caps.supportsInputColorSpace &&
-        pResInfo->caps.supportsInputColorRange) {
-
-        nv_plane->supportsColorProperties = true;
-
-        drm_plane_create_color_properties(
-            plane,
-            NVBIT(DRM_COLOR_YCBCR_BT601) |
-            NVBIT(DRM_COLOR_YCBCR_BT709) |
-            NVBIT(DRM_COLOR_YCBCR_BT2020),
-            NVBIT(DRM_COLOR_YCBCR_FULL_RANGE) |
-            NVBIT(DRM_COLOR_YCBCR_LIMITED_RANGE),
-            DRM_COLOR_YCBCR_BT709,
-            DRM_COLOR_YCBCR_FULL_RANGE
-        );
-    } else {
-        nv_plane->supportsColorProperties = false;
-    }
-#else
-    nv_plane->supportsColorProperties = false;
+    drm_plane_create_color_properties(
+        plane,
+        NVBIT(DRM_COLOR_YCBCR_BT601) |
+        NVBIT(DRM_COLOR_YCBCR_BT709) |
+        NVBIT(DRM_COLOR_YCBCR_BT2020),
+        NVBIT(DRM_COLOR_YCBCR_FULL_RANGE) |
+        NVBIT(DRM_COLOR_YCBCR_LIMITED_RANGE),
+        DRM_COLOR_YCBCR_BT709,
+        DRM_COLOR_YCBCR_FULL_RANGE
+    );
 #endif
 
     drm_plane_helper_add(plane, &nv_plane_helper_funcs);
@@ -2957,6 +3279,82 @@ failed:
     return ERR_PTR(ret);
 }
 
+static void nv_drm_crtc_vblank_callback(NvU64 param1, NvU64 param2)
+{
+    struct nv_drm_crtc *nv_crtc = (void*)(NvUPtr)param1;
+    struct drm_crtc *crtc = &nv_crtc->base;
+    struct drm_device *dev = crtc->dev;
+    unsigned long irqflags;
+
+    spin_lock_irqsave(&dev->vblank_time_lock, irqflags);
+
+#if defined(NV_DRM_CRTC_FUNCS_HAS_GET_VBLANK_TIMESTAMP)
+    /* Store the timestamp passed from NvKms */
+    nv_crtc->last_vblank_time = param2;
+#endif
+
+    spin_unlock_irqrestore(&dev->vblank_time_lock, irqflags);
+
+    drm_handle_vblank(crtc->dev, drm_crtc_index(crtc));
+
+    spin_lock_irqsave(&dev->vblank_time_lock, irqflags);
+    /* Mark that a vblank interrupt has fired */
+    nv_crtc->vblank_intr_fired = true;
+    spin_unlock_irqrestore(&dev->vblank_time_lock, irqflags);
+}
+
+static void nv_drm_vblank_enable_fn(void *t)
+{
+    struct nv_drm_crtc *nv_crtc = t;
+    struct nv_drm_device *nv_dev = to_nv_device(nv_crtc->base.dev);
+    struct drm_device *dev = nv_crtc->base.dev;
+    unsigned long irqflags;
+
+    mutex_lock(&nv_crtc->vblank_q_lock);
+
+    /* Clear timestamp and mark as not fired until first real vblank arrives */
+    spin_lock_irqsave(&dev->vblank_time_lock, irqflags);
+#if defined(NV_DRM_CRTC_FUNCS_HAS_GET_VBLANK_TIMESTAMP)
+    nv_crtc->last_vblank_time = 0;
+#endif
+    nv_crtc->vblank_intr_fired = false;
+    spin_unlock_irqrestore(&dev->vblank_time_lock, irqflags);
+
+    if (nv_crtc->vblankIntrCallback == NULL) {
+        nv_crtc->vblankIntrCallback =
+            nvKms->registerVblankIntrCallback(nv_dev->pDevice, nv_crtc->head,
+                nv_drm_crtc_vblank_callback, (NvU64)(NvUPtr)nv_crtc);
+    }
+
+    mutex_unlock(&nv_crtc->vblank_q_lock);
+}
+
+static void nv_drm_vblank_disable_fn(void *t)
+{
+    struct nv_drm_crtc *nv_crtc = t;
+    struct drm_device *dev = nv_crtc->base.dev;
+    struct nv_drm_device *nv_dev = to_nv_device(dev);
+    unsigned long irqflags;
+
+    mutex_lock(&nv_crtc->vblank_q_lock);
+
+    if (nv_crtc->vblankIntrCallback != NULL) {
+        nvKms->unregisterVblankIntrCallback(nv_dev->pDevice, nv_crtc->head,
+            nv_crtc->vblankIntrCallback);
+        nv_crtc->vblankIntrCallback = NULL;
+    }
+
+    /* Clear timestamp and flag when callback is actually unregistered */
+    spin_lock_irqsave(&dev->vblank_time_lock, irqflags);
+#if defined(NV_DRM_CRTC_FUNCS_HAS_GET_VBLANK_TIMESTAMP)
+    nv_crtc->last_vblank_time = 0;
+#endif
+    nv_crtc->vblank_intr_fired = false;
+    spin_unlock_irqrestore(&dev->vblank_time_lock, irqflags);
+
+    mutex_unlock(&nv_crtc->vblank_q_lock);
+}
+
 /*
  * Add drm crtc for given head and supported enum NvKmsSurfaceMemoryFormats.
  */
@@ -2983,19 +3381,22 @@ static struct drm_crtc *__nv_drm_crtc_create(struct nv_drm_device *nv_dev,
     nv_crtc->base.state->crtc = &nv_crtc->base;
 
     nv_crtc->head = head;
+#if defined(NV_DRM_CRTC_FUNCS_HAS_GET_VBLANK_TIMESTAMP)
+    nv_crtc->last_vblank_time = 0;
+#endif
     INIT_LIST_HEAD(&nv_crtc->flip_list);
     spin_lock_init(&nv_crtc->flip_list_lock);
+    mutex_init(&nv_crtc->vblank_q_lock);
     nv_crtc->modeset_permission_filep = NULL;
+
+    nv_drm_workthread_work_init(&nv_crtc->disable_vblank_work, nv_drm_vblank_disable_fn, nv_crtc);
+    nv_drm_workthread_work_init(&nv_crtc->enable_vblank_work, nv_drm_vblank_enable_fn, nv_crtc);
 
     ret = drm_crtc_init_with_planes(nv_dev->dev,
                                     &nv_crtc->base,
                                     primary_plane, cursor_plane,
-                                    &nv_crtc_funcs
-#if defined(NV_DRM_CRTC_INIT_WITH_PLANES_HAS_NAME_ARG)
-                                    , NULL
-#endif
-                                    );
-
+                                    &nv_crtc_funcs,
+                                    NULL);
     if (ret != 0) {
         NV_DRM_DEV_LOG_ERR(
             nv_dev,
@@ -3011,21 +3412,14 @@ static struct drm_crtc *__nv_drm_crtc_create(struct nv_drm_device *nv_dev,
 
     nv_drm_crtc_install_properties(&nv_crtc->base);
 
-#if defined(NV_DRM_COLOR_MGMT_AVAILABLE)
-#if defined(NV_DRM_CRTC_ENABLE_COLOR_MGMT_PRESENT)
     drm_crtc_enable_color_mgmt(&nv_crtc->base, NVKMS_LUT_ARRAY_SIZE, true,
                                NVKMS_LUT_ARRAY_SIZE);
-#else
-    drm_helper_crtc_enable_color_mgmt(&nv_crtc->base, NVKMS_LUT_ARRAY_SIZE,
-                                      NVKMS_LUT_ARRAY_SIZE);
-#endif
     ret = drm_mode_crtc_set_gamma_size(&nv_crtc->base, NVKMS_LUT_ARRAY_SIZE);
     if (ret != 0) {
         NV_DRM_DEV_LOG_WARN(
             nv_dev,
             "Failed to initialize legacy gamma support for head %u", head);
     }
-#endif
 
     return &nv_crtc->base;
 
@@ -3160,7 +3554,7 @@ int nv_drm_get_crtc_crc32_v2_ioctl(struct drm_device *dev,
         return -EOPNOTSUPP;
     }
 
-    crtc = nv_drm_crtc_find(dev, filep, params->crtc_id);
+    crtc = drm_crtc_find(dev, filep, params->crtc_id);
     if (!crtc) {
         return -ENOENT;
     }
@@ -3188,7 +3582,7 @@ int nv_drm_get_crtc_crc32_ioctl(struct drm_device *dev,
         return -EOPNOTSUPP;
     }
 
-    crtc = nv_drm_crtc_find(dev, filep, params->crtc_id);
+    crtc = drm_crtc_find(dev, filep, params->crtc_id);
     if (!crtc) {
         return -ENOENT;
     }

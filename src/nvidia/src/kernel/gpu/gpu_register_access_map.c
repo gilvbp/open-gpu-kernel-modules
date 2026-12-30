@@ -171,7 +171,6 @@ gpuGetUserRegisterAccessPermissions_IMPL(OBJGPU *pGpu, NvU32 offset)
     return nvBitFieldTest((NvU32*) pGpu->pUserRegisterAccessMap, pGpu->userRegisterAccessMapSize / sizeof(NvU32), bitOffset);
 }
 
-
 static NvBool _getIsProfilingPrivileged(OBJGPU *pGpu)
 {
     // On a vGPU Host, RmProfilingAdminOnly is always set to 1
@@ -183,18 +182,24 @@ static NvBool _getIsProfilingPrivileged(OBJGPU *pGpu)
         //
         return NV_TRUE;
     }
-#if defined(DEBUG) || defined(DEVELOP)
-    return NV_FALSE;
-#else
     NvU32 data32;
-    if (NV_OK == osReadRegistryDword(pGpu, NV_REG_STR_RM_PROFILING_ADMIN_ONLY, &data32))
+    NvBool bReadProfilingRegister;
+
+    // Attempt to read the RmProfilingAdminOnly key from the registry 
+    bReadProfilingRegister = osReadAdminProfilingRegkey(pGpu, &data32);
+
+    if (bReadProfilingRegister)
     {
+        //
+        // If we read successfully from the registry 
+        // return the value read from the registry
+        //    
         return (data32 == NV_REG_STR_RM_PROFILING_ADMIN_ONLY_TRUE);
     }
 
     return NV_TRUE;
-#endif
 }
+
 /**
  * @brief Constructs the bitmap used to control whether a register can be accessed by user space.
  *
@@ -213,6 +218,18 @@ gpuConstructUserRegisterAccessMap_IMPL(OBJGPU *pGpu)
     NvU32        profilingRangesSize = 0;
     const NvU8  *compressedData      = NULL;
     const NvU32 *profilingRangesArr  = NULL;
+
+    if (pGpu->getProperty(pGpu, PDB_PROP_GPU_TEGRA_SOC_NVDISPLAY))
+    {
+        //
+        // This function constructs the User Register Access Map for entire
+        // GPU BAR 0 space, SOC Display register range is different and
+        // UDISP space needs to be accessed by Usermode MODS and Kernel mode nvkms clients.
+        // TODO vijkumar construction of user access map for Display needs to be revisited.
+        // for now skip this function for SOC NVDISPLAY.
+        //
+        return NV_OK;
+    }
 
     if (IS_VIRTUAL(pGpu))
     {
@@ -336,7 +353,6 @@ done:
 NV_STATUS
 gpuInitRegisterAccessMap_IMPL(OBJGPU *pGpu, NvU8 *pAccessMap, NvU32 accessMapSize, const NvU8 *pComprData, const NvU32 comprDataSize)
 {
-    PGZ_INFLATE_STATE pGzState = NULL;
     NvU32 inflatedBytes        = 0;
 
     NV_ASSERT_OR_RETURN(pAccessMap != NULL, NV_ERR_INVALID_STATE);
@@ -350,13 +366,7 @@ gpuInitRegisterAccessMap_IMPL(OBJGPU *pGpu, NvU8 *pAccessMap, NvU32 accessMapSiz
     //
     pComprData += 10;
 
-    NV_ASSERT_OK_OR_RETURN(utilGzAllocate((NvU8*)pComprData, accessMapSize, &pGzState));
-
-    NV_ASSERT(pGzState);
-
-    inflatedBytes = utilGzGetData(pGzState, 0, accessMapSize, pAccessMap);
-
-    utilGzDestroy(pGzState);
+    inflatedBytes = utilGzGetData(pComprData, accessMapSize, 0, accessMapSize, pAccessMap);
 
     if (inflatedBytes != accessMapSize)
     {

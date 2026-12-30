@@ -1,31 +1,29 @@
-//*****************************************************************************
-//
-//  SPDX-FileCopyrightText: Copyright (c) 2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-//  SPDX-License-Identifier: MIT
-//
-//  Permission is hereby granted, free of charge, to any person obtaining a
-//  copy of this software and associated documentation files (the "Software"),
-//  to deal in the Software without restriction, including without limitation
-//  the rights to use, copy, modify, merge, publish, distribute, sublicense,
-//  and/or sell copies of the Software, and to permit persons to whom the
-//  Software is furnished to do so, subject to the following conditions:
-//
-//  The above copyright notice and this permission notice shall be included in
-//  all copies or substantial portions of the Software.
-//
-//  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-//  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-//  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
-//  THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-//  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
-//  FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-//  DEALINGS IN THE SOFTWARE.
-//
-//  File:       nvt_edid.c
-//
-//  Purpose:    the provide edid related services
-//
-//*****************************************************************************
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2006-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a
+ * copy of this software and associated documentation files (the "Software"),
+ * to deal in the Software without restriction, including without limitation
+ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
+ * and/or sell copies of the Software, and to permit persons to whom the
+ * Software is furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ * DEALINGS IN THE SOFTWARE.
+ */
+
+/** @file  nvt_edid.c
+ *  @brief the provide EDID related services
+ */
 
 #include "nvBinSegment.h"
 #include "nvmisc.h"
@@ -38,7 +36,7 @@ PUSH_SEGMENTS
 
 // Macro to declare a TIMING initializer for given parameters without border
 #define EST_TIMING(hv,hfp,hsw,ht,hsp,vv,vfp,vsw,vt,vsp,rr,pclk,format) \
-{hv,0,hfp,hsw,ht,(hsp)=='-',vv,0,vfp,vsw,vt,(vsp)=='-',NVT_PROGRESSIVE,pclk,((pclk<<3)+(pclk<<1)),{0,rr,set_rrx1k(pclk,ht,vt),0,1,{0},{0},{0},{0},format,"VESA Established"}}
+{hv,0,hfp,hsw,ht,(hsp)=='-',vv,0,vfp,vsw,vt,(vsp)=='-',NVT_PROGRESSIVE,pclk,((pclk<<3)+(pclk<<1)),0,{0,rr,set_rrx1k(pclk,ht,vt),0,1,{0},{0},{0},{0},format,"VESA Established"}}
 
 DATA_SEGMENT(PAGE_DATA)
 #if !defined(NV_WSA)
@@ -53,12 +51,12 @@ static const NVT_TIMING EDID_EST[] =
 {
     EST_TIMING( 720, 0,  0, 720,'-', 400, 0,0, 400,'-',70,    0,NVT_STATUS_EDID_EST), // 720x400x70Hz   (IBM, VGA)
     EST_TIMING( 720, 0,  0, 720,'-', 400, 0,0, 400,'-',88,    0,NVT_STATUS_EDID_EST), // 720x400x88Hz   (IBM, XGA2)
-    {640,0,16,96,800,NVT_H_SYNC_NEGATIVE,480,0,10,2,525,NVT_V_SYNC_NEGATIVE,NVT_PROGRESSIVE,2518,25180,{0,60,60000,0,1,{0},{0},{0},{0},NVT_STATUS_EDID_EST,"EDID_Established"}},
+    {640,0,16,96,800,NVT_H_SYNC_NEGATIVE,480,0,10,2,525,NVT_V_SYNC_NEGATIVE,NVT_PROGRESSIVE,2518,25175,0,{0,60,60000,0,1,{0},{0},{0},{0},NVT_STATUS_EDID_EST,"EDID_Established"}},
 
     EST_TIMING( 640, 0,  0, 640,'-', 480, 0,0, 480,'-',67,    0,NVT_STATUS_EDID_EST), // 640x480x67Hz   (Apple, Mac II)
 
     // 640x480x72Hz (VESA) - this entry have borders
-    {640,8,16,40,832,NVT_H_SYNC_NEGATIVE,480,8,1,3,520,NVT_V_SYNC_NEGATIVE,NVT_PROGRESSIVE,3150,31500,{0,72,72000,0,1,{0},{0},{0},{0},NVT_STATUS_EDID_EST,"EDID_Established"}},
+    {640,8,16,40,832,NVT_H_SYNC_NEGATIVE,480,8,1,3,520,NVT_V_SYNC_NEGATIVE,NVT_PROGRESSIVE,3150,31500,0,{0,72,72000,0,1,{0},{0},{0},{0},NVT_STATUS_EDID_EST,"EDID_Established"}},
     EST_TIMING( 640,16, 64, 840,'-', 480, 1,3, 500,'-',75, 3150,NVT_STATUS_EDID_EST), // 640x480x75Hz   (VESA)
     EST_TIMING( 800,24, 72,1024,'+', 600, 1,2, 625,'+',56, 3600,NVT_STATUS_EDID_EST), // 800x600x56Hz   (VESA)
     EST_TIMING( 800,40,128,1056,'+', 600, 1,4, 628,'+',60, 4000,NVT_STATUS_EDID_EST), // 800x600x60Hz   (VESA)
@@ -154,8 +152,8 @@ NVT_STATUS NvTiming_EnumEST(NvU32 index, NVT_TIMING *pT)
         return NVT_STATUS_ERR;
     }
 
-    pT->etc.rrx1k = axb_div_c((NvU32)pT->pclk,
-                              (NvU32)10000*(NvU32)1000,
+    pT->etc.rrx1k = axb_div_c((NvU32)pT->pclk1khz,
+                              (NvU32)1000*(NvU32)1000,
                               (NvU32)pT->HTotal*(NvU32)pT->VTotal);
 
     return NVT_STATUS_SUCCESS;
@@ -176,8 +174,8 @@ NVT_STATUS NvTiming_EnumESTIII(NvU32 index, NVT_TIMING *pT)
         return NVT_STATUS_ERR;
     }
 
-    pT->etc.rrx1k = axb_div_c((NvU32)pT->pclk,
-                              (NvU32)10000*(NvU32)1000,
+    pT->etc.rrx1k = axb_div_c((NvU32)pT->pclk1khz,
+                              (NvU32)1000*(NvU32)1000,
                               (NvU32)pT->HTotal*(NvU32)pT->VTotal);
 
     return NVT_STATUS_SUCCESS;
@@ -347,7 +345,7 @@ void parseEdidEstablishedTiming(NVT_EDID_INFO *pInfo)
 
     for (i = 1 << (sizeof(pInfo->established_timings_1_2) * 8 - 1), j = 0; i != 0; i >>= 1, j ++)
     {
-        if ((pInfo->established_timings_1_2 & i) != 0 && EDID_EST[j].pclk != 0)
+        if ((pInfo->established_timings_1_2 & i) != 0 && EDID_EST[j].pclk1khz != 0)
         {
             // count the timing
             newTiming = EDID_EST[j];
@@ -382,7 +380,7 @@ void parseEdidEstablishedTiming(NVT_EDID_INFO *pInfo)
                 for (k=7; k<=7; k--)
                 {
                     // find if the bit is 1 and we have a valid associated timing
-                    if (pEST->data[j] & (1<<k) && EDID_ESTIII[(j*8)+(7-k)].pclk != 0)
+                    if (pEST->data[j] & (1<<k) && EDID_ESTIII[(j*8)+(7-k)].pclk1khz != 0)
                     {
                         newTiming = EDID_ESTIII[(j*8)+(7-k)];
                         newTiming.etc.status = NVT_STATUS_EDID_ESTn(++count);
@@ -565,7 +563,7 @@ NVT_STATUS parseEdidDetailedTimingDescriptor(NvU8 *p, NVT_TIMING *pT)
 
         // pixel clock
         pT->pclk     = (NvU32)pDTD->wDTPixelClock;
-        pT->pclk1khz = (NvU32)((pT->pclk << 3) + (pT->pclk << 1));
+        pT->pclk1khz = (NvU32)((pDTD->wDTPixelClock << 3) + (pDTD->wDTPixelClock << 1));
 
         // sync polarities
         if ((pDTD->bDTFlags & 0x18) == 0x18)
@@ -1200,6 +1198,8 @@ NVT_STATUS NV_STDCALL NvTiming_ParseEDIDInfo(NvU8 *pEdid, NvU32 length, NVT_EDID
 
     getEdidHDM1_4bVsdbTiming(pInfo);
 
+    prioritizeEdidHDMIExtTiming(pInfo);
+
     // Assert if no timings were found (due to a bad EDID) or if we mistakenly
     // assigned more timings than we allocated space for (due to bad logic above)
     nvt_assert(pInfo->total_timings &&
@@ -1224,14 +1224,17 @@ void updateColorFormatAndBpcTiming(NVT_EDID_INFO *pInfo)
         {
         case NVT_TYPE_HDMI_STEREO:
         case NVT_TYPE_HDMI_EXT:
-            // VTB timing use the base EDID (block 0) to determine the color format support
+            // pInfo->u.feature_ver_1_3.color_type provides mono, rgb, rgy, undefined
+            // assume RGB 8-bpc support only
+            pInfo->timing[i].etc.rgb444.bpc.bpc8 = 1;
+            break;
         case NVT_TYPE_EDID_VTB_EXT:
         case NVT_TYPE_EDID_VTB_EXT_STD:
         case NVT_TYPE_EDID_VTB_EXT_DTD:
         case NVT_TYPE_EDID_VTB_EXT_CVT:
-            // pInfo->u.feature_ver_1_3.color_type provides mono, rgb, rgy, undefined
-            // assume RGB 8-bpc support only (VTB is pretty old edid standard)
-            pInfo->timing[i].etc.rgb444.bpc.bpc8 = 1;
+            // VTB only defines timings, so use the base EDID block to determine
+            // the color format and bit-depth support for those timings.
+            updateBpcForTiming(pInfo, i);
             break;
             // These are from the CTA block, and relies on
             // Since there could be multiple CEA blocks, these are adjusted when the blocks are parsed
@@ -1261,6 +1264,8 @@ void updateColorFormatAndBpcTiming(NVT_EDID_INFO *pInfo)
             // DisplayId2.0 spec has its own way of determining color format support which includes bpc + color format
             updateColorFormatForDisplayId20ExtnTimings(pInfo, i);
         }
+
+        updateBpcForYuv420OnlyTiming(&pInfo->timing[i], &pInfo->ext861);
     }
 
     // Go through all the timings and set CTA format accordingly. If a timing is a CTA 861b timing, store the
@@ -2048,7 +2053,8 @@ NVT_STATUS NvTiming_GetEDIDBasedASPRTiming( NvU16 width, NvU16 height, NvU16 rr,
         if(rr != pT->etc.rr)
         {
             pT->etc.rrx1k = rr * 1000;
-            pT->pclk = RRx1kToPclk (pT);
+            pT->pclk      = RRx1kToPclk (pT);
+            pT->pclk1khz  = RRx1kToPclk1khz(pT);
         }
 
         pT->etc.status = NVT_STATUS_ASPR;
@@ -2767,6 +2773,7 @@ void parseVTBExtension(NvU8 *pEdidExt, NVT_EDID_INFO *pInfo)
 CODE_SEGMENT(PAGE_DD_CODE)
 static int IsPrintable(NvU8 c)
 {
+    // ASCII 32(' ') to 126('~') are printable characters
     return ((c >= ' ') && (c <= '~'));
 }
 
@@ -2790,17 +2797,17 @@ static void RemoveTrailingWhiteSpace(NvU8 *str, int len)
 }
 
 CODE_SEGMENT(PAGE_DD_CODE)
-static void RemoveNonPrintableCharacters(NvU8 *str)
+static void ReplaceNonPrintableCharactersWithSpace(NvU8 *str)
 {
     int i;
 
     // Check that all characters are printable.
-    // If not, replace them with '?'
+    // If not, replace them with a space
     for (i = 0; str[i] != '\0'; i++)
     {
         if (!IsPrintable(str[i]))
         {
-            str[i] = '?';
+            str[i] = ' ';
         }
     }
 }
@@ -2867,7 +2874,7 @@ NVT_STATUS NvTiming_GetProductName(const NVT_EDID_INFO *pEdidInfo,
 {
     NvU32 i = 0, m = 0, n = 0;
 
-    if( pEdidInfo == NULL || pProductName == NULL )
+    if( pEdidInfo == NULL || pProductName == NULL || productNameLength == 0 )
     {
         return NVT_STATUS_INVALID_PARAMETER;
     }
@@ -2876,12 +2883,44 @@ NVT_STATUS NvTiming_GetProductName(const NVT_EDID_INFO *pEdidInfo,
     {
         if (pEdidInfo->ldd[i].tag == NVT_EDID_DISPLAY_DESCRITPOR_DPN)
         {
-            for(n = 0; n < NVT_EDID_LDD_PAYLOAD_SIZE && pEdidInfo->ldd[i].u.product_name.str[n] != 0x0; n++)
+            const NvU8 *pProductStr = pEdidInfo->ldd[i].u.product_name.str;
+            NvU32 srcMaxLen = NVT_EDID_LDD_PAYLOAD_SIZE;
+
+            if (pEdidInfo->bIsNativeDID2 &&
+            	pEdidInfo->ext_displayid20.product_identity.product_string[0] != '\0')
             {
-                pProductName[m++] = pEdidInfo->ldd[i].u.product_name.str[n];
+                // Native DisplayID2 product strings can exceed EDID's 13-byte descriptor payload.
+                pProductStr = pEdidInfo->ext_displayid20.product_identity.product_string;
+                srcMaxLen   = NVT_DISPLAYID_2_0_PRODUCT_STRING_MAX_LEN;
+            }
+
+            for (n = 0; n < srcMaxLen && pProductStr[n] != '\0'; n++)
+            {
+                pProductName[m++] = pProductStr[n];
                 if ((m + 1) >= productNameLength)
                 {
                     goto done;
+                }
+            }
+       }
+    }
+
+    // Some panels (e.g. eDP) encode the product name in an ADS
+    // descriptor (0xFE) rather than a DPN descriptor (0xFC). Fall back
+    // to ADS if no DPN was found.
+    if (m == 0)
+    {
+        for ( i = 0; i < NVT_EDID_MAX_LONG_DISPLAY_DESCRIPTOR; i++)
+        {
+            if (pEdidInfo->ldd[i].tag == NVT_EDID_DISPLAY_DESCRIPTOR_ADS)
+            {
+                for(n = 0; n < NVT_EDID_LDD_PAYLOAD_SIZE && pEdidInfo->ldd[i].u.data_str.str[n] != 0x0; n++)
+                {
+                    pProductName[m++] = pEdidInfo->ldd[i].u.data_str.str[n];
+                    if ((m + 1) >= productNameLength)
+                    {
+                        goto done;
+                    }
                 }
             }
         }
@@ -2889,8 +2928,8 @@ NVT_STATUS NvTiming_GetProductName(const NVT_EDID_INFO *pEdidInfo,
 done:
     pProductName[m] = '\0'; //Ensure a null termination at the end.
 
+    ReplaceNonPrintableCharactersWithSpace(pProductName);
     RemoveTrailingWhiteSpace(pProductName, m);
-    RemoveNonPrintableCharacters(pProductName);
 
     return NVT_STATUS_SUCCESS;
 }
@@ -2991,7 +3030,7 @@ NvU32 NvTiming_CalculateCommonEDIDCRC32(NvU8* pEDIDBuffer, NvU32 edidVersion)
 CODE_SEGMENT(PAGE_DD_CODE)
 NVT_STATUS NvTiming_CalculateEDIDLimits(NVT_EDID_INFO *pEdidInfo, NVT_EDID_RANGE_LIMIT *pLimit)
 {
-    NvU32 i;
+    NvU32 i, pclk10khz;
 
     NVMISC_MEMSET(pLimit, 0, sizeof(NVT_EDID_RANGE_LIMIT));
 
@@ -3022,7 +3061,7 @@ NVT_STATUS NvTiming_CalculateEDIDLimits(NVT_EDID_INFO *pEdidInfo, NVT_EDID_RANGE
             pLimit->max_v_rate_hzx1k = pTiming->etc.rrx1k;
         }
 
-        h_rate_hz = axb_div_c(pTiming->pclk, 10000, (NvU32)pTiming->HTotal);
+        h_rate_hz = axb_div_c(pTiming->pclk1khz, 1000, (NvU32)pTiming->HTotal);
 
         if (pLimit->min_h_rate_hz > h_rate_hz)
         {
@@ -3033,9 +3072,11 @@ NVT_STATUS NvTiming_CalculateEDIDLimits(NVT_EDID_INFO *pEdidInfo, NVT_EDID_RANGE
             pLimit->max_h_rate_hz = h_rate_hz;
         }
 
-        if (pLimit->max_pclk_10khz < pTiming->pclk)
+        pclk10khz = (pTiming->pclk1khz + 5 ) / 10;
+
+        if (pLimit->max_pclk_10khz < pclk10khz)
         {
-            pLimit->max_pclk_10khz = pTiming->pclk;
+            pLimit->max_pclk_10khz = pclk10khz;
         }
     }
 
@@ -3173,8 +3214,8 @@ void NvTiming_GetMonitorName(NVT_EDID_INFO *pEdidInfo,
     }
     monitor_name[j] = '\0';
 
+    ReplaceNonPrintableCharactersWithSpace(monitor_name);
     RemoveTrailingWhiteSpace(monitor_name, j);
-    RemoveNonPrintableCharacters(monitor_name);
 }
 
 CODE_SEGMENT(PAGE_DD_CODE)

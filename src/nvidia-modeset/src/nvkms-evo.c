@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2014 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2014-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -27,6 +27,7 @@
 #include "nvkms-evo-states.h"
 #include "dp/nvdp-connector.h"
 #include "dp/nvdp-device.h"
+#include "dp/nvdp-connector-event-sink.h"
 #include "nvkms-console-restore.h"
 #include "nvkms-rm.h"
 #include "nvkms-dpy.h"
@@ -55,22 +56,19 @@
 
 #include <ctrl/ctrl0073/ctrl0073dfp.h> // NV0073_CTRL_DFP_ASSIGN_SOR_PARAMS
 #include <ctrl/ctrl0073/ctrl0073system.h> // NV0073_CTRL_CMD_SYSTEM_ALLOCATE_DISPLAY_BANDWIDTH
-#include <ctrl/ctrl0080/ctrl0080gpu.h> // NV0080_CTRL_CMD_GPU_*
 #include <ctrl/ctrl0080/ctrl0080unix.h> // NV0080_CTRL_OS_UNIX_VT_SWITCH_*
 #include <ctrl/ctrl30f1.h> // NV30F1_CTRL_GSYNC_GET_OPTIMIZED_TIMING_*
 #include <ctrl/ctrl5070/ctrl5070rg.h> // NV5070_CTRL_CMD_GET_FRAMELOCK_HEADER_LOCKPINS
 #include <ctrl/ctrl5070/ctrl5070system.h> // NV5070_CTRL_CMD_SYSTEM_GET_CAPS_V2
 #include <ctrl/ctrl5070/ctrl5070or.h> // NV5070_CTRL_CMD_SET_SOR_FLUSH_MODE
 #include <ctrl/ctrl0073/ctrl0073dp.h> // NV0073_CTRL_DP_CTRL
+#include <ctrl/ctrl2080/ctrl2080tmr.h> // NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO
 
 #include "nvkms.h"
 #include "nvkms-private.h"
 #include "nvos.h"
 
 #include "displayport/dpcd.h"
-
-#define EVO_RASTER_LOCK     1
-#define EVO_FLIP_LOCK       2
 
 #define NVUPDATE_LUT_TIMER_NVKMS_DATAU32_HEAD                     7:0
 #define NVUPDATE_LUT_TIMER_NVKMS_DATAU32_BASE_LUT                 8:8
@@ -79,6 +77,12 @@
 #define NVUPDATE_LUT_TIMER_NVKMS_DATAU32_OUTPUT_LUT               9:9
 #define NVUPDATE_LUT_TIMER_NVKMS_DATAU32_OUTPUT_LUT_DISABLE         0
 #define NVUPDATE_LUT_TIMER_NVKMS_DATAU32_OUTPUT_LUT_ENABLE          1
+
+/*
+ * Period (in microseconds) for refreshing GPU-CPU time difference to
+ * compensate for timer drift during vblank operation.
+ */
+#define GPU_CPU_TIME_DIFF_REFRESH_PERIOD_USEC  (10 * 1000 * 1000)
 
 /*
  * This struct is used to describe a single set of GPUs to lock together by
@@ -118,9 +122,8 @@ static void EvoSetViewportPointIn(NVDispEvoPtr pDispEvo, NvU32 head,
 static void GetRasterLockPin(NVDispEvoPtr pDispEvo0, NvU32 head0,
                              NVDispEvoPtr pDispEvo1, NvU32 head1,
                              NVEvoLockPin *serverPin, NVEvoLockPin *clientPin);
-static NvBool EvoWaitForLock(const NVDevEvoRec *pDevEvo, const NvU32 sd,
-                             const NvU32 head, const NvU32 type,
-                             NvU64 *pStartTime);
+static NvBool EvoWaitForRasterLock(const NVDevEvoRec *pDevEvo, const NvU32 sd,
+                                   const NvU32 head, NvU64 *pStartTime);
 static void EvoUpdateHeadParams(const NVDispEvoRec *pDispEvo, NvU32 head,
                                 NVEvoUpdateState *updateState);
 
@@ -244,38 +247,22 @@ static NvBool HasActiveHeads(NVDispEvoPtr pDispEvo)
     return nvGetActiveHeadMask(pDispEvo) != 0;
 }
 
-static void EvoSetLUTContextDmaHelper(const NVDispEvoRec *pDispEvo,
-                                      const NvU32 head,
-                                      NVSurfaceEvoPtr pLutSurfEvo,
-                                      NvBool enableBaseLut,
-                                      NvBool enableOutputLut,
-                                      NVEvoUpdateState *pUpdateState,
-                                      NvBool bypassComposition);
-
 static void BlankHeadEvo(NVDispEvoPtr pDispEvo, const NvU32 head,
                          NVEvoUpdateState *updateState)
 {
     NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
-    const NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
     struct NvKmsCompositionParams emptyCursorCompParams = 
         nvDefaultCursorCompositionParams(pDevEvo);
-    
-    /*
-     * If core channel surface is supported, ->SetSurface()
-     * disables Lut along with core channel surface. Otherwise need to disable
-     * Lut explicitly.
-     */
-    if (!pDevEvo->hal->caps.supportsCoreChannelSurface) {
-        EvoSetLUTContextDmaHelper(pDispEvo,
-                                  head,
-                                  NULL /* pLutSurfEvo */,
-                                  FALSE /* baseLutEnabled */,
-                                  FALSE /* outputLutEnabled */,
-                                  updateState,
-                                  pHeadState->bypassComposition);
-    }
 
-    nvPushEvoSubDevMaskDisp(pDispEvo);
+    NVFlipLutHwState outputLut = { 0 };
+
+    pDevEvo->hal->SetOutputLut(pDevEvo,
+                               pDispEvo->displayOwner,
+                               head,
+                               &outputLut,
+                               NVKMS_OLUT_FP_NORM_SCALE_DEFAULT,
+                               updateState,
+                               FALSE /*bypassComposition */);
 
     pDevEvo->hal->SetCursorImage(pDevEvo,
                                  head,
@@ -295,8 +282,6 @@ static void BlankHeadEvo(NVDispEvoPtr pDispEvo, const NvU32 head,
                                FALSE /* bypassComposition */);
         }
     }
-
-    nvPopEvoSubDevMask(pDevEvo);
 }
 
 void nvEvoDetachConnector(NVConnectorEvoRec *pConnectorEvo, const NvU32 head,
@@ -326,9 +311,6 @@ void nvEvoDetachConnector(NVConnectorEvoRec *pConnectorEvo, const NvU32 head,
     /* Disable the palette, cursor, and ISO ctxDma on this head. */
     BlankHeadEvo(pDispEvo, head, updateState);
 
-    // Only tear down the actual output for SLI primary.
-    nvPushEvoSubDevMask(pDevEvo, 1 << pDispEvo->displayOwner);
-
     pDevEvo->hal->ORSetControl(pDevEvo,
                                pConnectorEvo,
                                pTimings->protocol,
@@ -340,8 +322,6 @@ void nvEvoDetachConnector(NVConnectorEvoRec *pConnectorEvo, const NvU32 head,
      * Tell RM that there is no DisplayID is associated with this head anymore.
      */
     pDevEvo->hal->HeadSetDisplayId(pDevEvo, head, 0x0, updateState);
-
-    nvPopEvoSubDevMask(pDevEvo);
 
     pModesetUpdateState->connectorIds =
         nvAddDpyIdToDpyIdList(pHeadState->pConnectorEvo->displayId,
@@ -400,9 +380,6 @@ void nvEvoAttachConnector(NVConnectorEvoRec *pConnectorEvo,
 
     pConnectorEvo->or.ownerHeadMask[orIndex] |= NVBIT(head);
 
-    // Only set up the actual output for SLI primary.
-    nvPushEvoSubDevMask(pDevEvo, 1 << pDispEvo->displayOwner);
-
     pDevEvo->hal->ORSetControl(pDevEvo,
                                pConnectorEvo,
                                pTimings->protocol,
@@ -415,8 +392,6 @@ void nvEvoAttachConnector(NVConnectorEvoRec *pConnectorEvo,
     pDevEvo->hal->HeadSetDisplayId(pDevEvo,
                                    head, pHeadState->activeRmId,
                                    updateState);
-
-    nvPopEvoSubDevMask(pDevEvo);
 
     pModesetUpdateState->connectorIds =
         nvAddDpyIdToDpyIdList(pConnectorEvo->displayId,
@@ -465,11 +440,9 @@ static void EvoUpdateAndKickOffWithNotifier(
         pDevEvo->hal->InitCompNotifier(pDispEvo, notifier);
     }
 
-    nvPushEvoSubDevMaskDisp(pDispEvo);
     pDevEvo->hal->SetNotifier(pDevEvo, notify, sync, notifier,
                               updateState);
     pDevEvo->hal->Update(pDevEvo, updateState, releaseElv);
-    nvPopEvoSubDevMask(pDevEvo);
 
     // Wait for completion.
     if (sync) {
@@ -486,13 +459,11 @@ static void EvoUpdateAndKickOffWithNotifier(
         // completion notifier control and context DMA disables when
         // notification is not requested.
 
-        nvPushEvoSubDevMaskDisp(pDispEvo);
         pDevEvo->hal->SetNotifier(pDevEvo,
                                   FALSE /* notify */,
                                   FALSE /* awaken */,
                                   0     /* notifier */,
                                   &coreUpdateState);
-        nvPopEvoSubDevMask(pDevEvo);
 
         // SetCoreNotifier is only expected to push core channel methods.
         FOR_ALL_EVO_DISPLAYS(pDispEvoTmp, sd, pDevEvo) {
@@ -504,10 +475,12 @@ static void EvoUpdateAndKickOffWithNotifier(
             }
         }
 
-        // We don't really need to kick off here, but might as well to keep the
-        // state cache up to date.  Note that we intentionally don't use
-        // pDevEvo->hal->Update since we don't want another Update.
-        nvDmaKickoffEvo(pDevEvo->core);
+        if (!pDevEvo->displaylessHw) {
+            // We don't really need to kick off here, but might as well to keep the
+            // state cache up to date.  Note that we intentionally don't use
+            // pDevEvo->hal->Update since we don't want another Update.
+            nvDmaKickoffEvo(pDevEvo->core);
+        }
     }
 
     return;
@@ -523,16 +496,8 @@ void nvEvoUpdateAndKickOff(const NVDispEvoRec *pDispEvo, NvBool sync,
 void nvDoIMPUpdateEvo(NVDispEvoPtr pDispEvo,
                       NVEvoUpdateState *updateState)
 {
-    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
-
-    // IMP pre-modeset
-    pDevEvo->hal->PrePostIMP(pDispEvo, TRUE /* isPre */);
-
     // Do the update
     nvEvoUpdateAndKickOff(pDispEvo, TRUE, updateState, TRUE /* releaseElv */);
-
-    // IMP post-modeset
-    pDevEvo->hal->PrePostIMP(pDispEvo, FALSE /* isPre */);
 }
 
 void nvEvoFlipUpdate(NVDispEvoPtr pDispEvo,
@@ -574,9 +539,8 @@ void nvEvoArmLightweightSupervisor(NVDispEvoPtr pDispEvo,
         return;
     }
 
-    nvAssert(!pTimings->interlaced && !pTimings->doubleScan);
+    nvAssert(!pTimings->doubleScan);
 
-    params.subDeviceInstance = pDispEvo->displayOwner;
     params.displayId = pHeadState->activeRmId;
     params.bArmLWSV = enable;
     params.bVrrState = isVrr;
@@ -601,7 +565,7 @@ void nvEvoArmLightweightSupervisor(NVDispEvoPtr pDispEvo,
  * ConstructHwModeTimingsFromNvModeTimings()) and converting back from
  * NVHwModeTimingsEvoPtr to NvModeTimingsPtr (via
  * nvConstructNvModeTimingsFromHwModeTimings()) can lose precision in
- * the case of interlaced modes due to the division by 2.  This
+ * the case of NV_YUV420_MODE_SW modes due to the division by 2.  This
  * function should only be used for reporting purposes.
  */
 
@@ -616,7 +580,7 @@ nvConstructNvModeTimingsFromHwModeTimings(const NVHwModeTimingsEvo *pTimings,
         return;
     }
 
-    pModeTimings->pixelClockHz  = KHzToHz(pTimings->pixelClock);
+    pModeTimings->pixelClockHz  = pTimings->pixelClockHz;
     pModeTimings->hVisible      = nvEvoVisibleWidth(pTimings);
     pModeTimings->hSyncStart    = pTimings->rasterSize.x -
                                   pTimings->rasterBlankEnd.x - 1;
@@ -627,11 +591,6 @@ nvConstructNvModeTimingsFromHwModeTimings(const NVHwModeTimingsEvo *pTimings,
     pModeTimings->vVisible      = nvEvoVisibleHeight(pTimings);
     rasterBlankEndY             = pTimings->rasterBlankEnd.y + 1;
     rasterSyncEndY              = pTimings->rasterSyncEnd.y + 1;
-
-    if (pTimings->interlaced) {
-        rasterBlankEndY *= 2;
-        rasterSyncEndY *= 2;
-    }
 
     /*
      * The real pixel clock and width values for modes using YUV 420 emulation
@@ -651,7 +610,7 @@ nvConstructNvModeTimingsFromHwModeTimings(const NVHwModeTimingsEvo *pTimings,
     pModeTimings->vSyncEnd      = pTimings->rasterSize.y - rasterBlankEndY +
                                   rasterSyncEndY;
     pModeTimings->vTotal        = pTimings->rasterSize.y;
-    pModeTimings->interlaced    = pTimings->interlaced;
+    pModeTimings->interlaced    = NV_FALSE;
     pModeTimings->doubleScan    = pTimings->doubleScan;
     pModeTimings->hSyncNeg      = pTimings->hSyncPol;
     pModeTimings->hSyncPos      = !pTimings->hSyncPol;
@@ -669,7 +628,6 @@ nvConstructNvModeTimingsFromHwModeTimings(const NVHwModeTimingsEvo *pTimings,
     }
 
     pModeTimings->hdmi3D = pTimings->hdmi3D;
-    pModeTimings->yuv420Mode = pTimings->yuv420Mode;
 }
 
 
@@ -721,15 +679,10 @@ static void TweakTimingsForGsync(const NVDpyEvoRec *pDpyEvo,
             NV30F1_CTRL_GSYNC_GET_OPTIMIZED_TIMING_ADJUST_DEFAULT_CRT;
     }
 
-    gsyncOptTimingParams.pixelClockHz = KHzToHz(pTimings->pixelClock);
+    gsyncOptTimingParams.pixelClockHz = pTimings->pixelClockHz;
 
-    if (pTimings->interlaced) {
-        gsyncOptTimingParams.structure =
-            NV30F1_CTRL_GSYNC_GET_OPTIMIZED_TIMING_STRUCTURE_INTERLACED;
-    } else {
-        gsyncOptTimingParams.structure =
-            NV30F1_CTRL_GSYNC_GET_OPTIMIZED_TIMING_STRUCTURE_PROGRESSIVE;
-    }
+    gsyncOptTimingParams.structure =
+        NV30F1_CTRL_GSYNC_GET_OPTIMIZED_TIMING_STRUCTURE_PROGRESSIVE;
 
     gsyncOptTimingParams.hDeltaStep =
         NV30F1_CTRL_GSYNC_GET_OPTIMIZED_TIMING_H_DELTA_STEP_USE_DEFAULTS;
@@ -750,15 +703,7 @@ static void TweakTimingsForGsync(const NVDpyEvoRec *pDpyEvo,
     gsyncOptTimingParams.vBlankStart    = pTimings->rasterBlankStart.y + 1;
     gsyncOptTimingParams.vTotal         = pTimings->rasterSize.y;
 
-    gsyncOptTimingParams.vInterlacedBlankEnd = pTimings->rasterVertBlank2End;
-    gsyncOptTimingParams.vInterlacedBlankStart =
-        pTimings->rasterVertBlank2Start;
-
     switch (pTimings->protocol) {
-        case NVKMS_PROTOCOL_DAC_RGB:
-            gsyncOptTimingParams.protocol =
-                NV30F1_CTRL_GSYNC_GET_OPTIMIZED_TIMING_PROTOCOL_DAC_RGB_CRT;
-            break;
         case NVKMS_PROTOCOL_PIOR_EXT_TMDS_ENC:
             nvAssert(!"GSYNC_GET_OPTIMIZED_TIMING doesn't handle external TMDS.");
             // fallthrough
@@ -827,15 +772,7 @@ static void TweakTimingsForGsync(const NVDpyEvoRec *pDpyEvo,
     pTimings->rasterSize.x              = gsyncOptTimingParams.hTotal;
     pTimings->rasterSize.y              = gsyncOptTimingParams.vTotal;
 
-    if (gsyncOptTimingParams.structure ==
-        NV30F1_CTRL_GSYNC_GET_OPTIMIZED_TIMING_STRUCTURE_INTERLACED) {
-        pTimings->rasterVertBlank2Start =
-            gsyncOptTimingParams.vInterlacedBlankStart;
-        pTimings->rasterVertBlank2End =
-            gsyncOptTimingParams.vInterlacedBlankEnd;
-    }
-
-    pTimings->pixelClock = HzToKHz(gsyncOptTimingParams.pixelClockHz); // Hz to KHz
+    pTimings->pixelClockHz = gsyncOptTimingParams.pixelClockHz;
 
     nvConstructNvModeTimingsFromHwModeTimings(pTimings, &modeTimings);
 
@@ -854,12 +791,52 @@ static NvBool HeadStateIsHdmiTmdsDeepColor(const NVDispHeadStateEvoRec *pHeadSta
         switch (pHeadState->pixelDepth) {
             case NVKMS_PIXEL_DEPTH_18_444:
             case NVKMS_PIXEL_DEPTH_24_444:
-            case NVKMS_PIXEL_DEPTH_20_422:
             case NVKMS_PIXEL_DEPTH_16_422:
+            case NVKMS_PIXEL_DEPTH_20_422:
+            case NVKMS_PIXEL_DEPTH_24_422:
                 return FALSE;
             case NVKMS_PIXEL_DEPTH_30_444:
+            case NVKMS_PIXEL_DEPTH_36_444:
                 return TRUE;
         }
+    }
+
+    return FALSE;
+}
+
+static NvBool ProtocolsAreRasterLockPossible(
+    const NVDevEvoRec *pDevEvo,
+    enum nvKmsTimingsProtocol protocol1,
+    enum nvKmsTimingsProtocol protocol2)
+{
+    if (pDevEvo->caps.rasterLockAcrossProtocolsAllowed) {
+        /* It doesn't matter what the protocols are. */
+        return TRUE;
+    }
+
+    /* Otherwise, only raster lock compatible protocols. */
+
+    switch (protocol1) {
+
+        case NVKMS_PROTOCOL_DSI:               /* fall through */
+        case NVKMS_PROTOCOL_SOR_HDMI_FRL:      /* fall through */
+        case NVKMS_PROTOCOL_PIOR_EXT_TMDS_ENC: /* fall through */
+        case NVKMS_PROTOCOL_SOR_DUAL_TMDS:     /* fall through */
+        case NVKMS_PROTOCOL_SOR_LVDS_CUSTOM:
+            /* require exact match */
+            return protocol1 == protocol2;
+
+        case NVKMS_PROTOCOL_SOR_SINGLE_TMDS_A: /* fall through */
+        case NVKMS_PROTOCOL_SOR_SINGLE_TMDS_B:
+            /* TMDS_A and TMDS_B can be locked to each other */
+            return protocol2 == NVKMS_PROTOCOL_SOR_SINGLE_TMDS_A ||
+                   protocol2 == NVKMS_PROTOCOL_SOR_SINGLE_TMDS_B;
+
+        case NVKMS_PROTOCOL_SOR_DP_A:          /* fall through */
+        case NVKMS_PROTOCOL_SOR_DP_B:
+            /* DP_A and DP_B can be locked to each other */
+            return protocol2 == NVKMS_PROTOCOL_SOR_DP_A ||
+                   protocol2 == NVKMS_PROTOCOL_SOR_DP_B;
     }
 
     return FALSE;
@@ -871,7 +848,8 @@ static NvBool HeadStateIsHdmiTmdsDeepColor(const NVDispHeadStateEvoRec *pHeadSta
  * affects whether it is possible to rasterlock.
  */
 
-static NvBool RasterLockPossible(const NVDispHeadStateEvoRec *pHeadState1,
+static NvBool RasterLockPossible(const NVDevEvoRec *pDevEvo,
+                                 const NVDispHeadStateEvoRec *pHeadState1,
                                  const NVDispHeadStateEvoRec *pHeadState2)
 {
     const NVHwModeTimingsEvo *pTimings1 = &pHeadState1->timings;
@@ -900,6 +878,11 @@ static NvBool RasterLockPossible(const NVDispHeadStateEvoRec *pHeadState1,
         }
     }
 
+    if (!ProtocolsAreRasterLockPossible(
+            pDevEvo, pTimings1->protocol, pTimings2->protocol)) {
+        return FALSE;
+    }
+
     return ((pTimings1->rasterSize.x       == pTimings2->rasterSize.x) &&
             (pTimings1->rasterSize.y       == pTimings2->rasterSize.y) &&
             (pTimings1->rasterSyncEnd.x    == pTimings2->rasterSyncEnd.x) &&
@@ -908,14 +891,9 @@ static NvBool RasterLockPossible(const NVDispHeadStateEvoRec *pHeadState1,
             (pTimings1->rasterBlankEnd.y   == pTimings2->rasterBlankEnd.y) &&
             (pTimings1->rasterBlankStart.x == pTimings2->rasterBlankStart.x) &&
             (pTimings1->rasterBlankStart.y == pTimings2->rasterBlankStart.y) &&
-            (pTimings1->rasterVertBlank2Start ==
-             pTimings2->rasterVertBlank2Start) &&
-            (pTimings1->rasterVertBlank2End ==
-             pTimings2->rasterVertBlank2End) &&
-            (pTimings1->pixelClock         == pTimings2->pixelClock) &&
+            (pTimings1->pixelClockHz       == pTimings2->pixelClockHz) &&
             (pTimings1->hSyncPol           == pTimings2->hSyncPol) &&
             (pTimings1->vSyncPol           == pTimings2->vSyncPol) &&
-            (pTimings1->interlaced         == pTimings2->interlaced) &&
             (pTimings1->doubleScan         == pTimings2->doubleScan));
 
 }
@@ -974,7 +952,6 @@ void nvEvoSetTimings(NVDispEvoPtr pDispEvo,
     const enum nvKmsPixelDepth pixelDepth = pHeadState->pixelDepth;
     NVEvoColorRec overscanColor;
 
-    nvPushEvoSubDevMaskDisp(pDispEvo);
     SetOverscanColor(&overscanColor, (pTimings->yuv420Mode ==
                                       NV_YUV420_MODE_SW));
 
@@ -983,8 +960,6 @@ void nvEvoSetTimings(NVDispEvoPtr pDispEvo,
                                   pDscInfo, &overscanColor, updateState);
 
     // Set the head parameters
-    pDevEvo->gpus[pDispEvo->displayOwner].headControl[head].interlaced =
-        pTimings->interlaced;
     pDevEvo->gpus[pDispEvo->displayOwner].headControl[head].hdmi3D =
         pTimings->hdmi3D;
 
@@ -1004,8 +979,6 @@ void nvEvoSetTimings(NVDispEvoPtr pDispEvo,
     EvoUpdateHeadParams(pDispEvo, head, updateState);
 
     pDevEvo->hal->SetDscParams(pDispEvo, head, pDscInfo, pixelDepth);
-
-    nvPopEvoSubDevMask(pDevEvo);
 }
 
 
@@ -1023,12 +996,8 @@ void nvEvoSetDpVscSdp(NVDispEvoPtr pDispEvo,
         return;
     }
 
-    nvPushEvoSubDevMaskDisp(pDispEvo);
-
-    if (((pDpyColor->format == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr420) ||
-         (pDpyColor->colorimetry == NVKMS_OUTPUT_COLORIMETRY_BT2100)) &&
-        ((pTimings->protocol == NVKMS_PROTOCOL_SOR_DP_A) ||
-         (pTimings->protocol == NVKMS_PROTOCOL_SOR_DP_B))) {
+    if (pTimings->protocol == NVKMS_PROTOCOL_SOR_DP_A ||
+        pTimings->protocol == NVKMS_PROTOCOL_SOR_DP_B) {
         DPSDP_DP_VSC_SDP_DESCRIPTOR sdp = { };
         nvConstructDpVscSdp(pInfoFrame, pDpyColor, &sdp);
         pDevEvo->hal->SetDpVscSdp(pDispEvo, head, &sdp, updateState);
@@ -1036,8 +1005,6 @@ void nvEvoSetDpVscSdp(NVDispEvoPtr pDispEvo,
         pDevEvo->hal->SetDpVscSdp(pDispEvo, head, NULL /* pVscSdp */,
                                   updateState);
     }
-
-    nvPopEvoSubDevMask(pDevEvo);
 }
 
 /*
@@ -1231,8 +1198,8 @@ static void BuildRasterLockGroupFromVideoLinks(
 }
 
 /*
- * Stateless (RM SLI/client SLI agnostic) discovery of bridged GPUs: build
- * RasterLockGroups for all non-RM SLI devices based on the found GPU links.
+ * Stateless discovery of bridged GPUs: build RasterLockGroups for all devices
+ * based on the found GPU links.
  *
  * This function and BuildRasterLockGroupFromVideoLinks() implement a simple
  * algorithm that puts clusters of bridged GPUs into distinct RasterLockGroups.
@@ -1275,14 +1242,8 @@ static RasterLockGroup *GetRasterLockGroupsStateless(
      * DispEvos in the system.
      */
     FOR_ALL_EVO_DEVS(pCurDev) {
-        /*
-         * Only include non RM SLI devices so as to not clash with multi-GPU
-         * RM SLI devices.
-         */
-        if (pCurDev->numSubDevices == 1) {
-            FOR_ALL_EVO_DISPLAYS(pCurDisp, sd, pCurDev) {
-                DispEvoListAppend(&evoList, pCurDisp);
-            }
+        FOR_ALL_EVO_DISPLAYS(pCurDisp, sd, pCurDev) {
+            DispEvoListAppend(&evoList, pCurDisp);
         }
     }
 
@@ -1348,9 +1309,8 @@ static RasterLockGroup *GetRasterLockGroupsStateless(
 /*
  * GetRasterLockGroups() - Determine which GPUs to consider for locking (or
  * unlocking) displays.  This is one of the following:
- * 1. SLI video bridge order, if SLI is enabled;
- * 2. GPUs linked through rasterlock pins, no SLI (like in clientSLI);
- * 3. A single GPU,
+ * 1. GPUs linked through rasterlock pins;
+ * 2. A single GPU,
  * in that order.
  *
  * Note that we still go through the same codepaths for the last degenerate
@@ -1360,98 +1320,39 @@ static RasterLockGroup *GetRasterLockGroups(
     NVDevEvoPtr pDevEvo,
     unsigned int *pNumRasterLockGroups)
 {
-    unsigned int i;
     RasterLockGroup *pRasterLockGroups = NULL;
 
     *pNumRasterLockGroups = 0;
 
-    if (pDevEvo->numSubDevices > 1 && pDevEvo->sli.bridge.present) {
-        NV0080_CTRL_GPU_GET_VIDLINK_ORDER_PARAMS params = { 0 };
-        NvU32 ret;
+    /*
+     * SLI bridge: Create a RasterLockGroup from pDevEvo's only DispEvo and
+     * other DispEvos potentially bridged to that.
+     */
 
-        /* In SLI, with a video bridge.  Get the video bridge order from RM. */
+    /* Get-or-create cached RasterLockGroup for this device. */
+    if (!globalRasterLockGroups) {
+        globalRasterLockGroups =
+            GetRasterLockGroupsStateless(&numGlobalRasterLockGroups);
+    }
 
-        if ((ret = nvRmApiControl(nvEvoGlobal.clientHandle,
-                                  pDevEvo->deviceHandle,
-                                  NV0080_CTRL_CMD_GPU_GET_VIDLINK_ORDER,
-                                  &params, sizeof(params)))
-                != NVOS_STATUS_SUCCESS) {
-            nvEvoLogDevDebug(pDevEvo, EVO_LOG_ERROR,
-                             "NvRmControl(GET_VIDLINK_ORDER) failed; "
-                             "ret: %d\n", ret);
-            return NULL;
-        }
+    /* Look for a cached group containing this device's DispEvo. */
+    if (globalRasterLockGroups && numGlobalRasterLockGroups > 0) {
+        const RasterLockGroup *pRasterLockGroup =
+            FindRasterLockGroupForDispEvo(globalRasterLockGroups,
+                                          numGlobalRasterLockGroups,
+                                          pDevEvo->pDispEvo[0]);
 
-        if (params.ConnectionCount > 0) {
-            RasterLockGroup *pRasterLockGroup;
-            pRasterLockGroups = GrowRasterLockGroup(pRasterLockGroups,
-                                                    pNumRasterLockGroups);
-
-            if (!pRasterLockGroups) {
-                return NULL;
-            }
-
-            pRasterLockGroup = &pRasterLockGroups[*pNumRasterLockGroups - 1];
-
-            /*
-             * For some reason this interface returns a mask instead of an
-             * index, so we have to convert
-             */
-            for (i = 0; i < pDevEvo->numSubDevices; i++) {
-                NvU32 subDeviceMask = params.Order[i];
-                NvU32 sd = 0;
-
-                nvAssert(nvPopCount32(subDeviceMask) == 1);
-
-                if (!subDeviceMask) continue;
-
-                while (!(subDeviceMask & (1 << sd))) sd++;
-
-                nvAssert(sd < NVKMS_MAX_SUBDEVICES);
-                nvAssert(pDevEvo->pDispEvo[sd] != NULL);
-
-                /* SLI Mosaic. */
-                AddDispEvoIntoRasterLockGroup(pRasterLockGroup,
-                                              pDevEvo->pDispEvo[sd]);
-            }
-        }
-
-        if (*pNumRasterLockGroups > 0) {
-            return pRasterLockGroups;
+        /* Make a copy of it and add to 'pRasterLockGroups'. */
+        if (pRasterLockGroup) {
+            pRasterLockGroups =
+                CopyAndAppendRasterLockGroup(pRasterLockGroups,
+                                             pNumRasterLockGroups,
+                                             pRasterLockGroup);
         }
     }
 
-    /*
-     * Client SLI: Create a RasterLockGroup from pDevEvo's only DispEvo
-     * and other DispEvos potentially bridged to that.
-     */
-
-    if (pDevEvo->numSubDevices == 1) {
-        /* Get-or-create cached RasterLockGroup for this device. */
-        if (!globalRasterLockGroups) {
-            globalRasterLockGroups =
-                GetRasterLockGroupsStateless(&numGlobalRasterLockGroups);
-        }
-
-        /* Look for a cached group containing this device's DispEvo. */
-        if (globalRasterLockGroups && numGlobalRasterLockGroups > 0) {
-            const RasterLockGroup *pRasterLockGroup =
-                FindRasterLockGroupForDispEvo(globalRasterLockGroups,
-                                              numGlobalRasterLockGroups,
-                                              pDevEvo->pDispEvo[0]);
-
-            /* Make a copy of it and add to 'pRasterLockGroups'. */
-            if (pRasterLockGroup) {
-                pRasterLockGroups =
-                    CopyAndAppendRasterLockGroup(pRasterLockGroups,
-                                                 pNumRasterLockGroups,
-                                                 pRasterLockGroup);
-            }
-        }
-
-        if (*pNumRasterLockGroups > 0) {
-            return pRasterLockGroups;
-        }
+    if (*pNumRasterLockGroups > 0) {
+        return pRasterLockGroups;
     }
 
     /*
@@ -1668,34 +1569,6 @@ static void UnlockLockGroup(NVLockGroup *pLockGroup)
         pDispEvo->pLockGroup = NULL;
     }
 
-    /*
-     * Disable any SLI video bridge features we may have enabled for locking.
-     * This is a separate loop from the above in order to handle both cases:
-     *
-     * a) Multiple pDispEvos on the same pDevEvo (linked RM-SLI): all disps in
-     *    the lock group will share the same pDevEvo.  In that case we should
-     *    not call RM to disable the video bridge power across the entire
-     *    device until we've disabled locking on all GPUs).  This loop will
-     *    call nvEvoUpdateSliVideoBridge() redundantly for the same pDevEvo,
-     *    but those calls will be filtered out.  (If we did this in the loop
-     *    above, RM would broadcast the video bridge disable call to all pDisps
-     *    on the first call, even before we've disabled locking on them.)
-     *
-     * b) Each pDispEvo on a separate pDevEvo (client-side SLI or no SLI, when
-     *    a video bridge is present): in that case each pDispEvo has a separate
-     *    pDevEvo, and we need to call nvEvoUpdateSliVideoBridge() on each.
-     *    (It would be okay in this case to call nvEvoUpdateSliVideoBridge() in
-     *    the loop above since it will only disable the video bridge power for
-     *    one GPU at a time.)
-     */
-    for (i = (int)pRasterLockGroup->numDisps - 1; i >= 0; i--) {
-        NVDispEvoPtr pDispEvo = pRasterLockGroup->pDispEvoOrder[i];
-        NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
-
-        pDevEvo->sli.bridge.powerNeededForRasterLock = FALSE;
-        nvEvoUpdateSliVideoBridge(pDevEvo);
-    }
-
     nvFree(pLockGroup);
 }
 
@@ -1791,40 +1664,6 @@ void nvEvoLockStatePostModeset(NVDevEvoPtr pDevEvo, const NvBool doRasterLock)
     nvFree(pRasterLockGroups);
 }
 
-/*!
- * Updates the hardware based on software needs tracked in pDevEvo->sli.bridge.
- * Call this function after changing any of those needs variables.
- */
-void nvEvoUpdateSliVideoBridge(NVDevEvoPtr pDevEvo)
-{
-    NV0080_CTRL_GPU_SET_VIDLINK_PARAMS params = { 0 };
-    const NvBool enable = pDevEvo->sli.bridge.powerNeededForRasterLock;
-    NvU32 status;
-
-    if (pDevEvo->sli.bridge.powered == enable) {
-        return;
-    }
-
-    if (enable) {
-        /* SLI should be prohibited earlier if no bridge is present. */
-        nvAssert(pDevEvo->sli.bridge.present);
-    }
-
-    params.enable = enable ?
-        NV0080_CTRL_GPU_SET_VIDLINK_ENABLE_TRUE :
-        NV0080_CTRL_GPU_SET_VIDLINK_ENABLE_FALSE;
-
-    status = nvRmApiControl(nvEvoGlobal.clientHandle,
-                            pDevEvo->deviceHandle,
-                            NV0080_CTRL_CMD_GPU_SET_VIDLINK,
-                            &params, sizeof(params));
-    if (status != NV_OK) {
-        nvAssert(!"NV0080_CTRL_CMD_GPU_SET_VIDLINK failed");
-    }
-
-    pDevEvo->sli.bridge.powered = enable;
-}
-
 /*
  * Check if VRR or MergeMode are enabled; if so, go into the special "prohibit
  * lock" mode which prevents other scanlock states from being reached.
@@ -1844,7 +1683,7 @@ static NvBool ProhibitLockIfNecessary(NVDispEvoRec *pDispEvo)
         if (nvHeadIsActive(pDispEvo, head)) {
             activeHeads[numActiveHeads++] = head;
             if ((pDispEvo->headState[head].timings.vrr.type !=
-                 NVKMS_DPY_VRR_TYPE_NONE)) {
+                 NVKMS_VRR_TYPE_NONE)) {
                 prohibitLock = TRUE;
             }
 
@@ -1934,7 +1773,7 @@ static void FinishModesetOneDisp(
         }
 
         if (pPrevHeadState &&
-            !RasterLockPossible(pHeadState, pPrevHeadState)) {
+            !RasterLockPossible(pDevEvo, pHeadState, pPrevHeadState)) {
             pDispEvo->rasterLockPossible = FALSE;
             break;
         }
@@ -1991,11 +1830,37 @@ static void FinishModesetOneDev(
 static void EnableLockGroupFlipLock(NVLockGroup *pLockGroup)
 {
     const RasterLockGroup *pRasterLockGroup = &pLockGroup->rasterLockGroup;
+    NvU32 serverHead = NV_INVALID_HEAD;
     NvU32 i;
 
-    if (pRasterLockGroup->numDisps < 2) {
-        /* TODO: enable fliplock for single GPUs */
+    if (!nvkms_opportunistic_flip_sync()) {
         return;
+    }
+
+    if (pRasterLockGroup->numDisps < 2) {
+
+        NVDispEvoPtr pDispEvo = pRasterLockGroup->pDispEvoOrder[0];
+        NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
+        NvU32 activeHeadsMask = 0;
+        NvU32 head;
+
+        for (head = 0; head < pDevEvo->numHeads; head++) {
+            if (nvHeadIsActive(pDispEvo, head)) {
+                if (pDispEvo->headState[head].mergeMode !=
+                        NV_EVO_MERGE_MODE_DISABLED) {
+                    return;
+                }
+                activeHeadsMask |= NVBIT(head);
+            }
+        }
+        if (nvPopCount32(activeHeadsMask) < 2) {
+            return;
+        }
+        serverHead = nvGetPrimaryHwHeadFromMask(activeHeadsMask);
+        if (serverHead == NV_INVALID_HEAD) {
+            return;
+        }
+
     }
 
     pLockGroup->flipLockEnabled = TRUE;
@@ -2007,6 +1872,11 @@ static void EnableLockGroupFlipLock(NVLockGroup *pLockGroup)
         NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
         NvU32 head;
 
+        NVEvoLockPin pin = (pRasterLockGroup->numDisps < 2)
+                         ? NV_EVO_LOCK_PIN_INTERNAL(serverHead)
+                         : nvEvoGetPinForSignal(pDispEvo, &pDevEvo->gpus[sd],
+                           NV_EVO_LOCK_SIGNAL_FLIP_LOCK);
+
         for (head = 0; head < pDevEvo->numHeads; head++) {
             NvU64 startTime = 0;
 
@@ -2014,14 +1884,9 @@ static void EnableLockGroupFlipLock(NVLockGroup *pLockGroup)
                 continue;
             }
 
-            NVEvoLockPin pin =
-                nvEvoGetPinForSignal(pDispEvo, &pDevEvo->gpus[sd],
-                                     NV_EVO_LOCK_SIGNAL_FLIP_LOCK);
-
             /* Wait for the raster lock to sync in.. */
             if (pin == NV_EVO_LOCK_PIN_ERROR ||
-                !EvoWaitForLock(pDevEvo, sd, head, EVO_RASTER_LOCK,
-                                &startTime)) {
+                !EvoWaitForRasterLock(pDevEvo, sd, head, &startTime)) {
                 nvEvoLogDisp(pDispEvo, EVO_LOG_ERROR,
                     "Timed out waiting for rasterlock; not enabling fliplock.");
                 goto fail;
@@ -2050,26 +1915,6 @@ static void EnableLockGroupFlipLock(NVLockGroup *pLockGroup)
          */
         nvEvoUpdateAndKickOff(pDispEvo, TRUE, &updateState,
                               TRUE /* releaseElv */);
-
-        /*
-         * Wait for flip lock sync.  I'm not sure this is really
-         * necessary, but the docs say to do this before attempting any
-         * flips in the base channel.
-         */
-        for (head = 0; head < pDevEvo->numHeads; head++) {
-            NvU64 startTime = 0;
-
-            if (!nvHeadIsActive(pDispEvo, head)) {
-                continue;
-            }
-
-            if (!EvoWaitForLock(pDevEvo, sd, head, EVO_FLIP_LOCK,
-                                &startTime)) {
-                nvEvoLogDisp(pDispEvo, EVO_LOG_ERROR,
-                    "Timed out waiting for fliplock.");
-                goto fail;
-            }
-        }
     }
 
     return;
@@ -2146,7 +1991,7 @@ static void FinishModesetOneGroup(RasterLockGroup *pRasterLockGroup)
             }
 
             if (pPrevHeadState &&
-                !RasterLockPossible(pHeadState, pPrevHeadState)) {
+                !RasterLockPossible(pDevEvo, pHeadState, pPrevHeadState)) {
                 rasterLockPossible = FALSE;
                 goto exitHeadLoop;
             }
@@ -2273,18 +2118,6 @@ exitHeadLoop:
             } else {
                 gpusLocked = TRUE;
             }
-        }
-
-        /*
-         * On certain GPUs, we need to enable the video bridge (MIO pads) when
-         * enabling rasterlock.  Note that we don't disable in this function,
-         * so if gpusLocked is true for any iteration of these loops, this bit
-         * will be on.
-         */
-        if (gpusLocked && NV0073_CTRL_SYSTEM_GET_CAP(pDevEvo->commonCapsBits,
-                NV0073_CTRL_SYSTEM_CAPS_RASTER_LOCK_NEEDS_MIO_POWER)) {
-            pDevEvo->sli.bridge.powerNeededForRasterLock = TRUE;
-            nvEvoUpdateSliVideoBridge(pDevEvo);
         }
 
         /* If anything changed, update the hardware */
@@ -2501,10 +2334,6 @@ static NvBool CheckOverlappingFlipLockRequestGroupsIdle(
         FOR_ALL_EVO_DISPLAYS(pDispEvo, sd, pDevEvo[dev]) {
             FlipLockRequestedGroup *pFLRG;
 
-            if ((pRequest->dev[dev].requestedDispsBitMask & (1 << sd)) == 0) {
-                continue;
-            }
-
             /*
              * For each specified GPU, search through existing requested
              * fliplock groups and find any that overlap with heads in this
@@ -2521,7 +2350,7 @@ static NvBool CheckOverlappingFlipLockRequestGroupsIdle(
                     if (pFLRG->disp[i].pDispEvo == pDispEvo) {
                         /* API heads requested for this disp by the client */
                         const NvU32 requestedApiHeadMask =
-                            pRequest->dev[dev].disp[sd].requestedHeadsBitMask;
+                            pRequest->dev[dev].requestedHeadsBitMask;
                         const NvU32 requestedHwHeadMask =
                             ApiHeadMaskToHwHeadMask(pDispEvo, requestedApiHeadMask);
 
@@ -2604,13 +2433,9 @@ RemoveOverlappingFlipLockRequestGroups(
         FOR_ALL_EVO_DISPLAYS(pDispEvo, sd, pDevEvo[dev]) {
             NvU32 requestedApiHeadMask, requestedHwHeadMask;
 
-            if ((pRequest->dev[dev].requestedDispsBitMask & (1 << sd)) == 0) {
-                continue;
-            }
-
             /* API heads requested for this disp by the client */
             requestedApiHeadMask =
-                pRequest->dev[dev].disp[sd].requestedHeadsBitMask;
+                pRequest->dev[dev].requestedHeadsBitMask;
             requestedHwHeadMask =
                 ApiHeadMaskToHwHeadMask(pDispEvo, requestedApiHeadMask);
 
@@ -2680,11 +2505,7 @@ nvSetFlipLockGroup(NVDevEvoRec *pDevEvo[NV_MAX_SUBDEVICES],
 
             FOR_ALL_EVO_DISPLAYS(pDispEvo, sd, pDevEvo[dev]) {
                 const NvU32 requestedApiHeads =
-                    pRequest->dev[dev].disp[sd].requestedHeadsBitMask;
-
-                if ((pRequest->dev[dev].requestedDispsBitMask & (1 << sd)) == 0) {
-                    continue;
-                }
+                    pRequest->dev[dev].requestedHeadsBitMask;
 
                 if (disp >= ARRAY_LEN(pFLRG->disp)) {
                     nvAssert(!"FlipLockRequestedGroup::disp too short?");
@@ -2735,12 +2556,8 @@ NvBool nvSetUsageBoundsEvo(
 {
     NvBool needCoreUpdate;
 
-    nvPushEvoSubDevMask(pDevEvo, NVBIT(sd));
-
     needCoreUpdate = pDevEvo->hal->SetUsageBounds(pDevEvo, sd, head, pUsage,
                                                   updateState);
-
-    nvPopEvoSubDevMask(pDevEvo);
 
     pDevEvo->gpus[sd].headState[head].usage = *pUsage;
 
@@ -2748,12 +2565,11 @@ NvBool nvSetUsageBoundsEvo(
 }
 
 void nvEnableMidFrameAndDWCFWatermark(NVDevEvoPtr pDevEvo,
-                                      NvU32 sd,
                                       NvU32 head,
                                       NvBool enable,
                                       NVEvoUpdateState *pUpdateState)
 {
-    pDevEvo->gpus[sd].headState[head].
+    pDevEvo->gpus[0].headState[head].
         disableMidFrameAndDWCFWatermark = !enable;
 
     if (pDevEvo->hal->EnableMidFrameAndDWCFWatermark == NULL) {
@@ -2764,7 +2580,6 @@ void nvEnableMidFrameAndDWCFWatermark(NVDevEvoPtr pDevEvo,
     }
 
     pDevEvo->hal->EnableMidFrameAndDWCFWatermark(pDevEvo,
-                                                 sd,
                                                  head,
                                                  enable,
                                                  pUpdateState);
@@ -2780,9 +2595,9 @@ static enum NvKmsDpyAttributeColorBpcValue GetMinRequiredBpc(
                NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_6;
 }
 
-static NvBool GetDefaultColorSpace(
+static NvBool GetDefaultColorFormat(
     const NvKmsDpyOutputColorFormatInfo *pColorFormatsInfo,
-    enum NvKmsDpyAttributeCurrentColorSpaceValue *pColorSpace,
+    enum NvKmsDpyAttributeCurrentColorFormatValue *pColorFormat,
     enum NvKmsDpyAttributeColorBpcValue *pColorBpc,
     const enum NvKmsDpyAttributeColorBpcValue minRequiredBpc)
 {
@@ -2790,19 +2605,19 @@ static NvBool GetDefaultColorSpace(
              NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN);
 
     if (pColorFormatsInfo->rgb444.maxBpc >= minRequiredBpc) {
-        *pColorSpace = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_RGB;
+        *pColorFormat = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB;
         *pColorBpc = pColorFormatsInfo->rgb444.maxBpc;
         return TRUE;
     }
 
     if (pColorFormatsInfo->yuv444.maxBpc >= minRequiredBpc) {
-        *pColorSpace = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr444;
+        *pColorFormat = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr444;
         *pColorBpc = pColorFormatsInfo->yuv444.maxBpc;
         return TRUE;
     }
 
     if (pColorFormatsInfo->yuv422.maxBpc >= minRequiredBpc) {
-        *pColorSpace = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr422;
+        *pColorFormat = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr422;
         *pColorBpc = pColorFormatsInfo->yuv422.maxBpc;
         return TRUE;
     }
@@ -2816,14 +2631,14 @@ NvBool nvGetDefaultDpyColor(
 {
     nvkms_memset(pDpyColor, 0, sizeof(*pDpyColor));
 
-    if (!GetDefaultColorSpace(pColorFormatsInfo,
+    if (!GetDefaultColorFormat(pColorFormatsInfo,
                               &pDpyColor->format,
                               &pDpyColor->bpc,
                               GetMinRequiredBpc(pDpyColor->colorimetry))) {
         return FALSE;
     }
 
-    if (pDpyColor->format != NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_RGB) {
+    if (pDpyColor->format != NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB) {
         pDpyColor->range = NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_LIMITED;
     } else {
         pDpyColor->range = NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_FULL;
@@ -2834,74 +2649,113 @@ NvBool nvGetDefaultDpyColor(
     return TRUE;
 }
 
-NvBool nvChooseColorRangeEvo(
+void nvChooseColorRangeEvo(
     const enum NvKmsDpyAttributeColorRangeValue requestedColorRange,
-    const enum NvKmsDpyAttributeCurrentColorSpaceValue colorSpace,
+    const enum NvKmsDpyAttributeCurrentColorFormatValue colorFormat,
     const enum NvKmsDpyAttributeColorBpcValue colorBpc,
     enum NvKmsDpyAttributeColorRangeValue *pColorRange)
 {
     /* Hardware supports BPC_6 only for RGB */
-    nvAssert((colorSpace == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_RGB) ||
+    nvAssert((colorFormat == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB) ||
                 (colorBpc != NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_6));
 
-    if ((colorSpace == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_RGB) &&
+    if ((colorFormat == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB) &&
             (colorBpc == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_6)) {
         /* At depth 18 only RGB and full range are allowed */
         *pColorRange = NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_FULL;
-    } else if ((colorSpace == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr444) ||
-               (colorSpace == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr422) ||
-               (colorSpace == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr420)) {
+    } else if ((colorFormat == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr444) ||
+               (colorFormat == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr422) ||
+               (colorFormat == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr420)) {
         /* YUV requires limited color range. */
         *pColorRange = NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_LIMITED;
     } else {
         *pColorRange = requestedColorRange;
     }
-
-    return TRUE;
 }
 
 static enum NvKmsDpyAttributeColorBpcValue ChooseColorBpc(
+    const NVDpyEvoRec *pDpyEvo,
     const enum NvKmsDpyAttributeColorBpcValue requested,
     const enum NvKmsDpyAttributeColorBpcValue max,
     const enum NvKmsDpyAttributeColorBpcValue min)
 {
-    if ((requested == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN) ||
-            (requested > max)) {
-        return max;
+    enum NvKmsDpyAttributeColorBpcValue result = requested;
+
+    if ((result == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN) ||
+            (result > max)) {
+        result = max;
+    } else if (requested < min) {
+        result = min;
     }
 
-    if (requested < min) {
-        return min;
+    if (nvDpyIsHdmiEvo(pDpyEvo) &&
+        !nvDpyIsHdmiDepth30Evo(pDpyEvo) &&
+        (result == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10)) {
+        /*
+         * It's possible that (minBpc < result < maxBpc), result = 10bpc,
+         * and 10bpc is unsupported (Turing HDMI). Check this case here. This
+         * should only happen if a bpc was explicitly requested, since otherwise
+         * the maxBpc is chosen, and maxBpc is guaranteed to be supported. 
+         */
+        nvAssert(requested != NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN);
+        return NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN;
     }
 
-    return requested;
+    return result;
+}
+
+static NvBool IsYuv42010BPCSupported(
+    const NVDpyEvoRec *pDpyEvo)
+{
+    const NVT_EDID_INFO *pEdidInfo = &pDpyEvo->parsedEdid.info;
+    const NVT_EDID_CEA861_INFO *pExt861 = &pEdidInfo->ext861;
+
+    nvAssert(pDpyEvo->parsedEdid.valid);
+
+    if (nvDpyIsHdmiEvo(pDpyEvo)) {
+        if (!nvDpyIsHdmiDepth30Evo(pDpyEvo)) {
+            return NV_FALSE; 
+        }
+        if (pExt861->valid.H20_HF_VSDB) {
+            return pEdidInfo->hdmiForumInfo.dc_30bit_420;
+        }
+    }
+
+    if (pEdidInfo->ext_displayid.supported_displayId2_0) {
+        const NVT_DISPLAYID_INFO *pDidInfo = &pEdidInfo->ext_displayid;
+
+        if (pDidInfo->u4.display_interface_features.ycbcr420_depth.support_10b) {
+            return NV_TRUE;
+        }
+    } 
+    return NV_FALSE;
 }
 
 /*!
- * Choose current colorSpace and colorRange for the given dpy based on
+ * Choose current color format and colorRange for the given dpy based on
  * the dpy's color format capailities, the given modeset parameters (YUV420
- * mode and output transfer function) and the requested color space and range.
+ * mode and output transfer function) and the requested color format and range.
  *
  * This needs to be called during a modeset as well as when the requested color
- * space or range have changed.
+ * format or range have changed.
  *
  * If SW YUV420 mode is enabled, EVO HW is programmed with default (RGB color
- * space, FULL color range) values, and the real values are used in a
+ * format, FULL color range) values, and the real values are used in a
  * headSurface composite shader.
  */
-NvBool nvChooseCurrentColorSpaceAndRangeEvo(
+NvBool nvChooseCurrentColorFormatAndRangeEvo(
     const NVDpyEvoRec *pDpyEvo,
     const enum NvYuv420Mode yuv420Mode,
     enum NvKmsOutputColorimetry colorimetry,
-    const enum NvKmsDpyAttributeRequestedColorSpaceValue requestedColorSpace,
+    const enum NvKmsDpyAttributeRequestedColorFormatValue requestedColorFormat,
     const enum NvKmsDpyAttributeColorBpcValue requestedColorBpc,
     const enum NvKmsDpyAttributeColorRangeValue requestedColorRange,
-    enum NvKmsDpyAttributeCurrentColorSpaceValue *pCurrentColorSpace,
+    enum NvKmsDpyAttributeCurrentColorFormatValue *pCurrentColorFormat,
     enum NvKmsDpyAttributeColorBpcValue *pCurrentColorBpc,
     enum NvKmsDpyAttributeColorRangeValue *pCurrentColorRange)
 {
-    enum NvKmsDpyAttributeCurrentColorSpaceValue newColorSpace =
-        NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_RGB;
+    enum NvKmsDpyAttributeCurrentColorFormatValue newColorFormat =
+        NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB;
     enum NvKmsDpyAttributeColorBpcValue newColorBpc =
         NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10;
     enum NvKmsDpyAttributeColorRangeValue newColorRange =
@@ -2914,56 +2768,79 @@ NvBool nvChooseCurrentColorSpaceAndRangeEvo(
     if (yuv420Mode != NV_YUV420_MODE_NONE) {
         // XXX HDR TODO: Support YUV420 + HDR
         // XXX HDR TODO: Handle other colorimetries
+
+        enum NvKmsDpyAttributeColorBpcValue maxBpc;
+
         if (colorimetry == NVKMS_OUTPUT_COLORIMETRY_BT2100) {
             return FALSE;
         }
 
+        nvAssert(!nvConnectorUsesDPLib(pDpyEvo->pConnectorEvo) ||
+                 nvDPLibDpyIsYuv420ModeSupported(pDpyEvo));
         /*
          * If the current mode timing requires YUV420 compression, we override the
-         * requested color space with YUV420.
+         * requested color format with YUV420.
          */
-        newColorSpace = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr420;
-        newColorBpc = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8;
+        newColorFormat = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr420;
+        maxBpc = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8;
+
+        if (IsYuv42010BPCSupported(pDpyEvo)) {
+            maxBpc = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10;
+        }
+
+        newColorBpc = ChooseColorBpc(pDpyEvo,
+                                     requestedColorBpc,
+                                     maxBpc,
+                                     NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8);
 
         nvAssert(colorFormatsInfo.rgb444.maxBpc >=
                     NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8);
-    } else if ((colorimetry == NVKMS_OUTPUT_COLORIMETRY_BT2100) &&
-               !pDpyEvo->pDispEvo->pDevEvo->caps.supportsYUV2020) {
-        newColorSpace = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_RGB;
-        newColorBpc = ChooseColorBpc(requestedColorBpc,
-                                     colorFormatsInfo.rgb444.maxBpc,
-                                     colorFormatsInfo.rgb444.minBpc);
     } else {
+        NvBool colorFormatSpecified = TRUE;
         /*
          * Note this is an assignment between different enum types. Checking the
-         * value of requested colorSpace and then assigning the value to current
-         * colorSpace, to avoid warnings about cross-enum assignment.
+         * value of requested color format and then assigning the value to current
+         * color format, to avoid warnings about cross-enum assignment.
          */
-        switch (requestedColorSpace) {
-        case NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_SPACE_RGB:
-            newColorSpace = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_RGB;
-            newColorBpc = ChooseColorBpc(requestedColorBpc,
+        switch (requestedColorFormat) {
+        case NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN:
+            colorFormatSpecified = FALSE;
+            /* fall through */
+        case NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB:
+            newColorFormat = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB;
+            newColorBpc = ChooseColorBpc(pDpyEvo,
+                                         requestedColorBpc,
                                          colorFormatsInfo.rgb444.maxBpc,
                                          colorFormatsInfo.rgb444.minBpc);
-            break;
-        case NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_SPACE_YCbCr422:
-            newColorSpace = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr422;
-            newColorBpc = ChooseColorBpc(requestedColorBpc,
+            if (colorFormatSpecified ||
+                ((newColorBpc == requestedColorBpc) ||
+                 /* If neither a color format nor bpc is specified, prefer RGB at its max bpc */
+                 (requestedColorBpc == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN))) {
+
+                break;
+            }
+            /* fall through */
+        case NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_YCbCr422:
+            newColorFormat = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr422;
+            newColorBpc = ChooseColorBpc(pDpyEvo,
+                                         requestedColorBpc,
                                          colorFormatsInfo.yuv422.maxBpc,
                                          colorFormatsInfo.yuv422.minBpc);
-            break;
-        case NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_SPACE_YCbCr444:
-            newColorSpace = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr444;
-            newColorBpc = ChooseColorBpc(requestedColorBpc,
+            if (colorFormatSpecified || (newColorBpc == requestedColorBpc)) break;
+            /* fall through */
+        case NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_YCbCr444:
+            newColorFormat = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr444;
+            newColorBpc = ChooseColorBpc(pDpyEvo,
+                                         requestedColorBpc,
                                          colorFormatsInfo.yuv444.maxBpc,
                                          colorFormatsInfo.yuv444.minBpc);
             break;
         default:
-            nvAssert(!"Invalid Requested ColorSpace");
+            nvAssert(!"Invalid Requested Color Format");
         }
 
         if ((newColorBpc < minRequiredBpc) &&
-            !GetDefaultColorSpace(&colorFormatsInfo, &newColorSpace,
+            !GetDefaultColorFormat(&colorFormatsInfo, &newColorFormat,
                                   &newColorBpc, minRequiredBpc)) {
             return FALSE;
         }
@@ -2973,18 +2850,47 @@ NvBool nvChooseCurrentColorSpaceAndRangeEvo(
         return FALSE;
     }
 
-    if (!nvChooseColorRangeEvo(requestedColorRange, newColorSpace,
-                               newColorBpc, &newColorRange)) {
+    if ((requestedColorFormat != NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN) &&
+        (newColorFormat != nvGetCurrentColorFormatFromRequested(requestedColorFormat))) {
+
+        return FALSE;
     }
 
-    *pCurrentColorSpace = newColorSpace;
+    if ((requestedColorBpc != NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN) &&
+        (newColorBpc != requestedColorBpc)) {
+        
+        return FALSE;
+    } 
+
+    nvChooseColorRangeEvo(requestedColorRange, newColorFormat,
+                          newColorBpc, &newColorRange);
+
+    *pCurrentColorFormat = newColorFormat;
     *pCurrentColorRange = newColorRange;
     *pCurrentColorBpc = newColorBpc;
 
     return TRUE;
 }
 
-void nvUpdateCurrentHardwareColorSpaceAndRangeEvo(
+void nvUpdateCoreFid(
+    NVDispEvoPtr pDispEvo,
+    const NvU32 apiHead,
+    NVEvoUpdateState *pUpdateState
+)
+{
+    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
+    NVDispApiHeadStateEvoRec *pApiHeadState =
+        &pDispEvo->apiHeadState[apiHead];
+
+    if (!pDevEvo->supportsFlipSynchronizedInfoframes) {
+        return;
+    }
+
+    pApiHeadState->coreFid++;
+    pDevEvo->hal->SetCoreFid(pDispEvo, apiHead, pUpdateState);
+}
+
+void nvUpdateCurrentHardwareColorFormatAndRangeEvo(
     NVDispEvoPtr pDispEvo,
     const NvU32 head,
     const NVDpyAttributeColor *pDpyColor,
@@ -2998,12 +2904,12 @@ void nvUpdateCurrentHardwareColorSpaceAndRangeEvo(
 
     if ((pHeadState->timings.yuv420Mode == NV_YUV420_MODE_SW) &&
                (pDpyColor->format ==
-                NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr420)) {
+                NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr420)) {
         // XXX HDR TODO: Support SW YUV420 + HDR Output
         nvAssert(pDpyColor->colorimetry != NVKMS_OUTPUT_COLORIMETRY_BT2100);
 
         /*
-         * In SW YUV420 mode, HW is programmed with RGB color space and full
+         * In SW YUV420 mode, HW is programmed with RGB color format and full
          * color range.  The color space conversion and color range compression
          * happen in a headSurface composite shader.
          */
@@ -3018,54 +2924,65 @@ void nvUpdateCurrentHardwareColorSpaceAndRangeEvo(
 
         // Set color format
         switch (pDpyColor->format) {
-        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_RGB:
+        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB:
             pHeadState->procAmp.colorFormat = NVT_COLOR_FORMAT_RGB;
             break;
-        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr444:
+        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr444:
             pHeadState->procAmp.colorFormat = NVT_COLOR_FORMAT_YCbCr444;
             break;
-        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr422:
+        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr422:
             pHeadState->procAmp.colorFormat = NVT_COLOR_FORMAT_YCbCr422;
             break;
-        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr420:
+        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr420:
             pHeadState->procAmp.colorFormat = NVT_COLOR_FORMAT_YCbCr420;
             break;
         default:
-            nvAssert(!"unrecognized colorSpace");
+            nvAssert(!"unrecognized colorFormat");
         }
 
         switch (pConnectorEvo->legacyType) {
         case NV0073_CTRL_SPECIFIC_DISPLAY_TYPE_DFP:
             // program HW with RGB/YCbCr
             switch (pDpyColor->format) {
-            case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_RGB:
+            case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB:
                 if (pDpyColor->colorimetry == NVKMS_OUTPUT_COLORIMETRY_BT2100) {
                     pHeadState->procAmp.colorimetry = NVT_COLORIMETRY_BT2020RGB;
                 } else {
                     pHeadState->procAmp.colorimetry = NVT_COLORIMETRY_RGB;
                 }
                 break;
-            case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr444:
-            case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr422:
-            case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr420:
-                if (pDpyColor->colorimetry == NVKMS_OUTPUT_COLORIMETRY_BT2100) {
+            case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr444:
+            case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr422:
+            case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr420:
+                switch (pDpyColor->colorimetry) {
+                case NVKMS_OUTPUT_COLORIMETRY_BT2100:
                     pHeadState->procAmp.colorimetry = NVT_COLORIMETRY_BT2020YCC;
-                } else if (nvEvoIsHDQualityVideoTimings(&pHeadState->timings)) {
+                    break;
+                case NVKMS_OUTPUT_COLORIMETRY_BT709:
                     pHeadState->procAmp.colorimetry = NVT_COLORIMETRY_YUV_709;
-                } else {
+                    break;
+                case NVKMS_OUTPUT_COLORIMETRY_BT601:
                     pHeadState->procAmp.colorimetry = NVT_COLORIMETRY_YUV_601;
+                    break;
+                case NVKMS_OUTPUT_COLORIMETRY_DEFAULT:
+                    if (nvEvoIsHDQualityVideoTimings(&pHeadState->timings)) {
+                        pHeadState->procAmp.colorimetry = NVT_COLORIMETRY_YUV_709;
+                    } else {
+                        pHeadState->procAmp.colorimetry = NVT_COLORIMETRY_YUV_601;
+                    }
+                    break;
                 }
                 break;
             default:
-                nvAssert(!"unrecognized colorSpace");
+                nvAssert(!"unrecognized colorFormat");
             }
             break;
         case NV0073_CTRL_SPECIFIC_DISPLAY_TYPE_CRT:
-            // colorSpace isn't used for DEVICE_TYPE_CRT and
+            // colorFormat isn't used for DEVICE_TYPE_CRT and
             // hence should be set to the "unchanged" value
             // (i.e. the default - RGB)
             nvAssert(pDpyColor->format ==
-                        NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_RGB);
+                        NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB);
             nvAssert(pDpyColor->colorimetry != NVKMS_OUTPUT_COLORIMETRY_BT2100);
 
             // program HW with RGB only
@@ -3077,17 +2994,15 @@ void nvUpdateCurrentHardwareColorSpaceAndRangeEvo(
 
         /* YCbCr444 should be advertise only for DisplayPort and HDMI */
         nvAssert((pDpyColor->format !=
-                    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr444) ||
+                    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr444) ||
                     nvConnectorUsesDPLib(pConnectorEvo) ||
                     pConnectorEvo->isHdmiEnabled);
 
         /* YcbCr422 should be advertised only for HDMI and DP on supported GPUs */
         nvAssert((pDpyColor->format !=
-                    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr422) ||
-                     (((pDevEvo->caps.hdmiYCbCr422MaxBpc != 0) &&
-                       pConnectorEvo->isHdmiEnabled)) ||
-                      ((pDevEvo->caps.dpYCbCr422MaxBpc != 0) &&
-                       nvConnectorUsesDPLib(pConnectorEvo)));
+                    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr422) ||
+                     pConnectorEvo->isHdmiEnabled ||
+                     nvConnectorUsesDPLib(pConnectorEvo));
 
         switch (pDpyColor->range) {
         case NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_FULL:
@@ -3110,13 +3025,8 @@ void nvUpdateCurrentHardwareColorSpaceAndRangeEvo(
     nvAssert(!((pHeadState->pixelDepth == NVKMS_PIXEL_DEPTH_18_444) &&
                (pHeadState->procAmp.colorRange == NVT_COLOR_RANGE_LIMITED)));
 
-    nvPushEvoSubDevMaskDisp(pDispEvo);
-
     // Set the procamp head method
     pDevEvo->hal->SetProcAmp(pDispEvo, head, pUpdateState);
-
-    // Clean up
-    nvPopEvoSubDevMask(pDevEvo);
 }
 
 void nvEvoHeadSetControlOR(NVDispEvoPtr pDispEvo,
@@ -3139,23 +3049,20 @@ void nvEvoHeadSetControlOR(NVDispEvoPtr pDispEvo,
      * This is currently only used for DP 1.3 YUV420 mode or BT2100 colorimetry,
      * where the HW's normal support for carrying color space information
      * together with the frame is insufficient.
+     *
+     * Note: colorSpaceOverride refers to hardware color space flags (input
+     * color space), not the display output color format attribute.
      */
    if (((pTimings->yuv420Mode == NV_YUV420_MODE_SW) ||
         (pDpyColor->colorimetry == NVKMS_OUTPUT_COLORIMETRY_BT2100)) &&
        nvConnectorUsesDPLib(pHeadState->pConnectorEvo)) {
 
-        nvAssert(pDispEvo->pDevEvo->caps.supportsDP13);
         colorSpaceOverride = TRUE;
     }
-
-    // Only set up the actual output for SLI primary.
-    nvPushEvoSubDevMask(pDevEvo, 1 << pDispEvo->displayOwner);
 
     pDevEvo->hal->HeadSetControlOR(pDevEvo, head, pTimings, pixelDepth,
                                    colorSpaceOverride,
                                    pUpdateState);
-
-    nvPopEvoSubDevMask(pDevEvo);
 }
 
 static const struct {
@@ -3180,6 +3087,8 @@ static const struct {
       NV_KMS_DPY_ATTRIBUTE_CURRENT_DITHERING_DEPTH_6_BITS },
     { NV0073_CTRL_SPECIFIC_OR_DITHER_TYPE_8_BITS,
       NV_KMS_DPY_ATTRIBUTE_CURRENT_DITHERING_DEPTH_8_BITS },
+    { NV0073_CTRL_SPECIFIC_OR_DITHER_TYPE_10_BITS,
+      NV_KMS_DPY_ATTRIBUTE_CURRENT_DITHERING_DEPTH_10_BITS },
     { NV0073_CTRL_SPECIFIC_OR_DITHER_TYPE_OFF,
       NV_KMS_DPY_ATTRIBUTE_CURRENT_DITHERING_DEPTH_NONE }
 };
@@ -3246,6 +3155,10 @@ void nvChooseDitheringEvo(
         currDithering.depth =
             NV_KMS_DPY_ATTRIBUTE_CURRENT_DITHERING_DEPTH_8_BITS;
         break;
+    case NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_DEPTH_10_BITS:
+        currDithering.depth =
+            NV_KMS_DPY_ATTRIBUTE_CURRENT_DITHERING_DEPTH_10_BITS;
+        break;
     default:
         nvAssert(!"Unknown Dithering Depth");
         // Fall through
@@ -3257,71 +3170,52 @@ void nvChooseDitheringEvo(
         break;
     }
 
-
-    if (nvConnectorUsesDPLib(pConnectorEvo) &&
-        (pReqDithering->state !=
-            NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_DISABLED)) {
-        NvU32 lutBits = 11;
-
-        /* If we are using DisplayPort panel with bandwidth constraints
-         * which lowers the color depth, consider that while applying
-         * dithering effects.
-         */
-        if (bpc == 0) {
-            nvAssert(!"Unknown dpBits");
-            bpc = 8;
-        }
-
-        /*
-         * If fewer than 8 DP bits are available, dither.  Ideally we'd
-         * dither from lutBits > 10 to 10 bpc, but EVO doesn't have an
-         * option for that.
-         *
-         * XXX TODO: nvdisplay can dither to 10 bpc.
-         */
-        if ((bpc <= 8) && (lutBits > bpc)) {
-            if (pReqDithering->state ==
-                    NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_AUTO) {
-                currDithering.enabled = TRUE;
-            }
-        }
-
-        if (pReqDithering->depth ==
-                NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_DEPTH_AUTO) {
-            if (bpc <= 6) {
-                currDithering.depth =
-                    NV_KMS_DPY_ATTRIBUTE_CURRENT_DITHERING_DEPTH_6_BITS;
-            } else if (bpc <= 8) {
-                currDithering.depth =
-                    NV_KMS_DPY_ATTRIBUTE_CURRENT_DITHERING_DEPTH_8_BITS;
-            }
-        }
+    if (bpc == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN) {
+        nvAssert(!"Unknown BPC");
+        bpc = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8;
     }
 
-    // XXX HDR TODO: Handle other colorimetries
-    if ((colorimetry == NVKMS_OUTPUT_COLORIMETRY_BT2100)  &&
-        (pReqDithering->state !=
-            NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_DISABLED)) {
-
-        // GetMinRequiredBpc() enforces >= 8 BPC for HDR
-        nvAssert(bpc >= 8);
-
+    if (pReqDithering->state ==
+        NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_AUTO) {
         /*
-         * If output has BT.2100 (HDR10) colorimetry but fewer than 10 bits of
-         * precision, dither to 8 BPC, or as requested.
+         * If fewer than 10 bits are available, dither.
          */
-        if (bpc < 10) {
+        if (bpc <= NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10) {
             currDithering.enabled = TRUE;
-
-            if (pReqDithering->depth ==
-                    NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_DEPTH_AUTO) {
-                currDithering.depth =
-                    NV_KMS_DPY_ATTRIBUTE_CURRENT_DITHERING_DEPTH_8_BITS;
-            }
         }
     }
 
     if (currDithering.enabled) {
+        /* Choose a suitable dithering depth based on the bpc */
+        if (pReqDithering->depth ==
+            NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_DEPTH_AUTO) {
+            switch (bpc) {
+            case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_6:
+                currDithering.depth =
+                    NV_KMS_DPY_ATTRIBUTE_CURRENT_DITHERING_DEPTH_6_BITS;
+                break;
+            case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8:
+                currDithering.depth =
+                    NV_KMS_DPY_ATTRIBUTE_CURRENT_DITHERING_DEPTH_8_BITS;
+                break;
+            case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10:
+                currDithering.depth =
+                    NV_KMS_DPY_ATTRIBUTE_CURRENT_DITHERING_DEPTH_10_BITS;
+                break;
+            case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_12:
+                nvEvoLogDevDebug(pConnectorEvo->pDispEvo->pDevEvo,
+                                 EVO_LOG_WARN,
+                                 "Dithering is not supported for 12 BPC");
+                currDithering.enabled = FALSE;
+                break;
+            default:
+                nvAssert(!"Unknown BPC");
+                currDithering.depth =
+                    NV_KMS_DPY_ATTRIBUTE_CURRENT_DITHERING_DEPTH_8_BITS;
+                break;
+            }
+        }
+
         switch (pReqDithering->mode) {
         case NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_MODE_TEMPORAL:
             currDithering.mode =
@@ -3389,22 +3283,20 @@ void nvSetDitheringEvo(
         algo = NV0073_CTRL_SPECIFIC_OR_DITHER_ALGO_DYNAMIC_2X2;
     }
 
-    nvPushEvoSubDevMaskDisp(pDispEvo);
     pDevEvo->hal->SetDither(pDispEvo, head, enabled, type, algo,
                             pUpdateState);
-    nvPopEvoSubDevMask(pDevEvo);
 }
 
 /*
  * HeadCanStereoLock() - Return whether or not this head can use stereo lock
  * mode.  This can only be called from UpdateEvoLockState, when the pending
- * interlaced/locked values are still in the head control assembly structure.
+ * mergeMode/locked values are still in the head control assembly structure.
  */
 static NvBool HeadCanStereoLock(NVDevEvoPtr pDevEvo, int sd, int head)
 {
     NVEvoHeadControlPtr pHC = &pDevEvo->gpus[sd].headControlAssy[head];
 
-    return (!pHC->interlaced && !pHC->mergeMode &&
+    return (!pHC->mergeMode &&
             ((pHC->serverLock != NV_EVO_NO_LOCK) ||
              (pHC->clientLock != NV_EVO_NO_LOCK)));
 }
@@ -3520,33 +3412,32 @@ static NvU32 GpuIndex(const NVDevEvoRec *pDevEvo, NvU32 sd)
     return 0;
 }
 
-NvU32 nvGetRefreshRate10kHz(const NVHwModeTimingsEvo *pTimings)
+NvU32 nvGetRefreshRatex10K(const NVHwModeTimingsEvo *pTimings)
 {
     const NvU32 totalPixels = pTimings->rasterSize.x * pTimings->rasterSize.y;
 
     /*
-     * pTimings->pixelClock is in 1000/s
+     * pTimings->pixelClock is in 1/s (Hz)
      * we want 0.0001/s
-     * factor = 1000/0.0001 = 10000000.
+     * factor = 1/0.0001 = 10000.
      */
-    NvU32 factor = 10000000;
+    NvU32 factor = 10000;
 
     if (pTimings->doubleScan) factor /= 2;
-    if (pTimings->interlaced) factor *= 2;
 
     if (totalPixels == 0) {
         return 0;
     }
 
-    return axb_div_c(pTimings->pixelClock, factor, totalPixels);
+    return (NvU32) axb_div_c_64(pTimings->pixelClockHz, factor, totalPixels);
 }
 
 /*!
  * Get the current refresh rate for the heads in headMask, in 0.0001 Hz units.
  * All heads in headMask are expected to have the same refresh rate.
  */
-static NvU32 GetRefreshRateHeadMask10kHz(const NVDispEvoRec *pDispEvo,
-                                         NvU32 headMask)
+static NvU32 GetRefreshRateHeadMaskx10K(const NVDispEvoRec *pDispEvo,
+                                        NvU32 headMask)
 {
     const NVHwModeTimingsEvo *pTimings = NULL;
     NvU32 head;
@@ -3568,8 +3459,7 @@ static NvU32 GetRefreshRateHeadMask10kHz(const NVDispEvoRec *pDispEvo,
             nvAssert(pTimings->rasterSize.y ==
                         pHeadState->timings.rasterSize.y);
             nvAssert(pTimings->doubleScan == pHeadState->timings.doubleScan);
-            nvAssert(pTimings->interlaced == pHeadState->timings.interlaced);
-            nvAssert(pTimings->pixelClock == pHeadState->timings.pixelClock);
+            nvAssert(pTimings->pixelClockHz == pHeadState->timings.pixelClockHz);
         }
     }
 
@@ -3577,7 +3467,7 @@ static NvU32 GetRefreshRateHeadMask10kHz(const NVDispEvoRec *pDispEvo,
         return 0;
     }
 
-    return nvGetRefreshRate10kHz(pTimings);
+    return nvGetRefreshRatex10K(pTimings);
 }
 
 /*!
@@ -3620,7 +3510,7 @@ static NvBool FramelockSetControlSync(NVDispEvoPtr pDispEvo, const NvU32 headMas
     }
 
     gsyncSetControlSyncParams.refresh =
-        GetRefreshRateHeadMask10kHz(pDispEvo, headMask);
+        GetRefreshRateHeadMaskx10K(pDispEvo, headMask);
 
     ret = nvRmApiControl(nvEvoGlobal.clientHandle,
                          pFrameLockEvo->device,
@@ -3666,45 +3556,193 @@ NvBool nvFramelockSetControlUnsyncEvo(NVDispEvoPtr pDispEvo, const NvU32 headMas
 }
 
 /*
- * UpdateEvoLockState()
+ * LockState* -- helpers for UpdateEvoLockState.
  *
- * Update the hardware based on the Assembly state, if it is different from the
- * current Armed state.  This should be called after transitioning through
- * states in the EVO state machine to propagate all of the necessary values to
- * HW.
+ * LockStateOp identifies one of the four lock state operations using
+ * one-hot encoding. The order of the values is important, because
+ * they are iterated in sequence by LockStateNotifyGls() to notify
+ * GLS in the correct order.
  */
-static void UpdateEvoLockState(void)
+typedef enum {
+    LOCK_STATE_DISABLE_CLIENT = (1 << 0),
+    LOCK_STATE_DISABLE_SERVER = (1 << 1),
+    LOCK_STATE_ENABLE_SERVER  = (1 << 2),
+    LOCK_STATE_ENABLE_CLIENT  = (1 << 3),
+} LockStateOp;
+
+#define IS_SERVER_OP(op) (!!((op) & (LOCK_STATE_DISABLE_SERVER | LOCK_STATE_ENABLE_SERVER)))
+#define IS_ENABLE_OP(op) (!!((op) & (LOCK_STATE_ENABLE_SERVER  | LOCK_STATE_ENABLE_CLIENT)))
+
+static void LockStateApplyChange(
+    LockStateOp op,
+    NvU8 cache[][NVKMS_MAX_HEADS_PER_DISP])
 {
-    NVDispEvoPtr pDispEvo;
-    NVFrameLockEvoPtr pFrameLockEvo;
-    unsigned int sd;
+    NvBool enable    = IS_ENABLE_OP(op);
+    NvBool server    = IS_SERVER_OP(op);
     NVDevEvoPtr pDevEvo;
-    NvBool ret;
-    enum {
-        FIRST_ITERATION,
-        DISABLE_UNNEEDED_CLIENTS = FIRST_ITERATION,
-        DISABLE_UNNEEDED_SERVER,
-        COMPUTE_HOUSE_SYNC,
-        UPDATE_HOUSE_SYNC,
-        ENABLE_SERVER,
-        ENABLE_CLIENTS,
-        LAST_ITERATION = ENABLE_CLIENTS,
-    } iteration;
-    struct {
-        unsigned char disableServer:1;
-        unsigned char disableClient:1;
-        unsigned char enableServer:1;
-        unsigned char enableClient:1;
-    } cache[NV_MAX_DEVICES][NVKMS_MAX_HEADS_PER_DISP];
+    NVDispEvoPtr pDispEvo;
+    unsigned int sd;
 
-    nvkms_memset(cache, 0, sizeof(cache));
+    FOR_ALL_EVO_DEVS(pDevEvo) {
+        if (!pDevEvo->gpus || pDevEvo->displayHandle == 0) {
+            continue;
+        }
+        FOR_ALL_EVO_DISPLAYS(pDispEvo, sd, pDevEvo) {
+            NVEvoSubDevPtr pEvoSubDev = &pDevEvo->gpus[sd];
+            NvU32 *pMaskArmed = server ? &pEvoSubDev->frameLockServerMaskArmed
+                                       : &pEvoSubDev->frameLockClientMaskArmed;
+            NvU32  maskAssy   = server ?  pEvoSubDev->frameLockServerMaskAssy
+                                       :  pEvoSubDev->frameLockClientMaskAssy;
+            NvU32  needsMask  = enable ? (maskAssy    & ~(*pMaskArmed))
+                                       : (*pMaskArmed &  ~maskAssy);
+            unsigned int head;
+            NvBool ret;
 
-    /* XXX NVKMS TODO: idle base channel, first? */
+            if (!needsMask) {
+                continue;
+            }
 
-    /*
-     * Stereo lock mode is enabled if all heads are either raster locked or
-     * frame locked, and if all heads are not using interlaced mode.
-     */
+            ret = enable ? FramelockSetControlSync(pDispEvo, needsMask, server)
+                         : nvFramelockSetControlUnsyncEvo(pDispEvo, needsMask, server);
+            nvAssert(ret);
+            if (!ret) {
+                continue;
+            }
+
+            if (enable) {
+                *pMaskArmed |= needsMask;
+            } else {
+                *pMaskArmed &= ~needsMask;
+            }
+
+            FOR_ALL_HEADS(head, needsMask) {
+                cache[GpuIndex(pDevEvo, sd)][head] |= op;
+            }
+        }
+    }
+}
+
+static void LockStateComputeAndUpdateHouseSync(void)
+{
+    NVFrameLockEvoPtr pFrameLockEvo;
+    NVDevEvoPtr pDevEvo;
+    NVDispEvoPtr pDispEvo;
+    unsigned int sd;
+
+    FOR_ALL_EVO_FRAMELOCKS(pFrameLockEvo) {
+        pFrameLockEvo->houseSyncAssy = FALSE;
+    }
+    FOR_ALL_EVO_DEVS(pDevEvo) {
+        if (!pDevEvo->gpus || pDevEvo->displayHandle == 0) {
+            continue;
+        }
+        FOR_ALL_EVO_DISPLAYS(pDispEvo, sd, pDevEvo) {
+            NVEvoSubDevPtr pEvoSubDev = &pDevEvo->gpus[sd];
+            if (pEvoSubDev->frameLockHouseSync) {
+                pDispEvo->pFrameLockEvo->houseSyncAssy = TRUE;
+            }
+        }
+    }
+    FOR_ALL_EVO_FRAMELOCKS(pFrameLockEvo) {
+        /*
+         * Since nvFrameLockSetUseHouseSyncEvo sets house sync output mode
+         * in addition to house sync input mode and input polarity, this
+         * needs to be done unconditionally, even if a house sync state
+         * transition hasn't occurred.
+         */
+        if (!nvFrameLockSetUseHouseSyncEvo(pFrameLockEvo,
+                                           pFrameLockEvo->houseSyncAssy)) {
+            nvAssert(!"Setting house sync failed");
+        } else {
+            pFrameLockEvo->houseSyncArmed = pFrameLockEvo->houseSyncAssy;
+        }
+    }
+}
+
+static void LockStateProgramGpuExtRefClkAndHeadControl(void)
+{
+    NVDevEvoPtr pDevEvo;
+    NVDispEvoPtr pDispEvo;
+    unsigned int sd;
+
+    FOR_ALL_EVO_DEVS(pDevEvo) {
+        if (!pDevEvo->gpus || pDevEvo->displayHandle == 0) {
+            continue;
+        }
+        FOR_ALL_EVO_DISPLAYS(pDispEvo, sd, pDevEvo) {
+            NvBool needUpdate = FALSE;
+            NVEvoUpdateState updateState = { };
+            NVEvoSubDevPtr pEvoSubDev = &pDevEvo->gpus[sd];
+            NvU32 extRefClkMaskAssy, extRefClkUpdateMask;
+            NvU32 possibleHeadMask;
+            NvBool refClkChanged[NVKMS_MAX_HEADS_PER_DISP] = { FALSE };
+            unsigned int head;
+
+            extRefClkMaskAssy = pEvoSubDev->frameLockExtRefClkMaskAssy;
+
+            /* Set the external reference clock, if different */
+            extRefClkUpdateMask = extRefClkMaskAssy ^
+                pEvoSubDev->frameLockExtRefClkMaskArmed;
+
+            FOR_ALL_HEADS(head, extRefClkUpdateMask) {
+                NvBool extRefClkNeeded =
+                    !!(extRefClkMaskAssy & (1 << head));
+
+                SetRefClk(pDevEvo, sd, head, extRefClkNeeded, &updateState);
+                refClkChanged[head] = TRUE;
+
+                /* Update armed state for this head */
+                pEvoSubDev->frameLockExtRefClkMaskArmed =
+                    (pEvoSubDev->frameLockExtRefClkMaskArmed & (~(1 << head))) |
+                    (extRefClkMaskAssy & (1 << head));
+            }
+
+            /*
+             * After the above process, the armed state should match
+             * assembly state.
+             */
+            nvAssert(extRefClkMaskAssy ==
+                     pEvoSubDev->frameLockExtRefClkMaskArmed);
+
+            /* Update the HEAD_SET_CONTROL EVO method state */
+            possibleHeadMask = nvGetActiveHeadMask(pDispEvo);
+
+            FOR_ALL_HEADS(head, possibleHeadMask) {
+                if (nvkms_memcmp(&pEvoSubDev->headControl[head],
+                                 &pEvoSubDev->headControlAssy[head],
+                                 sizeof(NVEvoHeadControl))) {
+
+                    pEvoSubDev->headControl[head] =
+                        pEvoSubDev->headControlAssy[head];
+                    pDevEvo->hal->SetHeadControl(pDevEvo, sd, head,
+                                                 &updateState);
+                    needUpdate = TRUE;
+                } else if (refClkChanged[head]) {
+                    needUpdate = TRUE;
+                }
+            }
+
+            if (needUpdate) {
+                nvEvoUpdateAndKickOff(pDispEvo, TRUE, &updateState,
+                                      TRUE /* releaseElv */);
+            }
+        }
+    }
+}
+
+
+/*
+ * Compute and cache whether each GPU can use stereo lock mode.
+ *
+ * Stereo lock mode is enabled if all heads are either raster locked or
+ * frame locked, and if all heads are not using interlaced mode.
+ */
+static void LockStateComputeStereoLockMode(void)
+{
+    NVDevEvoPtr pDevEvo;
+    NVDispEvoPtr pDispEvo;
+    unsigned int sd;
+
     FOR_ALL_EVO_DEVS(pDevEvo) {
         if (!pDevEvo->gpus) {
             continue;
@@ -3769,315 +3807,116 @@ static void UpdateEvoLockState(void)
             }
         }
     }
+}
+
+/*
+ * Inform GLS of all framelock enable/disable actions recorded in cache.
+ *
+ * GLS uses this information to do things like enable fake stereo to get
+ * stereo sync when stereo apps start without flickering the displays.
+ *
+ * Events must be sent in the same order the hardware actions were taken:
+ * disable clients, disable server, enable server, enable clients.
+ */
+static void LockStateNotifyGls(
+    const NvU8 cache[][NVKMS_MAX_HEADS_PER_DISP])
+{
+    LockStateOp op;
+
+    for (op = LOCK_STATE_DISABLE_CLIENT; op <= LOCK_STATE_ENABLE_CLIENT; op <<= 1) {
+        NVDevEvoPtr pDevEvo;
+        NVDispEvoPtr pDispEvo;
+        unsigned int sd;
+
+        FOR_ALL_EVO_DEVS(pDevEvo) {
+            if (!pDevEvo->gpus || pDevEvo->displayHandle == 0) {
+                continue;
+            }
+            FOR_ALL_EVO_DISPLAYS(pDispEvo, sd, pDevEvo) {
+                NvU32 head;
+                for (head = 0; head < NVKMS_MAX_HEADS_PER_DISP; head++) {
+                    if (!nvHeadIsActive(pDispEvo, head)) {
+                        continue;
+                    }
+                    if (cache[GpuIndex(pDevEvo, sd)][head] & op) {
+                        nvUpdateGLSFramelock(pDispEvo, head,
+                                             IS_ENABLE_OP(op),
+                                             IS_SERVER_OP(op));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/*
+ * UpdateEvoLockState()
+ *
+ * Update the hardware based on the Assembly state, if it is different from the
+ * current Armed state.  This should be called after transitioning through
+ * states in the EVO state machine to propagate all of the necessary values to
+ * HW.
+ */
+static void LockStateAssertAssyArmed(void)
+{
+    NVDevEvoPtr pDevEvo;
+    NVDispEvoPtr pDispEvo;
+    unsigned int sd;
+    FOR_ALL_EVO_DEVS(pDevEvo) {
+        if (!pDevEvo->gpus || pDevEvo->displayHandle == 0) {
+            continue;
+        }
+        FOR_ALL_EVO_DISPLAYS(pDispEvo, sd, pDevEvo) {
+            nvAssert(pDevEvo->gpus[sd].frameLockServerMaskArmed ==
+                     pDevEvo->gpus[sd].frameLockServerMaskAssy);
+            nvAssert(pDevEvo->gpus[sd].frameLockClientMaskArmed ==
+                     pDevEvo->gpus[sd].frameLockClientMaskAssy);
+        }
+    }
+}
+
+static void UpdateEvoLockState(void)
+{
+    NvU8 cache[NV_MAX_DEVICES][NVKMS_MAX_HEADS_PER_DISP];
+    nvkms_memset(cache, 0, sizeof(cache));
+
+    /* XXX NVKMS TODO: idle base channel, first? */
+
+    LockStateComputeStereoLockMode();
 
     /*
      * Go through every GPU on the system, making its framelock state match the
      * assembly state that we've saved.
      *
-     * We do this in six steps, in order to keep the overall system state sane
-     * throughout:
+     * We do this in six steps. The GPU EVO methods (ext ref clk, head control)
+     * are programmed after house sync and before enabling server/clients,
+     * ensuring the GPU heads are listening for crashlock pulses before the
+     * P2061 starts sending them.
+     *
      * 1. Disable any clients we no longer need
      * 2. Disable server we no longer need
-     * 3. Compute which framelock devices need house sync
-     * 4. Update framelock devices with new house sync info
+     * 3. Compute which framelock devices (e.g. P2061 boards) need house sync
+     *    and update them
+     * 4. Program GPU ext ref clk and head control (EVO methods)
      * 5. Enable new server
      * 6. Enable new clients
+     *
+     * Note: pDevEvo->displayHandle == 0 may happen during init, when setting
+     * initial modes on one device while other devices have not yet been
+     * allocated. Skip these devices for now; we'll come back later when
+     * they've been brought up.
      */
-    for (iteration = FIRST_ITERATION;
-         iteration <= LAST_ITERATION;
-         iteration++) {
+    LockStateApplyChange(LOCK_STATE_DISABLE_CLIENT, cache);
+    LockStateApplyChange(LOCK_STATE_DISABLE_SERVER, cache);
+    LockStateComputeAndUpdateHouseSync();
+    LockStateProgramGpuExtRefClkAndHeadControl();
+    LockStateApplyChange(LOCK_STATE_ENABLE_SERVER,  cache);
+    LockStateApplyChange(LOCK_STATE_ENABLE_CLIENT,  cache);
 
-        if (iteration == COMPUTE_HOUSE_SYNC) {
-            /* First, clear assy state */
-            FOR_ALL_EVO_FRAMELOCKS(pFrameLockEvo) {
-                pFrameLockEvo->houseSyncAssy = FALSE;
-            }
-        }
+    /* Verify all assy masks were fully promoted to armed. */
+    LockStateAssertAssyArmed();
 
-        if (iteration == UPDATE_HOUSE_SYNC) {
-            FOR_ALL_EVO_FRAMELOCKS(pFrameLockEvo) {
-                /*
-                 * Since nvFrameLockSetUseHouseSyncEvo sets house sync
-                 * output mode in addition to house sync input mode and
-                 * input polarity, this needs to be done unconditionally,
-                 * even if a house sync state transition hasn't occurred.
-                 */
-                if (!nvFrameLockSetUseHouseSyncEvo(
-                        pFrameLockEvo, pFrameLockEvo->houseSyncAssy)) {
-                    nvAssert(!"Setting house sync failed");
-                } else {
-                    pFrameLockEvo->houseSyncArmed =
-                        pFrameLockEvo->houseSyncAssy;
-                }
-            }
-
-            continue;
-        }
-
-        FOR_ALL_EVO_DEVS(pDevEvo) {
-
-            if (!pDevEvo->gpus) {
-                continue;
-            }
-
-            if (pDevEvo->displayHandle == 0) {
-                /*
-                 * This may happen during init, when setting initial modes on
-                 * one device while other devices have not yet been allocated.
-                 * Skip these devices for now; we'll come back later when
-                 * they've been brought up.
-                 */
-                continue;
-            }
-
-            FOR_ALL_EVO_DISPLAYS(pDispEvo, sd, pDevEvo) {
-                NVEvoSubDevPtr pEvoSubDev = &pDevEvo->gpus[sd];
-                NvBool server = FALSE;
-                NvU32 needsEnableMask = 0, needsDisableMask = 0;
-                unsigned int head;
-
-                switch (iteration) {
-                case COMPUTE_HOUSE_SYNC:
-                    /* Accumulate house sync across pDisps */
-                    if (pEvoSubDev->frameLockHouseSync) {
-                        pDispEvo->pFrameLockEvo->houseSyncAssy = TRUE;
-                    }
-                    break;
-                case DISABLE_UNNEEDED_CLIENTS:
-                    needsDisableMask = pEvoSubDev->frameLockClientMaskArmed &
-                                       ~pEvoSubDev->frameLockClientMaskAssy;
-                    server = FALSE;
-                    break;
-                case DISABLE_UNNEEDED_SERVER:
-                    needsDisableMask = pEvoSubDev->frameLockServerMaskArmed &
-                                       ~pEvoSubDev->frameLockServerMaskAssy;
-                    server = TRUE;
-                    break;
-                case ENABLE_SERVER:
-                    needsEnableMask = pEvoSubDev->frameLockServerMaskAssy &
-                                      ~pEvoSubDev->frameLockServerMaskArmed;
-                    server = TRUE;
-                    break;
-                case ENABLE_CLIENTS:
-                    needsEnableMask = pEvoSubDev->frameLockClientMaskAssy &
-                                      ~pEvoSubDev->frameLockClientMaskArmed;
-                    server = FALSE;
-                    break;
-                case UPDATE_HOUSE_SYNC:
-                    nvAssert(!"Shouldn't reach here");
-                    break;
-                }
-
-                if (needsDisableMask) {
-                    ret = nvFramelockSetControlUnsyncEvo(pDispEvo,
-                                                         needsDisableMask,
-                                                         server);
-                    nvAssert(ret);
-
-                    if (ret) {
-                        if (server) {
-                            pEvoSubDev->frameLockServerMaskArmed &=
-                                ~needsDisableMask;
-
-                            FOR_ALL_HEADS(head, needsDisableMask) {
-                                cache[GpuIndex(pDevEvo, sd)][head].disableServer = TRUE;
-                            }
-                        } else {
-                            pEvoSubDev->frameLockClientMaskArmed &=
-                                ~needsDisableMask;
-
-                            FOR_ALL_HEADS(head, needsDisableMask) {
-                                cache[GpuIndex(pDevEvo, sd)][head].disableClient = TRUE;
-                            }
-                        }
-                    }
-                }
-                if (needsEnableMask) {
-                    ret = FramelockSetControlSync(pDispEvo,
-                                                  needsEnableMask,
-                                                  server);
-
-                    nvAssert(ret);
-
-                    if (ret) {
-                        if (server) {
-                            pEvoSubDev->frameLockServerMaskArmed |=
-                                needsEnableMask;
-
-                            FOR_ALL_HEADS(head, needsEnableMask) {
-                                cache[GpuIndex(pDevEvo, sd)][head].enableServer = TRUE;
-                            }
-                        } else {
-                            pEvoSubDev->frameLockClientMaskArmed |=
-                                needsEnableMask;
-
-                            FOR_ALL_HEADS(head, needsEnableMask) {
-                                cache[GpuIndex(pDevEvo, sd)][head].enableClient = TRUE;
-                            }
-                        }
-                    }
-                }
-
-                /* After the above process, we should have "promoted" assy
-                 * to armed */
-                if (iteration == LAST_ITERATION) {
-                    nvAssert(pEvoSubDev->frameLockServerMaskArmed ==
-                             pEvoSubDev->frameLockServerMaskAssy);
-                    nvAssert(pEvoSubDev->frameLockClientMaskArmed ==
-                             pEvoSubDev->frameLockClientMaskAssy);
-                }
-            }
-        }
-    }
-
-    /*
-     * Update the EVO HW state.  Make this a separate set of loops to not
-     * confuse the one above
-     */
-    FOR_ALL_EVO_DEVS(pDevEvo) {
-
-        if (!pDevEvo->gpus) {
-            continue;
-        }
-
-        if (pDevEvo->displayHandle == 0) {
-            continue;
-        }
-
-        FOR_ALL_EVO_DISPLAYS(pDispEvo, sd, pDevEvo) {
-            NvBool needUpdate = FALSE;
-            NVEvoUpdateState updateState = { };
-            NVEvoSubDevPtr pEvoSubDev = &pDevEvo->gpus[sd];
-            NvU32 extRefClkMaskAssy, extRefClkUpdateMask;
-            NvU32 possibleHeadMask;
-            NvBool refClkChanged[NVKMS_MAX_HEADS_PER_DISP] = { FALSE };
-            unsigned int head;
-
-            extRefClkMaskAssy = pEvoSubDev->frameLockExtRefClkMaskAssy;
-
-            /* Set the external reference clock, if different */
-            extRefClkUpdateMask = extRefClkMaskAssy ^
-                pEvoSubDev->frameLockExtRefClkMaskArmed;
-
-            FOR_ALL_HEADS(head, extRefClkUpdateMask) {
-                NvBool extRefClkNeeded =
-                    !!(extRefClkMaskAssy & (1 << head));
-
-                SetRefClk(pDevEvo, sd, head, extRefClkNeeded, &updateState);
-                refClkChanged[head] = TRUE;
-
-                /* Update armed state for this head */
-                pEvoSubDev->frameLockExtRefClkMaskArmed =
-                    (pEvoSubDev->frameLockExtRefClkMaskArmed &
-                     (~(1 << head))) |
-                    (extRefClkMaskAssy & (1 << head));
-            }
-            /* After the above process, the armed state should match
-             * assembly state */
-            nvAssert(extRefClkMaskAssy ==
-                     pEvoSubDev->frameLockExtRefClkMaskArmed);
-
-            /* Update the HEAD_SET_CONTROL EVO method state */
-
-            possibleHeadMask = nvGetActiveHeadMask(pDispEvo);
-
-            FOR_ALL_HEADS(head, possibleHeadMask) {
-                if (nvkms_memcmp(&pEvoSubDev->headControl[head],
-                                 &pEvoSubDev->headControlAssy[head],
-                                 sizeof(NVEvoHeadControl))) {
-
-                    nvPushEvoSubDevMask(pDevEvo, 1 << sd);
-
-                    pEvoSubDev->headControl[head] =
-                        pEvoSubDev->headControlAssy[head];
-                    pDevEvo->hal->SetHeadControl(pDevEvo, sd, head,
-                                                 &updateState);
-                    needUpdate = TRUE;
-
-                    nvPopEvoSubDevMask(pDevEvo);
-                } else if (refClkChanged[head]) {
-                    needUpdate = TRUE;
-                }
-            }
-
-            if (needUpdate) {
-                nvEvoUpdateAndKickOff(pDispEvo, TRUE, &updateState,
-                                      TRUE /* releaseElv */);
-            }
-        }
-    }
-
-    /*
-     * Inform GLS of framelock changes.  It uses this information to do things
-     * like enable fake stereo to get stereo sync when stereo apps start
-     * without flickering the displays.
-     */
-    for (iteration = FIRST_ITERATION;
-         iteration <= LAST_ITERATION;
-         iteration++) {
-
-        FOR_ALL_EVO_DEVS(pDevEvo) {
-
-            if (!pDevEvo->gpus) {
-                continue;
-            }
-
-            if (pDevEvo->displayHandle == 0) {
-                continue;
-            }
-
-            FOR_ALL_EVO_DISPLAYS(pDispEvo, sd, pDevEvo) {
-                NvU32 head;
-                for (head = 0; head < NVKMS_MAX_HEADS_PER_DISP; head++) {
-                    NvBool sendEvent = FALSE;
-                    NvBool enable = FALSE, server = FALSE;
-
-                    if (!nvHeadIsActive(pDispEvo, head)) {
-                        continue;
-                    }
-
-                    switch (iteration) {
-                    case DISABLE_UNNEEDED_CLIENTS:
-                        if (cache[GpuIndex(pDevEvo, sd)][head].disableClient) {
-                            enable = FALSE;
-                            server = FALSE;
-                            sendEvent = TRUE;
-                        }
-                        break;
-                    case DISABLE_UNNEEDED_SERVER:
-                        if (cache[GpuIndex(pDevEvo, sd)][head].disableServer) {
-                            enable = FALSE;
-                            server = TRUE;
-                            sendEvent = TRUE;
-                        }
-                        break;
-                    case ENABLE_SERVER:
-                        if (cache[GpuIndex(pDevEvo, sd)][head].enableServer) {
-                            enable = TRUE;
-                            server = TRUE;
-                            sendEvent = TRUE;
-                        }
-                        break;
-                    case ENABLE_CLIENTS:
-                        if (cache[GpuIndex(pDevEvo, sd)][head].enableClient) {
-                            enable = TRUE;
-                            server = FALSE;
-                            sendEvent = TRUE;
-                        }
-                        break;
-                    case UPDATE_HOUSE_SYNC:
-                    case COMPUTE_HOUSE_SYNC:
-                        sendEvent = FALSE;
-                        break;
-                    }
-
-                    if (sendEvent) {
-                        nvUpdateGLSFramelock(pDispEvo, head, enable, server);
-                    }
-                }
-            }
-        }
-    }
+    LockStateNotifyGls(cache);
 }
 
 /*
@@ -4287,11 +4126,7 @@ static void SetRefClk(NVDevEvoPtr pDevEvo,
                       NvU32 sd, NvU32 head, NvBool external,
                       NVEvoUpdateState *updateState)
 {
-    nvPushEvoSubDevMask(pDevEvo, 1 << sd);
-
     pDevEvo->hal->SetHeadRefClk(pDevEvo, head, external, updateState);
-
-    nvPopEvoSubDevMask(pDevEvo);
 }
 
 
@@ -4712,11 +4547,10 @@ void nvSetViewPortsEvo(NVDispEvoPtr pDispEvo,
     NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
     const NVHwModeViewPortEvo *pViewPort = &pHeadState->timings.viewPort;
 
-    nvPushEvoSubDevMaskDisp(pDispEvo);
     pDevEvo->hal->SetViewportInOut(pDevEvo, head,
                                    pViewPort, pViewPort, pViewPort,
                                    updateState);
-    nvPopEvoSubDevMask(pDevEvo);
+    pDevEvo->hal->SetOutputScaler(pDispEvo, head, updateState);
 
     /*
      * Specify safe default values of 0 for viewPortPointIn x and y; these
@@ -4733,26 +4567,20 @@ static void EvoSetViewportPointIn(NVDispEvoPtr pDispEvo, const NvU32 head,
 {
     NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
 
-    nvPushEvoSubDevMaskDisp(pDispEvo);
     pDevEvo->hal->SetViewportPointIn(pDevEvo, head, x, y, updateState);
-    nvPopEvoSubDevMask(pDevEvo);
 }
 
-static void EvoSetLUTContextDmaHelper(const NVDispEvoRec *pDispEvo,
-                                      const NvU32 head,
-                                      NVSurfaceEvoPtr pLutSurfEvo,
-                                      NvBool enableBaseLut,
-                                      NvBool enableOutputLut,
-                                      NVEvoUpdateState *pUpdateState,
-                                      NvBool bypassComposition)
+void nvEvoSetLUTContextDma(NVDispEvoPtr pDispEvo,
+                           const NvU32 head, NVEvoUpdateState *pUpdateState)
 {
     NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
     NvU32 layer, sd = pDispEvo->displayOwner;
+    const NVDispHeadStateEvoRec *pDispHeadState = &pDispEvo->headState[head];
     NVEvoSubDevHeadStateRec *pSdHeadState = &pDevEvo->gpus[sd].headState[head];
     NVFlipLutHwState inputLut, outputLut;
 
-    if (enableBaseLut) {
-        inputLut.pLutSurfaceEvo = pLutSurfEvo;
+    if (pDispHeadState->lut.baseLutEnabled) {
+        inputLut.pLutSurfaceEvo = pDispHeadState->lut.pCurrSurface;
         inputLut.offset = offsetof(NVEvoLutDataRec, base);
         inputLut.lutEntries = NV_NUM_EVO_LUT_ENTRIES;
     } else {
@@ -4763,8 +4591,8 @@ static void EvoSetLUTContextDmaHelper(const NVDispEvoRec *pDispEvo,
     inputLut.vssSegments = 0;
     inputLut.fromOverride = FALSE;
 
-    if (enableOutputLut) {
-        outputLut.pLutSurfaceEvo = pLutSurfEvo;
+    if (pDispHeadState->lut.outputLutEnabled) {
+        outputLut.pLutSurfaceEvo = pDispHeadState->lut.pCurrSurface;
         outputLut.offset = offsetof(NVEvoLutDataRec, output);
         outputLut.lutEntries = NV_NUM_EVO_LUT_ENTRIES;
     } else {
@@ -4775,7 +4603,6 @@ static void EvoSetLUTContextDmaHelper(const NVDispEvoRec *pDispEvo,
     outputLut.vssSegments = 0;
     outputLut.fromOverride = FALSE;
 
-    nvPushEvoSubDevMask(pDevEvo, NVBIT(pDispEvo->displayOwner));
     if ((pSdHeadState->outputLut.pLutSurfaceEvo != outputLut.pLutSurfaceEvo) ||
         (pSdHeadState->outputLut.offset != outputLut.offset) ||
         (pSdHeadState->olutFpNormScale != NVKMS_OLUT_FP_NORM_SCALE_DEFAULT)) {
@@ -4788,7 +4615,7 @@ static void EvoSetLUTContextDmaHelper(const NVDispEvoRec *pDispEvo,
                                    &outputLut,
                                    NVKMS_OLUT_FP_NORM_SCALE_DEFAULT,
                                    pUpdateState,
-                                   bypassComposition);
+                                   pDispHeadState->bypassComposition);
     }
 
     for (layer = 0; layer < pDevEvo->head[head].numLayers; layer++) {
@@ -4807,24 +4634,8 @@ static void EvoSetLUTContextDmaHelper(const NVDispEvoRec *pDispEvo,
                            pChannel,
                            pFlipState,
                            pUpdateState,
-                           bypassComposition);
+                           pDispHeadState->bypassComposition);
     }
-
-    nvPopEvoSubDevMask(pDevEvo);
-}
-
-void nvEvoSetLUTContextDma(NVDispEvoPtr pDispEvo,
-                           const NvU32 head, NVEvoUpdateState *pUpdateState)
-{
-    const NVDispHeadStateEvoRec *pDispHeadState = &pDispEvo->headState[head];
-
-    EvoSetLUTContextDmaHelper(pDispEvo,
-                              head,
-                              pDispHeadState->lut.pCurrSurface,
-                              pDispHeadState->lut.baseLutEnabled,
-                              pDispHeadState->lut.outputLutEnabled,
-                              pUpdateState,
-                              pDispHeadState->bypassComposition);
 }
 
 static void EvoUpdateCurrentPalette(NVDispEvoPtr pDispEvo, const NvU32 apiHead)
@@ -4886,7 +4697,7 @@ static void EvoUpdateCurrentPalette(NVDispEvoPtr pDispEvo, const NvU32 apiHead)
                                         notifier,
                                         &updateState,
                                         TRUE /* releaseElv */);
-        pDevEvo->lut.apiHead[apiHead].disp[dispIndex].waitForPreviousUpdate |= notify;
+        pDevEvo->lut.apiHead[apiHead].waitForPreviousUpdate |= notify;
     }
 
     FOR_EACH_EVO_HW_HEAD_IN_MASK(pApiHeadState->hwHeadsMask, head) {
@@ -4977,24 +4788,20 @@ struct NvKmsCompositionParams nvDefaultCursorCompositionParams(const NVDevEvoRec
 
 static NvBool ValidateConnectorTypes(const NVDevEvoRec *pDevEvo)
 {
-    const NVDispEvoRec *pDispEvo;
+    const NVDispEvoRec *pDispEvo = pDevEvo->pDispEvo[0];
+    const NVEvoCapabilities *pEvoCaps = &pDevEvo->capabilities;
+    const NVEvoMiscCaps *pMiscCaps = &pEvoCaps->misc;
     const NVConnectorEvoRec *pConnectorEvo;
-    NvU32 dispIndex;
 
-    FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
-        const NVEvoSubDevRec *pEvoSubDev = &pDevEvo->gpus[pDispEvo->displayOwner];
-        const NVEvoCapabilities *pEvoCaps = &pEvoSubDev->capabilities;
-        const NVEvoMiscCaps *pMiscCaps = &pEvoCaps->misc;
-
-        FOR_ALL_EVO_CONNECTORS(pConnectorEvo, pDispEvo) {
-            if (!pMiscCaps->supportsDSI &&
-                pConnectorEvo->signalFormat == NVKMS_CONNECTOR_SIGNAL_FORMAT_DSI) {
-                nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
-                            "DSI connectors are unsupported!");
-                return FALSE;
-            }
+    FOR_ALL_EVO_CONNECTORS(pConnectorEvo, pDispEvo) {
+        if (!pMiscCaps->supportsDSI &&
+            pConnectorEvo->signalFormat == NVKMS_CONNECTOR_SIGNAL_FORMAT_DSI) {
+            nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
+                        "DSI connectors are unsupported!");
+            return FALSE;
         }
     }
+
     return TRUE;
 }
 
@@ -5289,6 +5096,45 @@ failed:
 }
 
 /*!
+ * Initialize per-head DMA for RG semaphore vblank interrupts
+ * only if HAL supports SetupVBlankRgSemaphoreInterrupt.
+ * Set pDevEvo->rgSemaDmaAvailable to TRUE only if all allocations succeed.
+ */
+static void InitRgSemaDma(NVDevEvoPtr pDevEvo)
+{
+    pDevEvo->rgSemaDmaAvailable = FALSE;
+
+    if (pDevEvo->hal->SetupVBlankRgSemaphoreInterrupt == NULL) {
+        return;
+    }
+
+    pDevEvo->rgSemaDmaAvailable = TRUE;
+
+    for (NvU32 head = 0; head < pDevEvo->numHeads; head++) {
+        NVEvoDmaPtr pDma = &pDevEvo->rgSemaDma[head].dma;
+        NvU32 ret;
+
+        if (!nvRmAllocEvoDma(pDevEvo, pDma, sizeof(NvGpuSemaphore),
+                             DRF_DEF(OS03, _FLAGS, _TYPE, _NOTIFIER))) {
+            nvEvoLogDev(pDevEvo, EVO_LOG_WARN,
+                        "Failed to allocate RG semaphore DMA memory for head %u", head);
+            pDevEvo->rgSemaDmaAvailable = FALSE;
+            break;
+        }
+
+        ret = pDevEvo->hal->BindSurfaceDescriptor(pDevEvo, pDevEvo->core,
+                                                   &pDma->surfaceDesc);
+        if (ret != NVOS_STATUS_SUCCESS) {
+            nvEvoLogDev(pDevEvo, EVO_LOG_WARN,
+                        "Failed to bind RG semaphore surface descriptor for head %u", head);
+            nvRmFreeEvoDma(pDevEvo, pDma);
+            pDevEvo->rgSemaDmaAvailable = FALSE;
+            break;
+        }
+    }
+}
+
+/*!
  * Allocate the EVO core channel.
  *
  * This function trivially succeeds if the core channel is already allocated.
@@ -5300,10 +5146,10 @@ NvBool nvAllocCoreChannelEvo(NVDevEvoPtr pDevEvo)
     NvBool bRet;
     NVDispEvoRec *pDispEvo;
     NvU32 dispIndex;
-    NvU32 head;
+    NvU32 win;
 
     const NvBool bFailCoreChannelSetup =
-        nvkms_test_fail_alloc_core_channel(FAIL_ALLOC_CORE_CHANNEL_RM_SETUP_CORE_CHANNEL);
+        nvkms_test_fail_alloc_core_channel(NVKMS_FAIL_ALLOC_CORE_CHANNEL_RM_SETUP_CORE_CHANNEL);
 
     /* Do nothing if the display was already allocated */
     if (pDevEvo->displayHandle != 0) {
@@ -5339,41 +5185,43 @@ NvBool nvAllocCoreChannelEvo(NVDevEvoPtr pDevEvo)
     nvAssert(nvRmEvoClassListCheck(pDevEvo, pDevEvo->dispClass));
     pDevEvo->displayHandle = nvGenerateUnixRmHandle(&pDevEvo->handleAllocator);
 
-    ret = nvRmApiAlloc(nvEvoGlobal.clientHandle,
-                       pDevEvo->deviceHandle,
-                       pDevEvo->displayHandle,
-                       pDevEvo->dispClass,
-                       NULL);
-    if (ret != NVOS_STATUS_SUCCESS) {
-        nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
-                    "Failed to initialize display engine: 0x%x (%s)",
-                    ret, nvstatusToString(ret));
-        goto failed;
+    if (!pDevEvo->displaylessHw) {
+        ret = nvRmApiAlloc(nvEvoGlobal.clientHandle,
+                           pDevEvo->deviceHandle,
+                           pDevEvo->displayHandle,
+                           pDevEvo->dispClass,
+                           NULL);
+        if (ret != NVOS_STATUS_SUCCESS) {
+            nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
+                        "Failed to initialize display engine: 0x%x (%s)",
+                        ret, nvstatusToString(ret));
+            goto failed;
+        }
+
+        /* Get the display caps bits */
+
+        ct_assert(sizeof(pDevEvo->capsBits) == sizeof(capsParams.capsTbl));
+        ret = nvRmApiControl(nvEvoGlobal.clientHandle,
+                             pDevEvo->displayHandle,
+                             NV5070_CTRL_CMD_SYSTEM_GET_CAPS_V2,
+                             &capsParams, sizeof(capsParams));
+        if (ret != NVOS_STATUS_SUCCESS) {
+            nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
+                        "Failed to determine display capabilities");
+            goto failed;
+        }
+        nvkms_memcpy(pDevEvo->capsBits, capsParams.capsTbl,
+                     sizeof(pDevEvo->capsBits));
+
+        // Evo core channel. Allocated once, shared per GPU
+        if (bFailCoreChannelSetup || !nvRMSetupEvoCoreChannel(pDevEvo)) {
+            nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
+                        "Failed to allocate display engine core DMA push buffer");
+            goto failed;
+        }
+
+        pDevEvo->coreInitMethodsPending = TRUE;
     }
-
-    /* Get the display caps bits */
-
-    ct_assert(sizeof(pDevEvo->capsBits) == sizeof(capsParams.capsTbl));
-    ret = nvRmApiControl(nvEvoGlobal.clientHandle,
-                         pDevEvo->displayHandle,
-                         NV5070_CTRL_CMD_SYSTEM_GET_CAPS_V2,
-                         &capsParams, sizeof(capsParams));
-    if (ret != NVOS_STATUS_SUCCESS) {
-        nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
-                    "Failed to determine display capabilities");
-        goto failed;
-    }
-    nvkms_memcpy(pDevEvo->capsBits, capsParams.capsTbl,
-                 sizeof(pDevEvo->capsBits));
-
-    // Evo core channel. Allocated once, shared per GPU
-    if (bFailCoreChannelSetup || !nvRMSetupEvoCoreChannel(pDevEvo)) {
-        nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
-                    "Failed to allocate display engine core DMA push buffer");
-        goto failed;
-    }
-
-    pDevEvo->coreInitMethodsPending = TRUE;
 
     bRet = pDevEvo->hal->GetCapabilities(pDevEvo);
 
@@ -5390,55 +5238,24 @@ NvBool nvAllocCoreChannelEvo(NVDevEvoPtr pDevEvo)
      */
     UpdateMaxPixelClock(pDevEvo);
 
-    if (pDevEvo->numWindows > 0) {
-        int win;
+    nvAssert(pDevEvo->numWindows > 0);
 
-        if (!nvRMAllocateWindowChannels(pDevEvo)) {
-            nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
-                        "Failed to allocate display engine window channels");
-            goto failed;
+    if (!nvRMAllocateWindowChannels(pDevEvo)) {
+        nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
+                    "Failed to allocate display engine window channels");
+        goto failed;
+    }
+
+    for (win = 0; win < pDevEvo->numWindows; win++) {
+        const NvU32 head = pDevEvo->headForWindow[win];
+
+        if (head == NV_INVALID_HEAD) {
+            continue;
         }
 
-        for (win = 0; win < pDevEvo->numWindows; win++) {
-            const NvU32 head = pDevEvo->headForWindow[win];
-
-            if (head == NV_INVALID_HEAD) {
-                continue;
-            }
-
-            pDevEvo->head[head].layer[pDevEvo->head[head].numLayers]  =
-                pDevEvo->window[win];
-            pDevEvo->head[head].numLayers++;
-        }
-    } else {
-        // Allocate the base channels
-        if (!nvRMAllocateBaseChannels(pDevEvo)) {
-            nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
-                        "Failed to allocate display engine base channels");
-            goto failed;
-        }
-
-        // Allocate the overlay channels
-        if (!nvRMAllocateOverlayChannels(pDevEvo)) {
-            nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
-                        "Failed to allocate display engine overlay channels");
-            goto failed;
-        }
-
-        /* Map base and overlay channels onto main and overlay layers. */
-        for (head = 0; head < pDevEvo->numHeads; head++) {
-            nvAssert(pDevEvo->base[head] != NULL && pDevEvo->overlay[head] != NULL);
-
-            pDevEvo->head[head].layer[NVKMS_MAIN_LAYER] = pDevEvo->base[head];
-            pDevEvo->head[head].numLayers++;
-
-            if (!nvkms_enable_overlay_layers()) {
-                continue;
-            }
-
-            pDevEvo->head[head].layer[NVKMS_OVERLAY_LAYER] = pDevEvo->overlay[head];
-            pDevEvo->head[head].numLayers++;
-        }
+        pDevEvo->head[head].layer[pDevEvo->head[head].numLayers]  =
+            pDevEvo->window[win];
+        pDevEvo->head[head].numLayers++;
     }
 
     if (pDevEvo->hal->InitHwHeadMultiTileConfig != NULL) {
@@ -5468,7 +5285,11 @@ NvBool nvAllocCoreChannelEvo(NVDevEvoPtr pDevEvo)
 
     FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
         nvRmRegisterBacklight(pDispEvo);
+
+        nvRmRegisterRgInterruptCallback(pDispEvo);
     }
+
+    InitRgSemaDma(pDevEvo);
 
     // Allow GC6 if no heads are active.
     if (nvAllHeadsInactive(pDevEvo)) {
@@ -5605,7 +5426,6 @@ NvBool nvAssignSOREvo(const NVConnectorEvoRec *pConnectorEvo,
         return TRUE;
     }
 
-    params.subDeviceInstance = pDispEvo->displayOwner;
     params.displayId = targetDisplayId;
     params.bIs2Head1Or = b2Heads1Or;
     params.sorExcludeMask = sorExcludeMask;
@@ -5665,7 +5485,6 @@ static void RestoreSorAssignList(NVDispEvoRec *pDispEvo,
         }
 
         NV0073_CTRL_DFP_ASSIGN_SOR_PARAMS params = {
-            .subDeviceInstance = pDispEvo->displayOwner,
             .displayId = nvDpyIdToNvU32(sorAssignList[sorIndex]->displayId),
             .sorExcludeMask = ~NVBIT(sorIndex),
         };
@@ -5685,6 +5504,26 @@ static void RestoreSorAssignList(NVDispEvoRec *pDispEvo,
         } else {
             RefreshSORAssignments(pDispEvo, &params);
         }
+    }
+}
+
+static void AllocDIFRState(NVDevEvoPtr pDevEvo)
+{
+    pDevEvo->pDifrState = nvDIFRAllocate(pDevEvo);
+    if (pDevEvo->pDifrState) {
+        if (!nvRmRegisterDIFREventHandler(pDevEvo)) {
+            nvDIFRFree(pDevEvo->pDifrState);
+            pDevEvo->pDifrState = NULL;
+        }
+    }
+}
+
+static void FreeDIFRState(NVDevEvoPtr pDevEvo)
+{
+    if (pDevEvo->pDifrState) {
+        nvRmUnregisterDIFREventHandler(pDevEvo);
+        nvDIFRFree(pDevEvo->pDifrState);
+        pDevEvo->pDifrState = NULL;
     }
 }
 
@@ -5711,6 +5550,8 @@ NvBool nvResumeDevEvo(NVDevEvoRec *pDevEvo)
         nvRevokeDevice(pDevEvo);
         return FALSE;
     }
+
+    nvUpdateGpuCpuTimeDiff(pDevEvo);
 
     /*
      * During the hibernate-resume cycle vbios or GOP driver programs
@@ -5742,11 +5583,14 @@ NvBool nvResumeDevEvo(NVDevEvoRec *pDevEvo)
         }
     }
 
+    AllocDIFRState(pDevEvo);
+
     return TRUE;
 }
 
 void nvSuspendDevEvo(NVDevEvoRec *pDevEvo)
 {
+    FreeDIFRState(pDevEvo);
     nvFreeCoreChannelEvo(pDevEvo);
 }
 
@@ -5765,17 +5609,31 @@ void nvFreeCoreChannelEvo(NVDevEvoPtr pDevEvo)
 
     nvEvoCancelPostFlipIMPTimer(pDevEvo);
 
-    NvU32 fullApiHeadMasks[NVKMS_MAX_SUBDEVICES];
-    nvkms_memset(fullApiHeadMasks, 0xFF, sizeof(fullApiHeadMasks));
-    nvCancelVrrFrameReleaseTimers(pDevEvo, fullApiHeadMasks);
+    const NvU32 fullApiHeadMask = ~0u;
+    nvCancelVrrFrameReleaseTimers(pDevEvo, fullApiHeadMask);
 
     nvCancelLowerDispBandwidthTimer(pDevEvo);
 
     FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
         nvRmUnregisterBacklight(pDispEvo);
 
+        nvRmUnregisterRgInterruptCallback(pDispEvo);
+
         nvAssert(pDevEvo->skipConsoleRestore ||
                  nvDpyIdListIsEmpty(nvActiveDpysOnDispEvo(pDispEvo)));
+    }
+
+    /*
+     * Free per-head DMA for RG semaphore vblank interrupts.
+     *
+     * Note that nvRmFreeEvoDma() also calls hal->FreeSurfaceDescriptor(), which
+     * releases the surface descriptor bindings established by BindSurfaceDescriptor().
+     */
+    for (head = 0; head < pDevEvo->numHeads; head++) {
+        NVEvoDmaPtr pDma = &pDevEvo->rgSemaDma[head].dma;
+        if (pDma->memoryHandle != 0) {
+            nvRmFreeEvoDma(pDevEvo, pDma);
+        }
     }
 
     // Pause the DisplayPort library's control of the device.
@@ -5797,9 +5655,6 @@ void nvFreeCoreChannelEvo(NVDevEvoPtr pDevEvo)
     }
 
     nvRMFreeWindowChannels(pDevEvo);
-    nvRMFreeOverlayChannels(pDevEvo);
-    nvRMFreeBaseChannels(pDevEvo);
-
     nvRMFreeEvoCoreChannel(pDevEvo);
 
     if (pDevEvo->displayHandle != 0) {
@@ -5848,8 +5703,6 @@ static NvBool QueryFrameLockHeaderPins(const NVDispEvoRec *pDispEvo,
     NV5070_CTRL_GET_FRAMELOCK_HEADER_LOCKPINS_PARAMS params = { };
     NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
 
-    params.base.subdeviceIndex = pEvoSubDev->subDeviceInstance;
-
     if (nvRmApiControl(nvEvoGlobal.clientHandle,
                        pDevEvo->displayHandle,
                        NV5070_CTRL_CMD_GET_FRAMELOCK_HEADER_LOCKPINS,
@@ -5871,7 +5724,7 @@ NVEvoLockPin nvEvoGetPinForSignal(const NVDispEvoRec *pDispEvo,
                                   NVEvoSubDevPtr pEvoSubDev,
                                   NVEvoLockSignal signal)
 {
-    NVEvoLockPinCaps *caps = pEvoSubDev->capabilities.pin;
+    NVEvoLockPinCaps *caps = pDispEvo->pDevEvo->capabilities.pin;
     NvU32 pin;
 
     switch (signal) {
@@ -5966,26 +5819,7 @@ void nvSetDVCEvo(NVDispEvoPtr pDispEvo,
         pHeadState->procAmp.satCos = 1024;
     }
 
-    nvPushEvoSubDevMaskDisp(pDispEvo);
     pDevEvo->hal->SetProcAmp(pDispEvo, head, updateState);
-    nvPopEvoSubDevMask(pDevEvo);
-}
-
-void nvSetImageSharpeningEvo(NVDispEvoRec *pDispEvo, const NvU32 head,
-                             NvU32 value, NVEvoUpdateState *updateState)
-{
-    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
-
-    /*
-     * Evo values are from -128 to 127, with a default of 0.
-     * Negative values sharpen.
-     * Control panel values from 0 (less sharp) to 255
-     */
-    value = 127 - value;
-
-    nvPushEvoSubDevMaskDisp(pDispEvo);
-    pDevEvo->hal->SetOutputScaler(pDispEvo, head, value, updateState);
-    nvPopEvoSubDevMask(pDevEvo);
 }
 
 static void LayerSetPositionOneApiHead(NVDispEvoRec *pDispEvo,
@@ -6001,7 +5835,6 @@ static void LayerSetPositionOneApiHead(NVDispEvoRec *pDispEvo,
     const NvU32 sd = pDispEvo->displayOwner;
     NvU32 head;
 
-    nvPushEvoSubDevMaskDisp(pDispEvo);
     FOR_EACH_EVO_HW_HEAD_IN_MASK(pApiHeadState->hwHeadsMask, head) {
         NVEvoSubDevHeadStateRec *pSdHeadState =
             &pDevEvo->gpus[sd].headState[head];
@@ -6018,7 +5851,6 @@ static void LayerSetPositionOneApiHead(NVDispEvoRec *pDispEvo,
                                          x, y);
         }
     }
-    nvPopEvoSubDevMask(pDevEvo);
 }
 
 NvBool nvLayerSetPositionEvo(
@@ -6042,8 +5874,6 @@ NvBool nvLayerSetPositionEvo(
         }
 
         for (apiHead = 0; apiHead < NVKMS_MAX_HEADS_PER_DISP; apiHead++) {
-            NvU32 layer;
-
             if ((pRequest->disp[sd].requestedHeadsBitMask &
                  NVBIT(apiHead)) == 0) {
                 continue;
@@ -6051,27 +5881,6 @@ NvBool nvLayerSetPositionEvo(
 
             if (!nvApiHeadIsActive(pDispEvo, apiHead)) {
                 continue;
-            }
-
-            for (layer = 0; layer < pDevEvo->apiHead[apiHead].numLayers; layer++) {
-                const NvS16 x = pRequest->disp[sd].head[apiHead].layerPosition[layer].x;
-                const NvS16 y = pRequest->disp[sd].head[apiHead].layerPosition[layer].y;
-
-                if ((pRequest->disp[sd].head[apiHead].requestedLayerBitMask &
-                        NVBIT(layer)) == 0x0) {
-                    continue;
-                }
-
-                /*
-                 * Error out if a requested layer does not support position
-                 * updates and the requested position is not (0, 0).
-                 */
-                if (!pDevEvo->caps.layerCaps[layer].supportsWindowMode &&
-                    (x != 0 || y != 0)) {
-                    nvEvoLogDebug(EVO_LOG_ERROR, "Layer %d does not support "
-                                                 "position updates.", layer);
-                    return FALSE;
-                }
             }
         }
     }
@@ -6211,6 +6020,7 @@ done:
 
 static void
 ConstructHwModeTimingsFromNvModeTimings(const NvModeTimings *pModeTimings,
+                                        const enum NvYuv420Mode yuv420Mode,
                                         NVHwModeTimingsEvoPtr pTimings)
 {
     NvU32 hBlankStart;
@@ -6219,7 +6029,6 @@ ConstructHwModeTimingsFromNvModeTimings(const NvModeTimings *pModeTimings,
     NvU32 vBlankEnd;
     NvU32 hSyncWidth;
     NvU32 vSyncWidth;
-    NvU32 vTotalAdjustment = 0;
 
     NvModeTimings modeTimings;
 
@@ -6244,14 +6053,14 @@ ConstructHwModeTimingsFromNvModeTimings(const NvModeTimings *pModeTimings,
      *
      * In either case, only modes with even width are allowed in YUV 420 mode.
      */
-    if (modeTimings.yuv420Mode != NV_YUV420_MODE_NONE) {
+    if (yuv420Mode != NV_YUV420_MODE_NONE) {
         nvAssert(((modeTimings.pixelClockHz & 1) == 0) &&
                  ((modeTimings.hVisible & 1) == 0) &&
                  ((modeTimings.hSyncStart & 1) == 0) &&
                  ((modeTimings.hSyncEnd & 1) == 0) &&
                  ((modeTimings.hTotal & 1) == 0) &&
                  ((modeTimings.vVisible & 1) == 0));
-        if (modeTimings.yuv420Mode == NV_YUV420_MODE_SW) {
+        if (yuv420Mode == NV_YUV420_MODE_SW) {
             modeTimings.pixelClockHz /= 2;
             modeTimings.hVisible /= 2;
             modeTimings.hSyncStart /= 2;
@@ -6262,23 +6071,13 @@ ConstructHwModeTimingsFromNvModeTimings(const NvModeTimings *pModeTimings,
 
     pTimings->hSyncPol = modeTimings.hSyncNeg;
     pTimings->vSyncPol = modeTimings.vSyncNeg;
-    pTimings->interlaced = modeTimings.interlaced;
     pTimings->doubleScan = modeTimings.doubleScan;
+    nvAssert(!modeTimings.interlaced);
 
-    /* pTimings->pixelClock are in KHz but modeTimings.pixelClock are in Hz */
-
-    pTimings->pixelClock = HzToKHz(modeTimings.pixelClockHz);
-
-    /*
-     * assign total width, height; note that when the rastertimings
-     * are interlaced, we need to make sure SetRasterSize.Height is
-     * odd, per EVO's mfs file
-     */
-
-    if (pTimings->interlaced) vTotalAdjustment = 1;
+    pTimings->pixelClockHz = modeTimings.pixelClockHz;
 
     pTimings->rasterSize.x = modeTimings.hTotal;
-    pTimings->rasterSize.y = modeTimings.vTotal | vTotalAdjustment;
+    pTimings->rasterSize.y = modeTimings.vTotal;
 
     /*
      * A bit of EVO quirkiness: The hw increases the blank/sync values
@@ -6294,9 +6093,6 @@ ConstructHwModeTimingsFromNvModeTimings(const NvModeTimings *pModeTimings,
      * comes before blankStart as defined below:  BlankStart: The last
      * pixel/line at the end of the h/v active area.  BlankEnd: The
      * last pixel/line at the end of the h/v blanking.
-     *
-     * Also: note that in the below computations, we divide by two for
-     * interlaced modes *before* subtracting; see bug 263622.
      */
 
     hBlankStart = modeTimings.hVisible +
@@ -6311,12 +6107,6 @@ ConstructHwModeTimingsFromNvModeTimings(const NvModeTimings *pModeTimings,
     hSyncWidth = (modeTimings.hSyncEnd - modeTimings.hSyncStart);
     vSyncWidth = (modeTimings.vSyncEnd - modeTimings.vSyncStart);
 
-    if (pTimings->interlaced) {
-        vBlankStart /= 2;
-        vBlankEnd /= 2;
-        vSyncWidth /= 2;
-    }
-
     pTimings->rasterSyncEnd.x           = hSyncWidth - 1;
     pTimings->rasterSyncEnd.y           = vSyncWidth - 1;
     pTimings->rasterBlankStart.x        = hBlankStart - 1;
@@ -6324,20 +6114,8 @@ ConstructHwModeTimingsFromNvModeTimings(const NvModeTimings *pModeTimings,
     pTimings->rasterBlankEnd.x          = hBlankEnd - 1;
     pTimings->rasterBlankEnd.y          = vBlankEnd - 1;
 
-    /* assign rasterVertBlank2 */
-
-    if (pTimings->interlaced) {
-        const NvU32 firstFieldHeight = modeTimings.vTotal / 2;
-
-        pTimings->rasterVertBlank2Start = firstFieldHeight + vBlankStart - 1;
-        pTimings->rasterVertBlank2End = firstFieldHeight + vBlankEnd - 1;
-    } else {
-        pTimings->rasterVertBlank2Start = 0;
-        pTimings->rasterVertBlank2End = 0;
-    }
-
     pTimings->hdmi3D = modeTimings.hdmi3D;
-    pTimings->yuv420Mode = modeTimings.yuv420Mode;
+    pTimings->yuv420Mode = yuv420Mode;
 }
 
 
@@ -6427,7 +6205,7 @@ void nvInitScalingUsageBounds(const NVDevEvoRec *pDevEvo,
 {
     pScaling->maxVDownscaleFactor = NV_EVO_SCALE_FACTOR_1X;
     pScaling->maxHDownscaleFactor = NV_EVO_SCALE_FACTOR_1X;
-    pScaling->vTaps = pDevEvo->hal->caps.minScalerTaps;
+    pScaling->vTaps = NV_EVO_SCALER_2TAPS;
     pScaling->vUpscalingAllowed = FALSE;
 }
 
@@ -6507,7 +6285,7 @@ NvBool nvComputeScalingUsageBounds(const NVEvoScalerCaps *pScalerCaps,
         }
     }
 
-    if (outWidth < inWidth) {
+    if (outWidth != inWidth) {
         pTapsCaps = &pScalerCaps->taps[hTaps];
         if (!ComputeScalingFactor(pTapsCaps->maxHDownscaleFactor,
                                   inWidth, outWidth,
@@ -6527,29 +6305,13 @@ NvBool nvAssignScalerTaps(const NVDevEvoRec *pDevEvo,
                           NVEvoScalerTaps *hTapsOut, NVEvoScalerTaps *vTapsOut)
 {
     NVEvoScalerTaps hTaps, vTaps;
-    NvBool setHTaps = (outWidth != inWidth);
-    NvBool setVTaps = (outHeight != inHeight);
-
-    /*
-     * Select the taps filtering; we select the highest taps allowed with our
-     * scaling configuration.
-     *
-     * Note if requiresScalingTapsInBothDimensions is true and if we are
-     * scaling in *either* dimension, then we need to program > 1 taps
-     * in *both* dimensions.
-     */
-    if ((setHTaps || setVTaps) &&
-        pDevEvo->hal->caps.requiresScalingTapsInBothDimensions) {
-        setHTaps = TRUE;
-        setVTaps = TRUE;
-    }
 
     /*
      * Horizontal taps: if not scaling, then no filtering; otherwise, set the
      * maximum filtering, because htaps shouldn't have any constraints (unlike
      * vtaps... see below).
      */
-    if (setHTaps) {
+    if (outWidth != inWidth) {
         /*
          * XXX dispClass_01.mfs says: "For text and desktop scaling, the 2 tap
          * bilinear frequently looks better than the 8 tap filter which is more
@@ -6583,14 +6345,14 @@ NvBool nvAssignScalerTaps(const NVDevEvoRec *pDevEvo,
             return FALSE;
         }
     } else {
-        hTaps = pDevEvo->hal->caps.minScalerTaps;
+        hTaps = NV_EVO_SCALER_2TAPS;
     }
 
     /*
      * Vertical taps: if scaling, set the maximum valid filtering, otherwise, no
      * filtering.
      */
-    if (setVTaps) {
+    if (outHeight != inHeight) {
         /*
          * Select the maximum vertical taps based on the capabilities.
          *
@@ -6609,7 +6371,7 @@ NvBool nvAssignScalerTaps(const NVDevEvoRec *pDevEvo,
             return FALSE;
         }
     } else {
-        vTaps = pDevEvo->hal->caps.minScalerTaps;
+        vTaps = NV_EVO_SCALER_2TAPS;
     }
 
     *hTapsOut = hTaps;
@@ -6633,15 +6395,13 @@ NvBool nvValidateHwModeTimingsViewPort(const NVDevEvoRec *pDevEvo,
     const NvU32 inHeight  = pViewPort->in.height;
     const NvU32 outWidth  = pViewPort->out.width;
     const NvU32 outHeight = pViewPort->out.height;
-    const NvBool scaling = (outWidth != inWidth) || (outHeight != inHeight);
+    const NvU32 maxViewport = pDevEvo->caps.maxViewportDimension;
     NVEvoScalerTaps hTaps, vTaps;
 
-    /*
-     * As per the MFS, there is a restriction for the width and height
-     * of ViewPortIn and ViewPortOut
-     */
-    if (inWidth > 8192 || inHeight > 8192 ||
-        outWidth > 8192 || outHeight > 8192) {
+    if ((inWidth > maxViewport) ||
+        (inHeight > maxViewport) ||
+        (outWidth > maxViewport) ||
+        (outHeight > maxViewport)) {
         nvEvoLogInfoString(pInfoString,
                            "Viewport dimensions exceed hardware capabilities");
         return FALSE;
@@ -6654,28 +6414,6 @@ NvBool nvValidateHwModeTimingsViewPort(const NVDevEvoRec *pDevEvo,
                            inWidth, inHeight,
                            outWidth, outHeight);
         return FALSE;
-    }
-
-    /*
-     * If this is an interlaced mode but we don't have scaling
-     * configured, check that the width will fit in the 2-tap vertical
-     * LineStoreSize; this is an EVO requirement for interlaced
-     * rasters
-     */
-    if (pTimings->interlaced && !scaling) {
-        /* !scaling means widths should be same */
-        nvAssert(outWidth == inWidth);
-
-        if (outWidth > pScalerCaps->taps[NV_EVO_SCALER_2TAPS].maxPixelsVTaps) {
-            nvEvoLogInfoString(pInfoString,
-                               "Interlaced mode requires filtering, but line width (%d) exceeds filtering capabilities",
-                               outWidth);
-            return FALSE;
-        }
-
-        /* hTaps and vTaps should have been set to minScalerTaps above */
-        nvAssert(hTaps == pDevEvo->hal->caps.minScalerTaps);
-        nvAssert(vTaps == pDevEvo->hal->caps.minScalerTaps);
     }
 
     pViewPort->hTaps = hTaps;
@@ -6702,11 +6440,45 @@ static void AssignGuaranteedSOCBounds(const NVDevEvoRec *pDevEvo,
 }
 
 /*
- * Initialize the given NvKmsUsageBounds. Ask for everything supported by the HW
- * by default.  Later, based on what IMP says, we will scale back as needed.
+ * Filter surface memory formats based on maximum pixel depth.
+ * Returns a new bitmask with only formats that have bpp <= maxPixelDepth.
+ * If maxPixelDepth is 0, returns the original mask (no filtering).
+ */
+static NvU64 FilterFormatsByPixelDepth(NvU64 formats, NvU8 maxPixelDepth)
+{
+    NvU64 filtered = 0;
+    enum NvKmsSurfaceMemoryFormat format;
+
+    if (maxPixelDepth == 0) {
+        return formats;
+    }
+
+    for (format = NvKmsSurfaceMemoryFormatMin;
+         format <= NvKmsSurfaceMemoryFormatMax;
+         format++) {
+        const NvKmsSurfaceMemoryFormatInfo *pFormatInfo;
+
+        if (!(formats & NVBIT64(format))) {
+            continue;
+        }
+
+        pFormatInfo = nvKmsGetSurfaceMemoryFormatInfo(format);
+        if (pFormatInfo->depth <= maxPixelDepth) {
+            filtered |= NVBIT64(format);
+        }
+    }
+
+    return filtered;
+}
+
+/*
+ * Initialize the given NvKmsUsageBounds. Ask for everything supported by the HW,
+ * filtered against any client-specified constraints.  Later, based on what IMP says,
+ * we will scale back as needed.
  */
 void nvAssignDefaultUsageBounds(const NVDispEvoRec *pDispEvo,
-                                NVHwModeViewPortEvo *pViewPort)
+                                NVHwModeViewPortEvo *pViewPort,
+                                const struct NvKmsModeValidationParams *pModeValidationParams)
 {
     const NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
     struct NvKmsUsageBounds *pPossible = &pViewPort->possibleUsage;
@@ -6716,7 +6488,10 @@ void nvAssignDefaultUsageBounds(const NVDispEvoRec *pDispEvo,
         struct NvKmsScalingUsageBounds *pScaling = &pPossible->layer[i].scaling;
 
         pPossible->layer[i].supportedSurfaceMemoryFormats =
-            pDevEvo->caps.layerCaps[i].supportedSurfaceMemoryFormats;
+            FilterFormatsByPixelDepth(
+                pDevEvo->caps.layerCaps[i].supportedSurfaceMemoryFormats,
+                pModeValidationParams->maxUsageBoundPixelDepth[i]);
+
         pPossible->layer[i].usable =
             (pPossible->layer[i].supportedSurfaceMemoryFormats != 0);
         if (!pPossible->layer[i].usable) {
@@ -6770,7 +6545,8 @@ ConstructHwModeTimingsViewPort(const NVDispEvoRec *pDispEvo,
                                NVHwModeTimingsEvoPtr pTimings,
                                NVEvoInfoStringPtr pInfoString,
                                const struct NvKmsSize *pViewPortSizeIn,
-                               const struct NvKmsRect *pViewPortOut)
+                               const struct NvKmsRect *pViewPortOut,
+                               const struct NvKmsModeValidationParams *pParams)
 {
     NVHwModeViewPortEvoPtr pViewPort = &pTimings->viewPort;
     NvU32 outWidth, outHeight;
@@ -6861,22 +6637,31 @@ ConstructHwModeTimingsViewPort(const NVDispEvoRec *pDispEvo,
         }
     }
 
-    nvAssignDefaultUsageBounds(pDispEvo, &pTimings->viewPort);
+    nvAssignDefaultUsageBounds(pDispEvo, &pTimings->viewPort, pParams);
 
     return TRUE;
 }
 
 
-static NvBool GetDefaultFrlDpyColor(
+static NvBool FrlOverrideForYCbCr422(
+    const NVDevEvoRec *pDevEvo,
     const NvKmsDpyOutputColorFormatInfo *pColorFormatsInfo,
     NVDpyAttributeColor *pDpyColor)
 {
+    /*
+     * If the hardware natively supports YCbCr422 + FRL,
+     * there is nothing to do.
+     */
+    if (pDevEvo->hal->caps.supportsYCbCr422OverHDMIFRL) {
+        return TRUE;
+    }
+
     nvkms_memset(pDpyColor, 0, sizeof(*pDpyColor));
     pDpyColor->colorimetry = NVKMS_OUTPUT_COLORIMETRY_DEFAULT;
 
     if (pColorFormatsInfo->rgb444.maxBpc >=
             NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8) {
-        pDpyColor->format = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_RGB;
+        pDpyColor->format = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB;
         pDpyColor->bpc = pColorFormatsInfo->rgb444.maxBpc;
         pDpyColor->range = NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_FULL;
         return TRUE;
@@ -6884,7 +6669,7 @@ static NvBool GetDefaultFrlDpyColor(
 
     if (pColorFormatsInfo->yuv444.maxBpc >=
             NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8) {
-        pDpyColor->format = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr444;
+        pDpyColor->format = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr444;
         pDpyColor->bpc = pColorFormatsInfo->yuv444.maxBpc;
         pDpyColor->range = NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_LIMITED;
         return TRUE;
@@ -6893,17 +6678,21 @@ static NvBool GetDefaultFrlDpyColor(
     return FALSE;
 }
 
-static NvBool GetDfpHdmiProtocol(const NVDpyEvoRec *pDpyEvo,
-                                 const NvU32 overrides,
-                                 NVDpyAttributeColor *pDpyColor,
-                                 NVHwModeTimingsEvoPtr pTimings,
-                                 enum nvKmsTimingsProtocol *pTimingsProtocol)
+static NvBool GetDfpHdmiProtocol(
+    const NVDpyEvoRec *pDpyEvo,
+    const struct NvKmsModeValidationParams *pValidationParams,
+    const NvBool colorFormatSpecified,
+    const NvBool colorBpcSpecified,
+    NVDpyAttributeColor *pDpyColor,
+    NVHwModeTimingsEvoPtr pTimings,
+    enum nvKmsTimingsProtocol *pTimingsProtocol,
+    NVEvoInfoStringPtr pInfoString)
 {
     NVConnectorEvoPtr pConnectorEvo = pDpyEvo->pConnectorEvo;
+    const NVDevEvoRec *pDevEvo = pConnectorEvo->pDispEvo->pDevEvo;
     const NvU32 rmProtocol = pConnectorEvo->or.protocol;
     const NvKmsDpyOutputColorFormatInfo colorFormatsInfo =
         nvDpyGetOutputColorFormatInfo(pDpyEvo);
-    const NvBool forceHdmiFrlIsSupported = FALSE;
 
     nvAssert(rmProtocol == NV0073_CTRL_SPECIFIC_OR_PROTOCOL_SOR_DUAL_TMDS ||
              rmProtocol == NV0073_CTRL_SPECIFIC_OR_PROTOCOL_SOR_SINGLE_TMDS_A ||
@@ -6911,53 +6700,56 @@ static NvBool GetDfpHdmiProtocol(const NVDpyEvoRec *pDpyEvo,
 
     /* Override protocol if this mode requires HDMI FRL. */
     /* If we don't require boot clocks... */
-    if (((overrides & NVKMS_MODE_VALIDATION_REQUIRE_BOOT_CLOCKS) == 0) &&
-            ((nvHdmiGetEffectivePixelClockKHz(pDpyEvo, pTimings, pDpyColor) >
-                pDpyEvo->maxSingleLinkPixelClockKHz) ||
-             forceHdmiFrlIsSupported) &&
-            /* If FRL is supported... */
-            nvHdmiDpySupportsFrl(pDpyEvo)) {
+    if (((pValidationParams->overrides &
+          NVKMS_MODE_VALIDATION_REQUIRE_BOOT_CLOCKS) == 0) &&
+        (!nvHdmiIsTmdsPossible(pDpyEvo, pTimings, pDpyColor) ||
+         nvGetPreferHdmiFrlMode(pDevEvo, pValidationParams) ||
+         nvHdmiScdcWantsForceFrl(pDpyEvo)) &&
+         /* If FRL is possible... */
+         nvHdmiIsFrlPossible(pDpyEvo)) {
 
-        /* Hardware does not support HDMI FRL with YUV422 */
-        if ((pDpyColor->format ==
-                NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr422) &&
-                !GetDefaultFrlDpyColor(&colorFormatsInfo, pDpyColor)) {
-            return FALSE;
+        /*
+         * Not all hardware configurations support YCbCr422 with FRL;
+         * override if necessary, or fail FRL.
+         */
+        if (pDpyColor->format ==
+                NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr422) {
+            if (!FrlOverrideForYCbCr422(pDevEvo, &colorFormatsInfo, pDpyColor)) {
+                return FALSE;
+            }
         }
 
         *pTimingsProtocol = NVKMS_PROTOCOL_SOR_HDMI_FRL;
         return TRUE;
     }
 
-    do {
-        if (nvHdmiGetEffectivePixelClockKHz(pDpyEvo, pTimings, pDpyColor) <=
-               pDpyEvo->maxSingleLinkPixelClockKHz) {
+    if (!nvEvoHdmiTmdsMaxPixelClockCheck(pDpyEvo, pValidationParams, colorFormatSpecified,
+                                         colorBpcSpecified, pDpyColor,
+                                         pTimings, pInfoString)) {
+        return FALSE;
+    }
 
-            switch (rmProtocol) {
-                case NV0073_CTRL_SPECIFIC_OR_PROTOCOL_SOR_DUAL_TMDS:
-                    /*
-                     * Force single link TMDS protocol. HDMI does not support
-                     * physically support dual link TMDS.
-                     *
-                     * TMDS_A: "use A side of the link"
-                     */
-                    *pTimingsProtocol = NVKMS_PROTOCOL_SOR_SINGLE_TMDS_A;
-                    break;
-                case NV0073_CTRL_SPECIFIC_OR_PROTOCOL_SOR_SINGLE_TMDS_A:
-                    *pTimingsProtocol = NVKMS_PROTOCOL_SOR_SINGLE_TMDS_A;
-                    break;
-                case NV0073_CTRL_SPECIFIC_OR_PROTOCOL_SOR_SINGLE_TMDS_B:
-                    *pTimingsProtocol = NVKMS_PROTOCOL_SOR_SINGLE_TMDS_B;
-                    break;
-                default:
-                    return FALSE;
-            }
-            return TRUE;
-        }
-    } while (nvDowngradeColorSpaceAndBpc(pDpyEvo,
-                                         &colorFormatsInfo,
-                                         pDpyColor));
-    return FALSE;
+    switch (rmProtocol) {
+        case NV0073_CTRL_SPECIFIC_OR_PROTOCOL_SOR_DUAL_TMDS:
+            /*
+             * Force single link TMDS protocol. HDMI does not support
+             * physically support dual link TMDS.
+             *
+             * TMDS_A: "use A side of the link"
+             */
+            *pTimingsProtocol = NVKMS_PROTOCOL_SOR_SINGLE_TMDS_A;
+            break;
+        case NV0073_CTRL_SPECIFIC_OR_PROTOCOL_SOR_SINGLE_TMDS_A:
+            *pTimingsProtocol = NVKMS_PROTOCOL_SOR_SINGLE_TMDS_A;
+            break;
+        case NV0073_CTRL_SPECIFIC_OR_PROTOCOL_SOR_SINGLE_TMDS_B:
+            *pTimingsProtocol = NVKMS_PROTOCOL_SOR_SINGLE_TMDS_B;
+            break;
+        default:
+            return FALSE;
+    }
+
+    return TRUE;
 }
 
 /*
@@ -6967,8 +6759,11 @@ static NvBool GetDfpHdmiProtocol(const NVDpyEvoRec *pDpyEvo,
 
 static NvBool GetDfpProtocol(const NVDpyEvoRec *pDpyEvo,
                              const struct NvKmsModeValidationParams *pParams,
+                             const NvBool colorFormatSpecified,
+                             const NvBool colorBpcSpecified,
                              NVDpyAttributeColor *pDpyColor,
-                             NVHwModeTimingsEvoPtr pTimings)
+                             NVHwModeTimingsEvoPtr pTimings,
+                             NVEvoInfoStringPtr pInfoString)
 {
     NVConnectorEvoPtr pConnectorEvo = pDpyEvo->pConnectorEvo;
     const NvU32 rmProtocol = pConnectorEvo->or.protocol;
@@ -6980,8 +6775,9 @@ static NvBool GetDfpProtocol(const NVDpyEvoRec *pDpyEvo,
 
     if (pConnectorEvo->or.type == NV0073_CTRL_SPECIFIC_OR_TYPE_SOR) {
         if (nvDpyIsHdmiEvo(pDpyEvo)) {
-            if (!GetDfpHdmiProtocol(pDpyEvo, overrides, pDpyColor, pTimings,
-                                    &timingsProtocol)) {
+            if (!GetDfpHdmiProtocol(pDpyEvo, pParams, colorFormatSpecified,
+                                    colorBpcSpecified, pDpyColor, pTimings,
+                                    &timingsProtocol, pInfoString)) {
                 return FALSE;
             }
 
@@ -7048,40 +6844,9 @@ static NvBool GetDfpProtocol(const NVDpyEvoRec *pDpyEvo,
 }
 
 
-
-/*
- * ConstructHwModeTimingsEvoCrt() - construct EVO hardware timings to
- * drive a CRT, given the mode timings in pMt
- */
-
-static NvBool
-ConstructHwModeTimingsEvoCrt(const NVConnectorEvoRec *pConnectorEvo,
-                             const NvModeTimings *pModeTimings,
-                             const struct NvKmsSize *pViewPortSizeIn,
-                             const struct NvKmsRect *pViewPortOut,
-                             NVHwModeTimingsEvoPtr pTimings,
-                             NVEvoInfoStringPtr pInfoString)
-{
-    ConstructHwModeTimingsFromNvModeTimings(pModeTimings, pTimings);
-
-    /* assign the protocol; we expect DACs to have RGB protocol */
-
-    nvAssert(pConnectorEvo->or.protocol ==
-             NV0073_CTRL_SPECIFIC_OR_PROTOCOL_DAC_RGB_CRT);
-
-    pTimings->protocol = NVKMS_PROTOCOL_DAC_RGB;
-
-    /* assign scaling fields */
-
-    return ConstructHwModeTimingsViewPort(pConnectorEvo->pDispEvo, pTimings,
-                                          pInfoString, pViewPortSizeIn,
-                                          pViewPortOut);
-}
-
-
 /*!
- * Construct EVO hardware timings to drive a digital protocol (TMDS,
- * DP, etc).
+ * Construct the hardware values to program EVO for the specified
+ * NVModeTimings
  *
  * \param[in]  pDpy          The display device for which to build timings.
  * \param[in]  pModeTimings  The hw-neutral description of the timings.
@@ -7089,21 +6854,47 @@ ConstructHwModeTimingsEvoCrt(const NVConnectorEvoRec *pConnectorEvo,
  *
  * \return     TRUE if the EVO modetimings could be built; FALSE if failure.
  */
-static NvBool ConstructHwModeTimingsEvoDfp(const NVDpyEvoRec *pDpyEvo,
-                                           const NvModeTimings *pModeTimings,
-                                           const struct NvKmsSize *pViewPortSizeIn,
-                                           const struct NvKmsRect *pViewPortOut,
-                                           NVDpyAttributeColor *pDpyColor,
-                                           NVHwModeTimingsEvoPtr pTimings,
-                                           const struct
-                                           NvKmsModeValidationParams *pParams,
-                                           NVEvoInfoStringPtr pInfoString)
+NvBool nvConstructHwModeTimingsEvo(const NVDpyEvoRec *pDpyEvo,
+                                   const struct NvKmsMode *pKmsMode,
+                                   const enum NvYuv420Mode yuv420Mode,
+                                   const struct NvKmsSize *pViewPortSizeIn,
+                                   const struct NvKmsRect *pViewPortOut,
+                                   const NvBool dscPassThrough,
+                                   const NvBool colorFormatSpecified,
+                                   const NvBool colorBpcSpecified,
+                                   NVDpyAttributeColor *pDpyColor,
+                                   NVHwModeTimingsEvoPtr pTimings,
+                                   const struct
+                                   NvKmsModeValidationParams *pParams,
+                                   NVEvoInfoStringPtr pInfoString)
 {
     NvBool ret;
 
-    ConstructHwModeTimingsFromNvModeTimings(pModeTimings, pTimings);
+    ConstructHwModeTimingsFromNvModeTimings(&pKmsMode->timings, yuv420Mode,
+                                            pTimings);
 
-    ret = GetDfpProtocol(pDpyEvo, pParams, pDpyColor, pTimings);
+    pTimings->dscPassThrough = dscPassThrough;
+    if (pTimings->dscPassThrough &&
+            (pDpyColor->format !=
+             NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB)) {
+        const NvKmsDpyOutputColorFormatInfo colorFormatsInfo =
+            nvDpyGetOutputColorFormatInfo(pDpyEvo);
+
+        if (colorFormatsInfo.rgb444.maxBpc ==
+                NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN) {
+            return FALSE;
+        }
+
+        nvkms_memset(pDpyColor, 0, sizeof(*pDpyColor));
+
+        pDpyColor->colorimetry = NVKMS_OUTPUT_COLORIMETRY_DEFAULT;
+        pDpyColor->format = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB;
+        pDpyColor->bpc = colorFormatsInfo.rgb444.maxBpc;
+        pDpyColor->range = NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_FULL;
+    }
+
+    ret = GetDfpProtocol(pDpyEvo, pParams, colorFormatSpecified, colorBpcSpecified,
+                         pDpyColor, pTimings, pInfoString);
 
     if (!ret) {
         return ret;
@@ -7115,66 +6906,106 @@ static NvBool ConstructHwModeTimingsEvoDfp(const NVDpyEvoRec *pDpyEvo,
         return ret;
     }
 
-    return ConstructHwModeTimingsViewPort(pDpyEvo->pDispEvo, pTimings,
-                                          pInfoString, pViewPortSizeIn,
-                                          pViewPortOut);
+    ret = ConstructHwModeTimingsViewPort(pDpyEvo->pDispEvo, pTimings,
+                                         pInfoString, pViewPortSizeIn,
+                                         pViewPortOut, pParams);
+
+    if (!ret) {
+        return ret;
+    }
+
+    /* tweak the raster timings for gsync */
+
+    if (pDpyEvo->pDispEvo->pFrameLockEvo) {
+        // if this fails, the timing remains untweaked, which just means
+        // that the mode may not work well with frame lock
+        TweakTimingsForGsync(pDpyEvo, pTimings, pInfoString, pParams->stereoMode);
+    }
+
+    if ((pTimings->rasterSize.y <= pTimings->rasterBlankStart.y + 1) ||
+        (pTimings->rasterSize.x <= pTimings->rasterBlankStart.x + 1)) {
+        nvEvoLogInfoString(
+           pInfoString,
+           "Hardware-specific mode timings contain a horizontal or vertical "
+           "front porch of 0.");
+        return FALSE;
+    }
+
+    return TRUE;
 }
 
 static NvBool IsColorBpcSupported(
+    const NVDpyEvoRec *pDpyEvo,
     const NvKmsDpyOutputColorFormatInfo *pSupportedColorFormats,
-    const enum NvKmsDpyAttributeCurrentColorSpaceValue format,
+    const enum NvKmsDpyAttributeCurrentColorFormatValue format,
     const enum NvKmsDpyAttributeColorBpcValue bpc)
 {
+    nvAssert(format != NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr420);
+
+    if (nvDpyIsHdmiEvo(pDpyEvo) &&
+        (!nvDpyIsHdmiDepth30Evo(pDpyEvo)) &&
+        (bpc == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10)) {
+        
+        return FALSE;
+    }
+
     switch (format) {
-        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_RGB:
+        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB:
             return (bpc <= pSupportedColorFormats->rgb444.maxBpc) &&
                         (bpc >= pSupportedColorFormats->rgb444.minBpc);
-        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr422:
+        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr422:
             return (bpc <= pSupportedColorFormats->yuv422.maxBpc) &&
                         (bpc >= pSupportedColorFormats->yuv422.minBpc);
-        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr444:
+        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr444:
             return (bpc <= pSupportedColorFormats->yuv444.maxBpc) &&
                         (bpc >= pSupportedColorFormats->yuv444.minBpc);
-        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr420:
-            return (bpc == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8);
+        default:
+            break;
     }
 
     return FALSE;
 }
 
-NvBool nvDowngradeColorBpc(
+static NvBool DowngradeColorBpc(
+    const NVDpyEvoRec *pDpyEvo,
     const NvKmsDpyOutputColorFormatInfo *pSupportedColorFormats,
     NVDpyAttributeColor *pDpyColor)
 {
     switch (pDpyColor->bpc) {
+        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_12:
+            if (IsColorBpcSupported(pDpyEvo,
+                                    pSupportedColorFormats,
+                                    pDpyColor->format,
+                                    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10)) {
+                pDpyColor->bpc = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10;
+                break;
+            }
+            /* fall through */
         case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10:
+            /* If we are using YUV420, 8BPC is always supported */
+            if ((pDpyColor->format == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr420) ||
+                IsColorBpcSupported(pDpyEvo,
+                                    pSupportedColorFormats,
+                                    pDpyColor->format,
+                                    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8)) {
+                pDpyColor->bpc = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8;
+                break;
+            }
+            /* fall through */
+        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8:
             if (pDpyColor->colorimetry == NVKMS_OUTPUT_COLORIMETRY_BT2100) {
                 return FALSE;
             }
-
-            if (!IsColorBpcSupported(pSupportedColorFormats,
+            if (IsColorBpcSupported(pDpyEvo,
+                                     pSupportedColorFormats,
                                      pDpyColor->format,
-                                     NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8)) {
-                return FALSE;
-            }
-
-            pDpyColor->bpc = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8;
-            break;
-        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8:
-            /* At depth 18 only RGB and full range are allowed */
-            if (pDpyColor->format == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_RGB) {
-                if (!IsColorBpcSupported(pSupportedColorFormats,
-                                         pDpyColor->format,
-                                         NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_6)) {
-                    return FALSE;
-                }
-
+                                     NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_6)) {
                 pDpyColor->bpc = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_6;
+                /* At depth 18 only full range is allowed */
                 pDpyColor->range = NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_FULL;
-            } else {
-                return FALSE;
+                break;
             }
-            break;
+            /* fall through */
         case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN:
         case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_6:
             return FALSE;
@@ -7183,34 +7014,53 @@ NvBool nvDowngradeColorBpc(
     return TRUE;
 }
 
-NvBool nvDowngradeColorSpaceAndBpc(
+NvBool nvDowngradeColorFormatAndBpc(
     const NVDpyEvoRec *pDpyEvo,
     const NvKmsDpyOutputColorFormatInfo *pSupportedColorFormats,
+    const NvBool colorFormatSpecified,
+    const NvBool bpcSpecified,
     NVDpyAttributeColor *pDpyColor)
 {
-    if (nvDowngradeColorBpc(pSupportedColorFormats, pDpyColor)) {
-        return TRUE;
+    if (!bpcSpecified) {
+        if (DowngradeColorBpc(pDpyEvo, pSupportedColorFormats, pDpyColor)) {
+            return TRUE;
+        }
     }
 
-    switch (pDpyColor->format) {
-        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_RGB:
-            if ((pDpyColor->colorimetry == NVKMS_OUTPUT_COLORIMETRY_BT2100) &&
-                !pDpyEvo->pDispEvo->pDevEvo->caps.supportsYUV2020) {
+    if (!colorFormatSpecified) {
+        switch (pDpyColor->format) {
+            case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB:
+            case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr444:
+                if (pSupportedColorFormats->yuv422.maxBpc !=
+                        NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN) {
+
+                    if (!bpcSpecified) {
+                        pDpyColor->bpc = pSupportedColorFormats->yuv422.maxBpc;
+                    }
+                    /* The downgrade is only valid if we can pick pDpyColor->bpc */
+                    if (ChooseColorBpc(pDpyEvo, pDpyColor->bpc, pSupportedColorFormats->yuv422.maxBpc,
+                                       pSupportedColorFormats->yuv422.minBpc) != pDpyColor->bpc) {
+                        /*
+                         * This can only fail if a BPC was specified, otherwise we use yuv422.maxBpc,
+                         * which is guaranteed to be supported by the GPU + display. 
+                         */   
+                        nvAssert(bpcSpecified);
+                        break;
+                    }
+
+                    if (pDpyColor->bpc < GetMinRequiredBpc(pDpyColor->colorimetry)) {
+                        break;
+                    }
+                    pDpyColor->format = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr422;
+                    pDpyColor->range = NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_LIMITED;
+
+                    return TRUE;
+                }
                 break;
-            }
-            /* fallthrough */
-        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr444:
-            if (pSupportedColorFormats->yuv422.maxBpc !=
-                    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN) {
-                pDpyColor->format = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr422;
-                pDpyColor->bpc = pSupportedColorFormats->yuv422.maxBpc;
-                pDpyColor->range = NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_LIMITED;
-                return TRUE;
-            }
-            break;
-        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr422: /* fallthrough */
-        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr420:
-            break;
+            case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr422: /* fallthrough */
+            case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr420:
+                break;
+        }
     }
 
     return FALSE;
@@ -7224,6 +7074,8 @@ NvBool nvDowngradeColorSpaceAndBpc(
 
 NvBool nvDPValidateModeEvo(NVDpyEvoPtr pDpyEvo,
                            NVHwModeTimingsEvoPtr pTimings,
+                           const NvBool colorFormatSpecified,
+                           const NvBool colorBpcSpecified,
                            NVDpyAttributeColor *pDpyColor,
                            const NvBool b2Heads1Or,
                            NVDscInfoEvoRec *pDscInfo,
@@ -7251,7 +7103,9 @@ NvBool nvDPValidateModeEvo(NVDpyEvoPtr pDpyEvo,
 
     if (!nvDPValidateModeForDpyEvo(pDpyEvo, &dpyColor, pParams, pTimings,
                                    b2Heads1Or, pDscInfo)) {
-        if (nvDowngradeColorSpaceAndBpc(pDpyEvo, &supportedColorFormats, &dpyColor)) {
+        if (nvDowngradeColorFormatAndBpc(pDpyEvo, &supportedColorFormats,
+                                         colorFormatSpecified, colorBpcSpecified,
+                                         &dpyColor)) {
              goto tryAgain;
         }
         /*
@@ -7263,57 +7117,6 @@ NvBool nvDPValidateModeEvo(NVDpyEvoPtr pDpyEvo,
     }
 
     *pDpyColor = dpyColor;
-    return TRUE;
-}
-
-/*
- * Construct the hardware values to program EVO for the specified
- * NVModeTimings
- */
-
-NvBool nvConstructHwModeTimingsEvo(const NVDpyEvoRec *pDpyEvo,
-                                   const struct NvKmsMode *pKmsMode,
-                                   const struct NvKmsSize *pViewPortSizeIn,
-                                   const struct NvKmsRect *pViewPortOut,
-                                   NVDpyAttributeColor *pDpyColor,
-                                   NVHwModeTimingsEvoPtr pTimings,
-                                   const struct NvKmsModeValidationParams
-                                   *pParams,
-                                   NVEvoInfoStringPtr pInfoString)
-{
-    const NVConnectorEvoRec *pConnectorEvo = pDpyEvo->pConnectorEvo;
-    NvBool ret;
-
-    /* assign the pTimings values */
-
-    if (pConnectorEvo->legacyType ==
-               NV0073_CTRL_SPECIFIC_DISPLAY_TYPE_DFP) {
-        ret = ConstructHwModeTimingsEvoDfp(pDpyEvo,
-                                           &pKmsMode->timings,
-                                           pViewPortSizeIn, pViewPortOut,
-                                           pDpyColor, pTimings, pParams,
-                                           pInfoString);
-    } else if (pConnectorEvo->legacyType ==
-               NV0073_CTRL_SPECIFIC_DISPLAY_TYPE_CRT) {
-        ret = ConstructHwModeTimingsEvoCrt(pConnectorEvo,
-                                           &pKmsMode->timings,
-                                           pViewPortSizeIn, pViewPortOut,
-                                           pTimings, pInfoString);
-    } else {
-        nvAssert(!"Invalid pDpyEvo->type");
-        return FALSE;
-    }
-
-    if (!ret) return FALSE;
-
-    /* tweak the raster timings for gsync */
-
-    if (pDpyEvo->pDispEvo->pFrameLockEvo) {
-        // if this fails, the timing remains untweaked, which just means
-        // that the mode may not work well with frame lock
-        TweakTimingsForGsync(pDpyEvo, pTimings, pInfoString, pParams->stereoMode);
-    }
-
     return TRUE;
 }
 
@@ -7784,10 +7587,8 @@ static NvBool DownGradeMetaModeUsageBounds(
     int i;
 
     // XXX assume the heads have equal capabilities
-    // XXX assume the gpus have equal capabilities
 
-    const NVEvoHeadCaps *pHeadCaps =
-        &pDevEvo->gpus[0].capabilities.head[0];
+    const NVEvoHeadCaps *pHeadCaps = &pDevEvo->capabilities.head[0];
 
 
     for (i = 0; i < ARRAY_LEN(downgradeFuncs); i++) {
@@ -7825,7 +7626,6 @@ NvBool nvAllocateDisplayBandwidth(
         return TRUE;
     }
 
-    params.subDeviceInstance = 0;
     params.averageBandwidthKBPS = newIsoBandwidthKBPS;
     params.floorBandwidthKBPS = newDramFloorKBPS;
 
@@ -7928,6 +7728,70 @@ static void AssignNVEvoIsModePossibleDispInput(
     }
 }
 
+/*
+ * Tegra display requires to explicitly track and allocate 
+ * isoBandwidthKBPS and dramFloorKBPS pre-modeset (this is a no-op on dGPU).
+ * When transitioning between one nvkms-initiated mode to another, RM-IMP
+ * is aware of both and can reconcile requirements.
+ *
+ * However, when nvkms takes over from the display configuration set
+ * by the UEFI GOP driver, we must not reduce isoBandwidthKBPS or
+ * dramFloorKBPS below what the UEFI configuration needs before RM-IMP is
+ * programmed. So, query the current configuration and impose that as a floor.
+ */
+static void QueryUefiIMPParams(NVDispEvoPtr pDispEvo)
+{
+    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
+    NVDispHeadStateEvoPtr pHeadState;
+    NV0073_CTRL_SYSTEM_QUERY_UEFI_DISPLAY_BANDWIDTH_PARAMS params = {};
+    NvU32 ret;
+    NvU32 head;
+    NvBool uefiHandoff = FALSE;
+
+    if (!pDevEvo->isSOCDisplay) {
+        goto done;
+    }
+
+    if (!pDevEvo->coreInitMethodsPending) {
+        goto done;
+    }
+
+    for (head = 0; head < pDevEvo->numHeads; head++) {
+        if (!nvDpyIdListIsEmpty(pDispEvo->vbiosDpyConfig[head])) {
+            pHeadState = &pDispEvo->headState[head];
+
+            if ((pHeadState->activeRmId != 0x0) &&
+                (pDispEvo->isoBandwidthKBPS == 0) && (pDispEvo->dramFloorKBPS == 0)) {
+                nvEvoLogDevDebug(pDevEvo, EVO_LOG_INFO,
+                                 "Found active displayID: 0x%x initialized by UEFI on head %u", pHeadState->activeRmId, head);
+                uefiHandoff = TRUE;
+                break;
+            }
+        }
+    }
+
+    if (uefiHandoff) {
+        params.subDeviceInstance = 0;
+        params.isoBandwidthKBPS = 0;
+        params.floorBandwidthKBPS = 0;
+        ret = nvRmApiControl(nvEvoGlobal.clientHandle,
+                             pDevEvo->displayCommonHandle,
+                             NV0073_CTRL_CMD_SYSTEM_QUERY_UEFI_DISPLAY_BANDWIDTH,
+                             &params, sizeof(params));
+        if (ret != NVOS_STATUS_SUCCESS) {
+            nvEvoLogDevDebug(pDevEvo, EVO_LOG_ERROR,
+                             "Failed to query IMP params for UEFI initialized firmware head");
+            goto done;
+        }
+
+        pDispEvo->isoBandwidthKBPS = NV_MAX(pDispEvo->isoBandwidthKBPS, params.isoBandwidthKBPS);
+        pDispEvo->dramFloorKBPS    = NV_MAX(pDispEvo->dramFloorKBPS, params.floorBandwidthKBPS);
+    }
+
+done:
+    return;
+}
+
 /*!
  * Validate the described disp configuration through IMP.
 
@@ -8002,6 +7866,8 @@ NvBool nvValidateImpOneDisp(
 
     switch (reallocBandwidth) {
         case NV_EVO_REALLOCATE_BANDWIDTH_MODE_PRE:
+            QueryUefiIMPParams(pDispEvo);
+
             needToRealloc = (impOutput.minRequiredBandwidthKBPS > pDispEvo->isoBandwidthKBPS) ||
                             (impOutput.floorBandwidthKBPS > pDispEvo->dramFloorKBPS);
             newIsoBandwidthKBPS =
@@ -8302,24 +8168,22 @@ static void UpdateLUTNotifierTracking(
     NVDispEvoPtr pDispEvo)
 {
     NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
-    const int dispIndex = pDispEvo->displayOwner;
     NvU32 i;
 
-    for (i = 0; i < ARRAY_LEN(pDevEvo->lut.notifierState.sd[dispIndex].notifiers); i++) {
-        int notifier = pDevEvo->lut.notifierState.sd[dispIndex].notifiers[i].notifier;
+    for (i = 0; i < ARRAY_LEN(pDevEvo->lut.notifierState.notifiers); i++) {
+        int notifier = pDevEvo->lut.notifierState.notifiers[i].notifier;
 
-        if (!pDevEvo->lut.notifierState.sd[dispIndex].notifiers[i].waiting) {
+        if (!pDevEvo->lut.notifierState.notifiers[i].waiting) {
             continue;
         }
 
-        if (!pDevEvo->hal->IsCompNotifierComplete(pDevEvo->pDispEvo[dispIndex],
-                                                  notifier)) {
+        if (!pDevEvo->hal->IsCompNotifierComplete(pDispEvo, notifier)) {
             continue;
         }
 
-        pDevEvo->lut.notifierState.sd[dispIndex].waitingApiHeadMask &=
-            ~pDevEvo->lut.notifierState.sd[dispIndex].notifiers[i].apiHeadMask;
-        pDevEvo->lut.notifierState.sd[dispIndex].notifiers[i].waiting = FALSE;
+        pDevEvo->lut.notifierState.waitingApiHeadMask &=
+            ~pDevEvo->lut.notifierState.notifiers[i].apiHeadMask;
+        pDevEvo->lut.notifierState.notifiers[i].waiting = FALSE;
     }
 }
 
@@ -8331,8 +8195,7 @@ NvBool nvEvoLUTNotifiersNeedCommit(
     NVDispEvoPtr pDispEvo)
 {
     NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
-    const int dispIndex = pDispEvo->displayOwner;
-    NvU32 apiHeadMask = pDevEvo->lut.notifierState.sd[dispIndex].stagedApiHeadMask;
+    NvU32 apiHeadMask = pDevEvo->lut.notifierState.stagedApiHeadMask;
 
     return apiHeadMask != 0;
 }
@@ -8352,10 +8215,10 @@ int nvEvoCommitLUTNotifiers(
 {
     NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
     const int dispIndex = pDispEvo->displayOwner;
-    NvU32 apiHeadMask = pDevEvo->lut.notifierState.sd[dispIndex].stagedApiHeadMask;
+    NvU32 apiHeadMask = pDevEvo->lut.notifierState.stagedApiHeadMask;
     int i;
 
-    pDevEvo->lut.notifierState.sd[dispIndex].stagedApiHeadMask = 0;
+    pDevEvo->lut.notifierState.stagedApiHeadMask = 0;
 
     UpdateLUTNotifierTracking(pDispEvo);
 
@@ -8363,7 +8226,7 @@ int nvEvoCommitLUTNotifiers(
         return -1;
     }
 
-    if (pDevEvo->lut.notifierState.sd[dispIndex].waitingApiHeadMask &
+    if (pDevEvo->lut.notifierState.waitingApiHeadMask &
         apiHeadMask) {
         /*
          * an apiHead in the requested list is already waiting on a
@@ -8373,19 +8236,19 @@ int nvEvoCommitLUTNotifiers(
         return -1;
     }
 
-    for (i = 0; i < ARRAY_LEN(pDevEvo->lut.notifierState.sd[dispIndex].notifiers); i++) {
+    for (i = 0; i < ARRAY_LEN(pDevEvo->lut.notifierState.notifiers); i++) {
         int notifier = (dispIndex * NVKMS_MAX_HEADS_PER_DISP) + i + 1;
 
-        if (pDevEvo->lut.notifierState.sd[dispIndex].notifiers[i].waiting) {
+        if (pDevEvo->lut.notifierState.notifiers[i].waiting) {
             continue;
         }
 
         /* use this notifier */
-        pDevEvo->lut.notifierState.sd[dispIndex].notifiers[i].notifier = notifier;
-        pDevEvo->lut.notifierState.sd[dispIndex].notifiers[i].waiting = TRUE;
-        pDevEvo->lut.notifierState.sd[dispIndex].notifiers[i].apiHeadMask = apiHeadMask;
+        pDevEvo->lut.notifierState.notifiers[i].notifier = notifier;
+        pDevEvo->lut.notifierState.notifiers[i].waiting = TRUE;
+        pDevEvo->lut.notifierState.notifiers[i].apiHeadMask = apiHeadMask;
 
-        pDevEvo->lut.notifierState.sd[dispIndex].waitingApiHeadMask |=
+        pDevEvo->lut.notifierState.waitingApiHeadMask |=
             apiHeadMask;
 
         return notifier;
@@ -8403,9 +8266,8 @@ void nvEvoClearStagedLUTNotifiers(
     NVDispEvoPtr pDispEvo)
 {
     NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
-    const int dispIndex = pDispEvo->displayOwner;
 
-    pDevEvo->lut.notifierState.sd[dispIndex].stagedApiHeadMask = 0;
+    pDevEvo->lut.notifierState.stagedApiHeadMask = 0;
 }
 
 /*
@@ -8423,12 +8285,11 @@ void nvEvoStageLUTNotifier(
     NvU32 apiHead)
 {
     NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
-    const int dispIndex = pDispEvo->displayOwner;
 
-    nvAssert((pDevEvo->lut.notifierState.sd[dispIndex].stagedApiHeadMask &
+    nvAssert((pDevEvo->lut.notifierState.stagedApiHeadMask &
              NVBIT(apiHead)) == 0);
 
-    pDevEvo->lut.notifierState.sd[dispIndex].stagedApiHeadMask |=
+    pDevEvo->lut.notifierState.stagedApiHeadMask |=
         NVBIT(apiHead);
 }
 
@@ -8441,11 +8302,10 @@ NvBool nvEvoIsLUTNotifierComplete(
     NvU32 apiHead)
 {
     NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
-    const int dispIndex = pDispEvo->displayOwner;
 
     UpdateLUTNotifierTracking(pDispEvo);
 
-    return (pDevEvo->lut.notifierState.sd[dispIndex].waitingApiHeadMask &
+    return (pDevEvo->lut.notifierState.waitingApiHeadMask &
             NVBIT(apiHead)) == 0;
 }
 
@@ -8460,21 +8320,20 @@ void nvEvoWaitForLUTNotifier(
     NvU32 apiHead)
 {
     NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
-    const int dispIndex = pDispEvo->displayOwner;
     int i;
 
     if (nvEvoIsLUTNotifierComplete(pDispEvo, apiHead)) {
         return;
     }
 
-    for (i = 0; i < ARRAY_LEN(pDevEvo->lut.notifierState.sd[dispIndex].notifiers); i++) {
-        int notifier = pDevEvo->lut.notifierState.sd[dispIndex].notifiers[i].notifier;
+    for (i = 0; i < ARRAY_LEN(pDevEvo->lut.notifierState.notifiers); i++) {
+        int notifier = pDevEvo->lut.notifierState.notifiers[i].notifier;
 
-        if (!pDevEvo->lut.notifierState.sd[dispIndex].notifiers[i].waiting) {
+        if (!pDevEvo->lut.notifierState.notifiers[i].waiting) {
             continue;
         }
 
-        if ((pDevEvo->lut.notifierState.sd[dispIndex].notifiers[i].apiHeadMask &
+        if ((pDevEvo->lut.notifierState.notifiers[i].apiHeadMask &
             NVBIT(apiHead)) == 0) {
 
             continue;
@@ -8491,26 +8350,24 @@ static void EvoIncrementCurrentLutIndex(NVDispEvoRec *pDispEvo,
                                         const NvBool outputLutEnabled)
 {
     NvU32 head;
-    const int dispIndex = pDispEvo->displayOwner;
     NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
     const int numLUTs = ARRAY_LEN(pDevEvo->lut.apiHead[apiHead].LUT);
     NVDispApiHeadStateEvoRec *pApiHeadState =
         &pDispEvo->apiHeadState[apiHead];
 
-    pDevEvo->lut.apiHead[apiHead].disp[dispIndex].curLUTIndex++;
-    pDevEvo->lut.apiHead[apiHead].disp[dispIndex].curLUTIndex %= numLUTs;
-    pDevEvo->lut.apiHead[apiHead].disp[dispIndex].curBaseLutEnabled = baseLutEnabled;
-    pDevEvo->lut.apiHead[apiHead].disp[dispIndex].curOutputLutEnabled = outputLutEnabled;
+    pDevEvo->lut.apiHead[apiHead].curLUTIndex++;
+    pDevEvo->lut.apiHead[apiHead].curLUTIndex %= numLUTs;
+    pDevEvo->lut.apiHead[apiHead].curBaseLutEnabled = baseLutEnabled;
+    pDevEvo->lut.apiHead[apiHead].curOutputLutEnabled = outputLutEnabled;
 
     FOR_EACH_EVO_HW_HEAD_IN_MASK(pApiHeadState->hwHeadsMask, head) {
-        const NvU32 curLutIndex =
-            pDevEvo->lut.apiHead[apiHead].disp[dispIndex].curLUTIndex;
+        const NvU32 curLutIndex = pDevEvo->lut.apiHead[apiHead].curLUTIndex;
         NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
 
         pHeadState->lut.outputLutEnabled =
-            pDevEvo->lut.apiHead[apiHead].disp[dispIndex].curOutputLutEnabled;
+            pDevEvo->lut.apiHead[apiHead].curOutputLutEnabled;
         pHeadState->lut.baseLutEnabled =
-            pDevEvo->lut.apiHead[apiHead].disp[dispIndex].curBaseLutEnabled;
+            pDevEvo->lut.apiHead[apiHead].curBaseLutEnabled;
         pHeadState->lut.pCurrSurface =
             pDevEvo->lut.apiHead[apiHead].LUT[curLutIndex];
 
@@ -8566,19 +8423,10 @@ static void ScheduleLutUpdate(NVDispEvoRec *pDispEvo,
     nvCancelLutUpdateEvo(pDispEvo, apiHead);
 
     /* schedule a new timer */
-    pDevEvo->lut.apiHead[apiHead].disp[pDispEvo->displayOwner].updateTimer =
+    pDevEvo->lut.apiHead[apiHead].updateTimer =
         nvkms_alloc_timer(UpdateLUTTimerNVKMS,
                           pDispEvo, data,
                           usec);
-}
-
-/*
- * The gamma ramp, if specified, has a 16-bit range.  Convert it to EVO's 14-bit
- * shifted range and zero out the low 3 bits for bug 813188.
- */
-static inline NvU16 GammaToEvo(NvU16 gamma)
-{
-    return ((gamma >> 2) & ~7) + 24576;
 }
 
 static NVEvoLutDataRec *GetNewLutBuffer(
@@ -8624,31 +8472,18 @@ static NVEvoLutDataRec *GetNewLutBuffer(
     if (pParams->output.specified && pParams->output.enabled) {
         const struct NvKmsLutRamps *pRamps =
             nvKmsNvU64ToPointer(pParams->output.pRamps);
-        int i;
 
         nvAssert(pRamps != NULL);
 
-        if (pDevEvo->hal->caps.hasUnorm16OLUT) {
-            for (i = 0; i < 1024; i++) {
-                // Copy the client's 16-bit ramp directly to the LUT buffer.
-                pLUTBuffer->output[NV_LUT_VSS_HEADER_SIZE + i].Red = pRamps->red[i];
-                pLUTBuffer->output[NV_LUT_VSS_HEADER_SIZE + i].Green = pRamps->green[i];
-                pLUTBuffer->output[NV_LUT_VSS_HEADER_SIZE + i].Blue = pRamps->blue[i];
-            }
-
-            pLUTBuffer->output[NV_LUT_VSS_HEADER_SIZE + 1024] =
-                pLUTBuffer->output[NV_LUT_VSS_HEADER_SIZE + 1023];
-        } else {
-            for (i = 0; i < 1024; i++) {
-                // Convert from the client's 16-bit range to the EVO 14-bit shifted
-                // range.
-                pLUTBuffer->output[i].Red = GammaToEvo(pRamps->red[i]);
-                pLUTBuffer->output[i].Green = GammaToEvo(pRamps->green[i]);
-                pLUTBuffer->output[i].Blue = GammaToEvo(pRamps->blue[i]);
-            }
-
-            pLUTBuffer->output[1024] = pLUTBuffer->output[1023];
+        for (int i = 0; i < 1024; i++) {
+            // Copy the client's 16-bit ramp directly to the LUT buffer.
+            pLUTBuffer->output[NV_LUT_VSS_HEADER_SIZE + i].Red = pRamps->red[i];
+            pLUTBuffer->output[NV_LUT_VSS_HEADER_SIZE + i].Green = pRamps->green[i];
+            pLUTBuffer->output[NV_LUT_VSS_HEADER_SIZE + i].Blue = pRamps->blue[i];
         }
+
+        pLUTBuffer->output[NV_LUT_VSS_HEADER_SIZE + 1024] =
+            pLUTBuffer->output[NV_LUT_VSS_HEADER_SIZE + 1023];
     }
 
     /* fall through */
@@ -8684,17 +8519,14 @@ void nvEvoSetLut(NVDispEvoPtr pDispEvo, NvU32 apiHead, NvBool kickoff,
                  const struct NvKmsSetLutCommonParams *pParams)
 {
     NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
-    const int dispIndex = pDispEvo->displayOwner;
-    const int curLUT = pDevEvo->lut.apiHead[apiHead].disp[dispIndex].curLUTIndex;
+    const int curLUT = pDevEvo->lut.apiHead[apiHead].curLUTIndex;
     const NvBool waitForPreviousUpdate =
-        pDevEvo->lut.apiHead[apiHead].disp[dispIndex].waitForPreviousUpdate;
+        pDevEvo->lut.apiHead[apiHead].waitForPreviousUpdate;
     const int numLUTs = ARRAY_LEN(pDevEvo->lut.apiHead[apiHead].LUT);
     const int lutToFill = (curLUT + 1) % numLUTs;
     NVSurfaceEvoPtr pSurfEvo = pDevEvo->lut.apiHead[apiHead].LUT[lutToFill];
-    NvBool baseLutEnabled =
-        pDevEvo->lut.apiHead[apiHead].disp[dispIndex].curBaseLutEnabled ;
-    NvBool outputLutEnabled =
-        pDevEvo->lut.apiHead[apiHead].disp[dispIndex].curOutputLutEnabled;
+    NvBool baseLutEnabled = pDevEvo->lut.apiHead[apiHead].curBaseLutEnabled;
+    NvBool outputLutEnabled = pDevEvo->lut.apiHead[apiHead].curOutputLutEnabled;
 
     if (!pParams->input.specified && !pParams->output.specified) {
         return;
@@ -8721,7 +8553,7 @@ void nvEvoSetLut(NVDispEvoPtr pDispEvo, NvU32 apiHead, NvBool kickoff,
         }
 
         // Fill in the new LUT buffer.
-        nvUploadDataToLutSurfaceEvo(pSurfEvo, pLUTBuffer, pDispEvo);
+        nvUploadDataToLutSurfaceEvo(pSurfEvo, pLUTBuffer);
 
         nvFree(pLUTBuffer);
     }
@@ -8755,11 +8587,10 @@ void nvEvoSetLut(NVDispEvoPtr pDispEvo, NvU32 apiHead, NvBool kickoff,
 
         // If this LUT update is synchronous, then sync before returning.
         if (pParams->synchronous &&
-            pDevEvo->lut.apiHead[apiHead].disp[dispIndex].waitForPreviousUpdate) {
+            pDevEvo->lut.apiHead[apiHead].waitForPreviousUpdate) {
 
             nvEvoWaitForLUTNotifier(pDispEvo, apiHead);
-            pDevEvo->lut.apiHead[apiHead].disp[dispIndex].waitForPreviousUpdate =
-                FALSE;
+            pDevEvo->lut.apiHead[apiHead].waitForPreviousUpdate = FALSE;
         }
     } else {
         // Schedule a timer to kick off an update later.
@@ -8868,15 +8699,13 @@ static NvU32 CalculateSwapLockoutStartP2060(NVDispEvoPtr pDispEvo,
      * = TswapRdyHi * (pclk / Htotal)
      * = TswapRdyHiUs * 1e-6 * pclk / Htotal
      * = TswapRdyHiUs * pclk / (Htotal * 1000000)
-     * = TswapRdyHiUs * (pclkKhz * 1000) / (Htotal * 1000000)
-     * = TswapRdyHiUs * pclkKhz / (Htotal * 1000)
      *
      * Since SWAP_LOCKOUT_START must be higher than LSR_MIN_TIME, round this
      * result up to the nearest integer.
      */
 
-    return NV_ROUNDUP_DIV(tSwapRdyHiUs * pTimings->pixelClock,
-                          pTimings->rasterSize.x * 1000);
+    return NV_ROUNDUP_DIV(tSwapRdyHiUs * pTimings->pixelClockHz,
+                          pTimings->rasterSize.x * 1000000ULL);
 }
 
 /**
@@ -8957,11 +8786,7 @@ NvBool nvFreeDevEvo(NVDevEvoPtr pDevEvo)
         return FALSE;
     }
 
-    if (pDevEvo->pDifrState) {
-        nvRmUnregisterDIFREventHandler(pDevEvo);
-        nvDIFRFree(pDevEvo->pDifrState);
-        pDevEvo->pDifrState = NULL;
-    }
+    FreeDIFRState(pDevEvo);
 
     if (pDevEvo->pNvKmsOpenDev != NULL) {
         /*
@@ -8999,6 +8824,9 @@ NvBool nvFreeDevEvo(NVDevEvoPtr pDevEvo)
     nvkms_free_timer(pDevEvo->consoleRestoreTimer);
     pDevEvo->consoleRestoreTimer = NULL;
 
+    nvkms_free_timer(pDevEvo->gpuCpuTimeDiffRefreshTimer);
+    pDevEvo->gpuCpuTimeDiffRefreshTimer = NULL;
+
     nvPreallocFree(pDevEvo);
 
     nvRmFreeDeviceEvo(pDevEvo);
@@ -9014,6 +8842,100 @@ NvBool nvFreeDevEvo(NVDevEvoPtr pDevEvo)
 static void AssignNumberOfApiHeads(NVDevEvoRec *pDevEvo)
 {
     pDevEvo->numApiHeads = pDevEvo->numHeads;
+}
+
+/*!
+ * Get and store timer difference between GPU and CPU timers.
+ *
+ * This function calls the RM control to get GPU-CPU time correlation
+ * information and calculates the timer difference (gpuTime - cpuTime).
+ * The difference is stored in pDevEvo->gpuCpuTimeDiff for later
+ * RG semaphore timestamp conversion.
+ *
+ * TODO: This RM control call may cause RM lock contention when called
+ * periodically. Consider using RUSD to have RM push this correlation
+ * data to NVKMS instead of NVKMS pulling it.
+ */
+void nvUpdateGpuCpuTimeDiff(NVDevEvoPtr pDevEvo)
+{
+    NV2080_CTRL_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO_PARAMS params = { 0 };
+    NvU32 ret;
+
+    params.cpuClkId = DRF_NUM(2080, _TIMER_GPU_CPU_TIME, _CPU_CLK_ID_SOURCE,
+                              NV2080_TIMER_GPU_CPU_TIME_CPU_CLK_ID_PLATFORM_API) |
+                      DRF_NUM(2080, _TIMER_GPU_CPU_TIME, _CPU_CLK_ID_PROCESSOR,
+                              NV2080_TIMER_GPU_CPU_TIME_CPU_CLK_ID_PROCESSOR_CPU);
+    params.sampleCount = 1;
+
+    ret = nvRmApiControl(nvEvoGlobal.clientHandle,
+                         pDevEvo->pSubDevices[0]->handle,
+                         NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO,
+                         &params,
+                         sizeof(params));
+
+    if (ret == NVOS_STATUS_SUCCESS) {
+        pDevEvo->gpuCpuTimeDiff = params.samples[0].gpuTime - params.samples[0].cpuTime;
+    } else {
+        pDevEvo->gpuCpuTimeDiff = 0;
+        nvEvoLogDev(pDevEvo, EVO_LOG_WARN, "Failed to calculate GPU-CPU timer difference");
+    }
+}
+
+/*!
+ * Timer callback to periodically refresh GPU-CPU time difference.
+ *
+ * This callback is scheduled to run periodically to refresh the
+ * gpuCpuTimeDiff value and compensate for timer drift between
+ * GPU and CPU timers.
+ */
+static void GpuCpuTimeDiffRefreshTimerFired(void *dataPtr, NvU32 dataU32)
+{
+    NVDevEvoPtr pDevEvo = dataPtr;
+    NVDispEvoPtr pDispEvo;
+    NvU32 dispIndex, apiHead;
+    NvBool vblankActive = FALSE;
+
+    /* Update the GPU-CPU time difference */
+    nvUpdateGpuCpuTimeDiff(pDevEvo);
+
+    /* Check if any vblank callbacks are still active on any display/head */
+    FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
+        for (apiHead = 0; apiHead < NVKMS_MAX_HEADS_PER_DISP; apiHead++) {
+            if (!nvListIsEmpty(&pDispEvo->rgInterruptCallbackList[apiHead])) {
+                vblankActive = TRUE;
+                break;
+            }
+        }
+        if (vblankActive) {
+            break;
+        }
+    }
+
+    /* If vblank is still active, reschedule the timer */
+    if (vblankActive) {
+        pDevEvo->gpuCpuTimeDiffRefreshTimer =
+            nvkms_alloc_timer(GpuCpuTimeDiffRefreshTimerFired, pDevEvo, 0,
+                             GPU_CPU_TIME_DIFF_REFRESH_PERIOD_USEC);
+    } else {
+        /* No active vblank callbacks, stop the timer */
+        pDevEvo->gpuCpuTimeDiffRefreshTimer = NULL;
+    }
+}
+
+void nvStartGpuCpuTimeDiffRefreshTimer(NVDevEvoPtr pDevEvo)
+{
+    /* Only start the timer if it's not already running */
+    if (pDevEvo->gpuCpuTimeDiffRefreshTimer == NULL) {
+        pDevEvo->gpuCpuTimeDiffRefreshTimer =
+            nvkms_alloc_timer(GpuCpuTimeDiffRefreshTimerFired, pDevEvo, 0,
+                             GPU_CPU_TIME_DIFF_REFRESH_PERIOD_USEC);
+    }
+}
+
+void nvStopGpuCpuTimeDiffRefreshTimer(NVDevEvoPtr pDevEvo)
+{
+    nvkms_free_timer(pDevEvo->gpuCpuTimeDiffRefreshTimer);
+    pDevEvo->gpuCpuTimeDiffRefreshTimer = NULL;
 }
 
 NVDevEvoPtr nvAllocDevEvo(const struct NvKmsAllocDeviceRequest *pRequest,
@@ -9037,6 +8959,9 @@ NVDevEvoPtr nvAllocDevEvo(const struct NvKmsAllocDeviceRequest *pRequest,
     pDevEvo->gpuLogIndex = NV_INVALID_GPU_LOG_INDEX;
 
     pDevEvo->gc6Allowed = TRUE;
+
+    pDevEvo->gpuCpuTimeDiff = 0;
+    pDevEvo->gpuCpuTimeDiffRefreshTimer = NULL;
 
     nvListAppend(&pDevEvo->devListEntry, &nvEvoGlobal.devList);
 
@@ -9095,6 +9020,26 @@ NVDevEvoPtr nvAllocDevEvo(const struct NvKmsAllocDeviceRequest *pRequest,
         goto done;
     }
 
+    /*
+     *  TODO: Implement flip synchronized infoframe support for DP connector.
+     */
+    pDevEvo->supportsFlipSynchronizedInfoframes = (pDevEvo->hal->SetCoreFid != NULL);
+
+    for (NvU32 dispIndex = 0;
+         (dispIndex < pDevEvo->nDispEvo && pDevEvo->supportsFlipSynchronizedInfoframes);
+         dispIndex++)
+    {
+        const NVDispEvoRec *pDispEvo = pDevEvo->pDispEvo[dispIndex];
+        const NVConnectorEvoRec *pConnectorEvo;
+
+        FOR_ALL_EVO_CONNECTORS(pConnectorEvo, pDispEvo) {
+            if (pConnectorEvo->type != NVKMS_CONNECTOR_TYPE_HDMI) {
+                pDevEvo->supportsFlipSynchronizedInfoframes = NV_FALSE;
+                break;
+            }
+        }
+    }
+
     nvAllocFrameLocksEvo(pDevEvo);
 
     if (!pDevEvo->hal->AllocRmCtrlObject(pDevEvo)) {
@@ -9116,6 +9061,18 @@ NVDevEvoPtr nvAllocDevEvo(const struct NvKmsAllocDeviceRequest *pRequest,
         goto done;
     }
 
+    if (!nvHsAllocDevice(pDevEvo, pRequest)) {
+        status = NVKMS_ALLOC_DEVICE_STATUS_FATAL_ERROR;
+        goto done;
+    }
+
+    if (!nvAllocLutSurfacesEvo(pDevEvo)) {
+        nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
+            "Failed to allocate memory for the display color lookup table.");
+        status = NVKMS_ALLOC_DEVICE_STATUS_FATAL_ERROR;
+        goto done;
+    }
+
     nvDPSetAllowMultiStreaming(pDevEvo, TRUE /* allowMST */);
 
     /*
@@ -9133,19 +9090,7 @@ NVDevEvoPtr nvAllocDevEvo(const struct NvKmsAllocDeviceRequest *pRequest,
         goto done;
     }
 
-    if (!nvHsAllocDevice(pDevEvo, pRequest)) {
-        status = NVKMS_ALLOC_DEVICE_STATUS_FATAL_ERROR;
-        goto done;
-    }
-
-    if (!nvAllocLutSurfacesEvo(pDevEvo)) {
-        nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
-            "Failed to allocate memory for the display color lookup table.");
-        status = NVKMS_ALLOC_DEVICE_STATUS_FATAL_ERROR;
-        goto done;
-    }
-
-    if (!nvInitHdmiLibrary(pDevEvo)) {
+    if (!pDevEvo->displaylessHw && !nvInitHdmiLibrary(pDevEvo)) {
         status = NVKMS_ALLOC_DEVICE_STATUS_FATAL_ERROR;
         goto done;
     }
@@ -9154,17 +9099,7 @@ NVDevEvoPtr nvAllocDevEvo(const struct NvKmsAllocDeviceRequest *pRequest,
 
     status = NVKMS_ALLOC_DEVICE_STATUS_SUCCESS;
 
-    /*
-     * We can't allocate DIFR state if h/w doesn't support it. Only register
-     * event handlers with DIFR state.
-     */
-    pDevEvo->pDifrState = nvDIFRAllocate(pDevEvo);
-    if (pDevEvo->pDifrState) {
-        if (!nvRmRegisterDIFREventHandler(pDevEvo)) {
-            nvDIFRFree(pDevEvo->pDifrState);
-            pDevEvo->pDifrState = NULL;
-        }
-    }
+    AllocDIFRState(pDevEvo);
 
     /* fall through */
 
@@ -9185,24 +9120,16 @@ done:
 #define LOCK_TIMEOUT 5000000
 
 //
-// EvoWaitForLock()
-// Wait for raster or flip lock to complete
+// EvoWaitForRasterLock()
+// Wait for raster lock to complete
 // Note that we use pDev and subdevice here instead of pDisp since this is used
 // per-subdev in SLI (including the pDispEvo->numSubDevices > 1 case).
 //
-static NvBool EvoWaitForLock(const NVDevEvoRec *pDevEvo, const NvU32 sd,
-                             const NvU32 head, const NvU32 type,
-                             NvU64 *pStartTime)
+static NvBool EvoWaitForRasterLock(const NVDevEvoRec *pDevEvo, const NvU32 sd,
+                                   const NvU32 head, NvU64 *pStartTime)
 {
     NV5070_CTRL_CMD_GET_RG_STATUS_PARAMS status = { };
     NvU32 ret;
-
-    nvAssert(type == EVO_RASTER_LOCK || type == EVO_FLIP_LOCK);
-
-    if ((type == EVO_FLIP_LOCK) &&
-        !pDevEvo->hal->caps.supportsFlipLockRGStatus) {
-        return TRUE;
-    }
 
     status.head             = head;
     status.base.subdeviceIndex = sd;
@@ -9222,20 +9149,14 @@ static NvBool EvoWaitForLock(const NVDevEvoRec *pDevEvo, const NvU32 sd,
             return FALSE;
         }
 
-        if ((type == EVO_RASTER_LOCK) &&
-            (status.scanLocked ==
-                NV5070_CTRL_CMD_GET_RG_STATUS_SCANLOCKED_YES)) {
-            break;
-        }
-        if ((type == EVO_FLIP_LOCK) &&
-            (status.flipLocked ==
-                NV5070_CTRL_CMD_GET_RG_STATUS_FLIPLOCKED_YES)) {
+        if (status.scanLocked ==
+                NV5070_CTRL_CMD_GET_RG_STATUS_SCANLOCKED_YES) {
             break;
         }
 
         if (nvExceedsTimeoutUSec(pDevEvo, pStartTime, LOCK_TIMEOUT)) {
             nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
-                        "SLI lock timeout exceeded (type %d)", type);
+                        "SLI raster lock timeout exceeded");
             return FALSE;
         }
 
@@ -9257,11 +9178,7 @@ static void EvoUpdateHeadParams(const NVDispEvoRec *pDispEvo, NvU32 head,
 {
     NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
 
-    nvPushEvoSubDevMaskDisp(pDispEvo);
-
     pDevEvo->hal->SetHeadControl(pDevEvo, pDispEvo->displayOwner, head, updateState);
-
-    nvPopEvoSubDevMask(pDevEvo);
 }
 
 //
@@ -9305,8 +9222,7 @@ NvBool nvReadCRC32Evo(NVDispEvoPtr pDispEvo, NvU32 head,
         !nvRmAllocEvoDma(pDevEvo,
                          dma,
                          NV_DMA_EVO_NOTIFIER_SIZE - 1,
-                         DRF_DEF(OS03, _FLAGS, _TYPE, _NOTIFIER),
-                         1 << pDispEvo->displayOwner)) {
+                         DRF_DEF(OS03, _FLAGS, _TYPE, _NOTIFIER))) {
         nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
                     "CRC32 notifier DMA allocation failed");
         nvFree(dma);
@@ -9322,9 +9238,6 @@ NvBool nvReadCRC32Evo(NVDispEvoPtr pDispEvo, NvU32 head,
         res = FALSE;
         goto done;
     }
-
-    // Only set up the actual output for SLI primary.
-    nvPushEvoSubDevMask(pDevEvo, 1 << pDispEvo->displayOwner);
 
     /* CRC notifiers are similar to completion notifiers, but work slightly
      * different:
@@ -9368,7 +9281,6 @@ NvBool nvReadCRC32Evo(NVDispEvoPtr pDispEvo, NvU32 head,
                                     pTimings->protocol,
                                     pConnectorEvo->or.primary,
                                     head,
-                                    pDispEvo->displayOwner,
                                     &updateState);
 
     // This update should generate one CRC value.
@@ -9382,15 +9294,12 @@ NvBool nvReadCRC32Evo(NVDispEvoPtr pDispEvo, NvU32 head,
 
     if (!pDevEvo->hal->QueryCRC32(pDevEvo,
                                   dma,
-                                  pDispEvo->displayOwner,
                                   1,
                                   crcOut,
                                   &numCRC32) ||
         (numCRC32 == 0)) {
         nvEvoLogDev(pDevEvo, EVO_LOG_ERROR, "Failed to query all CRC32 values");
     }
-
-    nvPopEvoSubDevMask(pDevEvo);
 
 done:
     // Clean-up
@@ -9564,7 +9473,6 @@ static void DPSerializerLinkTrain(NVDispEvoPtr pDispEvo,
                                      NV0073_CTRL_DP_DATA_TARGET_SINK,
                                      dpCtrlData);
 
-        dpCtrlParams.subDeviceInstance = pDispEvo->displayOwner;
         dpCtrlParams.displayId = displayId;
         dpCtrlParams.cmd = dpCtrlCmd;
         dpCtrlParams.data = dpCtrlData;
@@ -9654,12 +9562,15 @@ NvBool nvNeedsTmoLut(NVDevEvoPtr pDevEvo,
 {
     const NvU32 win = NV_EVO_CHANNEL_MASK_WINDOW_NUMBER(pChannel->channelMask);
     const NvU32 head = pDevEvo->headForWindow[win];
-    const NvU32 sdMask = nvPeekEvoSubDevMask(pDevEvo);
-    const NvU32 sd = (sdMask == 0) ? 0 : nv_ffs(sdMask) - 1;
     const NVDispHeadStateEvoRec *pHeadState =
-        &pDevEvo->pDispEvo[sd]->headState[head];
+        &pDevEvo->pDispEvo[0]->headState[head];
     const NVEvoWindowCaps *pWinCaps =
-        &pDevEvo->gpus[sd].capabilities.window[pChannel->instance];
+        &pDevEvo->capabilities.window[pChannel->instance];
+
+    // Don't tone map if passthrough mode is enabled.
+    if (pHwState->precompColorPassthrough) {
+        return FALSE;
+    }
 
     // Don't tone map if flipped to NULL.
     if (!pHwState->pSurfaceEvo[NVKMS_LEFT]) {
@@ -9723,10 +9634,12 @@ enum nvKmsPixelDepth nvEvoDpyColorToPixelDepth(
     const NVDpyAttributeColor *pDpyColor)
 {
     switch (pDpyColor->format) {
-        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_RGB:
-        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr444:
-        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr420:
+        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB:
+        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr444:
+        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr420:
             switch (pDpyColor->bpc) {
+                case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_12:
+                    return NVKMS_PIXEL_DEPTH_36_444;
                 case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10:
                     return NVKMS_PIXEL_DEPTH_30_444;
                 case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8:
@@ -9736,9 +9649,11 @@ enum nvKmsPixelDepth nvEvoDpyColorToPixelDepth(
                     return NVKMS_PIXEL_DEPTH_18_444;
             }
             break;
-        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr422:
+        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr422:
             nvAssert(pDpyColor->bpc != NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_6);
             switch (pDpyColor->bpc) {
+                case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_12:
+                    return NVKMS_PIXEL_DEPTH_24_422;
                 case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10:
                     return NVKMS_PIXEL_DEPTH_20_422;
                 case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_6: /* fallthrough */
@@ -9799,7 +9714,7 @@ void nvEvoEnableMergeModePreModeset(NVDispEvoRec *pDispEvo,
         } else {
             pHC->clientLock = NV_EVO_RASTER_LOCK;
             pHC->clientLockPin = NV_EVO_LOCK_PIN_INTERNAL(primaryHead);
-            if (pTimings->vrr.type != NVKMS_DPY_VRR_TYPE_NONE) {
+            if (pTimings->vrr.type == NVKMS_VRR_TYPE_GAMING) {
                 pHC->clientLockoutWindow = 4;
                 pHC->useStallLockPin = TRUE;
                 pHC->stallLockPin = NV_EVO_LOCK_PIN_INTERNAL(primaryHead);
@@ -9807,7 +9722,7 @@ void nvEvoEnableMergeModePreModeset(NVDispEvoRec *pDispEvo,
                 pHC->clientLockoutWindow = 2;
             }
             pHC->crashLockUnstallMode =
-                (pTimings->vrr.type != NVKMS_DPY_VRR_TYPE_NONE);
+                (pTimings->vrr.type == NVKMS_VRR_TYPE_GAMING);
         }
 
         pHC->stereoLocked = FALSE;
@@ -9834,8 +9749,7 @@ void nvEvoEnableMergeModePostModeset(NVDispEvoRec *pDispEvo,
         nvAssert(pDispEvo->headState[head].mergeMode ==
                     NV_EVO_MERGE_MODE_SETUP);
 
-        if (!EvoWaitForLock(pDevEvo, sd, head, EVO_RASTER_LOCK,
-                            &startTime)) {
+        if (!EvoWaitForRasterLock(pDevEvo, sd, head, &startTime)) {
             nvEvoLogDispDebug(pDispEvo, EVO_LOG_ERROR, "Raster lock timeout");
             return;
         }
@@ -9915,7 +9829,7 @@ NvBool nvEvoGetSingleMergeHeadSectionHwModeTimings(
             (((pSrc->rasterSyncEnd.x + 1) % numMergeHeadSections) != 0) ||
             (((pSrc->rasterBlankEnd.x + 1) % numMergeHeadSections) != 0) ||
             (((pSrc->rasterBlankStart.x + 1) % numMergeHeadSections) != 0) ||
-            ((pSrc->pixelClock % numMergeHeadSections) != 0) ||
+            ((pSrc->pixelClockHz % numMergeHeadSections) != 0) ||
             ((pSrc->viewPort.in.width % numMergeHeadSections) != 0)) {
         return FALSE;
     }
@@ -9927,7 +9841,7 @@ NvBool nvEvoGetSingleMergeHeadSectionHwModeTimings(
     pDst->rasterBlankEnd.x /= numMergeHeadSections;
     pDst->rasterBlankStart.x /= numMergeHeadSections;
 
-    pDst->pixelClock /= numMergeHeadSections;
+    pDst->pixelClockHz /= numMergeHeadSections;
 
     pDst->viewPort.out.width /= numMergeHeadSections;
     pDst->viewPort.in.width /= numMergeHeadSections;
@@ -9940,9 +9854,8 @@ NvBool nvEvoUse2Heads1OR(const NVDpyEvoRec *pDpyEvo,
                          const struct NvKmsModeValidationParams *pParams)
 {
     const NVDispEvoRec *pDispEvo = pDpyEvo->pDispEvo;
-    const NvU32 sd = pDispEvo->displayOwner;
     const NVEvoHeadCaps *pHeadCaps =
-        &pDispEvo->pDevEvo->gpus[sd].capabilities.head[0];
+        &pDispEvo->pDevEvo->capabilities.head[0];
 
     /* The 2Heads1OR mode can not be used if GPU does not
      * support merge mode, or */
@@ -9966,14 +9879,14 @@ NvBool nvEvoUse2Heads1OR(const NVDpyEvoRec *pDpyEvo,
             ((pTimings->rasterSyncEnd.x & 1) != 1) ||
             ((pTimings->rasterBlankEnd.x & 1) != 1) ||
             ((pTimings->rasterBlankStart.x & 1) != 1) ||
-            ((pTimings->pixelClock & 1) != 0) ||
+            ((pTimings->pixelClockHz & 1) != 0) ||
             ((pTimings->viewPort.in.width & 1) != 0)) {
         return FALSE;
     }
 
     /* Use 2Heads1OR mode only if the required pixel clock is greater than the
      * maximum pixel clock support by a head. */
-    return (pTimings->pixelClock > pHeadCaps->maxPClkKHz);
+    return (pTimings->pixelClockHz > KHzToHz(pHeadCaps->maxPClkKHz));
 }
 
 NvBool nvIsLockGroupFlipLocked(const NVLockGroup *pLockGroup)
@@ -9997,11 +9910,11 @@ NvBool nvEvoIsConsoleActive(const NVDevEvoRec *pDevEvo)
      * console or the NVKMS console might be active.
      *
      * If (pDevEvo->modesetOwner != NULL) but
-     * pDevEvo->modesetOwnerChanged is TRUE, that means the modeset
+     * pDevEvo->modesetOwnerOrSubOwnerChanged is TRUE, that means the modeset
      * ownership is grabbed by the external client but it hasn't
-     * performed any modeset and the console is still active.
+     * performed any modeset and the console might still be active.
      */
-    if ((pDevEvo->modesetOwner == NULL) || pDevEvo->modesetOwnerChanged) {
+    if ((pDevEvo->modesetOwner == NULL) || pDevEvo->modesetOwnerOrSubOwnerChanged) {
         NvU32 sd;
         const NVDispEvoRec *pDispEvo;
         FOR_ALL_EVO_DISPLAYS(pDispEvo, sd, pDevEvo) {
@@ -10013,4 +9926,3 @@ NvBool nvEvoIsConsoleActive(const NVDevEvoRec *pDevEvo)
 
     return FALSE;
 }
-

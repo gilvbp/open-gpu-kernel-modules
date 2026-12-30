@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -35,12 +35,6 @@
     (NVBIT64(NvKmsSurfaceMemoryFormatRF16GF16BF16XF16) |    \
      NVBIT64(NvKmsSurfaceMemoryFormatX2B10G10R10))
 
-#define NV_EVO3_SUPPORTED_DITHERING_MODES                               \
-    ((1 << NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_MODE_AUTO)        | \
-     (1 << NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_MODE_DYNAMIC_2X2) | \
-     (1 << NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_MODE_STATIC_2X2)  | \
-     (1 << NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_MODE_TEMPORAL))
-
 #define NV_EVO3_SUPPORTED_CURSOR_COMP_BLEND_MODES              \
     ((1 << NVKMS_COMPOSITION_BLENDING_MODE_OPAQUE)                    | \
      (1 << NVKMS_COMPOSITION_BLENDING_MODE_NON_PREMULT_ALPHA)         | \
@@ -48,9 +42,17 @@
      (1 << NVKMS_COMPOSITION_BLENDING_MODE_NON_PREMULT_SURFACE_ALPHA) | \
      (1 << NVKMS_COMPOSITION_BLENDING_MODE_PREMULT_SURFACE_ALPHA))
 
-#define NV_EVO3_DEFAULT_WINDOW_USAGE_BOUNDS_C5                                     \
-    (DRF_DEF(C57D, _WINDOW_SET_WINDOW_USAGE_BOUNDS, _ILUT_ALLOWED, _TRUE)        | \
-     DRF_DEF(C57D, _WINDOW_SET_WINDOW_USAGE_BOUNDS, _TMO_LUT_ALLOWED, _TRUE))
+static inline NvU32
+nvEvoGetDefaultWindowUsageBoundsC5(const NVDevEvoRec *pDevEvo, NvU32 win)
+{
+    NvU32 bounds = DRF_DEF(C57D, _WINDOW_SET_WINDOW_USAGE_BOUNDS,
+                           _ILUT_ALLOWED, _TRUE);
+    if (pDevEvo->capabilities.window[win].tmoPresent) {
+        bounds |= DRF_DEF(C57D, _WINDOW_SET_WINDOW_USAGE_BOUNDS,
+                          _TMO_LUT_ALLOWED, _TRUE);
+    }
+    return bounds;
+}
 
 // HW supports ratio = 1, 2 (downscaling), 4 (downscaling)
 #define NUM_SCALER_RATIOS 3
@@ -72,7 +74,7 @@ struct EvoClampRangeC5 {
 };
 
 typedef void (NVEvoParseCapabilityNotifierFunc3)(NVDevEvoPtr pDevEvo,
-    NVEvoSubDevPtr pEvoSubDev, volatile const NvU32 *pCaps);
+                                                 volatile const NvU32 *pCaps);
 
 typedef NvU32 (NVEvoHwFormatFromKmsFormatFunc3)(
                    const enum NvKmsSurfaceMemoryFormat format);
@@ -128,8 +130,6 @@ nvEvoIsModePossibleC3(NVDispEvoPtr pDispEvo,
                     const NVEvoIsModePossibleDispInput *pInput,
                     NVEvoIsModePossibleDispOutput *pOutput);
 
-void nvEvoPrePostIMPC3(NVDispEvoPtr pDispEvo, NvBool isPre);
-
 void nvEvoSetNotifierC3(NVDevEvoRec *pDevEvo,
                              const NvBool notify,
                              const NvBool awaken,
@@ -148,10 +148,12 @@ NvBool nvEvoGetCapabilities3(NVDevEvoPtr pDevEvo,
                              NvU32 hwclass, size_t length);
 
 void nvEvoParseCapabilityNotifier6(NVDevEvoPtr pDevEvo,
-                                   NVEvoSubDevPtr pEvoSubDev,
                                    volatile const NvU32 *pCaps);
 
 NvU32 nvHwFormatFromKmsFormatC6(const enum NvKmsSurfaceMemoryFormat format);
+
+NvU32 nvEvoGetRasterParamsHBlankDelayC6(const NVHwModeTimingsEvo *pTimings,
+                                        const NVDscInfoEvoRec *pDscInfo);
 
 NvBool nvEvoGetCapabilitiesC6(NVDevEvoPtr pDevEvo);
 
@@ -257,7 +259,6 @@ void nvEvoSetImmPointOutC3(NVDevEvoPtr pDevEvo,
 
 NvBool nvEvoQueryHeadCRC32_C3(NVDevEvoPtr pDevEvo,
                                    NVEvoDmaPtr pDma,
-                                   NvU32 sd,
                                    NvU32 entry_count,
                                    CRC32NotifierCrcOut *crc32,
                                    NvU32 *numCRC32);
@@ -291,7 +292,7 @@ nvEvoGetWindowScalingCapsC3(const NVDevEvoRec *pDevEvo)
      * The mapping in this function can be updated if/when precomp scaling
      * support is extended to other display architectures.
      */
-    return &pDevEvo->gpus[0].capabilities.window[0].scalerCaps;
+    return &pDevEvo->capabilities.window[0].scalerCaps;
 }
 
 static inline NvU32 nvGetMaxPixelsFetchedPerLine(NvU16 inWidth,
@@ -313,5 +314,25 @@ static inline NvU32 nvGetMaxPixelsFetchedPerLine(NvU16 inWidth,
      */
     return (((inWidth + 14) * maxHDownscaleFactor + 1023) >> 10) + 8;
 }
+
+void nvEvoSendHdmiInfoFrameC8(const NVDispEvoRec *pDispEvo,
+                              const NvU32 head,
+                              const NvEvoInfoFrameTransmitControl *transmitCtrl,
+                              const NVT_INFOFRAME_HEADER *pInfoFrameHeader,
+                              const NvU32 infoFrameSize,
+                              NvBool needChecksum);
+
+void nvEvoDisableHdmiInfoFrameC8(const NVDispEvoRec *pDispEvo,
+                                 const NvU32 head,
+                                 const NvEvoInfoFrameTransmitControl *transmitCtrl,
+                                 const NvU8 nvtInfoFrameType);
+
+void nvEvoSendDpInfoFrameSdpC8(const NVDispEvoRec *pDispEvo,
+                               const NvU32 head,
+                               const NvEvoInfoFrameTransmitControl *transmitCtrl,
+                               const DPSDP_DESCRIPTOR *sdp);
+
+void nvEvoDisableAdaptiveSyncSdpC8(const NVDispEvoRec *pDispEvo,
+                                   const NvU32 head);
 
 #endif /* __NVKMS_EVO_3_H__ */

@@ -1,5 +1,5 @@
 /*******************************************************************************
-    Copyright (c) 2015-2025 NVIDIA Corporation
+    Copyright (c) 2015-2026 NVIDIA Corporation
 
     Permission is hereby granted, free of charge, to any person obtaining a copy
     of this software and associated documentation files (the "Software"), to
@@ -29,6 +29,7 @@
 #include "uvm_gpu_semaphore.h"
 #include "uvm_hal.h"
 #include "uvm_procfs.h"
+#include "uvm_devmem.h"
 #include "uvm_pmm_gpu.h"
 #include "uvm_pmm_sysmem.h"
 #include "uvm_va_space.h"
@@ -42,8 +43,12 @@
 #include "uvm_ats.h"
 #include "uvm_test.h"
 #include "uvm_conf_computing.h"
-
 #include "uvm_linux.h"
+#include "uvm_mmu.h"
+#include "uvm_kvmalloc.h"
+#if UVM_USE_DMA_IOVA_API()
+#include <linux/dma-mapping.h>
+#endif
 
 #define UVM_PROC_GPUS_PEER_DIR_NAME "peers"
 
@@ -67,6 +72,8 @@ static uvm_gpu_link_type_t get_gpu_link_type(UVM_LINK_TYPE link_type)
     switch (link_type) {
         case UVM_LINK_TYPE_PCIE:
             return UVM_GPU_LINK_PCIE;
+        case UVM_LINK_TYPE_PCIE_BAR1:
+            return UVM_GPU_LINK_PCIE_BAR1;
         case UVM_LINK_TYPE_NVLINK_1:
             return UVM_GPU_LINK_NVLINK_1;
         case UVM_LINK_TYPE_NVLINK_2:
@@ -77,6 +84,8 @@ static uvm_gpu_link_type_t get_gpu_link_type(UVM_LINK_TYPE link_type)
             return UVM_GPU_LINK_NVLINK_4;
         case UVM_LINK_TYPE_NVLINK_5:
             return UVM_GPU_LINK_NVLINK_5;
+        case UVM_LINK_TYPE_NVLINK_6:
+            return UVM_GPU_LINK_NVLINK_6;
         case UVM_LINK_TYPE_C2C:
             return UVM_GPU_LINK_C2C;
         default:
@@ -90,8 +99,14 @@ static void fill_parent_gpu_info(uvm_parent_gpu_t *parent_gpu, const UvmGpuInfo 
 
     parent_gpu->rm_info = *gpu_info;
 
+    parent_gpu->cant_access_fault_clear_register = g_uvm_global.conf_computing_enabled;
+    if (gpu_info->gpuConfComputeCaps.bmsaiEnabled)
+        parent_gpu->cant_access_fault_clear_register = true;
+
     parent_gpu->system_bus.link = get_gpu_link_type(gpu_info->sysmemLink);
     UVM_ASSERT(parent_gpu->system_bus.link != UVM_GPU_LINK_INVALID);
+
+    parent_gpu->ats_supported = gpu_info->atsSupport;
 
     parent_gpu->system_bus.link_rate_mbyte_per_s = gpu_info->sysmemLinkRateMBps;
 
@@ -105,14 +120,33 @@ static void fill_parent_gpu_info(uvm_parent_gpu_t *parent_gpu, const UvmGpuInfo 
     }
 
     parent_gpu->nvswitch_info.is_nvswitch_connected = gpu_info->connectedToSwitch;
+    parent_gpu->peer_address_info.is_nvlink_direct_connected = gpu_info->nvlDirectConnect;
 
-    // nvswitch is routed via physical pages, where the upper 13-bits of the
-    // 47-bit address space holds the routing information for each peer.
-    // Currently, this is limited to a 16GB framebuffer window size.
-    if (parent_gpu->nvswitch_info.is_nvswitch_connected) {
-        parent_gpu->nvswitch_info.fabric_memory_window_start = gpu_info->nvswitchMemoryWindowStart;
-        parent_gpu->nvswitch_info.egm_fabric_memory_window_start = gpu_info->nvswitchEgmMemoryWindowStart;
+    if (parent_gpu->peer_address_info.is_nvlink_direct_connected) {
+        parent_gpu->peer_address_info.peer_gpa_memory_window_start = gpu_info->nvlDirectConnectMemoryWindowStart;
     }
+    else if (parent_gpu->nvswitch_info.is_nvswitch_connected) {
+        // nvswitch is routed via physical pages, where the upper 13-bits of the
+        // 47-bit address space holds the routing information for each peer.
+        // Currently, this is limited to a 16GB framebuffer window size.
+        parent_gpu->nvswitch_info.fabric_memory_window_start = gpu_info->nvswitchMemoryWindowStart;
+        if (gpu_info->flaWindowForCpuMemNode.bSupported) {
+            parent_gpu->egm.fabric_memory_window_start = gpu_info->flaWindowForCpuMemNode.flaStart;
+            parent_gpu->egm.window_size = gpu_info->flaWindowForCpuMemNode.flaSize;
+        }
+        else {
+            parent_gpu->egm.fabric_memory_window_start = gpu_info->nvswitchEgmMemoryWindowStart;
+        }
+    }
+
+    parent_gpu->ats.non_pasid_ats_enabled = gpu_info->nonPasidAtsSupport;
+
+    // Non-PASID ATS cannot be disabled if present, but it implies PASID ATS
+    // support.
+    // TODO: Bug 5161018: Include integrated GPUs in the assert once they
+    // support PASID ATS.
+    if (UVM_ATS_SUPPORTED() && parent_gpu->ats.non_pasid_ats_enabled && gpu_info->systemMemoryWindowSize)
+        UVM_ASSERT(g_uvm_global.ats.supported);
 
     uvm_uuid_string(uuid_buffer, &parent_gpu->uuid);
     snprintf(parent_gpu->name,
@@ -141,7 +175,6 @@ static NV_STATUS get_gpu_caps(uvm_gpu_t *gpu)
         gpu->mem_info.numa.node_id = gpu_caps.numaNodeId;
     }
     else {
-        UVM_ASSERT(!uvm_parent_gpu_is_coherent(gpu->parent));
         gpu->mem_info.numa.node_id = NUMA_NO_NODE;
     }
 
@@ -154,6 +187,10 @@ static NV_STATUS get_gpu_caps(uvm_gpu_t *gpu)
 // The buffer management thus remains the same: DMA mapped GPA addresses can
 // be accessed by the GPU, while unmapped addresses can not and any access is
 // blocked and potentially unrecoverable to the engine that made it.
+//
+// If non-PASID ATS is supported, then we can skip this because that will handle
+// things for us instead without us having to fake it with PASID ATS. This is
+// only to enable the feature on other ATS systems.
 static int gpu_get_internal_pasid(const uvm_gpu_t *gpu)
 {
 #if UVM_ATS_SVA_SUPPORTED() && defined(NV_IOMMU_IS_DMA_DOMAIN_PRESENT)
@@ -175,13 +212,14 @@ static int gpu_get_internal_pasid(const uvm_gpu_t *gpu)
 #define UVM_INTERNAL_PASID 0
 #endif
 
-    // Enable internal ATS only if ATS is enabled in general and we are using
-    // 64kB base page size. The base page size limitation is needed to avoid
-    // GH180 MMU behaviour which does not refetch invalid 4K ATS translations
-    // on access (see bug 3949400). This also works in virtualized environments
-    // because the entire 64kB guest page has to be mapped and pinned by the
-    // hypervisor for device access.
-    if (g_uvm_global.ats.enabled && PAGE_SIZE == UVM_PAGE_SIZE_64K) {
+    // Enable internal ATS only if non-PASID ATS is disabled, but PASID ATS is
+    // enabled, and we are using 64kB base page size. The base page size
+    // limitation is needed to avoid GH180 MMU behaviour which does not refetch
+    // invalid 4K ATS translations on access (see bug 3949400). This also works
+    // in virtualized environments because the entire 64kB guest page has to be
+    // mapped and pinned by the hypervisor for device access.
+    if (!gpu->parent->ats.non_pasid_ats_enabled && g_uvm_global.ats.enabled &&
+        uvm_parent_gpu_supports_ats(gpu->parent) && PAGE_SIZE == UVM_PAGE_SIZE_64K) {
         struct device *dev = &gpu->parent->pci_dev->dev;
         struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
 
@@ -217,9 +255,8 @@ static NV_STATUS alloc_and_init_address_space(uvm_gpu_t *gpu)
     if (status != NV_OK)
         return status;
 
-    UVM_ASSERT(gpu_address_space_info.bigPageSize <= NV_U32_MAX);
+    UVM_ASSERT(gpu_address_space_info.bigPageSize == UVM_BIG_PAGE_SIZE);
 
-    gpu->big_page.internal_size = gpu_address_space_info.bigPageSize;
     gpu->time.time0_register = gpu_address_space_info.time0Offset;
     gpu->time.time1_register = gpu_address_space_info.time1Offset;
 
@@ -228,16 +265,15 @@ static NV_STATUS alloc_and_init_address_space(uvm_gpu_t *gpu)
     return NV_OK;
 }
 
-int uvm_device_p2p_static_bar(uvm_gpu_t *gpu)
+int uvm_device_p2p_static_bar(uvm_parent_gpu_t *parent_gpu)
 {
-    return nv_bar_index_to_os_bar_index(gpu->parent->pci_dev, NV_GPU_BAR_INDEX_FB);
+    return nv_bar_index_to_os_bar_index(parent_gpu->pci_dev, NV_GPU_BAR_INDEX_FB);
 }
 
 static NV_STATUS get_gpu_fb_info(uvm_gpu_t *gpu)
 {
     NV_STATUS status;
     UvmGpuFbInfo fb_info = {0};
-    unsigned long pci_bar1_addr = pci_resource_start(gpu->parent->pci_dev, uvm_device_p2p_static_bar(gpu));
 
     status = uvm_rm_locked_call(nvUvmInterfaceGetFbInfo(uvm_gpu_device_handle(gpu), &fb_info));
     if (status != NV_OK)
@@ -250,8 +286,6 @@ static NV_STATUS get_gpu_fb_info(uvm_gpu_t *gpu)
     }
 
     gpu->mem_info.max_vidmem_page_size = fb_info.maxVidmemPageSize;
-    gpu->mem_info.static_bar1_start = pci_bar1_addr + fb_info.staticBar1StartOffset;
-    gpu->mem_info.static_bar1_size = fb_info.staticBar1Size;
 
     return NV_OK;
 }
@@ -357,7 +391,7 @@ bool uvm_gpu_can_address(uvm_gpu_t *gpu, NvU64 addr, NvU64 size)
     cpu_addr_shift = uvm_cpu_num_va_bits();
     addr_shift = gpu_addr_shift;
 
-    // Pascal+ GPUs are capable of accessing kernel pointers in various modes
+    // Turing+ GPUs are capable of accessing kernel pointers in various modes
     // by applying the same upper-bit checks that x86 or ARM CPU processors do.
     // The x86 and ARM platforms use canonical form addresses. For ARM, even
     // with Top-Byte Ignore enabled, the following logic validates addresses
@@ -390,19 +424,16 @@ bool uvm_gpu_can_address(uvm_gpu_t *gpu, NvU64 addr, NvU64 size)
     //                 |VVVVVVVVVVVVVVVV|                 |VVVVVVVVVVVVVVVV|
     //               0 +----------------+               0 +----------------+
 
-    // On Pascal+ GPUs.
-    if (gpu_addr_shift > 40) {
-        // On x86, when cpu_addr_shift > gpu_addr_shift, it means the CPU uses
-        // 5-level paging and the GPU is pre-Hopper. On Pascal-Ada GPUs (49b
-        // wide VA) we set addr_shift to match a 4-level paging x86 (48b wide).
-        // See more details on uvm_parent_gpu_canonical_address(..);
-        if (cpu_addr_shift > gpu_addr_shift)
-            addr_shift = NVCPU_IS_X86_64 ? 48 : 49;
-        else if (gpu_addr_shift == 57)
-            addr_shift = gpu_addr_shift;
-        else
-            addr_shift = cpu_addr_shift;
-    }
+    // On x86 and RISCV, when cpu_addr_shift > gpu_addr_shift, it means the CPU
+    // uses 5-level paging and the GPU is pre-Hopper. On Turing-Ada GPUs (49b
+    // wide VA) we set addr_shift to match a 4-level paging x86 (48b wide).
+    // See more details on uvm_parent_gpu_canonical_address(..);
+    if (cpu_addr_shift > gpu_addr_shift)
+        addr_shift = NVCPU_IS_AARCH64 ? 49 : 48;
+    else if (gpu_addr_shift == 57)
+        addr_shift = gpu_addr_shift;
+    else
+        addr_shift = cpu_addr_shift;
 
     uvm_get_unaddressable_range(addr_shift, &max_va_lower, &min_va_upper);
 
@@ -434,14 +465,14 @@ NvU64 uvm_parent_gpu_canonical_address(uvm_parent_gpu_t *parent_gpu, NvU64 addr)
 
     // When the CPU VA width is larger than GPU's, it means that:
     // On ARM: the CPU is on LVA mode and the GPU is pre-Hopper.
-    // On x86: the CPU uses 5-level paging and the GPU is pre-Hopper.
+    // On x86 & RISCV64: the CPU uses 5-level paging and the GPU is pre-Hopper.
     // We sign-extend on the 48b on ARM and on the 47b on x86 to mirror the
     // behavior of CPUs with smaller (than GPU) VA widths.
-    gpu_addr_shift = parent_gpu->arch_hal->mmu_mode_hal(UVM_PAGE_SIZE_64K)->num_va_bits();
+    gpu_addr_shift = parent_gpu->arch_hal->mmu_mode_hal()->num_va_bits();
     cpu_addr_shift = uvm_cpu_num_va_bits();
 
     if (cpu_addr_shift > gpu_addr_shift)
-        addr_shift = NVCPU_IS_X86_64 ? 48 : 49;
+        addr_shift = NVCPU_IS_AARCH64 ? 49 : 48;
     else if (gpu_addr_shift == 57)
         addr_shift = gpu_addr_shift;
     else
@@ -449,7 +480,7 @@ NvU64 uvm_parent_gpu_canonical_address(uvm_parent_gpu_t *parent_gpu, NvU64 addr)
 
     addr = (NvU64)((NvS64)(addr << (64 - addr_shift)) >> (64 - addr_shift));
 
-    // This protection acts on when the address is not covered by the GPU's
+    // This protection acts only when the address is not covered by the GPU's
     // OOR_ADDR_CHECK. This can only happen when OOR_ADDR_CHECK is in
     // permissive (NO_CHECK) mode.
     if ((addr << (64 - gpu_addr_shift)) != (input_addr << (64 - gpu_addr_shift)))
@@ -484,7 +515,7 @@ static void gpu_info_print_ce_caps(uvm_gpu_t *gpu, struct seq_file *s)
             continue;
 
         UVM_SEQ_OR_DBG_PRINT(s, " ce %u pce mask 0x%08x grce %u shared %u sysmem read %u sysmem write %u sysmem %u "
-                             "nvlink p2p %u p2p %u secure %u\n",
+                             "nvlink p2p %u p2p %u secure %u scrub %u\n",
                              i,
                              ce_caps->cePceMask,
                              ce_caps->grce,
@@ -494,7 +525,8 @@ static void gpu_info_print_ce_caps(uvm_gpu_t *gpu, struct seq_file *s)
                              ce_caps->sysmem,
                              ce_caps->nvlinkP2p,
                              ce_caps->p2p,
-                             ce_caps->secure);
+                             ce_caps->secure,
+                             ce_caps->scrub);
     }
 
 out:
@@ -517,16 +549,18 @@ static const char *uvm_gpu_virt_type_string(UVM_VIRT_MODE virtMode)
 static const char *uvm_gpu_link_type_string(uvm_gpu_link_type_t link_type)
 {
 
-    BUILD_BUG_ON(UVM_GPU_LINK_MAX != 8);
+    BUILD_BUG_ON(UVM_GPU_LINK_MAX != 10);
 
     switch (link_type) {
         UVM_ENUM_STRING_CASE(UVM_GPU_LINK_INVALID);
         UVM_ENUM_STRING_CASE(UVM_GPU_LINK_PCIE);
+        UVM_ENUM_STRING_CASE(UVM_GPU_LINK_PCIE_BAR1);
         UVM_ENUM_STRING_CASE(UVM_GPU_LINK_NVLINK_1);
         UVM_ENUM_STRING_CASE(UVM_GPU_LINK_NVLINK_2);
         UVM_ENUM_STRING_CASE(UVM_GPU_LINK_NVLINK_3);
         UVM_ENUM_STRING_CASE(UVM_GPU_LINK_NVLINK_4);
         UVM_ENUM_STRING_CASE(UVM_GPU_LINK_NVLINK_5);
+        UVM_ENUM_STRING_CASE(UVM_GPU_LINK_NVLINK_6);
         UVM_ENUM_STRING_CASE(UVM_GPU_LINK_C2C);
         UVM_ENUM_STRING_DEFAULT();
     }
@@ -546,7 +580,8 @@ static void gpu_info_print_common(uvm_gpu_t *gpu, struct seq_file *s)
     UVM_SEQ_OR_DBG_PRINT(s, "GPU %s\n", uvm_gpu_name(gpu));
     UVM_SEQ_OR_DBG_PRINT(s, "retained_count                         %llu\n", uvm_gpu_retained_count(gpu));
     UVM_SEQ_OR_DBG_PRINT(s, "ecc                                    %s\n", gpu->ecc.enabled ? "enabled" : "disabled");
-    UVM_SEQ_OR_DBG_PRINT(s, "nvlink status and recovery             %s\n", gpu->nvlink_status.enabled ? "enabled" : "disabled");
+    UVM_SEQ_OR_DBG_PRINT(s, "nvlink status and recovery             %s\n",
+                         gpu->nvlink_status.enabled ? "enabled" : "disabled");
     if (gpu->parent->closest_cpu_numa_node == -1)
         UVM_SEQ_OR_DBG_PRINT(s, "closest_cpu_numa_node                  n/a\n");
     else
@@ -570,7 +605,7 @@ static void gpu_info_print_common(uvm_gpu_t *gpu, struct seq_file *s)
     UVM_SEQ_OR_DBG_PRINT(s, "ce_class                               0x%X\n", gpu_info->ceClass);
     UVM_SEQ_OR_DBG_PRINT(s, "virtualization_mode                    %s\n",
                          uvm_gpu_virt_type_string(gpu_info->virtMode));
-    UVM_SEQ_OR_DBG_PRINT(s, "big_page_size                          %u\n", gpu->big_page.internal_size);
+    UVM_SEQ_OR_DBG_PRINT(s, "big_page_size                          %llu\n", UVM_BIG_PAGE_SIZE);
     UVM_SEQ_OR_DBG_PRINT(s, "rm_va_base                             0x%llx\n", gpu->parent->rm_va_base);
     UVM_SEQ_OR_DBG_PRINT(s, "rm_va_size                             0x%llx\n", gpu->parent->rm_va_size);
     UVM_SEQ_OR_DBG_PRINT(s, "vidmem_start                           %llu (%llu MBs)\n",
@@ -650,14 +685,14 @@ static void gpu_info_print_common(uvm_gpu_t *gpu, struct seq_file *s)
                                      gpu->parent->isr.access_counters[i].stats.cpu_exec_count[cpu]);
             }
             UVM_SEQ_OR_DBG_PRINT(s, "  access_counters_buffer_entries       %u\n",
-                                 gpu->parent->access_counter_buffer[i].max_notifications);
+                                 gpu->parent->access_counters.buffer[i].max_notifications);
             UVM_SEQ_OR_DBG_PRINT(s, "  access_counters_cached_get           %u\n",
-                                 gpu->parent->access_counter_buffer[i].cached_get);
+                                 gpu->parent->access_counters.buffer[i].cached_get);
             UVM_SEQ_OR_DBG_PRINT(s, "  access_counters_cached_put           %u\n",
-                                 gpu->parent->access_counter_buffer[i].cached_put);
+                                 gpu->parent->access_counters.buffer[i].cached_put);
 
-            get = UVM_GPU_READ_ONCE(*gpu->parent->access_counter_buffer[i].rm_info.pAccessCntrBufferGet);
-            put = UVM_GPU_READ_ONCE(*gpu->parent->access_counter_buffer[i].rm_info.pAccessCntrBufferPut);
+            get = UVM_GPU_READ_ONCE(*gpu->parent->access_counters.buffer[i].rm_info.pAccessCntrBufferGet);
+            put = UVM_GPU_READ_ONCE(*gpu->parent->access_counters.buffer[i].rm_info.pAccessCntrBufferPut);
 
             UVM_SEQ_OR_DBG_PRINT(s, "  access_counters_get                  %u\n", get);
             UVM_SEQ_OR_DBG_PRINT(s, "  access_counters_put                  %u\n", put);
@@ -679,6 +714,7 @@ static void gpu_info_print_common(uvm_gpu_t *gpu, struct seq_file *s)
                          mapped_cpu_pages_size / (1024u * 1024u));
 
     gpu_info_print_ce_caps(gpu, s);
+    uvm_gpu_print_ce_mapping(gpu, s);
 
     if (g_uvm_global.conf_computing_enabled) {
         UVM_SEQ_OR_DBG_PRINT(s, "dma_buffer_pool_num_buffers             %lu\n",
@@ -750,10 +786,10 @@ static void gpu_access_counters_print_common(uvm_parent_gpu_t *parent_gpu, struc
     UVM_ASSERT(uvm_procfs_is_debug_enabled());
 
     // procfs_files are created before gpu_init_isr, we need to check if the
-    // access_counter_buffer is allocated.
-    if (parent_gpu->access_counter_buffer) {
+    // access_counters.buffer is allocated.
+    if (parent_gpu->access_counters.buffer) {
         for (i = 0; i < parent_gpu->rm_info.accessCntrBufferCount; i++) {
-            uvm_access_counter_buffer_t *access_counters = &parent_gpu->access_counter_buffer[i];
+            uvm_access_counter_buffer_t *access_counters = &parent_gpu->access_counters.buffer[i];
 
             num_pages_out = atomic64_read(&access_counters->stats.num_pages_out);
             num_pages_in = atomic64_read(&access_counters->stats.num_pages_in);
@@ -868,6 +904,19 @@ static uvm_aperture_t parent_gpu_peer_aperture(uvm_parent_gpu_t *local,
         peer_index = 0;
     else
         peer_index = 1;
+
+    if (parent_peer_caps->link_type == UVM_GPU_LINK_PCIE_BAR1) {
+        // UVM_APERTURE_SYS can be used if either the local (accessing) GPU
+        // _DOES NOT_ use PCIE atomics, or the remote (owning) GPU _DOES_
+        // accept PCIE atomics. Moreover, the bus topology needs to support
+        // routing of PCIe atomics between the devices.
+        //
+        // If either of the above conditions is not met we need to use
+        // UVM_APERTURE_SYS_NON_COHERENT to prevent use of PCIe atomics.
+        // RM provides the consolidated information in P2P properties.
+        const bool enable_atomics = parent_peer_caps->bar1_p2p_pcie_atomics_enabled[peer_index];
+        return enable_atomics ? UVM_APERTURE_SYS : UVM_APERTURE_SYS_NON_COHERENT;
+    }
 
     return UVM_APERTURE_PEER(parent_peer_caps->peer_ids[peer_index]);
 }
@@ -1148,6 +1197,22 @@ static void deinit_semaphore_pools(uvm_gpu_t *gpu)
     uvm_gpu_semaphore_pool_destroy(gpu->secure_semaphore_pool);
 }
 
+static void init_access_counters_serialize_clear_tracker(uvm_parent_gpu_t *parent)
+{
+    NvU32 i;
+
+    for (i = 0; i < UVM_ACCESS_COUNTER_CLEAR_OP_COUNT; i++)
+        uvm_tracker_init(&parent->access_counters.serialize_clear_tracker[i]);
+}
+
+static void deinit_access_counters_serialize_clear_tracker(uvm_parent_gpu_t *parent)
+{
+    NvU32 i;
+
+    for (i = 0; i < UVM_ACCESS_COUNTER_CLEAR_OP_COUNT; i++)
+        uvm_tracker_deinit(&parent->access_counters.serialize_clear_tracker[i]);
+}
+
 static NV_STATUS find_unused_gpu_id(uvm_parent_gpu_t *parent_gpu, uvm_gpu_id_t *out_id)
 {
     NvU32 i;
@@ -1193,13 +1258,18 @@ static NV_STATUS alloc_parent_gpu(const NvProcessorUuid *gpu_uuid,
     uvm_uuid_copy(&parent_gpu->uuid, gpu_uuid);
     uvm_sema_init(&parent_gpu->isr.replayable_faults.service_lock, 1, UVM_LOCK_ORDER_ISR);
     uvm_sema_init(&parent_gpu->isr.non_replayable_faults.service_lock, 1, UVM_LOCK_ORDER_ISR);
-    uvm_mutex_init(&parent_gpu->access_counters_enablement_lock, UVM_LOCK_ORDER_ACCESS_COUNTERS);
-    uvm_mutex_init(&parent_gpu->access_counters_clear_tracker_lock, UVM_LOCK_ACCESS_COUNTERS_CLEAR_OPS);
-    uvm_tracker_init(&parent_gpu->access_counters_clear_tracker);
+    uvm_mutex_init(&parent_gpu->access_counters.enablement_lock, UVM_LOCK_ORDER_ACCESS_COUNTERS);
+    uvm_mutex_init(&parent_gpu->access_counters.clear_tracker_lock, UVM_LOCK_ACCESS_COUNTERS_CLEAR_OPS);
+    uvm_mutex_init(&parent_gpu->access_counters.serialize_clear_lock, UVM_LOCK_ACCESS_COUNTERS_CLEAR_OPS);
+    uvm_tracker_init(&parent_gpu->access_counters.clear_tracker);
+    init_access_counters_serialize_clear_tracker(parent_gpu);
     uvm_spin_lock_irqsave_init(&parent_gpu->isr.interrupts_lock, UVM_LOCK_ORDER_LEAF);
     uvm_spin_lock_init(&parent_gpu->instance_ptr_table_lock, UVM_LOCK_ORDER_LEAF);
     uvm_rb_tree_init(&parent_gpu->instance_ptr_table);
     uvm_rb_tree_init(&parent_gpu->tsg_table);
+
+    if (uvm_enable_builtin_tests)
+        INIT_LIST_HEAD(&parent_gpu->test.dead_channels);
 
     // TODO: Bug 3881835: revisit whether to use nv_kthread_q_t or workqueue.
     status = errno_to_nv_status(nv_kthread_q_init(&parent_gpu->lazy_free_q, "vidmem lazy free"));
@@ -1213,7 +1283,8 @@ static NV_STATUS alloc_parent_gpu(const NvProcessorUuid *gpu_uuid,
     return NV_OK;
 
 cleanup:
-    uvm_tracker_deinit(&parent_gpu->access_counters_clear_tracker);
+    uvm_tracker_deinit(&parent_gpu->access_counters.clear_tracker);
+    deinit_access_counters_serialize_clear_tracker(parent_gpu);
     uvm_kvfree(parent_gpu);
 
     return status;
@@ -1256,7 +1327,6 @@ static NV_STATUS configure_address_space(uvm_gpu_t *gpu)
     status = uvm_page_tree_init(gpu,
                                 NULL,
                                 UVM_PAGE_TREE_TYPE_KERNEL,
-                                gpu->big_page.internal_size,
                                 uvm_get_page_tree_location(gpu),
                                 &gpu->address_space_tree);
     if (status != NV_OK) {
@@ -1299,6 +1369,7 @@ static NV_STATUS configure_address_space(uvm_gpu_t *gpu)
         return status;
     }
 
+    // The aperture here refers to sysmem, which only uses UVM_APERTURE_SYS
     if (tree_alloc->addr.aperture == UVM_APERTURE_SYS)
         gpu->address_space_tree.pdb_rm_dma_address = uvm_gpu_phys_address(UVM_APERTURE_SYS, dma_address);
 
@@ -1385,6 +1456,7 @@ NV_STATUS uvm_gpu_check_nvlink_error(uvm_gpu_t *gpu)
 
     return NV_OK;
 }
+
 static NV_STATUS init_parent_gpu(uvm_parent_gpu_t *parent_gpu,
                                  const NvProcessorUuid *gpu_uuid,
                                  const UvmGpuInfo *gpu_info,
@@ -1411,17 +1483,39 @@ static NV_STATUS init_parent_gpu(uvm_parent_gpu_t *parent_gpu,
     parent_gpu->closest_cpu_numa_node = dev_to_node(&parent_gpu->pci_dev->dev);
     parent_gpu->dma_addressable_start = gpu_platform_info->dma_addressable_start;
     parent_gpu->dma_addressable_limit = gpu_platform_info->dma_addressable_limit;
-    parent_gpu->egm.enabled = gpu_info->egmEnabled;
+    // RM considers gpu_info->egmEnabled as "legacy" EGM and FLA EGM as
+    // EGM over FLA. Therefore, the two settings are mutually exclusive.
+    // However, it would make it easier for us to gate EGM (both styles)
+    // using a single variable.
+    UVM_ASSERT(!(gpu_info->egmEnabled && gpu_info->flaWindowForCpuMemNode.bSupported));
+    parent_gpu->egm.enabled = gpu_info->egmEnabled || gpu_info->flaWindowForCpuMemNode.bSupported;
     parent_gpu->egm.local_peer_id = gpu_info->egmPeerId;
-    parent_gpu->egm.base_address = gpu_info->egmBaseAddr;
+    parent_gpu->egm.legacy = !gpu_info->flaWindowForCpuMemNode.bSupported;
+    if (!parent_gpu->egm.legacy) {
+        UVM_ASSERT(parent_gpu->rm_info.gpuArch >= NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_GR100);
+        parent_gpu->egm.base_address = gpu_info->flaWindowForCpuMemNode.dmaAddrBase;
+        parent_gpu->egm.identity_iommu = gpu_info->flaWindowForCpuMemNode.bIdentityDmaMap;
+    }
+    else {
+        parent_gpu->egm.base_address = gpu_info->egmBaseAddr;
+    }
+
     parent_gpu->access_counters_supported = (gpu_info->accessCntrBufferCount != 0);
 
     status = uvm_rm_locked_call(nvUvmInterfaceGetFbInfo(parent_gpu->rm_device, &fb_info));
     if (status != NV_OK)
         return status;
 
-    if (!fb_info.bZeroFb)
+    if (!fb_info.bZeroFb) {
+        unsigned long pci_bar1_addr = pci_resource_start(parent_gpu->pci_dev, uvm_device_p2p_static_bar(parent_gpu));
+
         parent_gpu->max_allocatable_address = fb_info.maxAllocatableAddress;
+        parent_gpu->static_bar1_start = pci_bar1_addr + fb_info.staticBar1StartOffset;
+        parent_gpu->static_bar1_size = fb_info.staticBar1Size;
+        parent_gpu->static_bar1_write_combined = fb_info.bStaticBar1WriteCombined;
+    }
+
+    parent_gpu->cdmm_enabled = gpu_info->cdmmEnabled;
 
     parent_gpu->virt_mode = gpu_info->virtMode;
     if (parent_gpu->virt_mode == UVM_VIRT_MODE_LEGACY) {
@@ -1451,18 +1545,16 @@ static NV_STATUS init_parent_gpu(uvm_parent_gpu_t *parent_gpu,
 
     uvm_hal_init_properties(parent_gpu);
 
+    // On SoCs which are not NUMA aware use the linux kernel's fake NUMA node.
+    if (parent_gpu->is_integrated_gpu && parent_gpu->closest_cpu_numa_node == -1) {
+        UVM_ASSERT(num_possible_nodes() == 1);
+        parent_gpu->closest_cpu_numa_node = numa_mem_id();
+    }
+
     UVM_ASSERT(!parent_gpu->rm_info.smcEnabled || parent_gpu->smc.supported);
     parent_gpu->smc.enabled = !!parent_gpu->rm_info.smcEnabled;
 
     uvm_mmu_init_gpu_chunk_sizes(parent_gpu);
-
-    status = uvm_pmm_devmem_init(parent_gpu);
-    if (status != NV_OK) {
-        UVM_ERR_PRINT("failed to intialize device private memory: %s, GPU %s\n",
-                      nvstatusToString(status),
-                      uvm_parent_gpu_name(parent_gpu));
-        return status;
-    }
 
     status = uvm_ats_add_gpu(parent_gpu);
     if (status != NV_OK) {
@@ -1558,7 +1650,9 @@ static NV_STATUS init_gpu(uvm_gpu_t *gpu, const UvmGpuInfo *gpu_info)
 
     status = get_gpu_nvlink_info(gpu);
     if (status != NV_OK) {
-        UVM_ERR_PRINT("Failed to get GPU NVLINK RECOVERY info: %s, GPU %s\n", nvstatusToString(status), uvm_gpu_name(gpu));
+        UVM_ERR_PRINT("Failed to get GPU NVLINK RECOVERY info: %s, GPU %s\n",
+                      nvstatusToString(status),
+                      uvm_gpu_name(gpu));
         return status;
     }
 
@@ -1568,13 +1662,7 @@ static NV_STATUS init_gpu(uvm_gpu_t *gpu, const UvmGpuInfo *gpu_info)
         return status;
     }
 
-    status = uvm_pmm_sysmem_mappings_init(gpu, &gpu->pmm_reverse_sysmem_mappings);
-    if (status != NV_OK) {
-        UVM_ERR_PRINT("CPU PMM MMIO initialization failed: %s, GPU %s\n", nvstatusToString(status), uvm_gpu_name(gpu));
-        return status;
-    }
-
-    uvm_pmm_gpu_device_p2p_init(gpu);
+    uvm_mutex_init(&gpu->device_p2p_lock, UVM_LOCK_ORDER_GLOBAL);
 
     status = init_semaphore_pools(gpu);
     if (status != NV_OK) {
@@ -1658,14 +1746,33 @@ static void sync_parent_gpu_trackers(uvm_parent_gpu_t *parent_gpu,
     }
 
     // Sync the access counter clear tracker too.
-    if (parent_gpu->access_counters_supported && parent_gpu->access_counter_buffer) {
-        uvm_mutex_lock(&parent_gpu->access_counters_clear_tracker_lock);
-        status = uvm_tracker_wait(&parent_gpu->access_counters_clear_tracker);
-        uvm_mutex_unlock(&parent_gpu->access_counters_clear_tracker_lock);
+    if (parent_gpu->access_counters_supported && parent_gpu->access_counters.buffer) {
+        uvm_mutex_lock(&parent_gpu->access_counters.clear_tracker_lock);
+        status = uvm_tracker_wait(&parent_gpu->access_counters.clear_tracker);
+        uvm_mutex_unlock(&parent_gpu->access_counters.clear_tracker_lock);
 
         if (status != NV_OK)
             UVM_ASSERT(status == uvm_global_get_status());
+
+        if (parent_gpu->access_counters_serialize_clear_ops_by_type) {
+            uvm_access_counter_clear_op_t op;
+            uvm_mutex_lock(&parent_gpu->access_counters.serialize_clear_lock);
+            for (op = 0; op < UVM_ACCESS_COUNTER_CLEAR_OP_COUNT; op++) {
+                status = uvm_tracker_wait(&parent_gpu->access_counters.serialize_clear_tracker[op]);
+
+                if (status != NV_OK)
+                    UVM_ASSERT(status == uvm_global_get_status());
+            }
+            uvm_mutex_unlock(&parent_gpu->access_counters.serialize_clear_lock);
+        }
     }
+}
+
+void uvm_parent_gpu_sync_trackers(uvm_parent_gpu_t *parent_gpu)
+{
+    sync_parent_gpu_trackers(parent_gpu,
+                             parent_gpu->isr.replayable_faults.handling,
+                             parent_gpu->isr.non_replayable_faults.handling);
 }
 
 // Remove all references the given GPU has to other GPUs, since one of those
@@ -1673,9 +1780,7 @@ static void sync_parent_gpu_trackers(uvm_parent_gpu_t *parent_gpu,
 // trackers contained by this GPU.
 static void remove_gpus_from_gpu(uvm_gpu_t *gpu)
 {
-    sync_parent_gpu_trackers(gpu->parent,
-                             gpu->parent->isr.replayable_faults.handling,
-                             gpu->parent->isr.non_replayable_faults.handling);
+    uvm_parent_gpu_sync_trackers(gpu->parent);
 
     // Sync all trackers in PMM
     uvm_pmm_gpu_sync(&gpu->pmm);
@@ -1685,7 +1790,7 @@ static void remove_gpus_from_gpu(uvm_gpu_t *gpu)
 }
 
 // Remove all references to the given GPU from its parent, since it is being
-// removed.  This involves waiting for any unfinished trackers contained
+// removed. This involves waiting for any unfinished trackers contained
 // by the parent GPU.
 static void remove_gpu_from_parent_gpu(uvm_gpu_t *gpu)
 {
@@ -1708,7 +1813,9 @@ static void deinit_parent_gpu(uvm_parent_gpu_t *parent_gpu)
     // Return ownership to RM
     uvm_parent_gpu_deinit_isr(parent_gpu);
 
-    uvm_pmm_devmem_deinit(parent_gpu);
+    uvm_devmem_device_p2p_deinit(parent_gpu);
+
+    uvm_devmem_deinit(parent_gpu);
     uvm_ats_remove_gpu(parent_gpu);
 
     UVM_ASSERT(atomic64_read(&parent_gpu->mapped_cpu_pages_size) == 0);
@@ -1763,10 +1870,6 @@ static void deinit_gpu(uvm_gpu_t *gpu)
 
     deinit_semaphore_pools(gpu);
 
-    uvm_pmm_gpu_device_p2p_deinit(gpu);
-
-    uvm_pmm_sysmem_mappings_deinit(&gpu->pmm_reverse_sysmem_mappings);
-
     uvm_pmm_gpu_deinit(&gpu->pmm);
 
     if (gpu->rm_address_space != 0)
@@ -1797,7 +1900,8 @@ static void uvm_parent_gpu_destroy(nv_kref_t *nv_kref)
     for_each_sub_processor_index(sub_processor_index)
         UVM_ASSERT(!parent_gpu->gpus[sub_processor_index]);
 
-    uvm_tracker_deinit(&parent_gpu->access_counters_clear_tracker);
+    uvm_tracker_deinit(&parent_gpu->access_counters.clear_tracker);
+    deinit_access_counters_serialize_clear_tracker(parent_gpu);
 
     uvm_kvfree(parent_gpu);
 }
@@ -1863,7 +1967,9 @@ static void update_stats_parent_gpu_fault_instance(uvm_parent_gpu_t *parent_gpu,
     ++parent_gpu->stats.num_replayable_faults;
 }
 
-static void update_stats_fault_cb(uvm_perf_event_t event_id, uvm_perf_event_data_t *event_data)
+static void update_stats_fault_cb(uvm_va_space_t *va_space,
+                                  uvm_perf_event_t event_id,
+                                  uvm_perf_event_data_t *event_data)
 {
     uvm_parent_gpu_t *parent_gpu;
     const uvm_fault_buffer_entry_t *fault_entry, *fault_instance;
@@ -1888,7 +1994,9 @@ static void update_stats_fault_cb(uvm_perf_event_t event_id, uvm_perf_event_data
         update_stats_parent_gpu_fault_instance(parent_gpu, fault_instance, event_data->fault.gpu.is_duplicate);
 }
 
-static void update_stats_migration_cb(uvm_perf_event_t event_id, uvm_perf_event_data_t *event_data)
+static void update_stats_migration_cb(uvm_va_space_t *va_space,
+                                      uvm_perf_event_t event_id,
+                                      uvm_perf_event_data_t *event_data)
 {
     uvm_gpu_t *gpu_dst = NULL;
     uvm_gpu_t *gpu_src = NULL;
@@ -1910,11 +2018,11 @@ static void update_stats_migration_cb(uvm_perf_event_t event_id, uvm_perf_event_
 
     // Page prefetching is also triggered by faults
     is_replayable_fault =
-        event_data->migration.make_resident_context->cause == UVM_MAKE_RESIDENT_CAUSE_REPLAYABLE_FAULT;
+        event_data->migration.cause == UVM_MAKE_RESIDENT_CAUSE_REPLAYABLE_FAULT;
     is_non_replayable_fault =
-        event_data->migration.make_resident_context->cause == UVM_MAKE_RESIDENT_CAUSE_NON_REPLAYABLE_FAULT;
+        event_data->migration.cause == UVM_MAKE_RESIDENT_CAUSE_NON_REPLAYABLE_FAULT;
     is_access_counter =
-        event_data->migration.make_resident_context->cause == UVM_MAKE_RESIDENT_CAUSE_ACCESS_COUNTER;
+        event_data->migration.cause == UVM_MAKE_RESIDENT_CAUSE_ACCESS_COUNTER;
 
     pages = event_data->migration.bytes / PAGE_SIZE;
     UVM_ASSERT(event_data->migration.bytes % PAGE_SIZE == 0);
@@ -1929,8 +2037,8 @@ static void update_stats_migration_cb(uvm_perf_event_t event_id, uvm_perf_event_
             atomic64_add(pages, &gpu_dst->parent->fault_buffer.non_replayable.stats.num_pages_in);
         }
         else if (is_access_counter) {
-            NvU32 index = event_data->migration.make_resident_context->access_counters_buffer_index;
-            atomic64_add(pages, &gpu_dst->parent->access_counter_buffer[index].stats.num_pages_in);
+            NvU32 index = event_data->migration.access_counters_buffer_index;
+            atomic64_add(pages, &gpu_dst->parent->access_counters.buffer[index].stats.num_pages_in);
         }
     }
     if (gpu_src) {
@@ -1942,8 +2050,8 @@ static void update_stats_migration_cb(uvm_perf_event_t event_id, uvm_perf_event_
             atomic64_add(pages, &gpu_src->parent->fault_buffer.non_replayable.stats.num_pages_out);
         }
         else if (is_access_counter) {
-            NvU32 index = event_data->migration.make_resident_context->access_counters_buffer_index;
-            atomic64_add(pages, &gpu_src->parent->access_counter_buffer[index].stats.num_pages_out);
+            NvU32 index = event_data->migration.access_counters_buffer_index;
+            atomic64_add(pages, &gpu_src->parent->access_counters.buffer[index].stats.num_pages_out);
         }
     }
 }
@@ -2084,6 +2192,25 @@ bool uvm_parent_gpus_are_nvswitch_connected(const uvm_parent_gpu_t *parent_gpu0,
     return false;
 }
 
+bool uvm_parent_gpus_are_bar1_peers(const uvm_parent_gpu_t *parent_gpu0, const uvm_parent_gpu_t *parent_gpu1)
+{
+    if (parent_gpu0 != parent_gpu1)
+        return parent_gpu_peer_caps(parent_gpu0, parent_gpu1)->link_type == UVM_GPU_LINK_PCIE_BAR1;
+
+    return false;
+}
+
+bool uvm_parent_gpus_are_nvlink_direct_connected(const uvm_parent_gpu_t *parent_gpu0,
+                                                 const uvm_parent_gpu_t *parent_gpu1)
+{
+    if (parent_gpu0 != parent_gpu1 &&
+        parent_gpu0->peer_address_info.is_nvlink_direct_connected &&
+        parent_gpu1->peer_address_info.is_nvlink_direct_connected)
+        return true;
+
+    return false;
+}
+
 NV_STATUS uvm_gpu_check_ecc_error_no_rm(uvm_gpu_t *gpu)
 {
     // We may need to call service_interrupts() which cannot be done in the top
@@ -2109,7 +2236,7 @@ NV_STATUS uvm_gpu_check_ecc_error_no_rm(uvm_gpu_t *gpu)
     // interrupt that might indicate one. We might get false positives because
     // the interrupt bits we read are not ECC-specific. They're just the
     // top-level bits for any interrupt on all engines which support ECC. On
-    // Pascal for example, RM returns us a mask with the bits for GR, L2, and
+    // Turing for example, RM returns us a mask with the bits for GR, L2, and
     // FB, because any of those might raise an ECC interrupt. So if they're set
     // we have to ask RM to check whether it was really an ECC error (and a
     // double-bit ECC error at that), in which case it sets the notifier.
@@ -2364,20 +2491,38 @@ static NV_STATUS parent_peers_init(uvm_parent_gpu_t *parent_gpu0,
     parent_peer_caps->link_type = link_type;
     parent_peer_caps->total_link_line_rate_mbyte_per_s = p2p_caps_params.totalLinkLineRateMBps;
 
-    if (parent_gpu0->egm.enabled || parent_gpu1->egm.enabled)
+    if (uvm_parent_gpu_egm_enabled(parent_gpu0) || uvm_parent_gpu_egm_enabled(parent_gpu1))
         UVM_ASSERT(parent_peer_caps->link_type >= UVM_GPU_LINK_NVLINK_2);
 
     // Initialize peer ids and establish peer mappings
     // Peer id from min(gpu_id0, gpu_id1) -> max(gpu_id0, gpu_id1)
     parent_peer_caps->peer_ids[0] = p2p_caps_params.peerIds[0];
-    parent_peer_caps->egm_peer_ids[0] = p2p_caps_params.egmPeerIds[0];
-
-    // Peer id from max(gpu_id0, gpu_id1) -> min(gpu_id0, gpu_id1)
     parent_peer_caps->peer_ids[1] = p2p_caps_params.peerIds[1];
-    parent_peer_caps->egm_peer_ids[1] = p2p_caps_params.egmPeerIds[1];
+
+    // RM does not set egmPeerIds for Rubin+ where the EGM carveout is no
+    // longer supported. Intead, it uses the normal peer IDs for FLA EGM.
+    if (!uvm_parent_gpu_egm_is_legacy(parent_gpu0) || !uvm_parent_gpu_egm_is_legacy(parent_gpu1)) {
+        parent_peer_caps->egm_peer_ids[0] = parent_peer_caps->peer_ids[0];
+        parent_peer_caps->egm_peer_ids[1] = parent_peer_caps->peer_ids[1];
+    }
+    else {
+        parent_peer_caps->egm_peer_ids[0] = p2p_caps_params.egmPeerIds[0];
+        parent_peer_caps->egm_peer_ids[1] = p2p_caps_params.egmPeerIds[1];
+    }
 
     parent_peer_caps->optimalNvlinkWriteCEs[0] = p2p_caps_params.optimalNvlinkWriteCEs[0];
     parent_peer_caps->optimalNvlinkWriteCEs[1] = p2p_caps_params.optimalNvlinkWriteCEs[1];
+
+    // Set IOMMU/DMA mappings for bar1 p2p
+    parent_peer_caps->bar1_p2p_dma_base_address[0] = p2p_caps_params.bar1DmaAddress[0];
+    parent_peer_caps->bar1_p2p_dma_base_address[1] = p2p_caps_params.bar1DmaAddress[1];
+    parent_peer_caps->bar1_p2p_dma_size[0] = p2p_caps_params.bar1DmaSize[0];
+    parent_peer_caps->bar1_p2p_dma_size[1] = p2p_caps_params.bar1DmaSize[1];
+    parent_peer_caps->bar1_p2p_pcie_atomics_enabled[0] = p2p_caps_params.bar1PcieAtomics[0];
+    parent_peer_caps->bar1_p2p_pcie_atomics_enabled[1] = p2p_caps_params.bar1PcieAtomics[1];
+
+    if (parent_peer_caps->bar1_p2p_dma_size[0] || parent_peer_caps->bar1_p2p_dma_size[1])
+        UVM_ASSERT(link_type == UVM_GPU_LINK_PCIE_BAR1);
 
     return NV_OK;
 
@@ -2523,7 +2668,7 @@ static void peers_release(uvm_gpu_t *gpu0, uvm_gpu_t *gpu1)
         peers_destroy(gpu0, gpu1, peer_caps);
 }
 
-static void parent_peers_destroy_nvlink(uvm_parent_gpu_t *parent_gpu)
+static void parent_peers_destroy_static_link(uvm_parent_gpu_t *parent_gpu)
 {
     uvm_parent_gpu_t *other_parent_gpu;
 
@@ -2545,7 +2690,7 @@ static void parent_peers_destroy_nvlink(uvm_parent_gpu_t *parent_gpu)
     }
 }
 
-static NV_STATUS parent_peers_discover_nvlink(uvm_parent_gpu_t *parent_gpu)
+static NV_STATUS parent_peers_discover_static_link(uvm_parent_gpu_t *parent_gpu)
 {
     uvm_parent_gpu_t *other_parent_gpu;
     NV_STATUS status;
@@ -2577,12 +2722,12 @@ static NV_STATUS parent_peers_discover_nvlink(uvm_parent_gpu_t *parent_gpu)
     return NV_OK;
 
 cleanup:
-    parent_peers_destroy_nvlink(parent_gpu);
+    parent_peers_destroy_static_link(parent_gpu);
 
     return status;
 }
 
-static void peers_destroy_nvlink(uvm_gpu_t *gpu)
+static void peers_destroy_static_link(uvm_gpu_t *gpu)
 {
     uvm_parent_gpu_t *other_parent_gpu;
     uvm_parent_gpu_t *parent_gpu;
@@ -2616,7 +2761,7 @@ static void peers_destroy_nvlink(uvm_gpu_t *gpu)
     }
 }
 
-static NV_STATUS peers_discover_nvlink(uvm_gpu_t *gpu)
+static NV_STATUS peers_discover_static_link(uvm_gpu_t *gpu)
 {
     uvm_parent_gpu_t *parent_gpu = gpu->parent;
     uvm_parent_gpu_t *other_parent_gpu;
@@ -2648,7 +2793,30 @@ static NV_STATUS peers_discover_nvlink(uvm_gpu_t *gpu)
     return NV_OK;
 
 cleanup:
-    peers_destroy_nvlink(gpu);
+    peers_destroy_static_link(gpu);
+
+    return status;
+}
+
+static NV_STATUS parent_gpu_init_access_bits(uvm_parent_gpu_t *parent_gpu)
+{
+    UVM_ASSERT(parent_gpu->vab_info.accessBitsBufferHandle == 0);
+    return uvm_rm_locked_call(nvUvmInterfaceAccessBitsBufAlloc(parent_gpu->rm_device, &parent_gpu->vab_info));
+}
+
+static NV_STATUS parent_gpu_update_access_bits(uvm_parent_gpu_t *parent_gpu, UVM_ACCESS_BITS_DUMP_MODE mode)
+{
+    return nvUvmInterfaceAccessBitsDump(parent_gpu->rm_device, &parent_gpu->vab_info, mode);
+}
+
+static NV_STATUS parent_gpu_deinit_access_bits(uvm_parent_gpu_t *parent_gpu)
+{
+    NV_STATUS status = NV_OK;
+
+    if (parent_gpu->vab_info.accessBitsBufferHandle) {
+        status =  uvm_rm_locked_call(nvUvmInterfaceAccessBitsBufFree(parent_gpu->rm_device, &parent_gpu->vab_info));
+        parent_gpu->vab_info.accessBitsBufferHandle = 0;
+    }
 
     return status;
 }
@@ -2660,6 +2828,7 @@ static void remove_gpu(uvm_gpu_t *gpu)
     NvU32 sub_processor_index;
     uvm_parent_gpu_t *parent_gpu;
     bool free_parent;
+    NV_STATUS status;
 
     uvm_assert_mutex_locked(&g_uvm_global.global_lock);
 
@@ -2676,12 +2845,17 @@ static void remove_gpu(uvm_gpu_t *gpu)
 
     free_parent = (parent_gpu->num_retained_gpus == 0);
 
+    if (free_parent && parent_gpu->access_bits_supported) {
+        status = parent_gpu_deinit_access_bits(parent_gpu);
+        UVM_ASSERT(status == NV_OK);
+    }
+
     // NVLINK peers must be removed and the relevant access counter buffers must
     // be flushed before removing this GPU from the global table.
-    peers_destroy_nvlink(gpu);
+    peers_destroy_static_link(gpu);
 
     if (free_parent)
-        parent_peers_destroy_nvlink(parent_gpu);
+        parent_peers_destroy_static_link(parent_gpu);
 
     // uvm_mem_free and other uvm_mem APIs invoked by the Confidential Compute
     // deinitialization must be called before the GPU is removed from the global
@@ -2733,6 +2907,7 @@ static NV_STATUS add_gpu(const NvProcessorUuid *gpu_uuid,
                          const UvmGpuPlatformInfo *gpu_platform_info,
                          uvm_parent_gpu_t *parent_gpu,
                          const uvm_test_parent_gpu_inject_error_t *parent_gpu_error,
+                         bool enable_devmem,
                          uvm_gpu_t **gpu_out)
 {
     NV_STATUS status;
@@ -2747,7 +2922,7 @@ static NV_STATUS add_gpu(const NvProcessorUuid *gpu_uuid,
             return status;
 
         if (uvm_enable_builtin_tests)
-            parent_gpu->test = *parent_gpu_error;
+            parent_gpu->test.inject_error = *parent_gpu_error;
     }
 
     gpu = alloc_gpu(parent_gpu, gpu_id);
@@ -2780,6 +2955,28 @@ static NV_STATUS add_gpu(const NvProcessorUuid *gpu_uuid,
     status = init_gpu(gpu, gpu_info);
     if (status != NV_OK)
         goto error;
+
+    if (alloc_parent) {
+        if (enable_devmem && uvm_gpu_supports_devmem(gpu)) {
+            status = uvm_devmem_init(parent_gpu);
+            if (status != NV_OK) {
+                UVM_ERR_PRINT("failed to intialize device private memory: %s, GPU %s\n",
+                              nvstatusToString(status),
+                              uvm_parent_gpu_name(parent_gpu));
+                goto error;
+            }
+        }
+
+        uvm_devmem_device_p2p_init(parent_gpu);
+    }
+#if UVM_IS_CONFIG_HMM()
+    // HMM was disabled when first initialising the parent so we can't support
+    // it now. Tell the caller to retry with it disabled.
+    else if (!parent_gpu->devmem && enable_devmem && uvm_gpu_supports_devmem(gpu)) {
+        status = NV_ERR_BUSY_RETRY;
+        goto error;
+    }
+#endif
 
     status = uvm_gpu_check_ecc_error(gpu);
     if (status != NV_OK)
@@ -2825,22 +3022,29 @@ static NV_STATUS add_gpu(const NvProcessorUuid *gpu_uuid,
     uvm_spin_unlock_irqrestore(&g_uvm_global.gpu_table_lock);
 
     if (alloc_parent) {
-        status = parent_peers_discover_nvlink(parent_gpu);
+        status = parent_peers_discover_static_link(parent_gpu);
+        if (status != NV_OK)
+            goto error_retained_peers_discover_link;
+    }
+
+    status = peers_discover_static_link(gpu);
+    if (status != NV_OK)
+        goto error_retained_peers_discover_link;
+
+    if (alloc_parent && parent_gpu->access_bits_supported) {
+        status = parent_gpu_init_access_bits(parent_gpu);
         if (status != NV_OK)
             goto error_retained;
     }
-
-    status = peers_discover_nvlink(gpu);
-    if (status != NV_OK)
-        goto error_retained;
 
     *gpu_out = gpu;
 
     return NV_OK;
 
-error_retained:
-    UVM_ERR_PRINT("Failed to discover NVLINK peers: %s, GPU %s\n", nvstatusToString(status), uvm_gpu_name(gpu));
+error_retained_peers_discover_link:
+    UVM_ERR_PRINT("Failed to discover NVLINK/BAR1 peers: %s, GPU %s\n", nvstatusToString(status), uvm_gpu_name(gpu));
 
+error_retained:
     // Nobody can have retained the GPU yet, since we still hold the
     // global lock.
     UVM_ASSERT(uvm_gpu_retained_count(gpu) == 1);
@@ -2861,6 +3065,7 @@ error:
 static NV_STATUS gpu_retain_by_uuid_locked(const NvProcessorUuid *gpu_uuid,
                                            const uvm_rm_user_object_t *user_rm_device,
                                            const uvm_test_parent_gpu_inject_error_t *parent_gpu_error,
+                                           bool enable_devmem,
                                            uvm_gpu_t **gpu_out)
 {
     NV_STATUS status = NV_OK;
@@ -2893,10 +3098,6 @@ static NV_STATUS gpu_retain_by_uuid_locked(const NvProcessorUuid *gpu_uuid,
     if (status != NV_OK)
         goto error_unregister;
 
-    // TODO: Bug 5262806: Remove this WAR once the bug is fixed.
-    if (gpu_info->accessCntrBufferCount > 1)
-        gpu_info->accessCntrBufferCount = 1;
-
     if (parent_gpu != NULL) {
         // If the UUID has been seen before, and if SMC is enabled, then check
         // if this specific partition has been seen previously. The UUID-based
@@ -2916,10 +3117,30 @@ static NV_STATUS gpu_retain_by_uuid_locked(const NvProcessorUuid *gpu_uuid,
         if (status != NV_OK)
             goto error_unregister;
 
-        status = add_gpu(gpu_uuid, gpu_id, gpu_info, &gpu_platform_info, parent_gpu, parent_gpu_error, &gpu);
+        status = add_gpu(gpu_uuid,
+                         gpu_id,
+                         gpu_info,
+                         &gpu_platform_info,
+                         parent_gpu,
+                         parent_gpu_error,
+                         enable_devmem,
+                         &gpu);
         if (status != NV_OK)
             goto error_unregister;
     }
+#if UVM_IS_CONFIG_HMM()
+    // The GPU object already exists but was first brought up by a VA space with
+    // HMM disabled, so it has no devmem and can't service this HMM request.
+    // add_gpu(), which performs the same check, is not reached on this path, so
+    // repeat it here. Tell the caller to retry with HMM disabled. Nothing was
+    // retained, so there is nothing to undo.
+    // NUMA and integrated GPUs don't supoport ZONE_DEVICE memory so we don't
+    // need devmem to be initialised on those.
+    else if (!parent_gpu->devmem && enable_devmem && uvm_gpu_supports_devmem(gpu)) {
+        status = NV_ERR_BUSY_RETRY;
+        goto error_unregister;
+    }
+#endif
     else {
         atomic64_inc(&gpu->retained_count);
     }
@@ -2942,11 +3163,12 @@ error_free_gpu_info:
 NV_STATUS uvm_gpu_retain_by_uuid(const NvProcessorUuid *gpu_uuid,
                                  const uvm_rm_user_object_t *user_rm_device,
                                  const uvm_test_parent_gpu_inject_error_t *parent_gpu_error,
+                                 bool enable_devmem,
                                  uvm_gpu_t **gpu_out)
 {
     NV_STATUS status;
     uvm_mutex_lock(&g_uvm_global.global_lock);
-    status = gpu_retain_by_uuid_locked(gpu_uuid, user_rm_device, parent_gpu_error, gpu_out);
+    status = gpu_retain_by_uuid_locked(gpu_uuid, user_rm_device, parent_gpu_error, enable_devmem, gpu_out);
     uvm_mutex_unlock(&g_uvm_global.global_lock);
     return status;
 }
@@ -3042,8 +3264,25 @@ uvm_gpu_phys_address_t uvm_gpu_peer_phys_address(uvm_gpu_t *owning_gpu, NvU64 ad
 {
     uvm_aperture_t aperture = uvm_gpu_peer_aperture(accessing_gpu, owning_gpu);
 
-    if (uvm_parent_gpus_are_nvswitch_connected(accessing_gpu->parent, owning_gpu->parent))
+    if (uvm_parent_gpus_are_nvlink_direct_connected(accessing_gpu->parent, owning_gpu->parent)) {
+        UVM_ASSERT(uvm_aperture_is_peer(aperture));
+        address += owning_gpu->parent->peer_address_info.peer_gpa_memory_window_start;
+    }
+    else if (uvm_parent_gpus_are_nvswitch_connected(accessing_gpu->parent, owning_gpu->parent)) {
+        UVM_ASSERT(uvm_aperture_is_peer(aperture));
         address += owning_gpu->parent->nvswitch_info.fabric_memory_window_start;
+    }
+    else if (uvm_aperture_is_sys(aperture)) {
+        // BAR1 P2P can use either coherent or non-coherent sysmem,
+        // depending on atomic capabilities of the peer devices.
+        uvm_parent_gpu_peer_t *parent_peer_caps = parent_gpu_peer_caps(accessing_gpu->parent, owning_gpu->parent);
+        int peer_index = (uvm_id_cmp(accessing_gpu->id, owning_gpu->id) < 0) ? 0 : 1;
+
+        UVM_ASSERT(parent_peer_caps->link_type == UVM_GPU_LINK_PCIE_BAR1);
+        UVM_ASSERT(parent_peer_caps->bar1_p2p_dma_size[peer_index] != 0);
+
+        address += parent_peer_caps->bar1_p2p_dma_base_address[peer_index];
+    }
 
     return uvm_gpu_phys_address(aperture, address);
 }
@@ -3051,10 +3290,25 @@ uvm_gpu_phys_address_t uvm_gpu_peer_phys_address(uvm_gpu_t *owning_gpu, NvU64 ad
 uvm_gpu_address_t uvm_gpu_peer_copy_address(uvm_gpu_t *owning_gpu, NvU64 address, uvm_gpu_t *accessing_gpu)
 {
     uvm_gpu_identity_mapping_t *gpu_peer_mapping;
+    const bool mig_peers_use_phys = uvm_gpus_are_smc_peers(owning_gpu, accessing_gpu) &&
+        accessing_gpu->parent->ce_phys_vidmem_write_supported;
 
-    if (accessing_gpu->parent->peer_copy_mode == UVM_GPU_PEER_COPY_MODE_PHYSICAL)
+    // MIG peers do not create peer vidmem mappings like other peers. They do
+    // create their vidmem identity mappings to cover all possible physical
+    // addresses, even those of other MIG peers.
+    // Use vidmem this identity mapping if CEs need to use virtual addresses.
+    if (uvm_gpus_are_smc_peers(owning_gpu, accessing_gpu) && !mig_peers_use_phys) {
+        uvm_gpu_phys_address_t phys_address = uvm_gpu_peer_phys_address(owning_gpu, address, accessing_gpu);
+        return uvm_gpu_address_virtual_from_vidmem_phys(accessing_gpu, phys_address.address);
+    }
+
+    // Use physical addresses for MIGs peers if CE allows it. Irespective of
+    // the peer copy mode.
+    if (accessing_gpu->parent->peer_copy_mode == UVM_GPU_PEER_COPY_MODE_PHYSICAL || mig_peers_use_phys)
         return uvm_gpu_address_from_phys(uvm_gpu_peer_phys_address(owning_gpu, address, accessing_gpu));
 
+    // MIG peers do not create peer GPU mappings so it should never reach here.
+    UVM_ASSERT(!uvm_gpus_are_smc_peers(owning_gpu, accessing_gpu));
     UVM_ASSERT(accessing_gpu->parent->peer_copy_mode == UVM_GPU_PEER_COPY_MODE_VIRTUAL);
     gpu_peer_mapping = uvm_gpu_get_peer_mapping(accessing_gpu, owning_gpu->id);
 
@@ -3066,12 +3320,15 @@ uvm_aperture_t uvm_gpu_egm_peer_aperture(uvm_parent_gpu_t *local_gpu, uvm_parent
     uvm_parent_gpu_peer_t *peer_caps;
     NvU8 peer_id;
 
-    if (local_gpu == remote_gpu) {
-        UVM_ASSERT(local_gpu->egm.enabled);
+    if (uvm_parent_id_equal(local_gpu->id, remote_gpu->id)) {
+        if (!uvm_parent_gpu_egm_is_legacy(local_gpu))
+            return UVM_APERTURE_SYS;
+
+        UVM_ASSERT(uvm_parent_gpu_egm_enabled(local_gpu));
         peer_id = local_gpu->egm.local_peer_id;
     }
     else {
-        UVM_ASSERT(remote_gpu->egm.enabled);
+        UVM_ASSERT(uvm_parent_gpu_egm_enabled(remote_gpu));
 
         peer_caps = parent_gpu_peer_caps(local_gpu, remote_gpu);
 
@@ -3082,7 +3339,22 @@ uvm_aperture_t uvm_gpu_egm_peer_aperture(uvm_parent_gpu_t *local_gpu, uvm_parent
             peer_id = peer_caps->egm_peer_ids[1];
     }
 
-    return UVM_APERTURE_PEER(peer_id);
+    return UVM_APERTURE_EGM_PEER(peer_id);
+}
+
+NV_STATUS uvm_test_query_egm_state(UVM_TEST_QUERY_EGM_STATE_PARAMS *params, struct file *filp)
+{
+    uvm_va_space_t *va_space = uvm_va_space_get(filp);
+    uvm_gpu_t *gpu;
+
+    gpu = uvm_va_space_retain_gpu_by_uuid(va_space, &params->gpu_uuid);
+    if (!gpu)
+        return NV_ERR_INVALID_DEVICE;
+
+    params->enabled = uvm_parent_gpu_egm_enabled(gpu->parent);
+    uvm_gpu_release(gpu);
+
+    return NV_OK;
 }
 
 NvU64 uvm_gpu_peer_ref_count(const uvm_gpu_t *gpu0, const uvm_gpu_t *gpu1)
@@ -3090,6 +3362,70 @@ NvU64 uvm_gpu_peer_ref_count(const uvm_gpu_t *gpu0, const uvm_gpu_t *gpu1)
     UVM_ASSERT(!uvm_gpus_are_smc_peers(gpu0, gpu1));
 
     return gpu_peer_caps(gpu0, gpu1)->ref_count;
+}
+
+static bool gpu_address_is_coherent_peer(uvm_gpu_t *gpu, uvm_gpu_phys_address_t address)
+{
+    bool is_peer = false;
+    uvm_parent_gpu_t *parent_gpu;
+    phys_addr_t phys_addr;
+
+    if (address.aperture != UVM_APERTURE_SYS)
+        return false;
+
+    // GPU uses DMA addresses, which might be translated by IOMMU/SMMU,
+    // either inline, or via ATS.
+    phys_addr = dma_to_phys(&gpu->parent->pci_dev->dev, (dma_addr_t)address.address);
+
+    // Exposed coherent vidmem can be accessed via sys aperture even without
+    // GPUs being explicit peers, so each parent GPU is a potential peer.
+    uvm_spin_lock_irqsave(&g_uvm_global.gpu_table_lock);
+    for_each_parent_gpu(parent_gpu) {
+
+        if (parent_gpu == gpu->parent)
+            continue;
+
+        if (phys_addr >= parent_gpu->system_bus.memory_window_start &&
+            phys_addr <= parent_gpu->system_bus.memory_window_end) {
+            is_peer = true;
+            break;
+        }
+    }
+    uvm_spin_unlock_irqrestore(&g_uvm_global.gpu_table_lock);
+
+    return is_peer;
+}
+
+static bool gpu_phys_address_is_bar1p2p_peer(uvm_gpu_t *gpu, uvm_gpu_phys_address_t address)
+{
+    bool is_peer = false;
+    uvm_parent_processor_mask_t peer_parent_gpus;
+    uvm_parent_gpu_t *peer_parent_gpu;
+
+    // BAR1 P2P is accessed via sys aperture
+    if (!uvm_aperture_is_sys(address.aperture))
+        return false;
+
+    uvm_spin_lock(&gpu->peer_info.peer_gpu_lock);
+    uvm_parent_gpus_from_processor_mask(&peer_parent_gpus, &gpu->peer_info.peer_gpu_mask);
+    for_each_parent_gpu_in_mask(peer_parent_gpu, &peer_parent_gpus) {
+        const uvm_parent_gpu_peer_t *peer_caps = parent_gpu_peer_caps(gpu->parent, peer_parent_gpu);
+        const int peer_index = (uvm_parent_id_cmp(gpu->parent->id, peer_parent_gpu->id) < 0) ? 0 : 1;
+
+        UVM_ASSERT(peer_caps->ref_count > 0);
+        if (peer_caps->link_type != UVM_GPU_LINK_PCIE_BAR1)
+            continue;
+
+        if (address.address >= peer_caps->bar1_p2p_dma_base_address[peer_index] &&
+            address.address < (peer_caps->bar1_p2p_dma_base_address[peer_index] +
+                               peer_caps->bar1_p2p_dma_size[peer_index])) {
+            is_peer = true;
+            break;
+        }
+    }
+    uvm_spin_unlock(&gpu->peer_info.peer_gpu_lock);
+
+    return is_peer;
 }
 
 bool uvm_gpu_address_is_peer(uvm_gpu_t *gpu, uvm_gpu_address_t address)
@@ -3103,21 +3439,22 @@ bool uvm_gpu_address_is_peer(uvm_gpu_t *gpu, uvm_gpu_address_t address)
         }
     }
     else {
-        uvm_parent_gpu_t *parent_gpu;
-        phys_addr_t phys_addr;
+        if (uvm_aperture_is_peer(address.aperture))
+            return true;
 
-        if (uvm_aperture_is_peer(address.aperture)) {
-            uvm_parent_processor_mask_t parent_gpus;
-            uvm_parent_gpu_t *parent_peer_gpu;
+        if (uvm_aperture_is_egm(address.aperture)) {
+            uvm_parent_processor_mask_t peer_parent_gpus;
+            uvm_parent_gpu_t *peer_parent_gpu;
 
             // Local EGM accesses don't go over NVLINK
-            if (gpu->parent->egm.enabled && address.aperture == gpu->parent->egm.local_peer_id)
+            if (uvm_parent_gpu_egm_enabled(gpu->parent) && uvm_parent_gpu_egm_is_legacy(gpu->parent) &&
+                UVM_APERTURE_EGM_PEER_ID(address.aperture) == gpu->parent->egm.local_peer_id)
                 return false;
 
             uvm_spin_lock(&gpu->peer_info.peer_gpu_lock);
-            uvm_parent_gpus_from_processor_mask(&parent_gpus, &gpu->peer_info.peer_gpu_mask);
-            for_each_parent_gpu_in_mask(parent_peer_gpu, &parent_gpus) {
-                if (!parent_peer_gpu->egm.enabled)
+            uvm_parent_gpus_from_processor_mask(&peer_parent_gpus, &gpu->peer_info.peer_gpu_mask);
+            for_each_parent_gpu_in_mask(peer_parent_gpu, &peer_parent_gpus) {
+                if (!uvm_parent_gpu_egm_enabled(peer_parent_gpu))
                     continue;
 
                 // EGM uses peer IDs but they are different from VIDMEM peer
@@ -3129,32 +3466,18 @@ bool uvm_gpu_address_is_peer(uvm_gpu_t *gpu, uvm_gpu_address_t address)
                 //                    when accessing EGM memory
                 // TODO: Bug: 5007527 [UVM] Extend STO recovery to EGM enabled
                 //                    systems
-                UVM_ASSERT(address.aperture != uvm_gpu_egm_peer_aperture(gpu->parent, parent_peer_gpu));
+                UVM_ASSERT(address.aperture != uvm_gpu_egm_peer_aperture(gpu->parent, peer_parent_gpu));
             }
 
             uvm_spin_unlock(&gpu->peer_info.peer_gpu_lock);
 
             return true;
-        } else if (address.aperture == UVM_APERTURE_SYS) {
-            bool is_peer = false;
-
-            // GPU uses DMA addresses, which might be translated by IOMMU/SMMU,
-            // either inline, or via ATS.
-            phys_addr = dma_to_phys(&gpu->parent->pci_dev->dev, (dma_addr_t)address.address);
-
-            // Exposed coherent vidmem can be accessed via sys aperture
-            uvm_spin_lock_irqsave(&g_uvm_global.gpu_table_lock);
-            for_each_parent_gpu(parent_gpu) {
-                if (parent_gpu == gpu->parent)
-                    continue;
-
-                if (phys_addr >= parent_gpu->system_bus.memory_window_start &&
-                    phys_addr <= parent_gpu->system_bus.memory_window_end) {
-                    is_peer = true;
-                }
-            }
-            uvm_spin_unlock_irqrestore(&g_uvm_global.gpu_table_lock);
-            return is_peer;
+        }
+        else if (uvm_aperture_is_sys(address.aperture)) {
+            // SYS aperture is used for coherent peers or BAR1 P2P.
+            // SYS_NON_COHERNET aperture is used for BAR1 P2P.
+            uvm_gpu_phys_address_t phys_addr = uvm_gpu_phys_address(address.aperture, address.address);
+            return gpu_address_is_coherent_peer(gpu, phys_addr) || gpu_phys_address_is_bar1p2p_peer(gpu, phys_addr);
         }
 
         UVM_ASSERT(address.aperture == UVM_APERTURE_VID);
@@ -3169,9 +3492,9 @@ uvm_aperture_t uvm_get_page_tree_location(const uvm_gpu_t *gpu)
     if (uvm_parent_gpu_is_virt_mode_sriov_heavy(gpu->parent) || g_uvm_global.conf_computing_enabled)
         return UVM_APERTURE_VID;
 
+    // Sysmem is represented by UVM_APERTURE_SYS
     if (!gpu->mem_info.size)
         return UVM_APERTURE_SYS;
-
 
     return UVM_APERTURE_DEFAULT;
 }
@@ -3431,6 +3754,28 @@ NV_STATUS uvm_parent_gpu_add_user_channel(uvm_parent_gpu_t *parent_gpu, uvm_user
     return NV_OK;
 }
 
+// Debugging aid to detect notifications that report instance pointers which
+// should be dead and no longer observed.
+static void instance_ptr_check_dead(uvm_parent_gpu_t *parent_gpu, uvm_gpu_phys_address_t instance_ptr)
+{
+    uvm_user_channel_t *user_channel;
+
+    uvm_assert_spinlock_locked(&parent_gpu->instance_ptr_table_lock);
+
+    if (!uvm_enable_builtin_tests)
+        return;
+
+    list_for_each_entry(user_channel, &parent_gpu->test.dead_channels, test.dead.node) {
+        if (uvm_gpu_phys_addr_cmp(instance_ptr, user_channel->instance_ptr.addr) == 0) {
+            // We shouldn't have seen this instance pointer. Inform user space.
+            atomic64_t *ptr = (atomic64_t *)user_channel->test.dead.ptr;
+            UVM_ASSERT(ptr);
+            atomic64_inc(ptr);
+            break;
+        }
+    }
+}
+
 static uvm_user_channel_t *instance_ptr_to_user_channel(uvm_parent_gpu_t *parent_gpu,
                                                         uvm_gpu_phys_address_t instance_ptr)
 {
@@ -3440,8 +3785,10 @@ static uvm_user_channel_t *instance_ptr_to_user_channel(uvm_parent_gpu_t *parent
     uvm_assert_spinlock_locked(&parent_gpu->instance_ptr_table_lock);
 
     instance_node = uvm_rb_tree_find(&parent_gpu->instance_ptr_table, key);
-    if (!instance_node)
+    if (!instance_node) {
+        instance_ptr_check_dead(parent_gpu, instance_ptr);
         return NULL;
+    }
 
     return get_user_channel(instance_node);
 }
@@ -3637,51 +3984,61 @@ NvU64 uvm_parent_gpu_dma_addr_to_gpu_addr(uvm_parent_gpu_t *parent_gpu, NvU64 dm
     return gpu_addr;
 }
 
-static void *parent_gpu_dma_alloc_page(uvm_parent_gpu_t *parent_gpu, gfp_t gfp_flags, NvU64 *dma_address_out)
+static void *parent_gpu_dma_alloc(NvU64 size, uvm_parent_gpu_t *parent_gpu, gfp_t gfp_flags, NvU64 *dma_address_out)
 {
     NvU64 dma_addr;
     void *cpu_addr;
 
-    cpu_addr = dma_alloc_coherent(&parent_gpu->pci_dev->dev, PAGE_SIZE, &dma_addr, gfp_flags);
+    cpu_addr = dma_alloc_coherent(&parent_gpu->pci_dev->dev, size, &dma_addr, gfp_flags);
     if (!cpu_addr)
         return cpu_addr;
 
     *dma_address_out = uvm_parent_gpu_dma_addr_to_gpu_addr(parent_gpu, dma_addr);
-    atomic64_add(PAGE_SIZE, &parent_gpu->mapped_cpu_pages_size);
+    atomic64_add(size, &parent_gpu->mapped_cpu_pages_size);
     return cpu_addr;
 }
 
-NV_STATUS uvm_gpu_dma_alloc_page(uvm_gpu_t *gpu, gfp_t gfp_flags, void **cpu_addr_out, NvU64 *dma_address_out)
+NV_STATUS uvm_gpu_dma_alloc(NvU64 size, uvm_gpu_t *gpu, gfp_t gfp_flags, void **cpu_addr_out, NvU64 *dma_address_out)
 {
-    void *cpu_addr = parent_gpu_dma_alloc_page(gpu->parent, gfp_flags, dma_address_out);
+    NV_STATUS status;
+    void *cpu_addr = parent_gpu_dma_alloc(size, gpu->parent, gfp_flags, dma_address_out);
     if (!cpu_addr)
         return NV_ERR_NO_MEMORY;
 
-    // TODO: Bug 4868590: Issue GPA invalidate here
+    // Some GPUs require TLB invalidation on IOMMU invalid -> valid transitions
+    status = uvm_mmu_tlb_invalidate_phys(gpu);
+    if (status != NV_OK) {
+        uvm_parent_gpu_dma_free(size, gpu->parent, cpu_addr, *dma_address_out);
+        return status;
+    }
 
     *cpu_addr_out = cpu_addr;
     return NV_OK;
 }
 
-void uvm_parent_gpu_dma_free_page(uvm_parent_gpu_t *parent_gpu, void *cpu_addr, NvU64 dma_address)
+void uvm_parent_gpu_dma_free(NvU64 size, uvm_parent_gpu_t *parent_gpu, void *cpu_addr, NvU64 dma_address)
 {
     dma_address = gpu_addr_to_dma_addr(parent_gpu, dma_address);
-    dma_free_coherent(&parent_gpu->pci_dev->dev, PAGE_SIZE, cpu_addr, dma_address);
-    atomic64_sub(PAGE_SIZE, &parent_gpu->mapped_cpu_pages_size);
+    dma_free_coherent(&parent_gpu->pci_dev->dev, size, cpu_addr, dma_address);
+    atomic64_sub(size, &parent_gpu->mapped_cpu_pages_size);
 }
 
-static NV_STATUS parent_gpu_map_cpu_pages(uvm_parent_gpu_t *parent_gpu, struct page *page, size_t size, NvU64 *dma_address_out)
+NV_STATUS uvm_gpu_map_cpu_pages_no_invalidate(uvm_gpu_t *gpu, struct page *page, size_t size, NvU64 *dma_address_out)
 {
+    // This function only actually needs the parent GPU, but it takes in the
+    // sub GPU for API symmetry with uvm_gpu_map_cpu_pages().
+    uvm_parent_gpu_t *parent_gpu = gpu->parent;
     NvU64 dma_addr;
 
     UVM_ASSERT(PAGE_ALIGNED(size));
 
+    // This is also the path we take when EGM is enabled but the
+    // IOMMU is OFF or in IDENTITY domain.
     dma_addr = dma_map_page(&parent_gpu->pci_dev->dev, page, 0, size, DMA_BIDIRECTIONAL);
     if (dma_mapping_error(&parent_gpu->pci_dev->dev, dma_addr))
         return NV_ERR_OPERATING_SYSTEM;
 
-    if (dma_addr < parent_gpu->dma_addressable_start ||
-        dma_addr + size - 1 > parent_gpu->dma_addressable_limit) {
+    if (dma_addr < parent_gpu->dma_addressable_start || dma_addr + size - 1 > parent_gpu->dma_addressable_limit) {
         dma_unmap_page(&parent_gpu->pci_dev->dev, dma_addr, size, DMA_BIDIRECTIONAL);
         UVM_ERR_PRINT_RL("PCI mapped range [0x%llx, 0x%llx) not in the addressable range [0x%llx, 0x%llx), GPU %s\n",
                          dma_addr,
@@ -3694,15 +4051,77 @@ static NV_STATUS parent_gpu_map_cpu_pages(uvm_parent_gpu_t *parent_gpu, struct p
 
     atomic64_add(size, &parent_gpu->mapped_cpu_pages_size);
     *dma_address_out = uvm_parent_gpu_dma_addr_to_gpu_addr(parent_gpu, dma_addr);
-
     return NV_OK;
+}
+
+NV_STATUS uvm_gpu_map_cpu_pages_for_egm(uvm_parent_gpu_t *parent_gpu,
+                                        struct page *page,
+                                        size_t size,
+                                        NvU64 *dma_address_out)
+{
+    unsigned long node_start = node_start_pfn(page_to_nid(page)) << PAGE_SHIFT;
+    NV_STATUS status = NV_OK;
+
+    // This function only actually needs the parent GPU, but it takes in the
+    // sub GPU for API symmetry with uvm_gpu_map_cpu_pages().
+    UVM_ASSERT(PAGE_ALIGNED(size));
+
+    // If EGM is not enabled, we don't create any mappings. They shouldn't
+    // be needed in such a case anyway.
+    // If EGM is enabled but it's legacy EGM, we also don't need a mapping
+    // because the EGM PA is based on the page's physical address in
+    // SYSMEM.
+    if (!uvm_parent_gpu_egm_enabled(parent_gpu) || uvm_parent_gpu_egm_is_legacy(parent_gpu))
+        return NV_OK;
+
+    if (uvm_parent_gpu_egm_iommu_is_identity(parent_gpu)) {
+        phys_addr_t phys_addr = page_to_phys(page);
+        *dma_address_out = phys_addr - node_start;
+        return NV_OK;
+    }
+
+#if UVM_USE_DMA_IOVA_API()
+    // Note that the check below also implies kernels >= 6.17+, where
+    // the DMA IOVA API is available. RM will only enable EGM with FLA
+    // mappings and create DMA IOVA windows only on those kernel.
+    struct dma_iova_state state = {.addr = uvm_parent_gpu_egm_iova_address(parent_gpu),
+                                   .__size = uvm_parent_gpu_egm_window_size(parent_gpu)};
+    phys_addr_t phys_addr = page_to_phys(page);
+    NvU64 offset = phys_addr - node_start;
+    int ret;
+
+    UVM_ASSERT(page_to_nid(page) == parent_gpu->closest_cpu_numa_node);
+    UVM_ASSERT(size <= uvm_parent_gpu_egm_window_size(parent_gpu));
+    ret = dma_iova_link(&parent_gpu->pci_dev->dev, &state, phys_addr, offset, size, DMA_BIDIRECTIONAL, 0);
+    if (ret != 0)
+        return errno_to_nv_status(ret);
+
+    ret = dma_iova_sync(&parent_gpu->pci_dev->dev, &state, offset, size);
+    if (ret != 0) {
+        dma_iova_unlink(&parent_gpu->pci_dev->dev, &state, offset, size, DMA_BIDIRECTIONAL, 0);
+        return errno_to_nv_status(ret);
+    }
+
+    atomic64_add(size, &parent_gpu->mapped_cpu_pages_size);
+    *dma_address_out = offset;
+#else
+    status = NV_ERR_NOT_SUPPORTED;
+#endif
+
+    return status;
 }
 
 NV_STATUS uvm_gpu_map_cpu_pages(uvm_gpu_t *gpu, struct page *page, size_t size, NvU64 *dma_address_out)
 {
-    NV_STATUS status = parent_gpu_map_cpu_pages(gpu->parent, page, size, dma_address_out);
+    NV_STATUS status = uvm_gpu_map_cpu_pages_no_invalidate(gpu, page, size, dma_address_out);
+    if (status != NV_OK)
+        return status;
 
-    // TODO: Bug 4868590: Issue GPA invalidate here
+    // Some GPUs require TLB invalidation on IOMMU invalid -> valid
+    // transitions.
+    status = uvm_mmu_tlb_invalidate_phys(gpu);
+    if (status != NV_OK)
+        uvm_parent_gpu_unmap_cpu_pages(gpu->parent, *dma_address_out, size);
 
     return status;
 }
@@ -3712,8 +4131,27 @@ void uvm_parent_gpu_unmap_cpu_pages(uvm_parent_gpu_t *parent_gpu, NvU64 dma_addr
     UVM_ASSERT(PAGE_ALIGNED(size));
 
     dma_address = gpu_addr_to_dma_addr(parent_gpu, dma_address);
+
     dma_unmap_page(&parent_gpu->pci_dev->dev, dma_address, size, DMA_BIDIRECTIONAL);
     atomic64_sub(size, &parent_gpu->mapped_cpu_pages_size);
+}
+
+void uvm_parent_gpu_unmap_cpu_pages_for_egm(uvm_parent_gpu_t *parent_gpu, NvU64 dma_address, size_t size)
+{
+    if (!uvm_parent_gpu_egm_enabled(parent_gpu) || uvm_parent_gpu_egm_is_legacy(parent_gpu))
+        return;
+
+#if UVM_USE_DMA_IOVA_API()
+    if (!uvm_parent_gpu_egm_iommu_is_identity(parent_gpu)) {
+        // See comment in uvm_gpu_map_cpu_pages_no_invalidate.
+        struct dma_iova_state state = {.addr = uvm_parent_gpu_egm_iova_address(parent_gpu),
+                                       .__size = uvm_parent_gpu_egm_window_size(parent_gpu)};
+        dma_iova_unlink(&parent_gpu->pci_dev->dev, &state, dma_address, size, DMA_BIDIRECTIONAL, 0);
+        atomic64_sub(size, &parent_gpu->mapped_cpu_pages_size);
+    }
+#endif
+
+    return;
 }
 
 // This function implements the UvmRegisterGpu API call, as described in uvm.h.
@@ -3800,7 +4238,7 @@ NV_STATUS uvm_api_pageable_mem_access_on_gpu(UVM_PAGEABLE_MEM_ACCESS_ON_GPU_PARA
         return NV_ERR_INVALID_DEVICE;
     }
 
-    if (uvm_va_space_pageable_mem_access_supported(va_space) && gpu->parent->replayable_faults_supported)
+    if (va_space->pageable.access_enabled)
         params->pageableMemAccess = NV_TRUE;
     else
         params->pageableMemAccess = NV_FALSE;
@@ -3826,7 +4264,7 @@ NV_STATUS uvm_test_set_prefetch_filtering(UVM_TEST_SET_PREFETCH_FILTERING_PARAMS
         goto done;
     }
 
-    if (!gpu->parent->isr.replayable_faults.handling || !gpu->parent->prefetch_fault_supported) {
+    if (!gpu->parent->isr.replayable_faults.handling) {
         status = NV_ERR_INVALID_DEVICE;
         goto done;
     }
@@ -3867,5 +4305,50 @@ NV_STATUS uvm_test_get_gpu_time(UVM_TEST_GET_GPU_TIME_PARAMS *params, struct fil
 
     uvm_va_space_up_read(va_space);
 
+    return status;
+}
+
+NV_STATUS uvm_test_dump_access_bits(UVM_TEST_DUMP_ACCESS_BITS_PARAMS *params, struct file *filp)
+{
+    uvm_va_space_t *va_space = uvm_va_space_get(filp);
+    uvm_gpu_t *gpu = NULL;
+    NV_STATUS status = NV_OK;
+
+    gpu = uvm_va_space_retain_gpu_by_uuid(va_space, &params->gpu_uuid);
+    if (!gpu || !gpu->parent->access_bits_supported) {
+        status = NV_ERR_INVALID_DEVICE;
+        goto done;
+    }
+
+    if (!gpu->parent->vab_info.accessBitsBufferHandle) {
+        status = NV_ERR_INVALID_STATE;
+        goto done;
+    }
+
+    // See resman/interface/rmapi/finn/ctrl/ctrlc763.finn for 'granularity' enum
+    // values.
+    params->granularity_size_kb = (NvU64)(64) << gpu->parent->vab_info.granularity;
+
+    status = parent_gpu_update_access_bits(gpu->parent, params->mode);
+    if (status != NV_OK)
+        goto done;
+
+    // If this is a length query, we are done after we set the length
+    if (params->current_bits_length == 0) {
+        params->current_bits_length = ARRAY_SIZE(gpu->parent->vab_info.currentBits);
+        goto done;
+    }
+
+    // Copy the bits to user space
+    if (copy_to_user(params->current_bits,
+                     gpu->parent->vab_info.currentBits,
+                     sizeof(NvU64) * params->current_bits_length)) {
+        status = NV_ERR_INVALID_ADDRESS;
+        goto done;
+    }
+
+done:
+    if (gpu)
+        uvm_gpu_release(gpu);
     return status;
 }

@@ -49,29 +49,19 @@ extern "C" {
 #include "nvport/inline/util_valist.h"
 #include "nv-crashcat.h"
 
-
 struct CrashCatReport;
 
-#ifndef __NVOC_CLASS_CrashCatReport_TYPEDEF__
-#define __NVOC_CLASS_CrashCatReport_TYPEDEF__
-typedef struct CrashCatReport CrashCatReport;
-#endif /* __NVOC_CLASS_CrashCatReport_TYPEDEF__ */
-
 #ifndef __nvoc_class_id_CrashCatReport
-#define __nvoc_class_id_CrashCatReport 0xde4777
+#define __nvoc_class_id_CrashCatReport 0xde4777u
+typedef struct CrashCatReport CrashCatReport;
 #endif /* __nvoc_class_id_CrashCatReport */
-
 
 
 struct CrashCatWayfinder;
 
-#ifndef __NVOC_CLASS_CrashCatWayfinder_TYPEDEF__
-#define __NVOC_CLASS_CrashCatWayfinder_TYPEDEF__
-typedef struct CrashCatWayfinder CrashCatWayfinder;
-#endif /* __NVOC_CLASS_CrashCatWayfinder_TYPEDEF__ */
-
 #ifndef __nvoc_class_id_CrashCatWayfinder
-#define __nvoc_class_id_CrashCatWayfinder 0x085e32
+#define __nvoc_class_id_CrashCatWayfinder 0x085e32u
+typedef struct CrashCatWayfinder CrashCatWayfinder;
 #endif /* __nvoc_class_id_CrashCatWayfinder */
 
 
@@ -126,11 +116,12 @@ struct CrashCatEngine {
 };
 
 
-// Vtable with 10 per-class function pointers
+// Vtable with 11 per-class function pointers
 struct NVOC_VTABLE__CrashCatEngine {
     void (*__crashcatEngineUnload__)(struct CrashCatEngine * /*this*/);  // virtual
     NvBool (*__crashcatEngineConfigured__)(struct CrashCatEngine * /*this*/);  // pure virtual
-    void (*__crashcatEngineVprintf__)(struct CrashCatEngine * /*this*/, NvBool, const char *, va_list);  // pure virtual
+    void (*__crashcatEngineVprintf__)(struct CrashCatEngine * /*this*/, NvU64, const char *, va_list);  // pure virtual
+    void (*__crashcatEngineResetLog__)(struct CrashCatEngine * /*this*/);  // pure virtual
     NvU32 (*__crashcatEnginePriRead__)(struct CrashCatEngine * /*this*/, NvU32);  // pure virtual
     void (*__crashcatEnginePriWrite__)(struct CrashCatEngine * /*this*/, NvU32, NvU32);  // pure virtual
     void * (*__crashcatEngineMapBufferDescriptor__)(struct CrashCatEngine * /*this*/, CrashCatBufferDescriptor *);  // pure virtual
@@ -146,13 +137,9 @@ struct NVOC_METADATA__CrashCatEngine {
     const struct NVOC_VTABLE__CrashCatEngine vtable;
 };
 
-#ifndef __NVOC_CLASS_CrashCatEngine_TYPEDEF__
-#define __NVOC_CLASS_CrashCatEngine_TYPEDEF__
-typedef struct CrashCatEngine CrashCatEngine;
-#endif /* __NVOC_CLASS_CrashCatEngine_TYPEDEF__ */
-
 #ifndef __nvoc_class_id_CrashCatEngine
-#define __nvoc_class_id_CrashCatEngine 0x654166
+#define __nvoc_class_id_CrashCatEngine 0x654166u
+typedef struct CrashCatEngine CrashCatEngine;
 #endif /* __nvoc_class_id_CrashCatEngine */
 
 // Casting support
@@ -168,20 +155,97 @@ extern const struct NVOC_CLASS_DEF __nvoc_class_def_CrashCatEngine;
     ((CrashCatEngine*) __nvoc_dynamicCast(staticCast((pThis), Dynamic), classInfo(CrashCatEngine)))
 #endif //__nvoc_crashcat_engine_h_disabled
 
-NV_STATUS __nvoc_objCreateDynamic_CrashCatEngine(CrashCatEngine**, Dynamic*, NvU32, va_list);
+NV_STATUS __nvoc_objCreateDynamic_CrashCatEngine(Dynamic**, Dynamic*, NvU32, va_list);
 
 NV_STATUS __nvoc_objCreate_CrashCatEngine(CrashCatEngine**, Dynamic*, NvU32);
-#define __objCreate_CrashCatEngine(ppNewObj, pParent, createFlags) \
-    __nvoc_objCreate_CrashCatEngine((ppNewObj), staticCast((pParent), Dynamic), (createFlags))
+#define __objCreate_CrashCatEngine(__nvoc_ppNewObj, __nvoc_pParent, __nvoc_createFlags) \
+    __nvoc_objCreate_CrashCatEngine((__nvoc_ppNewObj), staticCast((__nvoc_pParent), Dynamic), (__nvoc_createFlags))
 
 
-// Wrapper macros
+// Wrapper macros for implementation functions
+NV_STATUS crashcatEngineConstruct_IMPL(struct CrashCatEngine *arg_this);
+#define __nvoc_crashcatEngineConstruct(arg_this) crashcatEngineConstruct_IMPL(arg_this)
+
+void crashcatEngineDestruct_IMPL(struct CrashCatEngine *arg_this);
+#define __nvoc_crashcatEngineDestruct(arg_this) crashcatEngineDestruct_IMPL(arg_this)
+
+struct CrashCatReport * crashcatEngineGetNextCrashReport_IMPL(struct CrashCatEngine *arg_this);
+#ifdef __nvoc_crashcat_engine_h_disabled
+static inline struct CrashCatReport * crashcatEngineGetNextCrashReport(struct CrashCatEngine *arg_this) {
+    NV_ASSERT_FAILED_PRECOMP("CrashCatEngine was disabled!");
+    return NULL;
+}
+#else // __nvoc_crashcat_engine_h_disabled
+#define crashcatEngineGetNextCrashReport(arg_this) crashcatEngineGetNextCrashReport_IMPL(arg_this)
+#endif // __nvoc_crashcat_engine_h_disabled
+
+NV_STATUS crashcatEngineRegisterCrashBuffer_IMPL(struct CrashCatEngine *arg_this, NV_CRASHCAT_MEM_APERTURE aperture, NvU64 offset, NvU64 size, void *pEngPriv);
+#ifdef __nvoc_crashcat_engine_h_disabled
+static inline NV_STATUS crashcatEngineRegisterCrashBuffer(struct CrashCatEngine *arg_this, NV_CRASHCAT_MEM_APERTURE aperture, NvU64 offset, NvU64 size, void *pEngPriv) {
+    NV_ASSERT_FAILED_PRECOMP("CrashCatEngine was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_crashcat_engine_h_disabled
+#define crashcatEngineRegisterCrashBuffer(arg_this, aperture, offset, size, pEngPriv) crashcatEngineRegisterCrashBuffer_IMPL(arg_this, aperture, offset, size, pEngPriv)
+#endif // __nvoc_crashcat_engine_h_disabled
+
+void crashcatEngineUnregisterCrashBuffer_IMPL(struct CrashCatEngine *arg_this, NV_CRASHCAT_MEM_APERTURE aperture, NvU64 offset, NvU64 size);
+#ifdef __nvoc_crashcat_engine_h_disabled
+static inline void crashcatEngineUnregisterCrashBuffer(struct CrashCatEngine *arg_this, NV_CRASHCAT_MEM_APERTURE aperture, NvU64 offset, NvU64 size) {
+    NV_ASSERT_FAILED_PRECOMP("CrashCatEngine was disabled!");
+}
+#else // __nvoc_crashcat_engine_h_disabled
+#define crashcatEngineUnregisterCrashBuffer(arg_this, aperture, offset, size) crashcatEngineUnregisterCrashBuffer_IMPL(arg_this, aperture, offset, size)
+#endif // __nvoc_crashcat_engine_h_disabled
+
+void * crashcatEngineMapCrashBuffer_IMPL(struct CrashCatEngine *arg_this, NV_CRASHCAT_MEM_APERTURE aperture, NvU64 offset, NvU64 size);
+#ifdef __nvoc_crashcat_engine_h_disabled
+static inline void * crashcatEngineMapCrashBuffer(struct CrashCatEngine *arg_this, NV_CRASHCAT_MEM_APERTURE aperture, NvU64 offset, NvU64 size) {
+    NV_ASSERT_FAILED_PRECOMP("CrashCatEngine was disabled!");
+    return NULL;
+}
+#else // __nvoc_crashcat_engine_h_disabled
+#define crashcatEngineMapCrashBuffer(arg_this, aperture, offset, size) crashcatEngineMapCrashBuffer_IMPL(arg_this, aperture, offset, size)
+#endif // __nvoc_crashcat_engine_h_disabled
+
+void crashcatEngineUnmapCrashBuffer_IMPL(struct CrashCatEngine *arg_this, void *ptr);
+#ifdef __nvoc_crashcat_engine_h_disabled
+static inline void crashcatEngineUnmapCrashBuffer(struct CrashCatEngine *arg_this, void *ptr) {
+    NV_ASSERT_FAILED_PRECOMP("CrashCatEngine was disabled!");
+}
+#else // __nvoc_crashcat_engine_h_disabled
+#define crashcatEngineUnmapCrashBuffer(arg_this, ptr) crashcatEngineUnmapCrashBuffer_IMPL(arg_this, ptr)
+#endif // __nvoc_crashcat_engine_h_disabled
+
+void crashcatEngineSyncCrashBuffer_IMPL(struct CrashCatEngine *arg_this, void *ptr, NvU32 offset, NvU32 size);
+#ifdef __nvoc_crashcat_engine_h_disabled
+static inline void crashcatEngineSyncCrashBuffer(struct CrashCatEngine *arg_this, void *ptr, NvU32 offset, NvU32 size) {
+    NV_ASSERT_FAILED_PRECOMP("CrashCatEngine was disabled!");
+}
+#else // __nvoc_crashcat_engine_h_disabled
+#define crashcatEngineSyncCrashBuffer(arg_this, ptr, offset, size) crashcatEngineSyncCrashBuffer_IMPL(arg_this, ptr, offset, size)
+#endif // __nvoc_crashcat_engine_h_disabled
+
+NV_STATUS crashcatEngineLoadWayfinder_IMPL(struct CrashCatEngine *arg_this);
+#ifdef __nvoc_crashcat_engine_h_disabled
+static inline NV_STATUS crashcatEngineLoadWayfinder(struct CrashCatEngine *arg_this) {
+    NV_ASSERT_FAILED_PRECOMP("CrashCatEngine was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_crashcat_engine_h_disabled
+#define crashcatEngineLoadWayfinder(arg_this) crashcatEngineLoadWayfinder_IMPL(arg_this)
+#endif // __nvoc_crashcat_engine_h_disabled
+
+
+// Wrapper macros for halified functions
 #define crashcatEngineUnload_FNPTR(arg_this) arg_this->__nvoc_metadata_ptr->vtable.__crashcatEngineUnload__
 #define crashcatEngineUnload(arg_this) crashcatEngineUnload_DISPATCH(arg_this)
 #define crashcatEngineConfigured_FNPTR(arg_this) arg_this->__nvoc_metadata_ptr->vtable.__crashcatEngineConfigured__
 #define crashcatEngineConfigured(arg_this) crashcatEngineConfigured_DISPATCH(arg_this)
 #define crashcatEngineVprintf_FNPTR(arg_this) arg_this->__nvoc_metadata_ptr->vtable.__crashcatEngineVprintf__
-#define crashcatEngineVprintf(arg_this, bReportStart, fmt, args) crashcatEngineVprintf_DISPATCH(arg_this, bReportStart, fmt, args)
+#define crashcatEngineVprintf(arg_this, errorId, fmt, args) crashcatEngineVprintf_DISPATCH(arg_this, errorId, fmt, args)
+#define crashcatEngineResetLog_FNPTR(arg_this) arg_this->__nvoc_metadata_ptr->vtable.__crashcatEngineResetLog__
+#define crashcatEngineResetLog(arg_this) crashcatEngineResetLog_DISPATCH(arg_this)
 #define crashcatEnginePriRead_FNPTR(arg_this) arg_this->__nvoc_metadata_ptr->vtable.__crashcatEnginePriRead__
 #define crashcatEnginePriRead(arg_this, offset) crashcatEnginePriRead_DISPATCH(arg_this, offset)
 #define crashcatEnginePriWrite_FNPTR(arg_this) arg_this->__nvoc_metadata_ptr->vtable.__crashcatEnginePriWrite__
@@ -206,8 +270,12 @@ static inline NvBool crashcatEngineConfigured_DISPATCH(struct CrashCatEngine *ar
     return arg_this->__nvoc_metadata_ptr->vtable.__crashcatEngineConfigured__(arg_this);
 }
 
-static inline void crashcatEngineVprintf_DISPATCH(struct CrashCatEngine *arg_this, NvBool bReportStart, const char *fmt, va_list args) {
-    arg_this->__nvoc_metadata_ptr->vtable.__crashcatEngineVprintf__(arg_this, bReportStart, fmt, args);
+static inline void crashcatEngineVprintf_DISPATCH(struct CrashCatEngine *arg_this, NvU64 errorId, const char *fmt, va_list args) {
+    arg_this->__nvoc_metadata_ptr->vtable.__crashcatEngineVprintf__(arg_this, errorId, fmt, args);
+}
+
+static inline void crashcatEngineResetLog_DISPATCH(struct CrashCatEngine *arg_this) {
+    arg_this->__nvoc_metadata_ptr->vtable.__crashcatEngineResetLog__(arg_this);
 }
 
 static inline NvU32 crashcatEnginePriRead_DISPATCH(struct CrashCatEngine *arg_this, NvU32 offset) {
@@ -238,88 +306,14 @@ static inline NvU32 crashcatEngineGetWFL0Offset_DISPATCH(struct CrashCatEngine *
     return arg_this->__nvoc_metadata_ptr->vtable.__crashcatEngineGetWFL0Offset__(arg_this);
 }
 
-void crashcatEngineUnload_IMPL(struct CrashCatEngine *arg1);
+// Virtual method declarations and/or inline definitions
+void crashcatEngineUnload_IMPL(struct CrashCatEngine *arg_this);
 
-NV_STATUS crashcatEngineConstruct_IMPL(struct CrashCatEngine *arg_);
-
-#define __nvoc_crashcatEngineConstruct(arg_) crashcatEngineConstruct_IMPL(arg_)
-void crashcatEngineDestruct_IMPL(struct CrashCatEngine *arg1);
-
-#define __nvoc_crashcatEngineDestruct(arg1) crashcatEngineDestruct_IMPL(arg1)
-struct CrashCatReport *crashcatEngineGetNextCrashReport_IMPL(struct CrashCatEngine *arg1);
-
-#ifdef __nvoc_crashcat_engine_h_disabled
-static inline struct CrashCatReport *crashcatEngineGetNextCrashReport(struct CrashCatEngine *arg1) {
-    NV_ASSERT_FAILED_PRECOMP("CrashCatEngine was disabled!");
-    return NULL;
-}
-#else //__nvoc_crashcat_engine_h_disabled
-#define crashcatEngineGetNextCrashReport(arg1) crashcatEngineGetNextCrashReport_IMPL(arg1)
-#endif //__nvoc_crashcat_engine_h_disabled
-
-NV_STATUS crashcatEngineRegisterCrashBuffer_IMPL(struct CrashCatEngine *arg1, NV_CRASHCAT_MEM_APERTURE aperture, NvU64 offset, NvU64 size, void *pEngPriv);
-
-#ifdef __nvoc_crashcat_engine_h_disabled
-static inline NV_STATUS crashcatEngineRegisterCrashBuffer(struct CrashCatEngine *arg1, NV_CRASHCAT_MEM_APERTURE aperture, NvU64 offset, NvU64 size, void *pEngPriv) {
-    NV_ASSERT_FAILED_PRECOMP("CrashCatEngine was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_crashcat_engine_h_disabled
-#define crashcatEngineRegisterCrashBuffer(arg1, aperture, offset, size, pEngPriv) crashcatEngineRegisterCrashBuffer_IMPL(arg1, aperture, offset, size, pEngPriv)
-#endif //__nvoc_crashcat_engine_h_disabled
-
-void crashcatEngineUnregisterCrashBuffer_IMPL(struct CrashCatEngine *arg1, NV_CRASHCAT_MEM_APERTURE aperture, NvU64 offset, NvU64 size);
-
-#ifdef __nvoc_crashcat_engine_h_disabled
-static inline void crashcatEngineUnregisterCrashBuffer(struct CrashCatEngine *arg1, NV_CRASHCAT_MEM_APERTURE aperture, NvU64 offset, NvU64 size) {
-    NV_ASSERT_FAILED_PRECOMP("CrashCatEngine was disabled!");
-}
-#else //__nvoc_crashcat_engine_h_disabled
-#define crashcatEngineUnregisterCrashBuffer(arg1, aperture, offset, size) crashcatEngineUnregisterCrashBuffer_IMPL(arg1, aperture, offset, size)
-#endif //__nvoc_crashcat_engine_h_disabled
-
-void *crashcatEngineMapCrashBuffer_IMPL(struct CrashCatEngine *arg1, NV_CRASHCAT_MEM_APERTURE aperture, NvU64 offset, NvU64 size);
-
-#ifdef __nvoc_crashcat_engine_h_disabled
-static inline void *crashcatEngineMapCrashBuffer(struct CrashCatEngine *arg1, NV_CRASHCAT_MEM_APERTURE aperture, NvU64 offset, NvU64 size) {
-    NV_ASSERT_FAILED_PRECOMP("CrashCatEngine was disabled!");
-    return NULL;
-}
-#else //__nvoc_crashcat_engine_h_disabled
-#define crashcatEngineMapCrashBuffer(arg1, aperture, offset, size) crashcatEngineMapCrashBuffer_IMPL(arg1, aperture, offset, size)
-#endif //__nvoc_crashcat_engine_h_disabled
-
-void crashcatEngineUnmapCrashBuffer_IMPL(struct CrashCatEngine *arg1, void *ptr);
-
-#ifdef __nvoc_crashcat_engine_h_disabled
-static inline void crashcatEngineUnmapCrashBuffer(struct CrashCatEngine *arg1, void *ptr) {
-    NV_ASSERT_FAILED_PRECOMP("CrashCatEngine was disabled!");
-}
-#else //__nvoc_crashcat_engine_h_disabled
-#define crashcatEngineUnmapCrashBuffer(arg1, ptr) crashcatEngineUnmapCrashBuffer_IMPL(arg1, ptr)
-#endif //__nvoc_crashcat_engine_h_disabled
-
-void crashcatEngineSyncCrashBuffer_IMPL(struct CrashCatEngine *arg1, void *ptr, NvU32 offset, NvU32 size);
-
-#ifdef __nvoc_crashcat_engine_h_disabled
-static inline void crashcatEngineSyncCrashBuffer(struct CrashCatEngine *arg1, void *ptr, NvU32 offset, NvU32 size) {
-    NV_ASSERT_FAILED_PRECOMP("CrashCatEngine was disabled!");
-}
-#else //__nvoc_crashcat_engine_h_disabled
-#define crashcatEngineSyncCrashBuffer(arg1, ptr, offset, size) crashcatEngineSyncCrashBuffer_IMPL(arg1, ptr, offset, size)
-#endif //__nvoc_crashcat_engine_h_disabled
-
-NV_STATUS crashcatEngineLoadWayfinder_IMPL(struct CrashCatEngine *arg1);
-
-#ifdef __nvoc_crashcat_engine_h_disabled
-static inline NV_STATUS crashcatEngineLoadWayfinder(struct CrashCatEngine *arg1) {
-    NV_ASSERT_FAILED_PRECOMP("CrashCatEngine was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_crashcat_engine_h_disabled
-#define crashcatEngineLoadWayfinder(arg1) crashcatEngineLoadWayfinder_IMPL(arg1)
-#endif //__nvoc_crashcat_engine_h_disabled
-
+// Exported method declarations and/or inline definitions
+// HAL method declarations without bodies
+// Inline HAL method definitions
+// Static dispatch method declarations
+// Static inline method definitions
 #undef PRIVATE_FIELD
 
 #ifndef NVOC_CRASHCAT_ENGINE_H_PRIVATE_ACCESS_ALLOWED
@@ -334,7 +328,7 @@ NV_STATUS NVOC_PRIVATE_FUNCTION(crashcatEngineLoadWayfinder)(struct CrashCatEngi
 #define CRASHCAT_GET_ENGINE(pCrashCatObj) objFindAncestorOfType(CrashCatEngine, pCrashCatObj)
 
 // Non-NVOC wrapper for handling variadic arguments
-void crashcatEnginePrintf(struct CrashCatEngine *, NvBool, const char *, ...);
+void crashcatEnginePrintf(struct CrashCatEngine *, NvU64 errorId, const char *, ...);
 
 #endif // CRASHCAT_ENGINE_H
 

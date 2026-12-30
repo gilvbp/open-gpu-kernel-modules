@@ -1,31 +1,29 @@
-//*****************************************************************************
-//
-//  SPDX-FileCopyrightText: Copyright (c) 2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-//  SPDX-License-Identifier: MIT
-//
-//  Permission is hereby granted, free of charge, to any person obtaining a
-//  copy of this software and associated documentation files (the "Software"),
-//  to deal in the Software without restriction, including without limitation
-//  the rights to use, copy, modify, merge, publish, distribute, sublicense,
-//  and/or sell copies of the Software, and to permit persons to whom the
-//  Software is furnished to do so, subject to the following conditions:
-//
-//  The above copyright notice and this permission notice shall be included in
-//  all copies or substantial portions of the Software.
-//
-//  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-//  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-//  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
-//  THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-//  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
-//  FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-//  DEALINGS IN THE SOFTWARE.
-//
-//  File:       displayid20.h
-//
-//  Purpose:    the template for DisplayID 2.0 parsing (future replacement for EDID)
-//
-//*****************************************************************************
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a
+ * copy of this software and associated documentation files (the "Software"),
+ * to deal in the Software without restriction, including without limitation
+ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
+ * and/or sell copies of the Software, and to permit persons to whom the
+ * Software is furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ * DEALINGS IN THE SOFTWARE.
+ */
+
+/** @file  displayid20.h
+ *  @brief the template for DisplayID 2.0 parsing (future replacement for EDID)
+ */
 
 
 #ifndef __DISPLAYID20_H_
@@ -54,7 +52,7 @@
                                                              sizeof(DISPLAYID_2_0_DATA_BLOCK_HEADER))
 #define DISPLAYID_2_0_SECTION_SIZE_MAX                      256
 #define DISPLAYID_2_0_SECTION_DATA_SIZE_MAX                 (DISPLAYID_2_0_SECTION_SIZE_MAX -        \
-                                                            sizeof(DISPLAYID_2_0_SECTION_HEADER)
+                                                            sizeof(DISPLAYID_2_0_SECTION_HEADER))
 
 typedef struct _tagDISPLAYID_2_0_SECTION_HEADER
 {
@@ -116,6 +114,7 @@ typedef struct _tagDISPLAYID_2_0_DATA_BLOCK_HEADER
 #define DISPLAYID_2_0_BLOCK_TYPE_CTA_DATA             0x81
 // 0xFF - 0x82 RESERVED for additional data blocks related to external standards organization(s).
 
+#define DISPLAYID_2_0_PRODUCT_IDENTITY_MIN_LEN        12
 #define DISPLAYID_2_0_PRODUCT_NAME_STRING_MAX_LEN     ((0xFB - 0xF) + 1)
 
 typedef struct _tagDISPLAYID_2_0_PROD_IDENTIFICATION_BLOCK
@@ -369,9 +368,10 @@ typedef struct _tagDISPLAYID_2_0_TIMING_10_BLOCK_HEADER
     NvU8  payload_bytes;
 } DISPLAYID_2_0_TIMING_10_BLOCK_HEADER;
 
-#define DISPLAYID_2_0_TIMING_10_MAX_6BYTES_DESCRIPTORS 18
-#define DISPLAYID_2_0_TIMING_10_MAX_7BYTES_DESCRIPTORS 16
-#define DISPLAYID_2_1_TIMING_10_MAX_8BYTES_DESCRIPTORS 14
+// The values from (floor(section_data / descriptor_size))
+#define DISPLAYID_2_0_TIMING_10_MAX_6BYTES_DESCRIPTORS 41
+#define DISPLAYID_2_0_TIMING_10_MAX_7BYTES_DESCRIPTORS 35
+#define DISPLAYID_2_1_TIMING_10_MAX_8BYTES_DESCRIPTORS 31
 
 typedef struct _DISPLAYID_2_0_TIMING_10_6BYTES_DESCRIPTOR
 {
@@ -409,7 +409,7 @@ typedef struct _DISPLAYID_2_1_TIMING_10_8BYTES_DESCRIPTOR
 typedef struct _DISPLAYID_2_0_TIMING_10_BLOCK
 {
     DISPLAYID_2_0_TIMING_10_BLOCK_HEADER    header;
-    NvU8                                    descriptors[144];
+    NvU8                                    descriptors[248];
 } DISPLAYID_2_0_TIMING_10_BLOCK;
 
 #define DISPLAYID_2_0_RANGE_LIMITS_BLOCK_PAYLOAD_LENGTH   9

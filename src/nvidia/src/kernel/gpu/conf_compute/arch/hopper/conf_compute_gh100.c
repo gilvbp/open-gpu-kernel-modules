@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -30,10 +30,13 @@
 #define NVOC_CONF_COMPUTE_H_PRIVATE_ACCESS_ALLOWED
 
 #include "gpu/conf_compute/conf_compute.h"
-#include "published/hopper/gh100/dev_fuse.h"
+#include "published/hopper/gh100/hwproject.h"
+#include "published/hopper/gh100/dev_fuse_zb.h"
 #include "rmapi/rmapi.h"
 #include "conf_compute/cc_keystore.h"
-//#include "hopper/gh100/dev_se_seb.h"
+#include "gpu/spdm/spdm.h"
+
+#include "gpu/keystore/keystore.h"
 
 /*!
  * check if debug mode is enabled.
@@ -48,9 +51,8 @@ confComputeIsDebugModeEnabled_GH100
     ConfidentialCompute *pConfCompute
 )
 {
-   NvU32 fuseStat = GPU_REG_RD32(pGpu, NV_FUSE_OPT_SECURE_GSP_DEBUG_DIS);
-
-   return !FLD_TEST_DRF(_FUSE_OPT, _SECURE_GSP_DEBUG_DIS, _DATA, _YES, fuseStat);
+    NvU32 fuseStat = GPU_REG_RD32(pGpu, gpuGetPrimaryFuseBaseAddr_HAL(pGpu) + NV_FUSE_ZB_OPT_SECURE_GSP_DEBUG_DIS);
+    return !FLD_TEST_DRF(_FUSE_ZB, _OPT_SECURE_GSP_DEBUG_DIS, _DATA, _YES, fuseStat);
 }
 
 /*!
@@ -68,6 +70,7 @@ confComputeIsGpuCcCapable_GH100
 )
 {
     NvU32 reg;
+    NvU32 fuseBaseAddr = gpuGetPrimaryFuseBaseAddr_HAL(pGpu);
 
     if (confComputeIsDebugModeEnabled_HAL(pGpu, pConfCompute))
     {
@@ -75,11 +78,11 @@ confComputeIsGpuCcCapable_GH100
         return NV_FALSE;
     }
 
-    reg = GPU_REG_RD32(pGpu, NV_FUSE_SPARE_BIT_0);
-    if (FLD_TEST_DRF(_FUSE, _SPARE_BIT_0, _DATA, _ENABLE, reg))
+    reg = GPU_REG_RD32(pGpu, fuseBaseAddr + NV_FUSE_ZB_SPARE_BIT_0);
+    if (FLD_TEST_DRF(_FUSE_ZB, _SPARE_BIT_0, _DATA, _ENABLE, reg))
     {
-        if (FLD_TEST_DRF(_FUSE, _SPARE_BIT_1, _DATA, _ENABLE, GPU_REG_RD32(pGpu, NV_FUSE_SPARE_BIT_1))
-            && FLD_TEST_DRF(_FUSE, _SPARE_BIT_2, _DATA, _DISABLE, GPU_REG_RD32(pGpu, NV_FUSE_SPARE_BIT_2)))
+        if (FLD_TEST_DRF(_FUSE_ZB, _SPARE_BIT_1, _DATA, _ENABLE, GPU_REG_RD32(pGpu, fuseBaseAddr + NV_FUSE_ZB_SPARE_BIT_1))
+            && FLD_TEST_DRF(_FUSE_ZB, _SPARE_BIT_2, _DATA, _DISABLE, GPU_REG_RD32(pGpu, fuseBaseAddr + NV_FUSE_ZB_SPARE_BIT_2)))
         {
             return NV_TRUE;
         }
@@ -156,7 +159,7 @@ NV_STATUS
 confComputeDeriveSecrets_GH100(ConfidentialCompute *pConfCompute,
                                NvU32                engine)
 {
-    OBJGPU *pGpu = ENG_GET_GPU(pConfCompute);
+    OBJGPU *pGpu   = ENG_GET_GPU(pConfCompute);
     RM_API *pRmApi = GPU_GET_PHYSICAL_RMAPI(pGpu);
 
     if (!IS_GSP_CLIENT(pGpu))
@@ -182,6 +185,41 @@ confComputeDeriveSecrets_GH100(ConfidentialCompute *pConfCompute,
                 CC_GKEYID_GEN(CC_KEYSPACE_GSP, CC_LKEYID_GSP_CPU_NON_REPLAYABLE_FAULT)));
             NV_ASSERT_OK_OR_RETURN(confComputeKeyStoreDeriveKey_HAL(pConfCompute,
                 CC_GKEYID_GEN(CC_KEYSPACE_GSP, CC_LKEYID_CPU_GSP_NVLE_P2P_WRAPPING)));
+            NV_ASSERT_OK_OR_RETURN(keystoreDeriveKey(pConfCompute->pGspKeystore, CC_KEYSPACE_GSP_SIZE,
+                                                     CC_LKEYID_GSP_CPU_LOCKED_RPC,
+                                                     CC_LKEYID_GSP_CPU_LOCKED_RPC_STR,
+                                                     portStringLength(CC_LKEYID_GSP_CPU_LOCKED_RPC_STR),
+                                                     KEYSTORE_USAGE_AES_256_GCM));
+            NV_ASSERT_OK_OR_RETURN(keystoreDeriveKey(pConfCompute->pGspKeystore, CC_KEYSPACE_GSP_SIZE,
+                                                     CC_LKEYID_CPU_GSP_LOCKED_RPC,
+                                                     CC_LKEYID_CPU_GSP_LOCKED_RPC_STR,
+                                                     portStringLength(CC_LKEYID_CPU_GSP_LOCKED_RPC_STR),
+                                                     KEYSTORE_USAGE_AES_256_GCM));
+            NV_ASSERT_OK_OR_RETURN(keystoreDeriveKey(pConfCompute->pGspKeystore, CC_KEYSPACE_GSP_SIZE,
+                                                     CC_LKEYID_GSP_CPU_DMA,
+                                                     CC_LKEYID_GSP_CPU_DMA_STR,
+                                                     portStringLength(CC_LKEYID_GSP_CPU_DMA_STR),
+                                                     KEYSTORE_USAGE_AES_256_GCM));
+            NV_ASSERT_OK_OR_RETURN(keystoreDeriveKey(pConfCompute->pGspKeystore, CC_KEYSPACE_GSP_SIZE,
+                                                     CC_LKEYID_CPU_GSP_DMA,
+                                                     CC_LKEYID_CPU_GSP_DMA_STR,
+                                                     portStringLength(CC_LKEYID_CPU_GSP_DMA_STR),
+                                                     KEYSTORE_USAGE_AES_256_GCM));
+            NV_ASSERT_OK_OR_RETURN(keystoreDeriveKey(pConfCompute->pGspKeystore, CC_KEYSPACE_GSP_SIZE,
+                                                     CC_LKEYID_GSP_CPU_REPLAYABLE_FAULT,
+                                                     CC_LKEYID_GSP_CPU_REPLAYABLE_FAULT_STR,
+                                                     portStringLength(CC_LKEYID_GSP_CPU_REPLAYABLE_FAULT_STR),
+                                                     KEYSTORE_USAGE_AES_256_GCM));
+            NV_ASSERT_OK_OR_RETURN(keystoreDeriveKey(pConfCompute->pGspKeystore, CC_KEYSPACE_GSP_SIZE,
+                                                     CC_LKEYID_GSP_CPU_NON_REPLAYABLE_FAULT,
+                                                     CC_LKEYID_GSP_CPU_NON_REPLAYABLE_FAULT_STR,
+                                                     portStringLength(CC_LKEYID_GSP_CPU_NON_REPLAYABLE_FAULT_STR),
+                                                     KEYSTORE_USAGE_AES_256_GCM));
+            NV_ASSERT_OK_OR_RETURN(keystoreDeriveKey(pConfCompute->pGspKeystore, CC_KEYSPACE_GSP_SIZE,
+                                                     CC_LKEYID_CPU_GSP_NVLE_P2P_WRAPPING,
+                                                     CC_LKEYID_CPU_GSP_NVLE_P2P_WRAPPING_STR,
+                                                     portStringLength(CC_LKEYID_CPU_GSP_NVLE_P2P_WRAPPING_STR),
+                                                     KEYSTORE_USAGE_AES_256_GCM));
             break;
         case MC_ENGINE_IDX_SEC2:
         {
@@ -219,6 +257,70 @@ confComputeDeriveSecrets_GH100(ConfidentialCompute *pConfCompute,
                 CC_GKEYID_GEN(CC_KEYSPACE_SEC2, CC_LKEYID_CPU_SEC2_DATA_SCRUBBER)));
             NV_ASSERT_OK_OR_RETURN(confComputeKeyStoreDeriveKey_HAL(pConfCompute,
                 CC_GKEYID_GEN(CC_KEYSPACE_SEC2, CC_LKEYID_CPU_SEC2_HMAC_SCRUBBER)));
+
+            if (gpuIsSpdmHeartbeatEnabled(pGpu))
+            {
+                NV_ASSERT_OK_OR_RETURN(confComputeKeyStoreDeriveKey_HAL(pConfCompute,
+                    CC_GKEYID_GEN(CC_KEYSPACE_SEC2, CC_LKEYID_CPU_SEC2_DATA_HEARTBEAT)));
+            }
+
+            NV_ASSERT_OK_OR_RETURN(keystoreDeriveKey(pConfCompute->pSec2Keystore, CC_KEYSPACE_SEC2_SIZE,
+                                                     CC_LKEYID_CPU_SEC2_DATA_USER,
+                                                     CC_LKEYID_CPU_SEC2_DATA_USER_STR,
+                                                     portStringLength(CC_LKEYID_CPU_SEC2_DATA_USER_STR),
+                                                     KEYSTORE_USAGE_AES_256_GCM));
+            NV_ASSERT_OK_OR_RETURN(keystoreDeriveKey(pConfCompute->pSec2Keystore, CC_KEYSPACE_SEC2_SIZE,
+                                                     CC_LKEYID_CPU_SEC2_HMAC_USER,
+                                                     CC_LKEYID_CPU_SEC2_HMAC_USER_STR,
+                                                     portStringLength(CC_LKEYID_CPU_SEC2_HMAC_USER_STR),
+                                                     KEYSTORE_USAGE_HMAC_SHA256));
+            NV_ASSERT_OK_OR_RETURN(keystoreDeriveKey(pConfCompute->pSec2Keystore, CC_KEYSPACE_SEC2_SIZE,
+                                                     CC_LKEYID_CPU_SEC2_DATA_KERN,
+                                                     CC_LKEYID_CPU_SEC2_DATA_KERN_STR,
+                                                     portStringLength(CC_LKEYID_CPU_SEC2_DATA_KERN_STR),
+                                                     KEYSTORE_USAGE_AES_256_GCM));
+            NV_ASSERT_OK_OR_RETURN(keystoreDeriveKey(pConfCompute->pSec2Keystore, CC_KEYSPACE_SEC2_SIZE,
+                                                     CC_LKEYID_CPU_SEC2_HMAC_KERN,
+                                                     CC_LKEYID_CPU_SEC2_HMAC_KERN_STR,
+                                                     portStringLength(CC_LKEYID_CPU_SEC2_HMAC_KERN_STR),
+                                                     KEYSTORE_USAGE_HMAC_SHA256));
+            NV_ASSERT_OK_OR_RETURN(keystoreDeriveKey(pConfCompute->pSec2Keystore, CC_KEYSPACE_SEC2_SIZE,
+                                                     CC_LKEYID_CPU_SEC2_DATA_SCRUBBER,
+                                                     CC_LKEYID_CPU_SEC2_DATA_SCRUBBER_STR,
+                                                     portStringLength(CC_LKEYID_CPU_SEC2_DATA_SCRUBBER_STR),
+                                                     KEYSTORE_USAGE_AES_256_GCM));
+            NV_ASSERT_OK_OR_RETURN(keystoreDeriveKey(pConfCompute->pSec2Keystore, CC_KEYSPACE_SEC2_SIZE,
+                                                     CC_LKEYID_CPU_SEC2_HMAC_SCRUBBER,
+                                                     CC_LKEYID_CPU_SEC2_HMAC_SCRUBBER_STR,
+                                                     portStringLength(CC_LKEYID_CPU_SEC2_HMAC_SCRUBBER_STR),
+                                                     KEYSTORE_USAGE_HMAC_SHA256));
+            if (gpuIsSpdmHeartbeatEnabled(pGpu))
+            {
+                 NV_ASSERT_OK_OR_RETURN(keystoreDeriveKey(pConfCompute->pSec2Keystore, CC_KEYSPACE_SEC2_SIZE,
+                                                         CC_LKEYID_CPU_SEC2_DATA_HEARTBEAT,
+                                                         CC_LKEYID_CPU_SEC2_DATA_HEARTBEAT_STR,
+                                                         portStringLength(CC_LKEYID_CPU_SEC2_DATA_HEARTBEAT_STR),
+                                                         KEYSTORE_USAGE_AES_256_GCM));
+            }
+
+            AES_256_GCM_DATA aesData = {0};
+            portMemCopy(aesData.ivMask, KEYSTORE_AES_256_GCM_IV_SIZE_BYTES,
+                        params.ivMaskSet[NV2080_CTRL_INTERNAL_CONF_COMPUTE_IVMASK_SWL_USER].ivMask,
+                        KEYSTORE_AES_256_GCM_IV_SIZE_BYTES);
+            NV_ASSERT_OK_OR_RETURN(keystoreSetData(pConfCompute->pSec2Keystore,
+                                                   CC_LKEYID_CPU_SEC2_DATA_USER, &aesData, sizeof(aesData)));
+
+            portMemCopy(aesData.ivMask, KEYSTORE_AES_256_GCM_IV_SIZE_BYTES,
+                        params.ivMaskSet[NV2080_CTRL_INTERNAL_CONF_COMPUTE_IVMASK_SWL_KERNEL].ivMask,
+                        KEYSTORE_AES_256_GCM_IV_SIZE_BYTES);
+            NV_ASSERT_OK_OR_RETURN(keystoreSetData(pConfCompute->pSec2Keystore,
+                                                   CC_LKEYID_CPU_SEC2_DATA_KERN, &aesData, sizeof(aesData)));
+
+            portMemCopy(aesData.ivMask, KEYSTORE_AES_256_GCM_IV_SIZE_BYTES,
+                        params.ivMaskSet[NV2080_CTRL_INTERNAL_CONF_COMPUTE_IVMASK_SWL_SCRUBBER].ivMask,
+                        KEYSTORE_AES_256_GCM_IV_SIZE_BYTES);
+            NV_ASSERT_OK_OR_RETURN(keystoreSetData(pConfCompute->pSec2Keystore,
+                                                   CC_LKEYID_CPU_SEC2_DATA_SCRUBBER, &aesData, sizeof(aesData)));
         }
         break;
 
@@ -397,6 +499,44 @@ confComputeGlobalKeyIsUvmKey_GH100
     return confComputeGlobalKeyIsKernelPriv_HAL(pConfCompute, globalKeyId);
 }
 
+NV_STATUS
+confComputeRotationNotifHandler_GH100
+(
+    OBJGPU               *pGpu,
+    ConfidentialCompute  *pConfCompute,
+    RM_API               *pRmApi,
+    NvHandle              hClient,
+    KernelChannel        *pKernelChannel,
+    NvBool               *bCheckKeyRotation,
+    NvBool                bSet
+)
+{
+    // Create persistent mapping to key rotation notifier
+    if (bSet)
+    {
+        NV_ASSERT_OK(kchannelSetKeyRotationNotifier_HAL(pGpu, pKernelChannel, NV_TRUE));
+    }
+    else
+    {
+        NvU32 h2dKey, d2hKey;
+        NV_ASSERT_OK(confComputeUpdateFreedChannelStats(pGpu, pConfCompute, pKernelChannel));
+        // check if we need to trigger key rotation after freeing this channel
+        KEY_ROTATION_STATUS state;
+        NV_ASSERT_OK(confComputeGetKeyPairByChannel(pGpu, pConfCompute, pKernelChannel, &h2dKey, &d2hKey));
+        NV_ASSERT_OK(confComputeGetKeyRotationStatus(pConfCompute, h2dKey, &state));
+        if ((state == KEY_ROTATION_STATUS_PENDING) ||
+            (state == KEY_ROTATION_STATUS_PENDING_TIMER_SUSPENDED))
+        {
+            *bCheckKeyRotation = NV_TRUE;
+        }
+
+        NV_ASSERT_OK(kchannelSetEncryptionStatsBuffer_HAL(pGpu, pKernelChannel, NULL, NV_FALSE));
+        pRmApi->Free(pRmApi, hClient, pKernelChannel->hEncryptStatsBuf);
+        NV_ASSERT_OK(kchannelSetKeyRotationNotifier_HAL(pGpu, pKernelChannel, NV_FALSE));
+    }
+    return NV_OK;
+}
+
 NV_STATUS confComputeUpdateSecrets_GH100(ConfidentialCompute *pConfCompute,
                                          NvU32                globalKeyId)
 {
@@ -440,7 +580,7 @@ NV_STATUS confComputeUpdateSecrets_GH100(ConfidentialCompute *pConfCompute,
     while (confComputeGetNextChannelForKey(pGpu, pConfCompute, &iterator, h2dKey, &pKernelChannel) == NV_OK)
     {
         NV_ASSERT_OK_OR_RETURN(confComputeKeyStoreRetrieveViaChannel(
-            pConfCompute, pKernelChannel, ROTATE_IV_ALL_VALID, NV_FALSE, &pKernelChannel->clientKmb));
+            pConfCompute, pKernelChannel, ROTATE_IV_ALL_VALID, CHANNEL_IV_OPERATION_NONE, &pKernelChannel->clientKmb));
 
         // After key rotation channel counter stays the same but message counter is cleared.
         pKernelChannel->clientKmb.encryptBundle.iv[0] = 0x00000000;
@@ -459,6 +599,26 @@ NV_STATUS confComputeUpdateSecrets_GH100(ConfidentialCompute *pConfCompute,
             pKernelChannel->clientKmb.hmacBundle.nonce[4] = 0x00000000;
             pKernelChannel->clientKmb.hmacBundle.nonce[5] = 0x00000000;
         }
-	}
+    }
+    return NV_OK;
+}
+
+/*!
+ * @brief Hopper implementation for checking CC support on self-hosted platforms
+ */
+NV_STATUS
+confComputeTestPlatformSupport_GH100
+(
+    OBJGPU              *pGpu,
+    ConfidentialCompute *pConfCompute
+)
+{
+    if (gpuIsSelfHosted(pGpu) &&
+        (pConfCompute->getProperty(pConfCompute, PDB_PROP_CONFCOMPUTE_ENABLED)))
+    {
+        NV_PRINTF(LEVEL_ERROR, "CC is not supported on self-hosted platforms\n");
+        return NV_ERR_NOT_SUPPORTED;
+    }
+
     return NV_OK;
 }

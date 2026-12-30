@@ -31,6 +31,8 @@
 #include "kernel/gpu/subdevice/subdevice.h"
 #include "kernel/rmapi/rmapi_utils.h"
 #include "kernel/core/locks.h"
+#include "gpu/bus/kern_bus.h"
+#include "turing/tu102/dev_ctxsw_prog.h"
 #include "kernel/gpu/mem_sys/kern_mem_sys.h"
 #include "kernel/mem_mgr/gpu_vaspace.h"
 #include "kernel/gpu/mem_mgr/mem_mgr.h"
@@ -53,6 +55,85 @@
 #include "class/cl0040.h" // NV01_MEMORY_LOCAL_USER
 #include "class/clc36f.h" // VOLTA_CHANNEL_GPFIFO_A
 #include "class/clc46f.h" // TURING_CHANNEL_GPFIFO_A
+
+#include "alloc/alloc_channel.h" // NV_CHANNEL_ALLOC_PARAMS
+
+static void
+_kgrctxWriteCtxHdr64
+(
+    NvU8  *pCtxHdr,
+    NvU32  offsetLo,
+    NvU32  offsetHi,
+    NvU64  vaddr
+)
+{
+    NV_ASSERT((vaddr & 0xFF) == 0);
+    NV_ASSERT_OR_RETURN_VOID(vaddr < (0x1ULL << 50));
+    NV_ASSERT_OR_RETURN_VOID(pCtxHdr != NULL);
+
+    vaddr >>= 8;
+
+    MEM_WR32(pCtxHdr + offsetLo, NvU64_LO32(vaddr));
+    MEM_WR32(pCtxHdr + offsetHi, NvU64_HI32(vaddr));
+}
+void
+kgrctxWriteZcullPtr_TU102
+(
+    OBJGPU                *pGpu,
+    KernelGraphicsContext *pKernelGraphicsContext,
+    NvU8                  *pCtxHdr,
+    NvU64                  vaddr
+)
+{
+    _kgrctxWriteCtxHdr64(pCtxHdr, NV_CTXSW_MAIN_IMAGE_ZCULL_PTR,
+                         NV_CTXSW_MAIN_IMAGE_ZCULL_PTR_HI, vaddr);
+}
+
+/**
+ * @brief Initialize the subcontext context header memory
+ *
+ * Subcontext header should be initilized with the main context buffer VA,
+ * and set the per-VEID enable bit.
+ */
+ NV_STATUS
+ kgrctxInitSubctxHeader_TU102
+ (
+    OBJGPU *pGpu,
+    KernelGraphicsContext *pKernelGraphicsContext,
+    MEMORY_DESCRIPTOR *pSubctxHdrMemDesc,
+    NvU64 ctxBuffVa,
+    NvU64 zcullVa
+)
+ {
+     NvU8   *pCtxMem = kbusMapRmAperture_HAL(pGpu, pSubctxHdrMemDesc);
+     if (pCtxMem == NULL)
+     {
+         return NV_ERR_INSUFFICIENT_RESOURCES;
+     }
+ 
+     portMemSet(pCtxMem, 0, RM_PAGE_SIZE);
+ 
+     // Program the main engine context buffer VA in the subctx header
+     MEM_WR32(pCtxMem + NV_CTXSW_MAIN_IMAGE_CONTEXT_BUFFER_PTR, NvU64_LO32(ctxBuffVa));
+     MEM_WR32(pCtxMem + NV_CTXSW_MAIN_IMAGE_CONTEXT_BUFFER_PTR_HI, NvU64_HI32(ctxBuffVa));
+ 
+     //
+     // ZCULL VA is programmed in the subcontext header.
+     // With SCG, the ZCULL VA (in VEID 0)can be fetched from a non-zero VEID subcontext header.
+     // So update all subcontext header with Zcull VA.
+     // TODO: Move zcull VA programming to main context buffer header.
+     //
+     kgrctxWriteZcullPtr_HAL(pGpu, pKernelGraphicsContext, pCtxMem, zcullVa);
+ 
+     // Enable per-subctx header mode
+     MEM_WR32(pCtxMem + NV_CTXSW_MAIN_IMAGE_CTL,
+              DRF_NUM(_CTXSW, _MAIN_IMAGE, _CTL_TYPE,
+                      NV_CTXSW_MAIN_IMAGE_CTL_TYPE_PER_VEID_HEADER));
+ 
+     kbusUnmapRmAperture_HAL(pGpu, pSubctxHdrMemDesc, &pCtxMem, NV_TRUE);
+ 
+     return NV_OK;
+ }
 
 /*!
  * @brief Allocate common local/global buffers that are required by the graphics context
@@ -92,12 +173,7 @@ kgraphicsAllocGrGlobalCtxBuffers_TU102
     }
 
     // Setup the Circular Buffer DB
-    allocFlags = MEMDESC_FLAGS_LOST_ON_SUSPEND;
-
-    if (kgraphicsShouldSetContextBuffersGPUPrivileged(pGpu, pKernelGraphics))
-    {
-        allocFlags |= MEMDESC_FLAGS_GPU_PRIVILEGED;
-    }
+    allocFlags = MEMDESC_FLAGS_LOST_ON_SUSPEND | MEMDESC_FLAGS_GPU_PRIVILEGED;
 
     if (pKernelGraphicsContext != NULL)
     {
@@ -172,6 +248,9 @@ kgraphicsAllocGrGlobalCtxBuffers_TU102
             memmgrSetMemDescPageSize_HAL(pGpu, pMemoryManager, *ppMemDesc, AT_GPU, RM_ATTR_PAGE_SIZE_4KB);
             NV_ASSERT_OK_OR_RETURN(memdescSetCtxBufPool(*ppMemDesc, pCtxBufPool));
         }
+
+        kgraphicsSetContextBufferPteKind(pGpu, pKernelGraphics, ppMemDesc, GR_GLOBALCTX_BUFFER_RTV_CB, NV_TRUE, memmgrGetPteKindGenericMemoryCompressible_HAL(pGpu, GPU_GET_MEMORY_MANAGER(pGpu)));
+
         memdescTagAllocList(status, NV_FB_ALLOC_RM_INTERNAL_OWNER_UNNAMED_TAG_113,
                     (*ppMemDesc), pCtxAttr[GR_GLOBALCTX_BUFFER_RTV_CB].pAllocList);
         NV_CHECK_OK_OR_RETURN(LEVEL_ERROR, status);
@@ -179,6 +258,51 @@ kgraphicsAllocGrGlobalCtxBuffers_TU102
     status = kgraphicsAllocGrGlobalCtxBuffers_GP100(pGpu, pKernelGraphics, gfid, pKernelGraphicsContext);
 
     return status;
+}
+
+/*!
+ * @brief Teardown bug 4208224 client and memory
+ */
+void 
+kgraphicsTeardownBug4208224State_TU102
+(
+    OBJGPU *pGpu,
+    KernelGraphics *pKernelGraphics
+)
+{
+    NV_ASSERT_OR_RETURN_VOID(gpumgrIsParentGPU(pGpu));
+    if (pKernelGraphics->bug4208224Info.bConstructed && !IS_VIRTUAL(pGpu) && gpumgrIsParentGPU(pGpu))
+    {
+        RM_API *pRmApi = rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL);
+        NV0080_CTRL_INTERNAL_KGR_INIT_BUG4208224_WAR_PARAMS params = {0};
+        NvBool      bBcStatus;
+        NvU32       sliLoopReentrancy;
+
+        //
+        // Forcing BC state to enabled here is most likely superfluous 
+        // as the rmapi control stack should detect a call with a device
+        // handle and automatically enable BC mode. This is force is left
+        // as a code-maintence reminder, that if linked-SLI is being used,
+        // we MUST perform this as a broadcast call.
+        //
+        bBcStatus = gpumgrGetBcEnabledStatus(pGpu);
+        gpumgrSetBcEnabledStatus(pGpu, NV_TRUE);        
+        sliLoopReentrancy = gpumgrSLILoopReentrancyPop(pGpu);
+
+        params.bTeardown = NV_TRUE;
+        NV_ASSERT_OK(pRmApi->Control(pRmApi,
+                     pKernelGraphics->bug4208224Info.hClient,
+                     pKernelGraphics->bug4208224Info.hDeviceId,
+                     NV0080_CTRL_CMD_INTERNAL_KGR_INIT_BUG4208224_WAR,
+                     &params,
+                     sizeof(params)));
+        NV_ASSERT_OK(pRmApi->Free(pRmApi, pKernelGraphics->bug4208224Info.hClient, pKernelGraphics->bug4208224Info.hClient));
+
+        gpumgrSLILoopReentrancyPush(pGpu, sliLoopReentrancy);
+        gpumgrSetBcEnabledStatus(pGpu, bBcStatus);
+
+        pKernelGraphics->bug4208224Info.bConstructed = NV_FALSE;
+    }
 }
 
 /**
@@ -196,9 +320,11 @@ kgraphicsInitializeBug4208224WAR_TU102
 {
     NV_STATUS   status = NV_OK;
     RM_API     *pRmApi = rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL);
-    NV2080_CTRL_INTERNAL_KGR_INIT_BUG4208224_WAR_PARAMS params = {0};
+    NV0080_CTRL_INTERNAL_KGR_INIT_BUG4208224_WAR_PARAMS params = {0};
+    NvBool      bBcStatus;
+    NvU32       sliLoopReentrancy;
 
-    if (pKernelGraphics->bug4208224Info.bConstructed)
+    if ((pKernelGraphics->bug4208224Info.bConstructed) || !gpumgrIsParentGPU(pGpu))
     {
         return NV_OK;
     }
@@ -206,11 +332,23 @@ kgraphicsInitializeBug4208224WAR_TU102
     NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
         kgraphicsCreateBug4208224Channel_HAL(pGpu, pKernelGraphics));
 
+    //
+    // Forcing BC state to enabled here is most likely superfluous 
+    // as the rmapi control stack should detect a call with a device
+    // handle and automatically enable BC mode. This is force is left
+    // as a code-maintence reminder, that if linked-SLI is being used,
+    // we MUST perform this as a broadcast call.
+    //
+    bBcStatus = gpumgrGetBcEnabledStatus(pGpu);
+    gpumgrSetBcEnabledStatus(pGpu, NV_TRUE);
+
+    // As we have forced here SLI broadcast mode, temporarily reset the reentrancy count
+    sliLoopReentrancy = gpumgrSLILoopReentrancyPop(pGpu);
     params.bTeardown = NV_FALSE;
     status =  pRmApi->Control(pRmApi,
                         pKernelGraphics->bug4208224Info.hClient,
-                        pKernelGraphics->bug4208224Info.hSubdeviceId,
-                        NV2080_CTRL_CMD_INTERNAL_KGR_INIT_BUG4208224_WAR,
+                        pKernelGraphics->bug4208224Info.hDeviceId,
+                        NV0080_CTRL_CMD_INTERNAL_KGR_INIT_BUG4208224_WAR,
                         &params,
                         sizeof(params));
 
@@ -220,6 +358,10 @@ kgraphicsInitializeBug4208224WAR_TU102
             pKernelGraphics->bug4208224Info.hClient,
             pKernelGraphics->bug4208224Info.hClient));
     }
+
+    // Restore the reentrancy count
+    gpumgrSLILoopReentrancyPush(pGpu, sliLoopReentrancy);
+    gpumgrSetBcEnabledStatus(pGpu, bBcStatus);
 
     return status;
 }
@@ -252,7 +394,6 @@ kgraphicsCreateBug4208224Channel_TU102
     RM_API                                *pRmApi = rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL);
     RsClient                              *pClientId;
     NvBool                                 bBcStatus;
-    NvBool                                 bClientUserd = IsVOLTAorBetter(pGpu);
     NvBool                                 bAcquireLock = NV_FALSE;
     NvU32                                  sliLoopReentrancy;
     NV_VASPACE_ALLOCATION_PARAMETERS       vaParams;
@@ -360,7 +501,6 @@ kgraphicsCreateBug4208224Channel_TU102
         cleanup);
 
     // Allocate Userd
-    if (bClientUserd)
     {
         NvU32 userdMemClass = NV01_MEMORY_LOCAL_USER;
         NvU32 ctrlSize;
@@ -424,10 +564,7 @@ kgraphicsCreateBug4208224Channel_TU102
     // provide a valid offset here.
     //
     channelGPFIFOAllocParams.gpFifoOffset  = 0;
-    if (bClientUserd)
-    {
-        channelGPFIFOAllocParams.hUserdMemory[0] = hUserdId;
-    }
+    channelGPFIFOAllocParams.hUserdMemory[0] = hUserdId;
 
     channelGPFIFOAllocParams.engineType = gpuGetNv2080EngineType(RM_ENGINE_TYPE_GR0);
 

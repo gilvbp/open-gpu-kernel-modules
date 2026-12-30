@@ -16,7 +16,7 @@
 
 
 #ifdef DEBUG
-char __nvoc_class_id_uniqueness_check__0x0ac791 = 1;
+char __nvoc_class_id_uniqueness_check__0ac791 = 1;
 #endif
 
 extern const struct NVOC_CLASS_DEF __nvoc_class_def_Fabric;
@@ -28,7 +28,7 @@ void __nvoc_init__Fabric(Fabric*);
 void __nvoc_init_funcTable_Fabric(Fabric*);
 NV_STATUS __nvoc_ctor_Fabric(Fabric*);
 void __nvoc_init_dataField_Fabric(Fabric*);
-void __nvoc_dtor_Fabric(Fabric*);
+void __nvoc_dtor_Fabric(Dynamic*);
 
 // Structures used within RTTI (run-time type information)
 extern const struct NVOC_CASTINFO __nvoc_castinfo__Fabric;
@@ -38,26 +38,26 @@ extern const struct NVOC_EXPORT_INFO __nvoc_export_info__Fabric;
 
 // Up-thunk(s) to bridge Fabric methods to ancestors (if any)
 
+// Class-specific details for Fabric
 const struct NVOC_CLASS_DEF __nvoc_class_def_Fabric = 
 {
-    /*classInfo=*/ {
-        /*size=*/               sizeof(Fabric),
-        /*classId=*/            classId(Fabric),
-        /*providerId=*/         &__nvoc_rtti_provider,
+    .classInfo.size =               sizeof(Fabric),
+    .classInfo.classId =            classId(Fabric),
+    .classInfo.visibility =         NVOC_EVENT_VISIBILITY_NONEVENT,
+    .classInfo.providerId =         &__nvoc_rtti_provider,
 #if NV_PRINTF_STRINGS_ALLOWED
-        /*name=*/               "Fabric",
+    .classInfo.name =               "Fabric",
 #endif
-    },
-    /*objCreatefn=*/        (NVOC_DYNAMIC_OBJ_CREATE) &__nvoc_objCreateDynamic_Fabric,
-    /*pCastInfo=*/          &__nvoc_castinfo__Fabric,
-    /*pExportInfo=*/        &__nvoc_export_info__Fabric
+    .objCreatefn =        &__nvoc_objCreateDynamic_Fabric,
+    .pCastInfo =          &__nvoc_castinfo__Fabric,
+    .pExportInfo =        &__nvoc_export_info__Fabric
 };
 
 
 // Metadata with per-class RTTI with ancestor(s)
 static const struct NVOC_METADATA__Fabric __nvoc_metadata__Fabric = {
     .rtti.pClassDef = &__nvoc_class_def_Fabric,    // (fabric) this
-    .rtti.dtor      = (NVOC_DYNAMIC_DTOR) &__nvoc_dtor_Fabric,
+    .rtti.dtor      = &__nvoc_dtor_Fabric,
     .rtti.offset    = 0,
     .metadata__Object.rtti.pClassDef = &__nvoc_class_def_Object,    // (obj) super
     .metadata__Object.rtti.dtor      = &__nvoc_destructFromBase,
@@ -76,37 +76,53 @@ const struct NVOC_CASTINFO __nvoc_castinfo__Fabric = {
 
 const struct NVOC_EXPORT_INFO __nvoc_export_info__Fabric = 
 {
-    /*numEntries=*/     0,
-    /*pExportEntries=*/  0
+    .numEntries=     0,
+    .pExportEntries= 0
 };
 
-void __nvoc_dtor_Object(Object*);
-void __nvoc_dtor_Fabric(Fabric *pThis) {
-    __nvoc_fabricDestruct(pThis);
-    __nvoc_dtor_Object(&pThis->__nvoc_base_Object);
-    PORT_UNREFERENCED_VARIABLE(pThis);
-}
 
+// Destruct Fabric object.
+void __nvoc_fabricDestruct(Fabric*);
+void __nvoc_dtor_Object(Dynamic*);
+void __nvoc_dtor_Fabric(Dynamic* pThis) {
+
+    Fabric *__nvoc_this = (Fabric *) pThis;
+
+// Call destructor.
+    __nvoc_fabricDestruct(__nvoc_this);
+
+// Recurse to superclass destructors.
+    __nvoc_dtor_Object((Dynamic *) &__nvoc_this->__nvoc_base_Object);
+
+    PORT_UNREFERENCED_VARIABLE(__nvoc_this);
+}
 void __nvoc_init_dataField_Fabric(Fabric *pThis) {
     PORT_UNREFERENCED_VARIABLE(pThis);
 }
 
-NV_STATUS __nvoc_ctor_Object(Object* );
-NV_STATUS __nvoc_ctor_Fabric(Fabric *pThis) {
-    NV_STATUS status = NV_OK;
-    status = __nvoc_ctor_Object(&pThis->__nvoc_base_Object);
-    if (status != NV_OK) goto __nvoc_ctor_Fabric_fail_Object;
-    __nvoc_init_dataField_Fabric(pThis);
 
-    status = __nvoc_fabricConstruct(pThis);
+// Construct Fabric object.
+NV_STATUS __nvoc_ctor_Object(Object *);
+NV_STATUS __nvoc_ctor_Fabric(Fabric *pFabric) {
+    NV_STATUS status = NV_OK;
+
+    // Recurse to ancestor constructor(s).
+    status = __nvoc_ctor_Object(&pFabric->__nvoc_base_Object);
+    if (status != NV_OK) goto __nvoc_ctor_Fabric_fail_Object;
+
+    // Initialize data fields.
+    __nvoc_init_dataField_Fabric(pFabric);
+
+    // Call the constructor for this class.
+    status = __nvoc_fabricConstruct(pFabric);
     if (status != NV_OK) goto __nvoc_ctor_Fabric_fail__init;
     goto __nvoc_ctor_Fabric_exit; // Success
 
+    // Unwind on error.
 __nvoc_ctor_Fabric_fail__init:
-    __nvoc_dtor_Object(&pThis->__nvoc_base_Object);
+    __nvoc_dtor_Object((Dynamic *)&pFabric->__nvoc_base_Object);
 __nvoc_ctor_Fabric_fail_Object:
 __nvoc_ctor_Fabric_exit:
-
     return status;
 }
 
@@ -139,66 +155,77 @@ void __nvoc_init__Fabric(Fabric *pThis) {
     __nvoc_init_funcTable_Fabric(pThis);
 }
 
-NV_STATUS __nvoc_objCreate_Fabric(Fabric **ppThis, Dynamic *pParent, NvU32 createFlags)
+NV_STATUS __nvoc_objCreate_Fabric(Fabric **__nvoc_ppThis, Dynamic *__nvoc_pParent, NvU32 __nvoc_createFlags)
 {
-    NV_STATUS status;
-    Object *pParentObj = NULL;
-    Fabric *pThis;
+    NV_STATUS __nvoc_status;
+    Object *__nvoc_pParentObj = NULL;
+    Fabric *__nvoc_pThis;
 
-    // Assign `pThis`, allocating memory unless suppressed by flag.
-    status = __nvoc_handleObjCreateMemAlloc(createFlags, sizeof(Fabric), (void**)&pThis, (void**)ppThis);
-    if (status != NV_OK)
-        return status;
+    // Don't allocate memory if the caller has already done so.
+    if (__nvoc_createFlags & NVOC_OBJ_CREATE_FLAGS_IN_PLACE_CONSTRUCT)
+    {
+        NV_CHECK_OR_RETURN(LEVEL_ERROR, __nvoc_ppThis != NULL && *__nvoc_ppThis != NULL, NV_ERR_INVALID_PARAMETER);
+        __nvoc_pThis = *__nvoc_ppThis;
+    }
+
+    // Allocate memory
+    else
+    {
+        __nvoc_pThis = portMemAllocNonPaged(sizeof(Fabric));
+        NV_CHECK_OR_RETURN(LEVEL_ERROR, __nvoc_pThis != NULL, NV_ERR_NO_MEMORY);
+    }
 
     // Zero is the initial value for everything.
-    portMemSet(pThis, 0, sizeof(Fabric));
+    portMemSet(__nvoc_pThis, 0, sizeof(Fabric));
 
-    pThis->__nvoc_base_Object.createFlags = createFlags;
+    __nvoc_pThis->__nvoc_base_Object.createFlags = __nvoc_createFlags;
 
     // Link the child into the parent if there is one unless flagged not to do so.
-    if (pParent != NULL && !(createFlags & NVOC_OBJ_CREATE_FLAGS_PARENT_HALSPEC_ONLY))
+    if (__nvoc_pParent != NULL && !(__nvoc_createFlags & NVOC_OBJ_CREATE_FLAGS_PARENT_HALSPEC_ONLY))
     {
-        pParentObj = dynamicCast(pParent, Object);
-        objAddChild(pParentObj, &pThis->__nvoc_base_Object);
+        __nvoc_pParentObj = dynamicCast(__nvoc_pParent, Object);
+        objAddChild(__nvoc_pParentObj, &__nvoc_pThis->__nvoc_base_Object);
     }
     else
     {
-        pThis->__nvoc_base_Object.pParent = NULL;
+        __nvoc_pThis->__nvoc_base_Object.pParent = NULL;
     }
 
-    __nvoc_init__Fabric(pThis);
-    status = __nvoc_ctor_Fabric(pThis);
-    if (status != NV_OK) goto __nvoc_objCreate_Fabric_cleanup;
+    // Initialize vtable, RTTI, etc., then call constructor.
+    __nvoc_init__Fabric(__nvoc_pThis);
+    __nvoc_status = __nvoc_ctor_Fabric(__nvoc_pThis);
+    if (__nvoc_status != NV_OK) goto __nvoc_objCreate_Fabric_cleanup;
 
     // Assignment has no effect if NVOC_OBJ_CREATE_FLAGS_IN_PLACE_CONSTRUCT is set.
-    *ppThis = pThis;
+    *__nvoc_ppThis = __nvoc_pThis;
 
+    // Success
     return NV_OK;
 
+    // Do not call destructors here since the constructor already called them.
 __nvoc_objCreate_Fabric_cleanup:
 
     // Unlink the child from the parent if it was linked above.
-    if (pParentObj != NULL)
-        objRemoveChild(pParentObj, &pThis->__nvoc_base_Object);
+    if (__nvoc_pParentObj != NULL)
+        objRemoveChild(__nvoc_pParentObj, &__nvoc_pThis->__nvoc_base_Object);
 
-    // Do not call destructors here since the constructor already called them.
-    if (createFlags & NVOC_OBJ_CREATE_FLAGS_IN_PLACE_CONSTRUCT)
-        portMemSet(pThis, 0, sizeof(Fabric));
+    // Zero out memory that was allocated by caller.
+    if (__nvoc_createFlags & NVOC_OBJ_CREATE_FLAGS_IN_PLACE_CONSTRUCT)
+        portMemSet(__nvoc_pThis, 0, sizeof(Fabric));
+
+    // Free memory allocated by `__nvoc_handleObjCreateMemAlloc`.
     else
     {
-        portMemFree(pThis);
-        *ppThis = NULL;
+        portMemFree(__nvoc_pThis);
+        *__nvoc_ppThis = NULL;
     }
 
-    // coverity[leaked_storage:FALSE]
-    return status;
+    // Failure
+    return __nvoc_status;
 }
 
-NV_STATUS __nvoc_objCreateDynamic_Fabric(Fabric **ppThis, Dynamic *pParent, NvU32 createFlags, va_list args) {
-    NV_STATUS status;
+NV_STATUS __nvoc_objCreateDynamic_Fabric(Dynamic **__nvoc_ppThis, Dynamic *__nvoc_pParent, NvU32 __nvoc_createFlags, va_list __nvoc_args) {
 
-    status = __nvoc_objCreate_Fabric(ppThis, pParent, createFlags);
-
-    return status;
+    return __nvoc_objCreate_Fabric((Fabric **) __nvoc_ppThis, __nvoc_pParent, __nvoc_createFlags);
 }
 

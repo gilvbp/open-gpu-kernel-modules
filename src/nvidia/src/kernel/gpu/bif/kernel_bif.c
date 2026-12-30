@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2013-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2013-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -38,15 +38,23 @@
 #include "nvrm_registry.h"
 #include "diagnostics/tracer.h"
 #include "nvpcie.h"
-#include "vgpu/vgpu_events.h"
+#include "lib/base_utils.h"
+#include "gpu/device/device.h"
+#include "gpu/subdevice/subdevice.h"
 
 /* ------------------------ Macros ------------------------------------------ */
 /* ------------------------ Compile Time Checks ----------------------------- */
 /* ------------------------ Static Function Prototypes ---------------------- */
-static void _kbifInitRegistryOverrides(OBJGPU *, KernelBif *);
-static void _kbifCheckIfGpuExists(OBJGPU *, void*);
-static NV_STATUS _kbifSetPcieRelaxedOrdering(OBJGPU *, KernelBif *, NvBool);
+static void       _kbifInitRegistryOverrides(OBJGPU *, KernelBif *);
+static void       _kbifCheckIfGpuExists(OBJGPU *, void*);
+static NV_STATUS  _kbifSetPcieRelaxedOrdering(OBJGPU *, KernelBif *, NvBool);
+static void       _kbifCreateChipsetPayloadStr(OBJGPU *pGpu, KernelBif *pKernelBif, char *pChipsetPayloadStr);
+static void       _kbifCreateChipsetGpuPayloadStr(OBJGPU *pGpu, KernelBif *pKernelBif, char *pChipsetPayloadStr, char *pChipsetGpuPayloadStr);
+static NV_STATUS  _kbifParsePciePowerControl(OBJGPU *pGpu, KernelBif *pKernelBif, const char *pChipsetPayloadStr, const char *pChipsetGpuPayloadStr, NvU32 *pPciePowerControlValue);
 
+static NV_STATUS _kbifNbsiReadRTD3RegistryDword(OBJGPU *pGpu, KernelBif *pKernelBif, const char *pRegParmStr,NvU32 *pData);
+
+extern const GUID NV_GUID_UEFI_VARIABLE;
 /* ------------------------ Public Functions -------------------------------- */
 
 /*!
@@ -67,9 +75,6 @@ kbifConstructEngine_IMPL
     // Initialize registry overrides
     _kbifInitRegistryOverrides(pGpu, pKernelBif);
 
-    // WAR for Bug 3208922 - disables P2P on Ampere NB
-    kbifApplyWARBug3208922_HAL(pGpu, pKernelBif);
-
     // Disables P2P on VF
     kbifDisableP2PTransactions_HAL(pGpu, pKernelBif);
 
@@ -87,6 +92,9 @@ kbifConstructEngine_IMPL
 
     // Cache GPU link capabilities
     kbifGetGpuLinkCapabilities(pGpu, pKernelBif);
+
+    // Construct XTL aperture
+    kbifConstructXtlAperture_HAL(pGpu, pKernelBif);
 
     // Used to track when the link has gone into Recovery, which can cause CEs.
     pKernelBif->EnteredRecoverySinceErrorsLastChecked = NV_FALSE;
@@ -111,7 +119,6 @@ kbifStateInitLocked_IMPL
 )
 {
     OBJSYS    *pSys   = SYS_GET_INSTANCE();
-    OBJOS     *pOS    = SYS_GET_OS(pSys);
     OBJCL     *pCl    = SYS_GET_CL(pSys);
 
     kbifInitXveRegMap_HAL(pGpu, pKernelBif, 1);
@@ -135,17 +142,6 @@ kbifStateInitLocked_IMPL
     // Initialize DMA caps
     kbifInitDmaCaps(pGpu, pKernelBif);
 
-    // Check for OS w/o usable PAT support
-    if ((kbifGetBusIntfType_HAL(pKernelBif) ==
-         NV2080_CTRL_BUS_INFO_TYPE_PCI_EXPRESS) &&
-        pOS->getProperty(pOS, PDB_PROP_OS_PAT_UNSUPPORTED))
-    {
-        NV_PRINTF(LEVEL_INFO,
-                  "BIF disabling noncoherent on OS w/o usable PAT support\n");
-
-        pKernelBif->setProperty(pKernelBif, PDB_PROP_KBIF_SUPPORT_NONCOHERENT, NV_FALSE);
-    }
-
     return NV_OK;
 }
 
@@ -166,14 +162,14 @@ kbifStateLoad_IMPL
 {
     NV_PRINTF(LEVEL_INFO, "BIF DMA Caps: %08x\n", kbifGetDmaCaps(pGpu, pKernelBif));
 
+    // Apply CPL TO value safety net
+    kbifUpdateCplToWar5656465_HAL(pGpu, pKernelBif);
+
     // Apply C73 chipset WAR
     kbifExecC73War_HAL(pGpu, pKernelBif);
 
     // Check for stale PCI-E dev ctrl/status errors and AER errors
     kbifClearConfigErrors(pGpu, pKernelBif, NV_TRUE, KBIF_CLEAR_XVE_AER_ALL_MASK);
-
-    // Initialize LTR from config space
-    kbifInitLtr_HAL(pGpu, pKernelBif);
 
     //  Cache PCI config registers to be restored during resume
     if (!pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_PM_RESUME_CODEPATH))
@@ -192,6 +188,407 @@ kbifStateLoad_IMPL
     }
 
     return NV_OK;
+}
+
+/*!
+ * @brief Helper function to create chipset payload string
+ *
+ * @param[in]   pGpu               OBJGPU pointer
+ * @param[in]   pKernelBif         Kernel BIF Object pointer
+ * @param[out]  pChipsetPayloadStr Holds the complete PCIePowerControl chipset payload string
+ *                                 (PCIePowerControl_VVVVDDDDddddvvvv)
+ */
+static void
+_kbifCreateChipsetPayloadStr
+(
+    OBJGPU    *pGpu,
+    KernelBif *pKernelBif,
+    char      *pChipsetPayloadStr
+)
+{
+    char    chipsetFourPartIdStr[17];
+    NvU32   offsetFromBase     = 0;
+    NvU64   chipsetFourpartIds = 0;
+    OBJSYS *pSys               = SYS_GET_INSTANCE();
+    OBJCL  *pCl                = SYS_GET_CL(pSys);
+
+    chipsetFourpartIds = (NvU64)  pCl->FHBBusInfo.vendorID << 48 |
+                         (NvU64)  pCl->FHBBusInfo.deviceID << 32 |
+                         (NvU64)  pCl->FHBBusInfo.subdeviceID << 16 |
+                         (NvU64)  pCl->FHBBusInfo.subvendorID;
+
+    // Convert the chipsetIds to string format
+    nvU64ToStr(chipsetFourpartIds, chipsetFourPartIdStr, 16);
+
+    portMemSet(pChipsetPayloadStr, '\0', NV_REG_STR_PCIPOWERCONTROL_CHIPSET_LENGTH);
+
+    // Copy the PCIePowerControl suffix
+    portMemCopy(pChipsetPayloadStr,
+                nvStringLen(NV_REG_STR_ENABLE_PCIPOWERCONTROL_WITHOUT_SUFFIX),
+                NV_REG_STR_ENABLE_PCIPOWERCONTROL_WITHOUT_SUFFIX,
+                nvStringLen(NV_REG_STR_ENABLE_PCIPOWERCONTROL_WITHOUT_SUFFIX));
+    offsetFromBase = nvStringLen(NV_REG_STR_ENABLE_PCIPOWERCONTROL_WITHOUT_SUFFIX);
+
+    portMemCopy(pChipsetPayloadStr + offsetFromBase, 1, "_", 1);
+    offsetFromBase += 1;
+
+    // Copy the chipset four part Ids
+    portMemCopy(pChipsetPayloadStr + offsetFromBase,
+                nvStringLen(chipsetFourPartIdStr),
+                chipsetFourPartIdStr,
+                nvStringLen(chipsetFourPartIdStr));
+}
+
+/*!
+ * @brief Helper function to create chipset+GPU payload string.
+ *
+ * @param[in]   pGpu                  OBJGPU pointer
+ * @param[in]   pKernelBif            Kernel BIF Object pointer
+ * @param[in]   pChipsetPayloadStr    Chipset payload string
+ * @param[out]  pChipsetGpuPayloadStr Holds the complete PCIePowerControl chipset+GPU payload string
+ *                                    (PCIePowerControl_VVVVDDDDddddvvvv_VVVVDDDDddddvvvv)
+ */
+static void
+_kbifCreateChipsetGpuPayloadStr
+(
+    OBJGPU    *pGpu,
+    KernelBif *pKernelBif,
+    char      *pChipsetPayloadStr,
+    char      *pChipsetGpuPayloadStr
+)
+{
+    char    gpuFourPartIdStr[17];
+    NvU32   offsetFromBase = 0;
+    NvU64   gpuFourPartIds = 0;
+
+    gpuFourPartIds = (((NvU64) pGpu->idInfo.PCIDeviceID & 0xffff) << 48) |
+                     ((((NvU64) pGpu->idInfo.PCIDeviceID >> 16) & 0xffff) << 32) |
+                     ((((NvU64) pGpu->idInfo.PCISubDeviceID >> 16) & 0xffff) << 16) |
+                     ((NvU64) pGpu->idInfo.PCISubDeviceID & 0xffff);
+
+    // Convert the gpu four part ids to string format
+    nvU64ToStr(gpuFourPartIds, gpuFourPartIdStr, 16);
+
+    portMemSet(pChipsetGpuPayloadStr, '\0', NV_REG_STR_PCIPOWERCONTROL_CHIPSET_GPU_LENGTH);
+
+    // Copy the chipset payload string
+    portMemCopy(pChipsetGpuPayloadStr,
+                nvStringLen(pChipsetPayloadStr),
+                pChipsetPayloadStr,
+                nvStringLen(pChipsetPayloadStr));
+    offsetFromBase = nvStringLen(pChipsetPayloadStr);
+
+    portMemCopy(pChipsetGpuPayloadStr + offsetFromBase, 1, "_", 1);
+    offsetFromBase += 1;
+
+    // Copy the gpu four part Ids
+    portMemCopy(pChipsetGpuPayloadStr + offsetFromBase,
+                nvStringLen(gpuFourPartIdStr),
+                gpuFourPartIdStr,
+                nvStringLen(gpuFourPartIdStr));
+}
+
+/*!
+ * @brief Helper function to parse RTD3 DR Key
+ *
+ * @param[in]   pGpu               OBJGPU pointer
+ * @param[in]   pKernelBif         KernelBif Object pointer
+ * @param[in]   pRegParmStr        PCIePowerControl  payload string
+ * @param[out]  pData              DR key value
+ *
+ * @return the NV_OK if DR key was found and data returned in pData
+ */
+static NV_STATUS
+_kbifNbsiReadRTD3RegistryDword
+(
+    OBJGPU     *pGpu,
+    KernelBif  *pKernelBif,
+    const char *pRegParmStr,
+    NvU32      *pData
+)
+{
+    NBSI_OBJ  *pNbsiObj = getNbsiObject();
+    NvU32      nbsiDword;
+    NvU16      pathHash;
+    NvU8      *pRetBuf;
+    NvU32      retSize;
+    NvU32      errorCode;
+    NvU16      module   = NV2080_CTRL_BIOS_NBSI_MODULE_DISPLAYDRIVER;
+    NV_STATUS  status;
+    NvU32      elementHashArray[MAX_NBSI_OS];
+    NvU8       maxOSndx;
+
+    NV_ASSERT_OR_RETURN(pRegParmStr != NULL, NV_ERR_INVALID_ARGUMENT);
+    NV_ASSERT_OR_RETURN(pData != NULL, NV_ERR_INVALID_ARGUMENT);
+
+    if ((pGpu == NULL) || (pNbsiObj == NULL))
+    {
+        return NV_ERR_INVALID_OBJECT;
+    }
+
+    // Check to make sure we are not in the power management code path
+    if ((pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_PM_CODEPATH))
+        && (!pGpu->getProperty(pGpu, PDB_PROP_GPU_DO_NOT_CHECK_REG_ACCESS_IN_PM_CODEPATH))
+       )
+    {
+        NV_PRINTF(LEVEL_ERROR,
+                  "osReadRegistryDword called in Sleep path can cause excessive delays!\n");
+
+        NV_ASSERT(0);
+        return NV_ERR_INVALID_REQUEST;
+    }
+
+    pathHash = pNbsiObj->nbsiBlankPathHash;
+    maxOSndx = pNbsiObj->curMaxNbsiOSes;
+
+    // The RM module uses a blank (relative path) so just do element.
+    fnv1Hash20Array((const NvU8 *) pRegParmStr,
+                    nvStringLen(pRegParmStr),
+                    elementHashArray,
+                    maxOSndx);
+
+    retSize = sizeof(nbsiDword);
+    pRetBuf = (NvU8 *) &nbsiDword;
+
+    //
+    // Read from both NBSI table and os reg tables... then decide what
+    // to return.
+    //
+    status = getNbsiValue(pGpu,
+                          module,
+                          pathHash,
+                          maxOSndx,
+                          elementHashArray,
+                          pRetBuf,
+                          &retSize,
+                          &errorCode);
+    if (status == NV_OK)
+    {
+        if (errorCode == NV2080_CTRL_BIOS_GET_NBSI_SUCCESS)
+        {
+            *pData = nbsiDword;
+        }
+        else
+        {
+            //
+            // assert if we didn't have enough room to hold the returned data.
+            // Since we define the return as a dword here, this could only be
+            // because the registry has the key but it's defined longer than a
+            // dword. i.e. byte array or extended byte array.
+            //
+            NV_ASSERT(errorCode != NV2080_CTRL_BIOS_GET_NBSI_INCOMPLETE);
+            status = NV_ERR_GENERIC;
+        }
+    }
+
+    return status;
+}
+
+/*!
+ * @brief      Helper function to parse unified PCIE power control based on below priority order
+ *
+ *  1. HKR Key Dual MB+GPU
+ *  2. NVGlobal Key Dual MB+GPU
+ *  3. UEFI variable Dual MB+GPU
+ *  4. DR Key Dual MB+GPU
+ *  5. HKR Key MB
+ *  6. NVGlobal Key MB
+ *  7. UEFI variable MB
+ *  8. DR Key MB
+ *  9. HKR Key wildcard
+ * 10. NVGlobal Key wildcard
+ * 11. UEFI variable wildcard
+ * 12. DR Key wildcard
+ * 13. SBIOS cookie - legacy mechanism (should not be used anymore, here for completeness
+ *
+ * @param[in]  pGpu                   OBJGPU pointer
+ * @param[in]  pKernelBif             KernelBif Object pointer
+ * @param[in]  pChipsetPayloadStr     Chipset payload string
+ * @param[in]  pChipsetGpuPayloadStr  Chipset+GPU payload string
+ * @param[out] pPciePowerControlValue pciePowerControlValue pointer
+ *
+ * @return     NV_OK on success, otherwise an error code.
+ */
+static NV_STATUS
+_kbifParsePciePowerControl
+(
+    OBJGPU     *pGpu,
+    KernelBif  *pKernelBif,
+    const char *pChipsetPayloadStr,
+    const char *pChipsetGpuPayloadStr,
+    NvU32      *pPciePowerControlValue
+)
+{
+    NV_STATUS   status      = NV_OK;
+    NvU32       uefiSize    = sizeof(NvU32);
+    NvU32       cookieSize  = sizeof(NvU8);
+    NvU8        aspmCookie  = 0;
+    const char *wildcardVar = NV_REG_STR_ENABLE_PCIPOWERCONTROL_WITHOUT_SUFFIX;
+
+    // Read the HKR Key with Chipset + GPU 4-part ID
+    if (osReadRegistryDword(pGpu, pChipsetGpuPayloadStr,
+                            pPciePowerControlValue) == NV_OK)
+    {
+        pKernelBif->pciePowerControlInfo.identifiedKeyOrder    = PCIEPOWERCONTROL_KEY_ORDER_CHIPSET_GPU_ID;
+        pKernelBif->pciePowerControlInfo.identifiedKeyLocation = PCIEPOWERCONTROL_KEY_LOCATION_ADAPTER;
+    }
+    // Read the NvGlobal Key with Chipset + GPU 4-part ID
+    else if (osGetNvGlobalRegistryDword(pGpu, pChipsetGpuPayloadStr,
+                                        pPciePowerControlValue) == NV_OK)
+    {
+        pKernelBif->pciePowerControlInfo.identifiedKeyOrder    = PCIEPOWERCONTROL_KEY_ORDER_CHIPSET_GPU_ID;
+        pKernelBif->pciePowerControlInfo.identifiedKeyLocation = PCIEPOWERCONTROL_KEY_LOCATION_GLOBAL;
+    }
+    // Read the UEFI variable with Chipset + GPU 4-part ID
+    else if (osGetUefiVariable(pChipsetGpuPayloadStr,
+                               (LPGUID)&NV_GUID_UEFI_VARIABLE,
+                               (NvU8 *)pPciePowerControlValue, &uefiSize) == NV_OK)
+    {
+        pKernelBif->pciePowerControlInfo.identifiedKeyOrder    = PCIEPOWERCONTROL_KEY_ORDER_CHIPSET_GPU_ID;
+        pKernelBif->pciePowerControlInfo.identifiedKeyLocation = PCIEPOWERCONTROL_KEY_LOCATION_UEFI;
+    }
+    // Read the DR Key with Chipset + GPU 4-part ID
+    else if (_kbifNbsiReadRTD3RegistryDword(pGpu, pKernelBif, pChipsetGpuPayloadStr,
+                                            pPciePowerControlValue) == NV_OK)
+    {
+        pKernelBif->pciePowerControlInfo.identifiedKeyOrder    = PCIEPOWERCONTROL_KEY_ORDER_CHIPSET_GPU_ID;
+        pKernelBif->pciePowerControlInfo.identifiedKeyLocation = PCIEPOWERCONTROL_KEY_LOCATION_DR;
+    }
+    // Read the HKR Key with Chipset 4-part ID
+    else if (osReadRegistryDword(pGpu, pChipsetPayloadStr,
+                                 pPciePowerControlValue) == NV_OK)
+    {
+        pKernelBif->pciePowerControlInfo.identifiedKeyOrder    = PCIEPOWERCONTROL_KEY_ORDER_CHIPSET_ID;
+        pKernelBif->pciePowerControlInfo.identifiedKeyLocation = PCIEPOWERCONTROL_KEY_LOCATION_ADAPTER;
+    }
+    // Read the NvGlobal Key with Chipset 4-part ID
+    else if (osGetNvGlobalRegistryDword(pGpu,pChipsetPayloadStr,
+                                        pPciePowerControlValue) == NV_OK)
+    {
+        pKernelBif->pciePowerControlInfo.identifiedKeyOrder    = PCIEPOWERCONTROL_KEY_ORDER_CHIPSET_ID;
+        pKernelBif->pciePowerControlInfo.identifiedKeyLocation = PCIEPOWERCONTROL_KEY_LOCATION_GLOBAL;
+    }
+    // Read the UEFI variable with Chipset 4-part ID
+    else if (osGetUefiVariable(pChipsetPayloadStr,
+                               (LPGUID)&NV_GUID_UEFI_VARIABLE,
+                               (NvU8 *)pPciePowerControlValue, &uefiSize) == NV_OK)
+    {
+        pKernelBif->pciePowerControlInfo.identifiedKeyOrder    = PCIEPOWERCONTROL_KEY_ORDER_CHIPSET_ID;
+        pKernelBif->pciePowerControlInfo.identifiedKeyLocation = PCIEPOWERCONTROL_KEY_LOCATION_UEFI;
+    }
+    // Read the DR Key with Chipset 4-part ID
+    else if (_kbifNbsiReadRTD3RegistryDword(pGpu, pKernelBif, pChipsetPayloadStr,
+                                            pPciePowerControlValue) == NV_OK)
+    {
+        pKernelBif->pciePowerControlInfo.identifiedKeyOrder    = PCIEPOWERCONTROL_KEY_ORDER_CHIPSET_ID;
+        pKernelBif->pciePowerControlInfo.identifiedKeyLocation = PCIEPOWERCONTROL_KEY_LOCATION_DR;
+    }
+    // Read the wildcard HKR Key
+    else if (osReadRegistryDword(pGpu, wildcardVar,
+                                 pPciePowerControlValue) == NV_OK)
+    {
+        pKernelBif->pciePowerControlInfo.identifiedKeyOrder    = PCIEPOWERCONTROL_KEY_ORDER_WILDCARD;
+        pKernelBif->pciePowerControlInfo.identifiedKeyLocation = PCIEPOWERCONTROL_KEY_LOCATION_ADAPTER;
+    }
+    // Read the wildcard NvGlobal Key
+    else if (osGetNvGlobalRegistryDword(pGpu, wildcardVar,
+                                        pPciePowerControlValue) == NV_OK)
+    {
+        pKernelBif->pciePowerControlInfo.identifiedKeyOrder    = PCIEPOWERCONTROL_KEY_ORDER_WILDCARD;
+        pKernelBif->pciePowerControlInfo.identifiedKeyLocation = PCIEPOWERCONTROL_KEY_LOCATION_GLOBAL;
+    }
+    // Read the wildcard UEFI variable
+    else if (osGetUefiVariable(wildcardVar,
+                               (LPGUID)&NV_GUID_UEFI_VARIABLE,
+                               (NvU8 *)pPciePowerControlValue, &uefiSize) == NV_OK)
+    {
+        pKernelBif->pciePowerControlInfo.identifiedKeyOrder    = PCIEPOWERCONTROL_KEY_ORDER_WILDCARD;
+        pKernelBif->pciePowerControlInfo.identifiedKeyLocation = PCIEPOWERCONTROL_KEY_LOCATION_UEFI;
+    }
+    // Read the wildcard DR Key
+    else if (_kbifNbsiReadRTD3RegistryDword(pGpu, pKernelBif, wildcardVar,
+                                            pPciePowerControlValue) == NV_OK)
+    {
+        pKernelBif->pciePowerControlInfo.identifiedKeyOrder    = PCIEPOWERCONTROL_KEY_ORDER_WILDCARD;
+        pKernelBif->pciePowerControlInfo.identifiedKeyLocation = PCIEPOWERCONTROL_KEY_LOCATION_DR;
+    }
+    // SBIOS cookie legacy mechanisms support
+    else if (nbsiReadRegistryString(pGpu, NV_REG_STR_RM_SBIOS_ENABLE_ASPM_DT,
+                                    &aspmCookie, &cookieSize) == NV_OK)
+    {
+        pKernelBif->pciePowerControlInfo.identifiedKeyOrder    = PCIEPOWERCONTROL_KEY_ORDER_WILDCARD;
+        pKernelBif->pciePowerControlInfo.identifiedKeyLocation = PCIEPOWERCONTROL_KEY_LOCATION_COOKIE;
+
+        // Left shift by 4 to match the bit field mapping of pciePowerControlValue
+        aspmCookie = (aspmCookie << 4);
+       *pPciePowerControlValue = (NvU32) aspmCookie;
+    }
+    else
+    {
+        status = NV_ERR_NOT_SUPPORTED;
+    }
+
+    return status;
+}
+
+/*!
+ * @brief Cache PCIe Power Control variables
+ *
+ * @param[in] pGpu                  GPU object pointer
+ * @param[in] pKernelBif            Kernel BIF object pointer
+ * @param[in] pPciePowerControlValue Pcie Power Control mask
+ * 
+ * return     NV_OK                 on successfully caching UEFI variables
+ */
+NV_STATUS
+kbifGetPciePowerControlValue_IMPL
+(
+    OBJGPU    *pGpu,
+    KernelBif *pKernelBif,
+    NvU32     *pPciePowerControlValue
+)
+{
+    char       chipsetPayloadStr[NV_REG_STR_PCIPOWERCONTROL_CHIPSET_LENGTH];
+    char       chipsetGpuPayloadStr[NV_REG_STR_PCIPOWERCONTROL_CHIPSET_GPU_LENGTH];
+    NV_STATUS  status = NV_OK;
+
+    // Create chipset payload string (PCIePowerControl_VVVVDDDDddddvvvv)
+    _kbifCreateChipsetPayloadStr(pGpu, pKernelBif, chipsetPayloadStr);
+
+    // Create chipset+GPU payload string (PCIePowerControl_VVVVDDDDddddvvvv_VVVVDDDDddddvvvv)
+    _kbifCreateChipsetGpuPayloadStr(pGpu, pKernelBif, chipsetPayloadStr, chipsetGpuPayloadStr);
+
+    // Parse PCIePowerControl mask
+    status = _kbifParsePciePowerControl(pGpu, pKernelBif,
+                                        chipsetPayloadStr,
+                                        chipsetGpuPayloadStr,
+                                        pPciePowerControlValue);
+
+    return status;
+}
+
+/*!
+ * @brief: Control call to get RTD3+ASPM override mask
+ *
+ * @return
+ *   NV_OK on Success
+ */
+NV_STATUS
+deviceCtrlCmdBifGetPciePowerControlMask_IMPL
+(
+    Device *pDevice,
+    NV0080_CTRL_CMD_BIF_GET_PCIE_POWER_CONTROL_MASK_PARAMS *pBifPciePowerControlParams
+)
+{
+    NV_STATUS  status               = NV_OK;
+    OBJGPU    *pGpu                 = GPU_RES_GET_GPU(pDevice);
+    KernelBif *pKernelBif           = GPU_GET_KERNEL_BIF(pGpu);
+
+    pBifPciePowerControlParams->pciePowerControlMask                  = pKernelBif->pciePowerControlInfo.pciePowerControlValue;
+    pBifPciePowerControlParams->pciePowerControlIdentifiedKeyOrder    = pKernelBif->pciePowerControlInfo.identifiedKeyOrder;
+    pBifPciePowerControlParams->pciePowerControlIdentifiedKeyLocation = pKernelBif->pciePowerControlInfo.identifiedKeyLocation;
+
+    return status;
 }
 
 /*!
@@ -359,27 +756,6 @@ kbifInitDmaCaps_IMPL
     {
         pKernelBif->dmaCaps |= REF_DEF(BIF_DMA_CAPS_SNOOP, _CTXDMA);
     }
-}
-
-NvU32
-kbifGetDmaCaps_IMPL
-(
-    OBJGPU    *pGpu,
-    KernelBif *pKernelBif
-)
-{
-    NvU32 retval;
-
-    // Start out with system specific DMA caps
-    retval = pKernelBif->dmaCaps;
-
-    // If noncoherent support is disabled, mask out SNOOP caps
-    if (!pKernelBif->getProperty(pKernelBif, PDB_PROP_KBIF_SUPPORT_NONCOHERENT))
-    {
-        retval &= ~DRF_SHIFTMASK(BIF_DMA_CAPS_NOSNOOP);
-    }
-
-    return retval;
 }
 
 /*!
@@ -740,23 +1116,6 @@ kbifClearConfigErrors_IMPL
 }
 
 /*!
- * @brief The PCI bus family means it has the concept of bus/dev/func
- *        and compatible PCI config space.
- */
-NvBool
-kbifIsPciBusFamily_IMPL
-(
-    KernelBif *pKernelBif
-)
-{
-    NvU32 busType = kbifGetBusIntfType_HAL(pKernelBif);
-
-    return ((busType == NV2080_CTRL_BUS_INFO_TYPE_PCI) ||
-            (busType == NV2080_CTRL_BUS_INFO_TYPE_PCI_EXPRESS) ||
-            (busType == NV2080_CTRL_BUS_INFO_TYPE_FPCI));
-}
-
-/*!
  * @brief Regkey Overrides for Bif
  *
  * @param[in]   pGpu          GPU object pointer
@@ -1078,8 +1437,7 @@ kbifControlGetPCIEInfo_IMPL
     NvU32   index = pBusInfo->index;
     NvU32   data  = 0;
 
-    if ((pKernelBif != NULL) &&
-        (kbifGetBusIntfType_HAL(pKernelBif) != NV2080_CTRL_BUS_INFO_TYPE_PCI_EXPRESS))
+    if (gpuGetBusIntfType_HAL(pGpu) != NV2080_CTRL_BUS_INFO_TYPE_PCI_EXPRESS)
     {
         // KMD cannot handle error codes for this ctrl call, hence returning
         // NV_OK, once KMD fixes the bug:3545197, RM can return NV_ERR_NOT_SUPPORTED
@@ -1388,6 +1746,281 @@ kbifControlGetPCIEInfo_IMPL
 }
 
 /*!
+ * @brief RM control call handler to return requested data from kernel Bif module or redirect it to physical RM
+ *        if the info required is not present in Kernel RM
+ *
+ * @param[in]    pSubdevice    Subdevice object pointer
+ * @param[in]    pParams       Params passed to RM control call
+ *
+ * @return NV_OK
+ */
+NV_STATUS
+subdeviceCtrlCmdBifGetData_IMPL
+(
+  Subdevice                         *pSubdevice,
+  NV2080_CTRL_BIF_GET_DATA_PARAMS   *pParams
+)
+{
+    OBJGPU     *pGpu       = GPU_RES_GET_GPU(pSubdevice);
+    KernelBif  *pKernelBif = GPU_GET_KERNEL_BIF(pGpu);
+    NV_STATUS   status     = NV_OK;
+    RM_API     *pRmApi     = GPU_GET_PHYSICAL_RMAPI(pGpu);
+
+    if (pParams->paramSize > NV_ARRAY_ELEMENTS(pParams->paramId))
+    {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+
+    switch (pParams->featureId)
+    {
+        case NV2080_CTRL_BIF_FEATURE_ID_CONFIG_REG:
+           status = kbifGetConfigRegData(pGpu, pKernelBif, pParams);
+           break;
+        case NV2080_CTRL_BIF_FEATURE_ID_ASPM:
+           status = kbifGetAspmData(pGpu, pKernelBif, pParams);
+           break;
+        case NV2080_CTRL_BIF_FEATURE_ID_LTR:
+           status = kbifGetLtrData(pGpu, pKernelBif, pParams);
+           break;
+        default:
+           NV_CHECK_OK_OR_GOTO(status, LEVEL_ERROR,
+                    pRmApi->Control(pRmApi, pGpu->hInternalClient, pGpu->hInternalSubdevice,
+                                    NV2080_CTRL_CMD_INTERNAL_BIF_GET_DATA,
+                                    pParams, sizeof(*pParams)),
+                    subdeviceCtrlCmdBifGetData_IMPL_exit);
+    }
+
+    pParams->flags = (NvU32) status;
+    if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_INFO, "Call failed for feature ID = %d.\n", pParams->featureId);
+    }
+
+subdeviceCtrlCmdBifGetData_IMPL_exit:
+    return status;
+}
+
+/*!
+ * @brief Get ASPM data for the API *GetAspmData
+ *
+ * @param[in]    pGpu        GPU object pointer
+ * @param[in]    pKernelBif  KernelBif object pointer
+ * @param[inout] pParams     Params passed to RM control call
+ *
+ * @return NV_OK
+ */
+NV_STATUS
+kbifGetAspmData_IMPL
+(
+    OBJGPU                           *pGpu,
+    KernelBif                        *pKernelBif,
+    NV2080_CTRL_BIF_GET_DATA_PARAMS  *pParams
+)
+{
+    NV_STATUS  status                = NV_OK;
+    NvU32      paramSize             = pParams->paramSize;
+    NvU32      id                    = 0;
+    RM_API    *pRmApi                = GPU_GET_PHYSICAL_RMAPI(pGpu);
+    NvU32      data                  = 0;
+    NvBool     bL0s                  = NV_FALSE;
+    NvBool     bL1                   = NV_FALSE;
+    NvBool     bInternalCallRequired = NV_FALSE;
+
+    for (id = 0; id < paramSize; id++)
+    {
+        switch (pParams->paramId[id])
+        {
+            case NV2080_CTRL_BIF_PARAM_ID_ASPM_GET_L0S_GPU_SUPPORT:
+                 data = kbifGetGpuLinkCapabilities(pGpu, pKernelBif);
+                 pParams->paramVal[id] = (NvU32) ((data & CL_PCIE_LINK_CAP_ASPM_L0S_BIT) != 0);
+                 break;
+            case NV2080_CTRL_BIF_PARAM_ID_ASPM_GET_L0S_GPU_CONFIG_ENABLE:
+                 data = kbifGetGpuLinkControlStatus(pGpu, pKernelBif);
+                 if ((data & CL_PCIE_LINK_CTRL_STATUS_ASPM_L0S_BIT))
+                 {
+                     bL0s = NV_TRUE;
+                 }
+                 else
+                 {
+                     bL0s = NV_FALSE;
+                 }
+                 pParams->paramVal[id] = (NvU32) bL0s;
+                 break;
+            case NV2080_CTRL_BIF_PARAM_ID_ASPM_GET_L1_GPU_SUPPORT:
+                 data = kbifGetGpuLinkCapabilities(pGpu, pKernelBif);
+                 pParams->paramVal[id] = (NvU32) ((data & CL_PCIE_LINK_CAP_ASPM_L1_BIT) != 0);
+                 break;
+            case NV2080_CTRL_BIF_PARAM_ID_ASPM_GET_L1_CONFIG_ENABLE:
+                 data = kbifGetGpuLinkControlStatus(pGpu, pKernelBif);
+                 if ((data & CL_PCIE_LINK_CTRL_STATUS_ASPM_L1_BIT))
+                 {
+                     bL1 = NV_TRUE;
+                 }
+                 else
+                 {
+                     bL1 = NV_FALSE;
+                 }
+                 pParams->paramVal[id] = (NvU32) bL1;
+                 break;
+            default:
+                 bInternalCallRequired = NV_TRUE;
+                 break;
+        }
+    }
+
+    if (!bInternalCallRequired)
+    {
+        return NV_OK;
+    }
+
+    NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
+        pRmApi->Control(pRmApi, pGpu->hInternalClient, pGpu->hInternalSubdevice,
+                        NV2080_CTRL_CMD_INTERNAL_BIF_GET_DATA,
+                        pParams, sizeof(*pParams)));
+
+    return status;
+}
+
+/*!
+ * @brief Get LTR config space data for the API *GetLtrData
+ *
+ * @param[in]    pGpu        GPU object pointer
+ * @param[in]    pKernelBif  KernelBif object pointer
+ * @param[inout] pParams     Params passed to RM control call
+ *
+ * @return NV_OK
+ */
+NV_STATUS
+kbifGetLtrData_IMPL
+(
+    OBJGPU                          *pGpu,
+    KernelBif                       *pKernelBif,
+    NV2080_CTRL_BIF_GET_DATA_PARAMS *pParams
+)
+{
+    NvU32      paramSize             = pParams->paramSize;
+    NvU32      id                    = 0;
+    NvBool     bEnable               = NV_FALSE;
+    NV_STATUS  status                = NV_OK;
+    RM_API    *pRmApi                = GPU_GET_PHYSICAL_RMAPI(pGpu);
+    NvBool     bInternalCallRequired = NV_FALSE;
+
+    for (id = 0; id < paramSize; id++)
+    {
+        switch (pParams->paramId[id])
+        {
+            case NV2080_CTRL_BIF_PARAM_ID_LTR_GET_ENABLE:
+                 status = kbifGetLtrEnable_HAL(pGpu, pKernelBif, &bEnable);
+                 pParams->paramVal[id] = (NvU32) bEnable;
+                 break;
+            default:
+                 bInternalCallRequired = NV_TRUE;
+                 break;
+        }
+    }
+
+    if (!bInternalCallRequired)
+    {
+        return status;
+    }
+
+    NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
+        pRmApi->Control(pRmApi, pGpu->hInternalClient, pGpu->hInternalSubdevice,
+                        NV2080_CTRL_CMD_INTERNAL_BIF_GET_DATA,
+                        pParams, sizeof(*pParams)));
+
+    return status;
+}
+
+/*!
+ * @brief Get pcie config space registers data
+ *
+ * @param[in]    pGpu        GPU object pointer
+ * @param[in]    pKernelBif  KernelBif object pointer
+ * @param[inout] pParams     Params passed to RM control call
+ *
+ * @return NV_OK
+ */
+NV_STATUS
+kbifGetConfigRegData_IMPL
+(
+    OBJGPU                           *pGpu,
+    KernelBif                        *pKernelBif,
+    NV2080_CTRL_BIF_GET_DATA_PARAMS  *pParams
+)
+{
+    NV_STATUS  status     = NV_OK;
+    NvU32      paramSize  = pParams->paramSize;
+    NvU32      id         = 0;
+
+    for (id = 0; id < paramSize; id++)
+    {
+        switch (pParams->paramId[id])
+        {
+            case NV2080_CTRL_BIF_PARAM_ID_CONFIG_REG_FN0_DEVICE_CTRL_STATUS:
+                 pParams->paramVal[id] = kbifGetGpuDevControlStatus(pGpu, pKernelBif);
+                 break;
+            case NV2080_CTRL_BIF_PARAM_ID_CONFIG_REG_FN0_LINK_CTRL_STATUS:
+                 pParams->paramVal[id] = kbifGetGpuLinkControlStatus(pGpu, pKernelBif);
+                 break;
+            case NV2080_CTRL_BIF_PARAM_ID_CONFIG_REG_FN0_DEVICE_CTRL_STATUS_2:
+                 pParams->paramVal[id] = kbifGetGpuDevControlStatus2(pGpu, pKernelBif);
+                 break;
+            case NV2080_CTRL_BIF_PARAM_ID_CONFIG_REG_FN0_LINK_CAP:
+                 pParams->paramVal[id] = kbifGetGpuLinkCapabilities(pGpu, pKernelBif);
+                 break;
+            case NV2080_CTRL_BIF_PARAM_ID_CONFIG_REG_FN0_L1_PM_SUBSTATES_CTRL1:
+                 pParams->paramVal[id] = kbifGetGpuL1PmSubstatesCtrl1(pGpu, pKernelBif);
+                 break;
+            case NV2080_CTRL_BIF_PARAM_ID_CONFIG_REG_FN0_IDE_CHECK_FAILED_STATUS:
+                 pParams->paramVal[id] = kbifGetIdeInfo_HAL(pGpu, pKernelBif, NV_BIF_PEX_CONFIG_REG_FN0_IDE_CHECK_FAILED_STATUS);
+                 break;
+            case NV2080_CTRL_BIF_PARAM_ID_CONFIG_REG_FN0_IDE_MISROUTED_TLP_STATUS:
+                 pParams->paramVal[id] = kbifGetIdeInfo_HAL(pGpu, pKernelBif, NV_BIF_PEX_CONFIG_REG_FN0_IDE_MISROUTED_TLP_STATUS);
+                 break;
+            case NV2080_CTRL_BIF_PARAM_ID_CONFIG_REG_FN0_IDE_PCRC_CHECK_FAILED_STATUS:
+                 pParams->paramVal[id] = kbifGetIdeInfo_HAL(pGpu, pKernelBif, NV_BIF_PEX_CONFIG_REG_FN0_IDE_PCRC_CHECK_FAILED_STATUS);
+                 break;
+            case NV2080_CTRL_BIF_PARAM_ID_CONFIG_REG_FN0_IDE_CHECK_FAILED_MASK:
+                 pParams->paramVal[id] = kbifGetIdeInfo_HAL(pGpu, pKernelBif, NV_BIF_PEX_CONFIG_REG_FN0_IDE_CHECK_FAILED_MASK);
+                 break;
+            case NV2080_CTRL_BIF_PARAM_ID_CONFIG_REG_FN0_IDE_MISROUTED_TLP_MASK:
+                 pParams->paramVal[id] = kbifGetIdeInfo_HAL(pGpu, pKernelBif, NV_BIF_PEX_CONFIG_REG_FN0_IDE_MISROUTED_TLP_MASK);
+                 break;
+            case NV2080_CTRL_BIF_PARAM_ID_CONFIG_REG_FN0_IDE_PCRC_CHECK_FAILED_MASK:
+                 pParams->paramVal[id] = kbifGetIdeInfo_HAL(pGpu, pKernelBif, NV_BIF_PEX_CONFIG_REG_FN0_IDE_PCRC_CHECK_FAILED_MASK);
+                 break;
+            case NV2080_CTRL_BIF_PARAM_ID_CONFIG_REG_FN0_IDE_CHECK_FAILED_SEVERITY:
+                 pParams->paramVal[id] = kbifGetIdeInfo_HAL(pGpu, pKernelBif, NV_BIF_PEX_CONFIG_REG_FN0_IDE_CHECK_FAILED_SEVERITY);
+                 break;
+            case NV2080_CTRL_BIF_PARAM_ID_CONFIG_REG_FN0_IDE_MISROUTED_TLP_SEVERITY:
+                 pParams->paramVal[id] = kbifGetIdeInfo_HAL(pGpu, pKernelBif, NV_BIF_PEX_CONFIG_REG_FN0_IDE_MISROUTED_TLP_SEVERITY);
+                 break;
+            case NV2080_CTRL_BIF_PARAM_ID_CONFIG_REG_FN0_IDE_PCRC_CHECK_FAILED_SEVERITY:
+                 pParams->paramVal[id] = kbifGetIdeInfo_HAL(pGpu, pKernelBif, NV_BIF_PEX_CONFIG_REG_FN0_IDE_PCRC_CHECK_FAILED_SEVERITY);
+                 break;
+            case NV2080_CTRL_BIF_PARAM_ID_CONFIG_REG_FN0_IDE_TLP_ENCRYPTION_STATUS:
+                 pParams->paramVal[id] = kbifGetIdeInfo_HAL(pGpu, pKernelBif, NV_BIF_PEX_CONFIG_REG_FN0_IDE_TLP_ENCRYPTION_STATUS); 
+                 break;
+            case NV2080_CTRL_BIF_PARAM_ID_CONFIG_REG_FN0_IDE_TYPE_LINK_STREAM_ENABLED:
+                 pParams->paramVal[id] = kbifGetIdeInfo_HAL(pGpu, pKernelBif, NV_BIF_PEX_CONFIG_REG_FN0_IDE_TYPE_LINK_STREAM_ENABLED);
+                 break;
+            case NV2080_CTRL_BIF_PARAM_ID_CONFIG_REG_FN0_IDE_TYPE_SELECTIVE_STREAM_ENABLED:
+                 pParams->paramVal[id] = kbifGetIdeInfo_HAL(pGpu, pKernelBif, NV_BIF_PEX_CONFIG_REG_FN0_IDE_TYPE_SELECTIVE_STREAM_ENABLED);
+                 break;
+            case NV2080_CTRL_BIF_PARAM_ID_CONFIG_REG_FN0_IDE_TYPE_FLOW_THROUGH_STREAM_ENABLED:
+                 pParams->paramVal[id] = kbifGetIdeInfo_HAL(pGpu, pKernelBif, NV_BIF_PEX_CONFIG_REG_FN0_IDE_TYPE_FLOW_THROUGH_STREAM_ENABLED);
+                 break;     
+            default:
+                 NV_PRINTF(LEVEL_INFO, "Invalid command.\n");
+                 status = NV_ERR_INVALID_REQUEST;
+        }
+    }
+
+    return status;
+}
+
+/*!
  * @brief To ensure GPU is back on bus and accessible by polling device ID
  *
  * @param[in]  pGpu        GPU object pointer
@@ -1524,6 +2157,7 @@ kbifResetFromTimeoutFullChip_IMPL
 
     return status;
 }
+
 
 NV_STATUS
 kbifWaitForConfigAccessAfterReset_IMPL

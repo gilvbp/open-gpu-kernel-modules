@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -26,6 +26,8 @@
 #include "gpu/mem_mgr/mem_mgr.h"
 #include "gpu/mem_sys/kern_mem_sys.h"
 #include "gpu/mem_mgr/heap.h"
+#include "gpu/uvm/uvm.h"
+#include "gpu/mem_mgr/phys_mem_allocator/phys_mem_allocator.h"
 #include "gpu/bus/kern_bus.h"
 #include "kernel/gpu/mig_mgr/kernel_mig_manager.h"
 #include "gpu/mem_mgr/mem_desc.h"
@@ -40,10 +42,11 @@
 #include "vgpu/rpc.h"
 #include "rmapi/client.h"
 #include "platform/sli/sli.h"
+#include "os/os.h"
 
 NV_STATUS
 kmemsysGetFbInfos_VF(OBJGPU *pGpu, KernelMemorySystem *pKernelMemorySystem, RsClient *pClient, Device *pDevice, NvHandle hObject,
-                     NV2080_CTRL_FB_GET_INFO_V2_PARAMS *pParams, NvU64 *pFbInfoListIndicesUnset)
+                     NV2080_CTRL_FB_GET_INFO_V2_PARAMS *pParams, FBINFO_BITVECTOR *pFbInfoListIndicesUnset)
 {
     NV2080_CTRL_FB_INFO *pFbInfos = pParams->fbInfoList;
     NvU32 data = 0;
@@ -52,7 +55,7 @@ kmemsysGetFbInfos_VF(OBJGPU *pGpu, KernelMemorySystem *pKernelMemorySystem, RsCl
     VGPU_STATIC_INFO *pVSI = GPU_GET_STATIC_INFO(pGpu);
     NV_ASSERT_OR_RETURN(pVSI != NULL, NV_ERR_INVALID_STATE);
 
-    FOR_EACH_INDEX_IN_MASK(64, i, *pFbInfoListIndicesUnset)
+    FOR_EACH_IN_BITVECTOR(pFbInfoListIndicesUnset, i)
     {
         switch (pFbInfos[i].index)
         {
@@ -106,6 +109,11 @@ kmemsysGetFbInfos_VF(OBJGPU *pGpu, KernelMemorySystem *pKernelMemorySystem, RsCl
                 data = NvU64_HI32((NvU64)pVSI->ltcMask);
                 break;
             }
+            case NV2080_CTRL_FB_INFO_INDEX_RAM_TYPE:
+            {
+                data = pVSI->memsysStaticConfig.ramType;
+                break;
+            }
             case NV2080_CTRL_FB_INFO_INDEX_L2CACHE_SIZE:
             {
                 data = pVSI->sizeL2Cache;
@@ -121,12 +129,15 @@ kmemsysGetFbInfos_VF(OBJGPU *pGpu, KernelMemorySystem *pKernelMemorySystem, RsCl
 
         // save off data value
         pFbInfos[i].data = data;
-        *pFbInfoListIndicesUnset &= ~NVBIT64(i);
+        bitVectorClr(pFbInfoListIndicesUnset, i);
     }
-    FOR_EACH_INDEX_IN_MASK_END;
+    FOR_EACH_IN_BITVECTOR_END();
 
     return NV_OK;
 }
+
+// Clients expect to be able to pass indices 0..NV2080_CTRL_FB_INFO_INDEX_MAX in one call
+ct_assert(NV2080_CTRL_FB_INFO_INDEX_MAX < NV2080_CTRL_FB_INFO_MAX_LIST_SIZE);
 
 // Common logic for all runtimes to populate NV2080_CTRL_FB_INFO array
 static NV_STATUS
@@ -157,7 +168,7 @@ _kmemsysGetFbInfos
     NvU64               largestFree;
     NvBool              bIsClientMIGMonitor = NV_FALSE;
     NvBool              bIsClientMIGProfiler = NV_FALSE;
-    NvU64               fbInfoListIndicesUnset = 0;
+    FBINFO_BITVECTOR    fbInfoListIndicesUnset;
 
     if (!RMCFG_FEATURE_PMA)
         return NV_ERR_NOT_SUPPORTED;
@@ -171,10 +182,10 @@ _kmemsysGetFbInfos
         bIsClientMIGProfiler = kmigmgrIsDeviceUsingDeviceProfiling(pGpu, pKernelMIGManager, pDevice);
     }
 
-    ct_assert(NV2080_CTRL_FB_INFO_INDEX_MAX <= NV_NBITS_IN_TYPE(fbInfoListIndicesUnset));
+    bitVectorClrAll(&fbInfoListIndicesUnset);
 
     // Construct mask of width fbInfoListSize to track which indices have been handled
-    fbInfoListIndicesUnset = NV_U64_MAX >> (NV_NBITS_IN_TYPE(fbInfoListIndicesUnset) - pParams->fbInfoListSize);
+    bitVectorSetRange(&fbInfoListIndicesUnset, rangeMake(0, pParams->fbInfoListSize - 1));
 
     //
     // Populate indices with runtime-specific logic
@@ -183,12 +194,12 @@ _kmemsysGetFbInfos
     if (pKernelMemorySystem != NULL)
     {
         status = kmemsysGetFbInfos_HAL(pGpu, pKernelMemorySystem, pClient, pDevice, hObject, pParams, &fbInfoListIndicesUnset);
-        if (status == NV_OK && nvPopCount64(fbInfoListIndicesUnset) == 0)
+        if (status == NV_OK && bitVectorCountSetBits(&fbInfoListIndicesUnset) == 0)
             return NV_OK;
     }
 
     // Load the per-GPU instance heap if MIG is enabled.
-    FOR_EACH_INDEX_IN_MASK(64, i, fbInfoListIndicesUnset)
+    FOR_EACH_IN_BITVECTOR(&fbInfoListIndicesUnset, i)
     {
         switch (pFbInfos[i].index)
         {
@@ -213,6 +224,7 @@ _kmemsysGetFbInfos
             case NV2080_CTRL_FB_INFO_INDEX_P2P_MAILBOX_SIZE:
             case NV2080_CTRL_FB_INFO_INDEX_P2P_MAILBOX_ALIGNMENT:
             case NV2080_CTRL_FB_INFO_INDEX_P2P_MAILBOX_BAR1_MAX_OFFSET_64KB:
+            case NV2080_CTRL_FB_INFO_INDEX_IS_ZERO_FB:
                 continue;
 
             case NV2080_CTRL_FB_INFO_INDEX_TOTAL_RAM_SIZE:
@@ -266,9 +278,9 @@ _kmemsysGetFbInfos
             }
         }
     }
-    FOR_EACH_INDEX_IN_MASK_END;
+    FOR_EACH_IN_BITVECTOR_END();
 
-    FOR_EACH_INDEX_IN_MASK(64, i, fbInfoListIndicesUnset)
+    FOR_EACH_IN_BITVECTOR(&fbInfoListIndicesUnset, i)
     {
         switch (pFbInfos[i].index)
         {
@@ -329,46 +341,16 @@ _kmemsysGetFbInfos
             }
             case NV2080_CTRL_FB_INFO_INDEX_TOTAL_RAM_SIZE:
             {
-                if (pGpu->getProperty(pGpu, PDB_PROP_GPU_ZERO_FB))
-                {
-                    data = 0;
-                    NV_PRINTF(LEVEL_INFO,
-                        "[zero-FB, No local RAM] TOTAL_RAM_SIZE = 0\n");
-                    break;
-                }
+                NvU64 size = memmgrGetTotalRamSizeBytes(pGpu, pMemoryManager, pKernelMemorySystem,
+                    pHeap, pMemoryPartitionHeap, bIsPmaEnabled);
 
-                if (pMemoryPartitionHeap != NULL)
-                {
-                    NvU32 heapSizeKb;
-                    if (bIsPmaEnabled)
-                    {
-                        pmaGetTotalMemory(&pHeap->pmaObject, &bytesTotal);
-                        NV_ASSERT(NvU64_HI32(bytesTotal >> 10) == 0);
-                        heapSizeKb = NvU64_LO32(bytesTotal >> 10);
-                    }
-                    else
-                    {
-                        NvU64 size;
-
-                        heapGetSize(pHeap, &size);
-                        NV_ASSERT(NvU64_HI32(size >> 10) == 0);
-                        heapSizeKb = NvU64_LO32(size >> 10);
-                    }
-                    data = heapSizeKb;
-                    break;
-                }
-                else
-                {
-                    NV_ASSERT(0 == NvU64_HI32(pMemoryManager->Ram.fbTotalMemSizeMb << 10));
-                    data = NvU64_LO32(NV_MIN((pMemoryManager->Ram.fbTotalMemSizeMb << 10), 
-                                             (pMemoryManager->Ram.fbOverrideSizeMb << 10))
-                                             - pKernelMemorySystem->fbOverrideStartKb);
-                    break;
-                }
+                NV_ASSERT(0 == NvU64_HI32(size >> 10));
+                data = NvU64_LO32(size >> 10);
+                break;
             }
             case NV2080_CTRL_FB_INFO_INDEX_RAM_SIZE:
             {
-                if (pGpu->getProperty(pGpu, PDB_PROP_GPU_ZERO_FB))
+                if (pGpu->pGpuArch->bGpuArchIsZeroFb)
                 {
                     data = 0;
                     NV_PRINTF(LEVEL_INFO,
@@ -381,7 +363,7 @@ _kmemsysGetFbInfos
                     NvU32 heapSizeKb;
                     if (bIsPmaEnabled)
                     {
-                        pmaGetTotalMemory(&pHeap->pmaObject, &bytesTotal);
+                        pmaGetTotalMemory(pHeap->pPmaObject, &bytesTotal);
                         NV_ASSERT(NvU64_HI32(bytesTotal >> 10) == 0);
                         heapSizeKb = NvU64_LO32(bytesTotal >> 10);
                     }
@@ -404,7 +386,7 @@ _kmemsysGetFbInfos
             }
             case NV2080_CTRL_FB_INFO_INDEX_USABLE_RAM_SIZE:
             {
-                if (pGpu->getProperty(pGpu, PDB_PROP_GPU_ZERO_FB))
+                if (pGpu->pGpuArch->bGpuArchIsZeroFb)
                 {
                     data = 0;
                     NV_PRINTF(LEVEL_INFO,
@@ -417,7 +399,7 @@ _kmemsysGetFbInfos
                     NvU32 heapSizeKb;
                     if (bIsPmaEnabled)
                     {
-                        pmaGetTotalMemory(&pHeap->pmaObject, &bytesTotal);
+                        pmaGetTotalMemory(pHeap->pPmaObject, &bytesTotal);
                         NV_ASSERT(NvU64_HI32(bytesTotal >> 10) == 0);
                         heapSizeKb = NvU64_LO32(bytesTotal >> 10);
                     }
@@ -442,7 +424,7 @@ _kmemsysGetFbInfos
             {
                 if (bIsPmaEnabled)
                 {
-                    pmaGetTotalMemory(&pHeap->pmaObject, &bytesTotal);
+                    pmaGetTotalMemory(pHeap->pPmaObject, &bytesTotal);
                     NV_ASSERT(NvU64_HI32(bytesTotal >> 10) == 0);
                     data = NvU64_LO32(bytesTotal >> 10);
                 }
@@ -450,7 +432,7 @@ _kmemsysGetFbInfos
                 {
                     NvU64 size;
 
-                    if (pGpu->getProperty(pGpu, PDB_PROP_GPU_ZERO_FB))
+                    if (pGpu->pGpuArch->bGpuArchIsZeroFb)
                     {
                         data = 0;
                         NV_PRINTF(LEVEL_INFO,
@@ -471,7 +453,7 @@ _kmemsysGetFbInfos
                 {
                     if (bIsPmaEnabled)
                     {
-                        pmaGetLargestFree(&pHeap->pmaObject, &largestFree, &heapBase, &largestOffset);
+                        pmaGetLargestFree(pHeap->pPmaObject, &largestFree, &heapBase, &largestOffset);
                     }
                     else
                     {
@@ -496,7 +478,7 @@ _kmemsysGetFbInfos
                             data = NvU64_LO32(pKernelMemorySystem->fbOverrideStartKb);
                             NV_ASSERT_OR_ELSE((NvU64) data == pKernelMemorySystem->fbOverrideStartKb,
                                               status = NV_ERR_INVALID_DATA);
-                            
+
                         }
                         else
                         {
@@ -515,73 +497,17 @@ _kmemsysGetFbInfos
             }
             case NV2080_CTRL_FB_INFO_INDEX_HEAP_FREE:
             {
-                if (bIsClientMIGMonitor || bIsClientMIGProfiler)
-                {
-                    NvU64 val = 0;
-                    bytesFree = 0;
+                NvU64 size = memmgrGetHeapFreeBytes(pGpu, pMemoryManager, pKernelMIGManager, pHeap,
+                    bIsPmaEnabled, bIsClientMIGMonitor || bIsClientMIGProfiler);
+                NV_ASSERT(NvU64_HI32(size >> 10) == 0);
+                data = NvU64_LO32(size >> 10);
+                break;
+            }
 
-                    if (bIsPmaEnabled)
-                        pmaGetFreeMemory(&pHeap->pmaObject, &val);
-                    else
-                        heapGetFree(pHeap, &val);
-
-                    bytesFree = val;
-
-                    //
-                    // Add free memory across the all valid MIG GPU instances and
-                    // the global heap.
-                    //
-                    // As MIG uses the global heap when memory is not
-                    // partitioned, skip getting information from it.
-                    //
-                    if (kmigmgrIsMIGMemPartitioningEnabled(pGpu, pKernelMIGManager))
-                    {
-                        NvU64 partTotalBytesFree = 0;
-                        NvU64 partTotalBytes = 0;
-                        NvU32 config = PMA_QUERY_NUMA_ENABLED;
-
-                        memmgrGetFreeMemoryForAllMIGGPUInstances(pGpu, pMemoryManager, &partTotalBytesFree);
-                        
-                        //
-                        // In the case of MIG+NUMA case(self hosted GPUs), NVOS32_ALLOC_FLAGS_FIXED_ADDRESS_ALLOCATE
-                        // is not supported and hence the partition's memory is not accounted in the global PMA.
-                        // This resulted in more free memory than the total memory resulting in the
-                        // used memory(calculated as total - free) showing very large value.
-                        // Now calculating the global free memory in the NUMA case as:
-                        // partitions' free memory + (global total memory - all created partitions' total memory).
-                        //
-                        if (bIsPmaEnabled &&
-                            (pmaQueryConfigs(&pHeap->pmaObject, &config) == NV_OK) &&
-                            (config & PMA_QUERY_NUMA_ENABLED))
-                        {
-                            memmgrGetTotalMemoryForAllMIGGPUInstances(pGpu, pMemoryManager, &partTotalBytes);
-                            pmaGetTotalMemory(&pHeap->pmaObject, &val);
-                            bytesFree = partTotalBytesFree + (val - partTotalBytes);
-                        }
-                        else
-                        {
-                            bytesFree += partTotalBytesFree;
-                        }
-                    }
-
-                    NV_ASSERT(NvU64_HI32(bytesFree >> 10) == 0);
-                    data = NvU64_LO32(bytesFree >> 10);
-                }
-                else if (bIsPmaEnabled)
-                {
-                    pmaGetFreeMemory(&pHeap->pmaObject, &bytesFree);
-
-                    NV_ASSERT(NvU64_HI32(bytesFree >> 10) == 0);
-                    data = NvU64_LO32(bytesFree >> 10);
-                }
-                else
-                {
-                    NvU64 size;
-
-                    heapGetFree(pHeap, &size);
-                    NV_ASSERT(NvU64_HI32(size >> 10) == 0);
-                    data = NvU64_LO32(size >> 10);
-                }
+            case NV2080_CTRL_FB_INFO_INDEX_HEAP_RECLAIMABLE:
+            {
+                const NvU64 size = osGetReclaimableMemoryUsage();
+                data = NvU64_LO32(size >> 10);
                 break;
             }
 
@@ -618,7 +544,7 @@ _kmemsysGetFbInfos
                 {
                     NvU32 heapSizeKb;
 
-                    pmaGetTotalMemory(&pHeap->pmaObject, &bytesTotal);
+                    pmaGetTotalMemory(pHeap->pPmaObject, &bytesTotal);
                     NV_ASSERT(NvU64_HI32(bytesTotal >> 10) == 0);
                     heapSizeKb = NvU64_LO32(bytesTotal >> 10);
 
@@ -662,7 +588,7 @@ _kmemsysGetFbInfos
             {
                 if (bIsPmaEnabled)
                 {
-                    pmaGetLargestFree(&pHeap->pmaObject, &largestFree, &heapBase, &largestOffset);
+                    pmaGetLargestFree(pHeap->pPmaObject, &largestFree, &heapBase, &largestOffset);
                 }
                 else
                 {
@@ -677,7 +603,7 @@ _kmemsysGetFbInfos
             {
                 if (bIsPmaEnabled)
                 {
-                    pmaGetLargestFree(&pHeap->pmaObject, &largestFree, &heapBase, &largestOffset);
+                    pmaGetLargestFree(pHeap->pPmaObject, &largestFree, &heapBase, &largestOffset);
                 }
                 else
                 {
@@ -692,7 +618,7 @@ _kmemsysGetFbInfos
             {
                 if (bIsPmaEnabled)
                 {
-                    pmaGetLargestFree(&pHeap->pmaObject, &largestFree, &heapBase, &largestOffset);
+                    pmaGetLargestFree(pHeap->pPmaObject, &largestFree, &heapBase, &largestOffset);
                 }
                 else
                 {
@@ -711,7 +637,7 @@ _kmemsysGetFbInfos
             case NV2080_CTRL_FB_INFO_INDEX_FB_IS_BROKEN:
             {
                 data = (pGpu->getProperty(pGpu, PDB_PROP_GPU_BROKEN_FB) &&
-                        !pGpu->getProperty(pGpu, PDB_PROP_GPU_ZERO_FB)) ? 1 : 0;
+                        !pGpu->pGpuArch->bGpuArchIsZeroFb) ? 1 : 0;
                 break;
             }
             case NV2080_CTRL_FB_INFO_INDEX_L2CACHE_ONLY_MODE:
@@ -799,11 +725,16 @@ _kmemsysGetFbInfos
             }
             case NV2080_CTRL_FB_INFO_INDEX_PROTECTED_MEM_SIZE_TOTAL_KB:
             {
-                if (gpuIsCCorApmFeatureEnabled(pGpu))
+                NvBool bCprMemEnabled = gpuIsCCFeatureEnabled(pGpu);
+
+                bCprMemEnabled = bCprMemEnabled || gpuIsTdispFeatureEnabled(pGpu);
+
+                if (bCprMemEnabled)
                 {
                     if (bIsPmaEnabled)
                     {
-                        pmaGetTotalProtectedMemory(&pHeap->pmaObject, &bytesTotal);
+                            pmaGetTotalProtectedMemory(pHeap->pPmaObject, &bytesTotal);
+
                         NV_ASSERT(NvU64_HI32(bytesTotal >> 10) == 0);
                         data = NvU64_LO32(bytesTotal >> 10);
                     }
@@ -826,11 +757,16 @@ _kmemsysGetFbInfos
             }
             case NV2080_CTRL_FB_INFO_INDEX_PROTECTED_MEM_SIZE_FREE_KB:
             {
-                if (gpuIsCCorApmFeatureEnabled(pGpu))
+                NvBool bCprMemEnabled = gpuIsCCFeatureEnabled(pGpu);
+
+                bCprMemEnabled = bCprMemEnabled || gpuIsTdispFeatureEnabled(pGpu);
+
+                if (bCprMemEnabled)
                 {
                     if (bIsPmaEnabled)
                     {
-                        pmaGetFreeProtectedMemory(&pHeap->pmaObject, &bytesFree);
+                            pmaGetFreeProtectedMemory(pHeap->pPmaObject, &bytesFree);
+
                         NV_ASSERT(NvU64_HI32(bytesFree >> 10) == 0);
                         data = NvU64_LO32(bytesFree >> 10);
                     }
@@ -853,7 +789,7 @@ _kmemsysGetFbInfos
             }
             case NV2080_CTRL_FB_INFO_INDEX_IS_ZERO_FB:
             {
-                if (pGpu->getProperty(pGpu, PDB_PROP_GPU_ZERO_FB))
+                if (pGpu->pGpuArch->bGpuArchIsZeroFb)
                 {
                     data = 1;
                 }
@@ -861,6 +797,64 @@ _kmemsysGetFbInfos
                 {
                     data = 0;
                 }
+                break;
+            }
+            case NV2080_CTRL_FB_INFO_INDEX_ACCESS_COUNTER_BUFFER_COUNT:
+            {
+                OBJUVM *pUvm = GPU_GET_UVM(pGpu);
+
+                if (pUvm != NULL)
+                {
+                    data = pUvm->accessCounterBufferCount;
+                }
+                else
+                {
+                    data = 0;
+                }
+                break;
+            }
+
+            case NV2080_CTRL_FB_INFO_INDEX_COHERENCE_INFO:
+            {
+                MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
+
+                if (pMemoryManager != NULL)
+                {
+                    data = pMemoryManager->bPlatformFullyCoherent ?
+                        NV2080_CTRL_FB_INFO_INDEX_COHERENCE_INFO_FULLY_COHERENT :
+                        NV2080_CTRL_FB_INFO_INDEX_COHERENCE_INFO_NON_FULLY_COHERENT;
+                }
+                else
+                {
+                    data = 0;
+                }
+                break;
+            }
+
+            case NV2080_CTRL_FB_INFO_INDEX_NUMA_NODE_ID:
+            {
+                NvU32 nodeId = NV0000_CTRL_NO_NUMA_NODE;
+
+                if (bIsMIGInUse)
+                {
+                    MIG_INSTANCE_REF ref;
+
+                    if (kmigmgrGetInstanceRefFromDevice(pGpu, pKernelMIGManager, pDevice, &ref) == NV_OK)
+                    {
+                        NvU32 swizzId = ref.pKernelMIGGpuInstance->swizzId;
+
+                        if (pKernelMemorySystem->memPartitionNumaInfo[swizzId].bInUse)
+                        {
+                            nodeId = pKernelMemorySystem->memPartitionNumaInfo[swizzId].numaNodeId;
+                        }
+                    }
+                }
+                else
+                {
+                    nodeId = pGpu->numaNodeId;
+                }
+
+                data = nodeId;
                 break;
             }
 
@@ -878,26 +872,29 @@ _kmemsysGetFbInfos
 
         // save off data value
         pFbInfos[i].data = data;
-        fbInfoListIndicesUnset &= ~NVBIT64(i);
+        bitVectorClr(&fbInfoListIndicesUnset, i);
     }
-    FOR_EACH_INDEX_IN_MASK_END;
+    FOR_EACH_IN_BITVECTOR_END();
 
     NV_CHECK_OK_OR_RETURN(LEVEL_ERROR, status);
 
     // RPC to host to populate indices that could not be yet computed
     if ((IS_VIRTUAL(pGpu) || IS_GSP_CLIENT(pGpu)) &&
-        (nvPopCount64(fbInfoListIndicesUnset) > 0))
+        (bitVectorCountSetBits(&fbInfoListIndicesUnset) > 0))
     {
         NvU32 physIdx = 0;
         NV2080_CTRL_FB_GET_INFO_V2_PARAMS *pRpcParams =
             portMemAllocNonPaged(sizeof(NV2080_CTRL_FB_GET_INFO_V2_PARAMS));
 
+        if (pRpcParams == NULL)
+            return NV_ERR_NO_MEMORY;
+
         portMemSet(pRpcParams, 0, sizeof(*pRpcParams));
-        FOR_EACH_INDEX_IN_MASK(64, i, fbInfoListIndicesUnset)
+        FOR_EACH_IN_BITVECTOR(&fbInfoListIndicesUnset, i)
         {
             pRpcParams->fbInfoList[physIdx++].index = pFbInfos[i].index;
         }
-        FOR_EACH_INDEX_IN_MASK_END;
+        FOR_EACH_IN_BITVECTOR_END();
 
         pRpcParams->fbInfoListSize = physIdx;
 
@@ -910,9 +907,11 @@ _kmemsysGetFbInfos
                           status);
 
         physIdx = 0;
-        FOR_EACH_INDEX_IN_MASK(64, i, fbInfoListIndicesUnset)
+        FOR_EACH_IN_BITVECTOR(&fbInfoListIndicesUnset, i)
         {
-            NV_ASSERT(pFbInfos[i].index == pRpcParams->fbInfoList[physIdx].index);
+            NV_ASSERT_OR_ELSE(pFbInfos[i].index == pRpcParams->fbInfoList[physIdx].index,
+                              portMemFree(pRpcParams);
+                              return NV_ERR_INVALID_DATA;);
 
             pFbInfos[i].data = pRpcParams->fbInfoList[physIdx].data;
 
@@ -920,16 +919,16 @@ _kmemsysGetFbInfos
             // Assume that the RPC could handle unknown indices. Actual errors will be signaled by
             // returning status.
             //
-            fbInfoListIndicesUnset &= ~NVBIT64(i);
+            bitVectorClr(&fbInfoListIndicesUnset, i);
 
             physIdx++;
         }
-        FOR_EACH_INDEX_IN_MASK_END;
+        FOR_EACH_IN_BITVECTOR_END();
 
         portMemFree(pRpcParams);
     }
 
-    NV_CHECK(LEVEL_INFO, nvPopCount64(fbInfoListIndicesUnset) == 0);
+    NV_CHECK(LEVEL_INFO, bitVectorCountSetBits(&fbInfoListIndicesUnset) == 0);
 
     return status;
 }
@@ -993,38 +992,42 @@ subdeviceCtrlCmdFbGetCliManagedOfflinedPages_IMPL
     NV_ASSERT_OR_RETURN(rmapiLockIsOwner() && rmGpuLockIsOwner(), NV_ERR_INVALID_LOCK_STATE);
     if (!IsSLIEnabled(pGpu))
     {
-        if (memmgrIsPmaInitialized(pMemoryManager))
-        {
-            // If PMA is enabled Client pages are located here.
-            pmaGetClientBlacklistedPages(&pHeap->pmaObject, chunks, &pageSize, &numChunks);
+    if (memmgrIsPmaInitialized(pMemoryManager))
+    {
+        // If PMA is enabled Client pages are located here.
+        pmaGetClientBlacklistedPages(pHeap->pPmaObject, chunks, &pageSize, &numChunks);
 
-            NV_ASSERT(numChunks <= NV2080_CTRL_FB_OFFLINED_PAGES_MAX_PAGES);
+        NV_ASSERT_OR_RETURN(numChunks <= NV2080_CTRL_FB_OFFLINED_PAGES_MAX_PAGES,
+                            NV_ERR_INVALID_STATE);
 
-            for (chunk = 0; chunk < numChunks; chunk++)
-            {
-                pOsOfflinedParams->offlinedPages[chunk] = (NvU32)(chunks[chunk] >> RM_PAGE_SHIFT);
-            }
-            pOsOfflinedParams->validEntries = numChunks;
-            pOsOfflinedParams->pageSize     = (NvU32)pageSize;
-        }
-        else
+        for (chunk = 0; chunk < numChunks; chunk++)
         {
-            // Iterate over the heap blacklist array to get the OS blacklisted regions
-            for (i = 0; i < pHeap->blackList.count; i++)
-            {
-                // Extract only the globally excluded page offsets
-                if (!pBlacklistChunks[i].bIsValid)
-                {
-                    pageAddress = pBlacklistChunks[i].physOffset;
-                    pOsOfflinedParams->offlinedPages[osBlackListCount] = (NvU32) (pageAddress >> RM_PAGE_SHIFT);
-                    osBlackListCount++;
-                }
-            }
-            pOsOfflinedParams->validEntries = osBlackListCount;
-            pOsOfflinedParams->pageSize = RM_PAGE_SIZE;
+            pOsOfflinedParams->offlinedPages[chunk] = (NvU32)(chunks[chunk] >> RM_PAGE_SHIFT);
         }
-        return NV_OK;
+        pOsOfflinedParams->validEntries = numChunks;
+        pOsOfflinedParams->pageSize     = (NvU32)pageSize;
     }
+    else
+    {
+        // Iterate over the heap blacklist array to get the OS blacklisted regions
+        for (i = 0; i < pHeap->blackList.count; i++)
+        {
+            // Extract only the globally excluded page offsets
+            if (!pBlacklistChunks[i].bIsValid)
+            {
+                NV_CHECK_OR_RETURN(LEVEL_ERROR,
+                    osBlackListCount < NV2080_CTRL_FB_OFFLINED_PAGES_MAX_PAGES,
+                    NV_ERR_INVALID_STATE);
+                pageAddress = pBlacklistChunks[i].physOffset;
+                pOsOfflinedParams->offlinedPages[osBlackListCount] = (NvU32) (pageAddress >> RM_PAGE_SHIFT);
+                osBlackListCount++;
+            }
+        }
+        pOsOfflinedParams->validEntries = osBlackListCount;
+        pOsOfflinedParams->pageSize = RM_PAGE_SIZE;
+    }
+    return NV_OK;
+}
     else
         return NV_ERR_NOT_SUPPORTED;
 }
@@ -1051,7 +1054,7 @@ subdeviceCtrlCmdFbUpdateNumaStatus_IMPL
     OBJGPU             *pGpu                = GPU_RES_GET_GPU(pSubdevice);
     KernelMemorySystem *pKernelMemorySystem = GPU_GET_KERNEL_MEMORY_SYSTEM(pGpu);
     Heap               *pHeap               = GPU_GET_HEAP(pGpu);
-    PMA                *pPma                = &pHeap->pmaObject;
+    PMA                *pPma                = pHeap->pPmaObject;
     NV_STATUS          status               = NV_OK;
 
     if (!RMCFG_FEATURE_PMA)
@@ -1224,6 +1227,8 @@ subdeviceCtrlCmdFbGetStaticBar1Info_IMPL
 {
     OBJGPU             *pGpu        = GPU_RES_GET_GPU(pSubdevice);
     KernelBus          *pKernelBus  = GPU_GET_KERNEL_BUS(pGpu);
+    OBJSYS             *pSys        = SYS_GET_INSTANCE();
+    OBJCL              *pCl         = pSys->pCl;
     NV_STATUS           status      = NV_OK;
     NvU32               gfid;
 
@@ -1233,6 +1238,7 @@ subdeviceCtrlCmdFbGetStaticBar1Info_IMPL
         NV_ERR_INVALID_LOCK_STATE);
 
     pParams->bStaticBar1Enabled = pKernelBus->bar1[gfid].bStaticBar1Enabled;
+    pParams->bStaticBar1WriteCombined = !pCl->getProperty(pCl, PDB_PROP_CL_DISABLE_IOMAP_WC);
 
     if (pParams->bStaticBar1Enabled)
     {
@@ -1248,14 +1254,75 @@ subdeviceCtrlCmdFbGetStaticBar1Info_IMPL
     return status;
 }
 
+/*!
+ * @brief This call can be used to get uGPU memory info
+ *
+ * Lock Requirements:
+ *      Assert that API and GPUs lock held on entry
+ *
+ * @param[in] pSubdevice Subdevice
+ * @param[in] pParams    pointer to control parameters
+ *
+ * @return NV_OK When successful
+ *         NV_ERR_INVALID_STATE or NV_ERR_NOT_SUPPORTED Otherwise
+ */
 NV_STATUS
-deviceCtrlCmdFbSetZbcReferenced_IMPL
+subdeviceCtrlCmdFbGetUgpuMemoryInfo_IMPL
 (
-    Device *pDevice,
-    NV0080_CTRL_INTERNAL_MEMSYS_SET_ZBC_REFERENCED_PARAMS *pParams
+    Subdevice *pSubdevice,
+    NV2080_CTRL_FB_GET_UGPU_MEMORY_INFO_PARAMS *pParams
 )
 {
-    OBJGPU       *pGpu = GPU_RES_GET_GPU(pDevice);
+    OBJGPU             *pGpu = GPU_RES_GET_GPU(pSubdevice);
+
+    // Silence build error, since rmDeviceGpuLockIsOwner does not "use" its parameter.
+    (void)(pGpu);
+
+    NV_ASSERT_OR_RETURN(rmapiLockIsOwner() && rmDeviceGpuLockIsOwner(pGpu->gpuInstance),
+        NV_ERR_INVALID_LOCK_STATE);
+
+    MemoryManager      *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
+    Heap               *pHeap = GPU_GET_HEAP(pGpu);
+    NvBool              bIsPmaEnabled = memmgrIsPmaInitialized(pMemoryManager);
+
+    ct_assert(PMA_MAX_LOCALIZED_REGION_COUNT <= NV2080_CTRL_FB_GET_UGPU_MEMORY_INFO_MAX_UGPUS);
+
+    if (bIsPmaEnabled)
+    {
+        pmaGetTotalMemory(pHeap->pPmaObject, &pParams->totalMemory);
+        pmaGetFreeMemory(pHeap->pPmaObject, &pParams->freeMemory);
+        for (NvU32 i = 0; i < NV2080_CTRL_FB_GET_UGPU_MEMORY_INFO_MAX_UGPUS; ++i)
+        {
+            if (i < PMA_MAX_LOCALIZED_REGION_COUNT)
+            {
+                pmaGetUgpuTotalMemory(pHeap->pPmaObject, i, &pParams->ugpuTotalMemory[i]);
+                pmaGetUgpuFreeMemory(pHeap->pPmaObject, i, &pParams->ugpuFreeMemory[i]);
+            }
+            else
+            {
+                pParams->ugpuTotalMemory[i] = 0;
+                pParams->ugpuFreeMemory[i] = 0;
+            }
+        }
+    }
+    else
+    {
+        // Localized allocations require PMA.
+        return NV_ERR_NOT_SUPPORTED;
+    }
+
+    return NV_OK;
+
+}
+
+static NV_STATUS
+_kmemsysSetZbcReferenced
+(
+    OBJGPU *pGpu,
+    Device *pDevice,
+    NvU32 bZbcSurfacesExist
+)
+{
     CALL_CONTEXT *pCallContext = resservGetTlsCallContext();
     NvU32         gfid;
     NV_STATUS     status = NV_OK;
@@ -1283,37 +1350,26 @@ deviceCtrlCmdFbSetZbcReferenced_IMPL
 }
 
 NV_STATUS
+deviceCtrlCmdFbSetZbcReferenced_IMPL
+(
+    Device *pDevice,
+    NV0080_CTRL_INTERNAL_MEMSYS_SET_ZBC_REFERENCED_PARAMS *pParams
+)
+{
+    return _kmemsysSetZbcReferenced(GPU_RES_GET_GPU(pDevice), pDevice, pParams->bZbcSurfacesExist);
+}
+
+NV_STATUS
 subdeviceCtrlCmdFbSetZbcReferenced_IMPL
 (
     Subdevice *pSubdevice,
     NV2080_CTRL_INTERNAL_MEMSYS_SET_ZBC_REFERENCED_PARAMS *pParams
 )
 {
-    OBJGPU       *pGpu = GPU_RES_GET_GPU(pSubdevice);
-    CALL_CONTEXT *pCallContext = resservGetTlsCallContext();
-    NvU32         gfid;
-    NV_STATUS     status = NV_OK;
+    OBJGPU *pGpu = GPU_RES_GET_GPU(pSubdevice);
+    Device *pDevice = GPU_RES_GET_DEVICE(pSubdevice);
 
-    NV_ASSERT_OK_OR_RETURN(vgpuGetCallingContextGfid(pGpu, &gfid));
-
-    NV_CHECK_OR_RETURN(LEVEL_ERROR, IS_GFID_VF(gfid) || pCallContext->secInfo.privLevel >= RS_PRIV_LEVEL_KERNEL, NV_ERR_INSUFFICIENT_PERMISSIONS);
-
-    if (IS_VIRTUAL(pGpu) || IS_GSP_CLIENT(pGpu))
-    {
-        RmCtrlParams *pRmCtrlParams = pCallContext->pControlParams;
-
-        NV_RM_RPC_CONTROL(pGpu,
-                          pRmCtrlParams->hClient,
-                          pRmCtrlParams->hObject,
-                          pRmCtrlParams->cmd,
-                          pRmCtrlParams->pParams,
-                          pRmCtrlParams->paramsSize,
-                          status);
-
-        return status;
-    }
-
-    return status;
+    return _kmemsysSetZbcReferenced(pGpu, pDevice, pParams->bZbcSurfacesExist);
 }
 
 NV_STATUS
@@ -1361,6 +1417,12 @@ kmemsysFlushGpuCache_IMPL
                 break;
             case NV2080_CTRL_FB_FLUSH_GPU_CACHE_FLAGS_APERTURE_PEER_MEMORY:
                 memType = FB_CACHE_PEER_MEMORY;
+                break;
+            case NV2080_CTRL_FB_FLUSH_GPU_CACHE_FLAGS_APERTURE_DIRTY_MEMORY:
+                memType = FB_CACHE_DIRTY;
+                break;
+            case NV2080_CTRL_FB_FLUSH_GPU_CACHE_FLAGS_APERTURE_COMPTAG_MEMORY:
+                memType = FB_CACHE_COMPTAG_MEMORY;
                 break;
             default:
                 NV_PRINTF(LEVEL_ERROR, "Invalid aperture.\n");

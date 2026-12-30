@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2015-2022, NVIDIA CORPORATION. All rights reserved.
+ * Copyright (c) 2015-2026, NVIDIA CORPORATION. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -20,7 +20,7 @@
  * DEALINGS IN THE SOFTWARE.
  */
 
-#include "nvidia-drm-conftest.h" /* NV_DRM_AVAILABLE and NV_DRM_DRM_GEM_H_PRESENT */
+#include "nvidia-drm-conftest.h" /* NV_DRM_AVAILABLE */
 
 #include "nvidia-drm-priv.h"
 #include "nvidia-drm-drv.h"
@@ -40,7 +40,7 @@
 
 #if defined(NV_DRM_AVAILABLE)
 
-#include "nvidia-drm-ioctl.h"
+#include "nv_drm_common_ioctl.h"
 
 #if defined(NV_DRM_DRMP_H_PRESENT)
 #include <drm/drmP.h>
@@ -50,21 +50,10 @@
 #include <drm/drm_atomic_uapi.h>
 #endif
 
-#if defined(NV_DRM_DRM_VBLANK_H_PRESENT)
 #include <drm/drm_vblank.h>
-#endif
-
-#if defined(NV_DRM_DRM_FILE_H_PRESENT)
 #include <drm/drm_file.h>
-#endif
-
-#if defined(NV_DRM_DRM_PRIME_H_PRESENT)
 #include <drm/drm_prime.h>
-#endif
-
-#if defined(NV_DRM_DRM_IOCTL_H_PRESENT)
 #include <drm/drm_ioctl.h>
-#endif
 
 #if defined(NV_LINUX_APERTURE_H_PRESENT)
 #include <linux/aperture.h>
@@ -75,7 +64,11 @@
 #endif
 
 #if defined(NV_DRM_FBDEV_AVAILABLE)
+#if defined(NV_DRM_CLIENTS_DRM_FBDEV_HELPER_H_PRESENT)
+#include <drm/clients/drm_fbdev_helper.h>
+#else
 #include <drm/drm_fb_helper.h>
+#endif
 #endif
 
 #if defined(NV_DRM_DRM_CLIENT_SETUP_H_PRESENT)
@@ -103,92 +96,37 @@
 #include <drm/drm_probe_helper.h>
 #endif
 #include <drm/drm_crtc_helper.h>
-
-#if defined(NV_DRM_DRM_GEM_H_PRESENT)
 #include <drm/drm_gem.h>
-#endif
-
-#if defined(NV_DRM_DRM_AUTH_H_PRESENT)
 #include <drm/drm_auth.h>
-#endif
-
-#if defined(NV_DRM_ATOMIC_MODESET_AVAILABLE)
 #include <drm/drm_atomic_helper.h>
-#endif
 
 static int nv_drm_revoke_modeset_permission(struct drm_device *dev,
                                             struct drm_file *filep,
                                             NvU32 dpyId);
 static int nv_drm_revoke_sub_ownership(struct drm_device *dev);
 
+static DEFINE_MUTEX(dev_list_mutex);
 static struct nv_drm_device *dev_list = NULL;
-
-static const char* nv_get_input_colorspace_name(
-    enum nv_drm_input_color_space colorSpace)
-{
-    switch (colorSpace) {
-        case NV_DRM_INPUT_COLOR_SPACE_NONE:
-            return "None";
-        case NV_DRM_INPUT_COLOR_SPACE_SCRGB_LINEAR:
-            return "scRGB Linear FP16";
-        case NV_DRM_INPUT_COLOR_SPACE_BT2100_PQ:
-            return "BT.2100 PQ";
-        default:
-            /* We shoudn't hit this */
-            WARN_ON("Unsupported input colorspace");
-            return "None";
-    }
-};
-
-static char* nv_get_transfer_function_name(
-    enum nv_drm_transfer_function tf)
-{
-    switch (tf) {
-        case NV_DRM_TRANSFER_FUNCTION_LINEAR:
-            return "Linear";
-        case NV_DRM_TRANSFER_FUNCTION_PQ:
-            return "PQ (Perceptual Quantizer)";
-        default:
-            /* We shoudn't hit this */
-            WARN_ON("Unsupported transfer function");
-#if defined(fallthrough)
-            fallthrough;
-#else
-            /* Fallthrough */
-#endif
-        case NV_DRM_TRANSFER_FUNCTION_DEFAULT:
-            return "Default";
-    }
-};
-
-#if defined(NV_DRM_ATOMIC_MODESET_AVAILABLE)
 
 #if defined(NV_DRM_OUTPUT_POLL_CHANGED_PRESENT)
 static void nv_drm_output_poll_changed(struct drm_device *dev)
 {
     struct drm_connector *connector = NULL;
     struct drm_mode_config *config = &dev->mode_config;
-#if defined(NV_DRM_CONNECTOR_LIST_ITER_PRESENT)
     struct drm_connector_list_iter conn_iter;
-    nv_drm_connector_list_iter_begin(dev, &conn_iter);
-#endif
+    drm_connector_list_iter_begin(dev, &conn_iter);
     /*
-     * Here drm_mode_config::mutex has been acquired unconditionally:
-     *
-     * - In the non-NV_DRM_CONNECTOR_LIST_ITER_PRESENT case, the mutex must
-     *   be held for the duration of walking over the connectors.
-     *
-     * - In the NV_DRM_CONNECTOR_LIST_ITER_PRESENT case, the mutex must be
-     *   held for the duration of a fill_modes() call chain:
+     * Here drm_mode_config::mutex has been acquired unconditionally.  The
+     * mutex must be held for the duration of a fill_modes() call chain:
      *     connector->funcs->fill_modes()
      *      |-> drm_helper_probe_single_connector_modes()
      *
-     * It is easiest to always acquire the mutext for the entire connector
+     * It is easiest to always acquire the mutex for the entire connector
      * loop.
      */
     mutex_lock(&config->mutex);
 
-    nv_drm_for_each_connector(connector, &conn_iter, dev) {
+    drm_for_each_connector_iter(connector, &conn_iter) {
 
         struct nv_drm_connector *nv_connector = to_nv_connector(connector);
 
@@ -203,38 +141,9 @@ static void nv_drm_output_poll_changed(struct drm_device *dev)
     }
 
     mutex_unlock(&config->mutex);
-#if defined(NV_DRM_CONNECTOR_LIST_ITER_PRESENT)
-    nv_drm_connector_list_iter_end(&conn_iter);
-#endif
+    drm_connector_list_iter_end(&conn_iter);
 }
 #endif /* NV_DRM_OUTPUT_POLL_CHANGED_PRESENT */
-
-static struct drm_framebuffer *nv_drm_framebuffer_create(
-    struct drm_device *dev,
-    struct drm_file *file,
-    #if defined(NV_DRM_HELPER_MODE_FILL_FB_STRUCT_HAS_CONST_MODE_CMD_ARG)
-    const struct drm_mode_fb_cmd2 *cmd
-    #else
-    struct drm_mode_fb_cmd2 *cmd
-    #endif
-)
-{
-    struct drm_mode_fb_cmd2 local_cmd;
-    struct drm_framebuffer *fb;
-
-    local_cmd = *cmd;
-
-    fb = nv_drm_internal_framebuffer_create(
-            dev,
-            file,
-            &local_cmd);
-
-    #if !defined(NV_DRM_HELPER_MODE_FILL_FB_STRUCT_HAS_CONST_MODE_CMD_ARG)
-    *cmd = local_cmd;
-    #endif
-
-    return fb;
-}
 
 static const struct drm_mode_config_funcs nv_mode_config_funcs = {
     .fb_create = nv_drm_framebuffer_create,
@@ -265,6 +174,20 @@ static void nv_drm_event_callback(const struct NvKmsKapiEvent *event)
             nv_drm_handle_display_change(
                 nv_dev,
                 event->u.displayChanged.display);
+            break;
+
+        case NVKMS_EVENT_TYPE_DPY_CONTENT_PROTECTION_CHANGED:
+            nv_drm_handle_display_cp_change(
+                nv_dev,
+                event->u.displayCpChanged.display,
+                event->u.displayCpChanged.cp);
+            break;
+
+        case NVKMS_EVENT_TYPE_DPY_CP_TOPOLOGY_CHANGED:
+            nv_drm_handle_display_cp_topology_change(
+                nv_dev,
+                event->u.displayCpTopologyChanged.display,
+                event->u.displayCpTopologyChanged.topology);
             break;
 
         case NVKMS_EVENT_TYPE_DYNAMIC_DPY_CONNECTED:
@@ -340,6 +263,10 @@ static int nv_drm_get_mst_display_infos
         goto done;
     }
 
+    if (!connectorInfo->dynamicDpyIdListValid) {
+        ret = -ETIMEDOUT;
+        goto done;
+    }
 
     *nDynamicDisplays = nvCountDpyIdsInDpyIdList(connectorInfo->dynamicDpyIdList);
 
@@ -383,8 +310,8 @@ done:
 
 static int nv_drm_disp_cmp (const void *l, const void *r)
 {
-    struct nv_drm_mst_display_info *l_info = (struct nv_drm_mst_display_info *)l;
-    struct nv_drm_mst_display_info *r_info = (struct nv_drm_mst_display_info *)r;
+    const struct nv_drm_mst_display_info *l_info = (const struct nv_drm_mst_display_info *)l;
+    const struct nv_drm_mst_display_info *r_info = (const struct nv_drm_mst_display_info *)r;
 
     return strcmp(l_info->dpAddress, r_info->dpAddress);
 }
@@ -443,8 +370,7 @@ nv_drm_init_mode_config(struct nv_drm_device *nv_dev,
     dev->mode_config.async_page_flip = false;
 #endif
 
-#if defined(NV_DRM_FORMAT_MODIFIERS_PRESENT) && \
-    defined(NV_DRM_MODE_CONFIG_HAS_ALLOW_FB_MODIFIERS)
+#if defined(NV_DRM_MODE_CONFIG_HAS_ALLOW_FB_MODIFIERS)
     /* Allow clients to define framebuffer layouts using DRM format modifiers */
     dev->mode_config.allow_fb_modifiers = true;
 #endif
@@ -502,9 +428,11 @@ static void nv_drm_enumerate_encoders_and_connectors
 
                     if (nv_drm_get_mst_display_infos(nv_dev, hDisplays[i],
                             &displayInfos, &nDynamicDisplays)) {
-                        NV_DRM_DEV_LOG_ERR(
+                        NV_DRM_DEV_LOG_INFO(
                                 nv_dev,
-                                "Failed to get dynamic displays");
+                                "Failed to get dynamic displays during device "
+                                "registration. Dynamic displays may be probed in "
+                                "non-deterministic order.");
                     } else if (nDynamicDisplays) {
                         nv_drm_sort_dynamic_displays_by_dp_addr(displayInfos, nDynamicDisplays);
 
@@ -539,8 +467,6 @@ static void nv_drm_enumerate_encoders_and_connectors
     }
 }
 
-#endif /* NV_DRM_ATOMIC_MODESET_AVAILABLE */
-
 /*!
  * 'NV_DRM_OUT_FENCE_PTR' is an atomic per-plane property that clients can use
  * to request an out-fence fd for a particular plane that's being flipped.
@@ -554,20 +480,75 @@ static void nv_drm_enumerate_encoders_and_connectors
  */
 static int nv_drm_create_properties(struct nv_drm_device *nv_dev)
 {
-    struct drm_prop_enum_list colorspace_enum_list[3] = { };
-    struct drm_prop_enum_list tf_enum_list[NV_DRM_TRANSFER_FUNCTION_MAX] = { };
-    int i, len = 0;
+    const struct drm_prop_enum_list colorspace_enum_list[] = {
+        { .type = NV_DRM_INPUT_COLOR_SPACE_NONE,
+          .name = "None" },
+        { .type = NV_DRM_INPUT_COLOR_SPACE_SCRGB_LINEAR,
+          .name = "scRGB Linear FP16" },
+        { .type = NV_DRM_INPUT_COLOR_SPACE_BT2100_PQ,
+          .name = "BT.2100 PQ" },
+    };
 
-    for (i = 0; i < 3; i++) {
-        colorspace_enum_list[len].type = i;
-        colorspace_enum_list[len].name = nv_get_input_colorspace_name(i);
-        len++;
-    }
+    const struct drm_prop_enum_list tf_enum_list[] = {
+        { .type = NV_DRM_TRANSFER_FUNCTION_LINEAR,
+          .name = "Linear" },
+        { .type = NV_DRM_TRANSFER_FUNCTION_PQ,
+          .name = "PQ (Perceptual Quantizer)" },
+        { .type = NV_DRM_TRANSFER_FUNCTION_DEFAULT,
+          .name = "Default" },
+    };
 
-    for (i = 0; i < NV_DRM_TRANSFER_FUNCTION_MAX; i++) {
-        tf_enum_list[i].type = i;
-        tf_enum_list[i].name = nv_get_transfer_function_name(i);
-    }
+    const struct drm_prop_enum_list dithering_mode_enum_list[] = {
+        { .type = NV_DRM_DITHERING_MODE_AUTO,
+          .name = "auto" },
+        { .type = NV_DRM_DITHERING_MODE_OFF,
+          .name = "off" },
+        { .type = NV_DRM_DITHERING_MODE_STATIC_2X2,
+          .name = "static 2x2" },
+        { .type = NV_DRM_DITHERING_MODE_DYNAMIC_2X2,
+          .name = "dynamic 2x2" },
+        { .type = NV_DRM_DITHERING_MODE_TEMPORAL,
+          .name = "temporal" },
+        { .type = NV_DRM_DITHERING_MODE_ON,
+          .name = "on" },
+    };
+
+    const struct drm_prop_enum_list hdcp_level_enum_list[] = {
+        { .type = NVKMS_CONTENT_PROTECTION_OFF,
+          .name = "HDCP_OFF" },
+        { .type = NVKMS_CONTENT_PROTECTION_HDCP1X_ON,
+          .name = "HDCP1X_ON" },
+        { .type = NVKMS_CONTENT_PROTECTION_HDCP2X_TYPE0_ON,
+          .name = "HDCP2X_TYPE0_ON" },
+        { .type = NVKMS_CONTENT_PROTECTION_HDCP2X_TYPE1_ON,
+          .name = "HDCP2X_TYPE1_ON" },
+        { .type = NVKMS_CONTENT_PROTECTION_FAILED,
+          .name = "HDCP_FAILED" },
+    };
+
+    const struct drm_prop_enum_list color_format_enum_list[] = {
+        { .type = NV_DRM_CONNECTOR_COLOR_FORMAT_AUTO,
+          .name = "auto" },
+        { .type = NV_DRM_CONNECTOR_COLOR_FORMAT_RGB,
+          .name = "RGB" },
+        { .type = NV_DRM_CONNECTOR_COLOR_FORMAT_YCbCr422,
+          .name = "YCbCr422" },
+        { .type = NV_DRM_CONNECTOR_COLOR_FORMAT_YCbCr444,
+          .name = "YCbCr444" },
+    };
+
+    const struct drm_prop_enum_list output_bpc_enum_list[] = {
+        { .type = NV_DRM_CONNECTOR_OUTPUT_BPC_AUTO,
+          .name = "auto" },
+        { .type = NV_DRM_CONNECTOR_OUTPUT_BPC_6,
+          .name = "6" },
+        { .type = NV_DRM_CONNECTOR_OUTPUT_BPC_8,
+          .name = "8" },
+        { .type = NV_DRM_CONNECTOR_OUTPUT_BPC_10,
+          .name = "10" },
+        { .type = NV_DRM_CONNECTOR_OUTPUT_BPC_12,
+          .name = "12" },
+    };
 
     if (nv_dev->supportsSyncpts) {
         nv_dev->nv_out_fence_property =
@@ -580,9 +561,19 @@ static int nv_drm_create_properties(struct nv_drm_device *nv_dev)
 
     nv_dev->nv_input_colorspace_property =
         drm_property_create_enum(nv_dev->dev, 0, "NV_INPUT_COLORSPACE",
-                                 colorspace_enum_list, len);
+                                 colorspace_enum_list,
+                                 ARRAY_SIZE(colorspace_enum_list));
     if (nv_dev->nv_input_colorspace_property == NULL) {
         NV_DRM_LOG_ERR("Failed to create NV_INPUT_COLORSPACE property");
+        return -ENOMEM;
+    }
+
+    nv_dev->nv_hdcp_level_property =
+        drm_property_create_enum(nv_dev->dev, 0, "NV_HDCP_LEVEL",
+                                 hdcp_level_enum_list,
+                                 ARRAY_SIZE(hdcp_level_enum_list));
+    if (nv_dev->nv_hdcp_level_property == NULL) {
+        NV_DRM_LOG_ERR("Failed to create NV_HDCP_LEVEL property");
         return -ENOMEM;
     }
 
@@ -628,7 +619,7 @@ static int nv_drm_create_properties(struct nv_drm_device *nv_dev)
     nv_dev->nv_plane_degamma_tf_property =
         drm_property_create_enum(nv_dev->dev, 0,
             "NV_PLANE_DEGAMMA_TF", tf_enum_list,
-            NV_DRM_TRANSFER_FUNCTION_MAX);
+            ARRAY_SIZE(tf_enum_list));
     if (nv_dev->nv_plane_degamma_tf_property == NULL) {
         return -ENOMEM;
     }
@@ -652,7 +643,7 @@ static int nv_drm_create_properties(struct nv_drm_device *nv_dev)
         return -ENOMEM;
     }
 
-    // TMO LUT + LUT Size
+    // TMO LUT + LUT Size + SAT-CORR enable
 
     nv_dev->nv_plane_tmo_lut_property =
         drm_property_create(nv_dev->dev, DRM_MODE_PROP_BLOB,
@@ -666,13 +657,22 @@ static int nv_drm_create_properties(struct nv_drm_device *nv_dev)
     if (nv_dev->nv_plane_tmo_lut_size_property == NULL) {
         return -ENOMEM;
     }
+    /*
+     * Experimental property: userspace ABI and behavior are subject to change.
+     */
+    nv_dev->nv_plane_tmo_sat_corr_enable_property =
+        drm_property_create_bool(nv_dev->dev, 0,
+            "NV_PLANE_TMO_SAT_CORR_ENABLE");
+    if (nv_dev->nv_plane_tmo_sat_corr_enable_property == NULL) {
+        return -ENOMEM;
+    }
 
     // REGAMMA TF + LUT + LUT Size + Divisor
 
     nv_dev->nv_crtc_regamma_tf_property =
         drm_property_create_enum(nv_dev->dev, 0,
             "NV_CRTC_REGAMMA_TF", tf_enum_list,
-            NV_DRM_TRANSFER_FUNCTION_MAX);
+            ARRAY_SIZE(tf_enum_list));
     if (nv_dev->nv_crtc_regamma_tf_property == NULL) {
         return -ENOMEM;
     }
@@ -692,16 +692,99 @@ static int nv_drm_create_properties(struct nv_drm_device *nv_dev)
     nv_dev->nv_crtc_regamma_divisor_property =
         drm_property_create_range(nv_dev->dev, 0,
             "NV_CRTC_REGAMMA_DIVISOR",
-            (((NvU64) 1) << 32), // No values between 0 and 1
+            NV_DRM_S31_32_ONE, // No values between 0 and 1
             U64_MAX & ~(((NvU64) 1) << 63)); // No negative values
     if (nv_dev->nv_crtc_regamma_divisor_property == NULL) {
         return -ENOMEM;
     }
 
+    // Dithering mode property
+    nv_dev->nv_connector_dithering_mode_property =
+        drm_property_create_enum(nv_dev->dev, 0,
+                                 "dithering mode",
+                                 dithering_mode_enum_list,
+                                 ARRAY_SIZE(dithering_mode_enum_list));
+    if (nv_dev->nv_connector_dithering_mode_property == NULL) {
+        NV_DRM_LOG_ERR("Failed to create dithering mode property");
+        return -ENOMEM;
+    }
+
+    nv_dev->nv_connector_color_format_property =
+        drm_property_create_enum(nv_dev->dev, 0,
+                                 "NV_CONNECTOR_COLOR_FORMAT",
+                                 color_format_enum_list,
+                                 ARRAY_SIZE(color_format_enum_list));
+    if (nv_dev->nv_connector_color_format_property == NULL) {
+        NV_DRM_LOG_ERR("Failed to create color format property");
+        return -ENOMEM;
+    }
+
+    nv_dev->nv_connector_output_bpc_property =
+        drm_property_create_enum(nv_dev->dev, 0,
+                                 "NV_CONNECTOR_OUTPUT_BPC",
+                                 output_bpc_enum_list,
+                                 ARRAY_SIZE(output_bpc_enum_list));
+    if (nv_dev->nv_connector_output_bpc_property == NULL) {
+        NV_DRM_LOG_ERR("Failed to create output bpc property");
+        return -ENOMEM;
+    }
+
+    // Color Pipeline Passthrough Properties
+    nv_dev->nv_plane_color_passthrough_property =
+        drm_property_create_bool(nv_dev->dev, 0,
+            "NV_PLANE_COLOR_PASSTHROUGH");
+    if (nv_dev->nv_plane_color_passthrough_property == NULL) {
+        return -ENOMEM;
+    }
+    nv_dev->nv_crtc_color_passthrough_property =
+        drm_property_create_bool(nv_dev->dev, 0,
+            "NV_CRTC_COLOR_PASSTHROUGH");
+    if (nv_dev->nv_crtc_color_passthrough_property == NULL) {
+        return -ENOMEM;
+    }
+
+    /* hdcp_topology is immutable by user space */
+    nv_dev->nv_hdcp_topology_property =
+        drm_property_create(nv_dev->dev, DRM_MODE_PROP_BLOB | DRM_MODE_PROP_IMMUTABLE,
+            "NV_HDCP_TOPOLOGY", 0);
+    if (nv_dev->nv_hdcp_topology_property == NULL) {
+        return -ENOMEM;
+    }
+
+    // HDMI Vendor Specific InfoFrame Metadata
+    nv_dev->nv_connector_hdmi_vsif_metadata_property =
+        drm_property_create(nv_dev->dev, DRM_MODE_PROP_BLOB,
+            "NV_HDMI_VSIF_METADATA", 0);
+    if (nv_dev->nv_connector_hdmi_vsif_metadata_property == NULL) {
+        return -ENOMEM;
+    }
+
+    /* ALLM capable (read-only, populated from EDID) */
+    nv_dev->nv_connector_allm_capable_property =
+        drm_property_create_bool(nv_dev->dev,
+            DRM_MODE_PROP_IMMUTABLE, "NV_ALLM_CAPABLE");
+    if (nv_dev->nv_connector_allm_capable_property == NULL) {
+        return -ENOMEM;
+    }
+
+    {
+        static const struct drm_prop_enum_list allmModeEnumList[] = {
+            { NV_DRM_ALLM_MODE_DISABLED,        "Disabled"  },
+            { NV_DRM_ALLM_MODE_ENABLED_DYNAMIC, "Dynamic"   },
+            { NV_DRM_ALLM_MODE_ENABLED_FORCED,  "Always On" },
+        };
+        nv_dev->nv_connector_allm_mode_property =
+            drm_property_create_enum(nv_dev->dev, 0, "NV_ALLM_MODE",
+                allmModeEnumList,
+                ARRAY_SIZE(allmModeEnumList));
+        if (nv_dev->nv_connector_allm_mode_property == NULL) {
+            return -ENOMEM;
+        }
+    }
+
     return 0;
 }
 
-#if defined(NV_DRM_ATOMIC_MODESET_AVAILABLE)
 /*
  * We can't just call drm_kms_helper_hotplug_event directly because
  * fbdev_generic may attempt to set a mode from inside the hotplug event
@@ -720,28 +803,50 @@ static void nv_drm_handle_hotplug_event(struct work_struct *work)
 
     drm_kms_helper_hotplug_event(nv_dev->dev);
 }
-#endif
 
-static int nv_drm_load(struct drm_device *dev, unsigned long flags)
+static void nv_drm_handle_content_protection_event_work(struct work_struct *work)
 {
-#if defined(NV_DRM_ATOMIC_MODESET_AVAILABLE)
+    struct delayed_work *dwork = to_delayed_work(work);
+    struct nv_drm_device *nv_dev =
+        container_of(dwork, struct nv_drm_device,
+                     content_protection_event_work);
+    struct drm_device *dev = nv_dev->dev;
+    struct drm_connector *connector;
+    struct drm_connector_list_iter conn_iter;
+
+    mutex_lock(&dev->mode_config.mutex);
+    drm_modeset_lock(&dev->mode_config.connection_mutex, NULL);
+
+    drm_connector_list_iter_begin(dev, &conn_iter);
+
+    drm_for_each_connector_iter(connector, &conn_iter) {
+        struct nv_drm_connector *nv_connector = to_nv_connector(connector);
+        if (nv_connector->cp_event_pending) {
+            nv_connector->cp_event_pending = false;
+            nv_drm_connector_update_content_protection(nv_connector);
+        }
+    }
+
+    drm_connector_list_iter_end(&conn_iter);
+
+    drm_modeset_unlock(&dev->mode_config.connection_mutex);
+    mutex_unlock(&dev->mode_config.mutex);
+}
+
+static int nv_drm_dev_load(struct drm_device *dev)
+{
     struct NvKmsKapiDevice *pDevice;
 
     struct NvKmsKapiAllocateDeviceParams allocateDeviceParams;
     struct NvKmsKapiDeviceResourcesInfo resInfo;
-#endif /* defined(NV_DRM_ATOMIC_MODESET_AVAILABLE) */
-#if defined(NV_DRM_FORMAT_MODIFIERS_PRESENT)
     NvU64 kind;
     NvU64 gen;
     int i;
-#endif
     int ret;
 
     struct nv_drm_device *nv_dev = to_nv_device(dev);
 
     NV_DRM_DEV_LOG_INFO(nv_dev, "Loading driver");
-
-#if defined(NV_DRM_ATOMIC_MODESET_AVAILABLE)
 
     if (!drm_core_check_feature(dev, DRIVER_MODESET)) {
         return 0;
@@ -760,7 +865,16 @@ static int nv_drm_load(struct drm_device *dev, unsigned long flags)
     pDevice = nvKms->allocateDevice(&allocateDeviceParams);
 
     if (pDevice == NULL) {
-        NV_DRM_DEV_LOG_ERR(nv_dev, "Failed to allocate NvKmsKapiDevice");
+        if (nv_dev->gpu_info.needs_numa_setup) {
+            /*
+             * RM init from a kernel-mode driver may fail on GPUs that require
+             * NUMA setup. Just notify about that specifically rather than
+             * producing a scary-looking error.
+             */
+            NV_DRM_DEV_LOG_INFO(nv_dev, "NUMA was not set up yet; ignoring this device");
+        } else {
+            NV_DRM_DEV_LOG_ERR(nv_dev, "Failed to allocate NvKmsKapiDevice");
+        }
         return -ENODEV;
     }
 
@@ -802,6 +916,8 @@ static int nv_drm_load(struct drm_device *dev, unsigned long flags)
 
     nv_dev->hasVideoMemory = resInfo.caps.hasVideoMemory;
 
+    nv_dev->contiguousPhysicalMappings = resInfo.caps.contiguousPhysicalMappings;
+
     nv_dev->genericPageKind = resInfo.caps.genericPageKind;
 
     // Fermi-Volta use generation 0, Turing+ uses generation 2.
@@ -812,6 +928,10 @@ static int nv_drm_load(struct drm_device *dev, unsigned long flags)
 
     nv_dev->supportsSyncpts = resInfo.caps.supportsSyncpts;
 
+    nv_dev->supportsColorPassthrough = resInfo.caps.supportsColorPassthrough;
+
+    nv_dev->isSocDgpuDisplayNeedingWar = resInfo.caps.isSocDgpuDisplayNeedingWar;
+
     nv_dev->semsurf_stride = resInfo.caps.semsurf.stride;
 
     nv_dev->semsurf_max_submitted_offset =
@@ -821,12 +941,9 @@ static int nv_drm_load(struct drm_device *dev, unsigned long flags)
         resInfo.caps.numDisplaySemaphores;
     nv_dev->display_semaphores.next_index = 0;
 
-    nv_dev->requiresVrrSemaphores = resInfo.caps.requiresVrrSemaphores;
-
     nv_dev->vtFbBaseAddress = resInfo.vtFbBaseAddress;
     nv_dev->vtFbSize = resInfo.vtFbSize;
 
-#if defined(NV_DRM_FORMAT_MODIFIERS_PRESENT)
     gen = nv_dev->pageKindGeneration;
     kind = nv_dev->genericPageKind;
 
@@ -843,7 +960,9 @@ static int nv_drm_load(struct drm_device *dev, unsigned long flags)
 
     nv_dev->modifiers[i++] = DRM_FORMAT_MOD_LINEAR;
     nv_dev->modifiers[i++] = DRM_FORMAT_MOD_INVALID;
-#endif /* defined(NV_DRM_FORMAT_MODIFIERS_PRESENT) */
+
+    mutex_init(&nv_dev->drm_lut_surface_pool_mutex);
+    INIT_LIST_HEAD(&nv_dev->drm_lut_surface_pool);
 
     /* Initialize drm_device::mode_config */
 
@@ -858,6 +977,7 @@ static int nv_drm_load(struct drm_device *dev, unsigned long flags)
         }
 #endif
         nvKms->freeDevice(nv_dev->pDevice);
+        NV_DRM_DEV_LOG_ERR(nv_dev, "Failed to create DRM properties");
         return -ENODEV;
     }
 
@@ -865,6 +985,8 @@ static int nv_drm_load(struct drm_device *dev, unsigned long flags)
             nv_dev->pDevice,
             ((1 << NVKMS_EVENT_TYPE_DPY_CHANGED) |
              (1 << NVKMS_EVENT_TYPE_DYNAMIC_DPY_CONNECTED) |
+             (1 << NVKMS_EVENT_TYPE_DPY_CONTENT_PROTECTION_CHANGED) |
+             (1 << NVKMS_EVENT_TYPE_DPY_CP_TOPOLOGY_CHANGED) |
              (1 << NVKMS_EVENT_TYPE_FLIP_OCCURRED)))) {
         NV_DRM_DEV_LOG_ERR(nv_dev, "Failed to register event mask");
     }
@@ -877,8 +999,18 @@ static int nv_drm_load(struct drm_device *dev, unsigned long flags)
 
     nv_drm_enumerate_encoders_and_connectors(nv_dev);
 
+    /* Init vblank */
+    if (nv_drm_vblank_module_param) {
+        if (!nv_drm_workthread_init(&nv_dev->vblank_worker, "nvidia-drm-vblank-notification")) {
+            NV_DRM_DEV_LOG_WARN(nv_dev, "Failed to init vblank worker, vblank notification not enabled.");
+        } else {
+            drm_vblank_init(dev, dev->mode_config.num_crtc);
+        }
+    }
 #if !defined(NV_DRM_CRTC_STATE_HAS_NO_VBLANK)
-    drm_vblank_init(dev, dev->mode_config.num_crtc);
+    else {
+        drm_vblank_init(dev, dev->mode_config.num_crtc);
+    }
 #endif
 
     /*
@@ -891,28 +1023,24 @@ static int nv_drm_load(struct drm_device *dev, unsigned long flags)
     /* Enable event handling */
 
     INIT_DELAYED_WORK(&nv_dev->hotplug_event_work, nv_drm_handle_hotplug_event);
+    INIT_DELAYED_WORK(&nv_dev->content_protection_event_work,
+                      nv_drm_handle_content_protection_event_work);
     atomic_set(&nv_dev->enable_event_handling, true);
 
     init_waitqueue_head(&nv_dev->flip_event_wq);
 
     mutex_unlock(&nv_dev->lock);
 
-#endif /* NV_DRM_ATOMIC_MODESET_AVAILABLE */
-
     return 0;
 }
 
-static void __nv_drm_unload(struct drm_device *dev)
+static void nv_drm_dev_unload(struct drm_device *dev)
 {
-#if defined(NV_DRM_ATOMIC_MODESET_AVAILABLE)
     struct NvKmsKapiDevice *pDevice = NULL;
-#endif
 
     struct nv_drm_device *nv_dev = to_nv_device(dev);
 
     NV_DRM_DEV_LOG_INFO(nv_dev, "Unloading driver");
-
-#if defined(NV_DRM_ATOMIC_MODESET_AVAILABLE)
 
     if (!drm_core_check_feature(dev, DRIVER_MODESET)) {
         return;
@@ -927,18 +1055,30 @@ static void __nv_drm_unload(struct drm_device *dev)
     }
 #endif
 
-    cancel_delayed_work_sync(&nv_dev->hotplug_event_work);
     mutex_lock(&nv_dev->lock);
 
     WARN_ON(nv_dev->subOwnershipGranted);
 
-    /* Disable event handling */
+    /* Disable event handling.
+     *
+     * Set the flag under nv_dev->lock so that any event callback already
+     * holding the lock has finished before we clear it, ensuring no callback
+     * can see enable_event_handling=true and call schedule_delayed_work() after
+     * the cancel calls below return.  Neither worker takes nv_dev->lock, so
+     * cancel_delayed_work_sync() cannot deadlock here.
+     */
 
     atomic_set(&nv_dev->enable_event_handling, false);
+    cancel_delayed_work_sync(&nv_dev->hotplug_event_work);
+    cancel_delayed_work_sync(&nv_dev->content_protection_event_work);
 
     /* Clean up output polling */
 
     drm_kms_helper_poll_fini(dev);
+
+    if (nv_drm_vblank_module_param) {
+        nv_drm_workthread_shutdown(&nv_dev->vblank_worker);
+    }
 
     /* Clean up mode configuration */
 
@@ -948,6 +1088,8 @@ static void __nv_drm_unload(struct drm_device *dev)
         NV_DRM_DEV_LOG_ERR(nv_dev, "Failed to stop event listening");
     }
 
+    nv_free_drm_lut_surface_pool(nv_dev);
+
     /* Unset NvKmsKapiDevice */
 
     pDevice = nv_dev->pDevice;
@@ -956,25 +1098,7 @@ static void __nv_drm_unload(struct drm_device *dev)
     mutex_unlock(&nv_dev->lock);
 
     nvKms->freeDevice(pDevice);
-
-#endif /* NV_DRM_ATOMIC_MODESET_AVAILABLE */
 }
-
-#if defined(NV_DRM_DRIVER_UNLOAD_HAS_INT_RETURN_TYPE)
-static int nv_drm_unload(struct drm_device *dev)
-{
-    __nv_drm_unload(dev);
-
-    return 0;
-}
-#else
-static void nv_drm_unload(struct drm_device *dev)
-{
-    __nv_drm_unload(dev);
-}
-#endif
-
-#if defined(NV_DRM_ATOMIC_MODESET_AVAILABLE)
 
 static int __nv_drm_master_set(struct drm_device *dev,
                                struct drm_file *file_priv, bool from_open)
@@ -1004,7 +1128,9 @@ static void nv_drm_master_set(struct drm_device *dev,
                               struct drm_file *file_priv, bool from_open)
 {
     if (__nv_drm_master_set(dev, file_priv, from_open) != 0) {
-        NV_DRM_DEV_LOG_ERR(to_nv_device(dev), "Failed to grab modeset ownership");
+        NV_DRM_DEV_LOG_WARN(
+            to_nv_device(dev),
+            "Failed to grab modeset ownership - another instance currently has modeset ownership");
     }
 }
 #endif
@@ -1012,7 +1138,7 @@ static void nv_drm_master_set(struct drm_device *dev,
 static
 int nv_drm_reset_input_colorspace(struct drm_device *dev)
 {
-    struct drm_atomic_state *state;
+    nv_drm_atomic_state_base_t *state;
     struct drm_plane_state *plane_state;
     struct drm_plane *plane;
     struct nv_drm_plane_state *nv_drm_plane_state;
@@ -1021,7 +1147,7 @@ int nv_drm_reset_input_colorspace(struct drm_device *dev)
     bool do_reset = false;
     NvU32 flags = 0;
 
-    state = drm_atomic_state_alloc(dev);
+    state = nv_drm_atomic_state_base_alloc(dev);
     if (!state)
         return -ENOMEM;
 
@@ -1052,28 +1178,15 @@ int nv_drm_reset_input_colorspace(struct drm_device *dev)
     }
 
 out:
-#if defined(NV_DRM_ATOMIC_STATE_REF_COUNTING_PRESENT)
-    drm_atomic_state_put(state);
-#else
-    // In case of success, drm_atomic_commit() takes care to cleanup and free state.
-    if (ret != 0) {
-        drm_atomic_state_free(state);
-    }
-#endif
+    nv_drm_atomic_state_base_put(state);
     drm_modeset_drop_locks(&ctx);
     drm_modeset_acquire_fini(&ctx);
 
     return ret;
 }
 
-#if defined(NV_DRM_MASTER_DROP_HAS_FROM_RELEASE_ARG)
-static
-void nv_drm_master_drop(struct drm_device *dev,
-                        struct drm_file *file_priv, bool from_release)
-#else
 static
 void nv_drm_master_drop(struct drm_device *dev, struct drm_file *file_priv)
-#endif
 {
     struct nv_drm_device *nv_dev = to_nv_device(dev);
 
@@ -1116,29 +1229,6 @@ void nv_drm_master_drop(struct drm_device *dev, struct drm_file *file_priv)
         }
     }
 }
-#endif /* NV_DRM_ATOMIC_MODESET_AVAILABLE */
-
-#if defined(NV_DRM_BUS_PRESENT) || defined(NV_DRM_DRIVER_HAS_SET_BUSID)
-static int nv_drm_pci_set_busid(struct drm_device *dev,
-                                struct drm_master *master)
-{
-    struct nv_drm_device *nv_dev = to_nv_device(dev);
-
-    master->unique = nv_drm_asprintf("pci:%04x:%02x:%02x.%d",
-                                          nv_dev->gpu_info.pci_info.domain,
-                                          nv_dev->gpu_info.pci_info.bus,
-                                          nv_dev->gpu_info.pci_info.slot,
-                                          nv_dev->gpu_info.pci_info.function);
-
-    if (master->unique == NULL) {
-        return -ENOMEM;
-    }
-
-    master->unique_len = strlen(master->unique);
-
-    return 0;
-}
-#endif
 
 static int nv_drm_get_dev_info_ioctl(struct drm_device *dev,
                                      void *data, struct drm_file *filep)
@@ -1160,7 +1250,6 @@ static int nv_drm_get_dev_info_ioctl(struct drm_device *dev,
     params->supports_sync_fd = false;
     params->supports_semsurf = false;
 
-#if defined(NV_DRM_ATOMIC_MODESET_AVAILABLE)
     /* Memory allocation and semaphore surfaces are only supported
      * if the modeset = 1 parameter is set */
     if (nv_dev->pDevice != NULL) {
@@ -1171,12 +1260,9 @@ static int nv_drm_get_dev_info_ioctl(struct drm_device *dev,
 
         if (nv_dev->semsurf_stride != 0) {
             params->supports_semsurf = true;
-#if defined(NV_SYNC_FILE_GET_FENCE_PRESENT)
             params->supports_sync_fd = true;
-#endif /* defined(NV_SYNC_FILE_GET_FENCE_PRESENT) */
         }
     }
-#endif /* defined(NV_DRM_ATOMIC_MODESET_AVAILABLE) */
 
     return 0;
 }
@@ -1228,7 +1314,6 @@ int nv_drm_get_client_capability_ioctl(struct drm_device *dev,
     return 0;
 }
 
-#if defined(NV_DRM_ATOMIC_MODESET_AVAILABLE)
 static bool nv_drm_connector_is_dpy_id(struct drm_connector *connector,
                                        NvU32 dpyId)
 {
@@ -1250,10 +1335,10 @@ static int nv_drm_get_dpy_id_for_connector_id_ioctl(struct drm_device *dev,
         return -EOPNOTSUPP;
     }
 
-    // Importantly, drm_connector_lookup (with filep) will only return the
+    // Importantly, drm_connector_lookup will only return the
     // connector if we are master, a lessee with the connector, or not master at
     // all. It will return NULL if we are a lessee with other connectors.
-    connector = nv_drm_connector_lookup(dev, filep, params->connectorId);
+    connector = drm_connector_lookup(dev, filep, params->connectorId);
 
     if (!connector) {
         return -EINVAL;
@@ -1273,7 +1358,7 @@ static int nv_drm_get_dpy_id_for_connector_id_ioctl(struct drm_device *dev,
     params->dpyId = nv_connector->nv_detected_encoder->hDisplay;
 
 done:
-    nv_drm_connector_put(connector);
+    drm_connector_put(connector);
     return ret;
 }
 
@@ -1284,27 +1369,21 @@ static int nv_drm_get_connector_id_for_dpy_id_ioctl(struct drm_device *dev,
     struct drm_nvidia_get_connector_id_for_dpy_id_params *params = data;
     struct drm_connector *connector;
     int ret = -EINVAL;
-#if defined(NV_DRM_CONNECTOR_LIST_ITER_PRESENT)
     struct drm_connector_list_iter conn_iter;
-#endif
     if (!drm_core_check_feature(dev, DRIVER_MODESET)) {
         return -EOPNOTSUPP;
     }
-#if defined(NV_DRM_CONNECTOR_LIST_ITER_PRESENT)
-    nv_drm_connector_list_iter_begin(dev, &conn_iter);
-#endif
 
     /* Lookup for existing connector with same dpyId */
-    nv_drm_for_each_connector(connector, &conn_iter, dev) {
+    drm_connector_list_iter_begin(dev, &conn_iter);
+    drm_for_each_connector_iter(connector, &conn_iter) {
         if (nv_drm_connector_is_dpy_id(connector, params->dpyId)) {
             params->connectorId = connector->base.id;
             ret = 0;
             break;
         }
     }
-#if defined(NV_DRM_CONNECTOR_LIST_ITER_PRESENT)
-    nv_drm_connector_list_iter_end(&conn_iter);
-#endif
+    drm_connector_list_iter_end(&conn_iter);
 
     return ret;
 }
@@ -1337,9 +1416,7 @@ static int nv_drm_grant_modeset_permission(struct drm_device *dev,
     struct drm_crtc *crtc;
     NvU32 head = 0, freeHeadBits, targetHeadBit, possible_crtcs;
     int ret = 0;
-#if defined(NV_DRM_CONNECTOR_LIST_ITER_PRESENT)
     struct drm_connector_list_iter conn_iter;
-#endif
 #if NV_DRM_MODESET_LOCK_ALL_END_ARGUMENT_COUNT == 3
     struct drm_modeset_acquire_ctx ctx;
     DRM_MODESET_LOCK_ALL_BEGIN(dev, ctx, DRM_MODESET_ACQUIRE_INTERRUPTIBLE,
@@ -1349,19 +1426,15 @@ static int nv_drm_grant_modeset_permission(struct drm_device *dev,
 #endif
 
     /* Get the connector for the dpyId. */
-#if defined(NV_DRM_CONNECTOR_LIST_ITER_PRESENT)
-    nv_drm_connector_list_iter_begin(dev, &conn_iter);
-#endif
-    nv_drm_for_each_connector(connector, &conn_iter, dev) {
+    drm_connector_list_iter_begin(dev, &conn_iter);
+    drm_for_each_connector_iter(connector, &conn_iter) {
         if (nv_drm_connector_is_dpy_id(connector, params->dpyId)) {
             target_connector =
-                nv_drm_connector_lookup(dev, filep, connector->base.id);
+                drm_connector_lookup(dev, filep, connector->base.id);
             break;
         }
     }
-#if defined(NV_DRM_CONNECTOR_LIST_ITER_PRESENT)
-    nv_drm_connector_list_iter_end(&conn_iter);
-#endif
+    drm_connector_list_iter_end(&conn_iter);
 
     // Importantly, drm_connector_lookup/drm_crtc_find (with filep) will only
     // return the object if we are master, a lessee with the object, or not
@@ -1384,7 +1457,7 @@ static int nv_drm_grant_modeset_permission(struct drm_device *dev,
     freeHeadBits = 0;
     nv_drm_for_each_crtc(crtc, dev) {
         struct nv_drm_crtc *nv_crtc = to_nv_crtc(crtc);
-        if (nv_drm_crtc_find(dev, filep, crtc->base.id) &&
+        if (drm_crtc_find(dev, filep, crtc->base.id) &&
             !nv_crtc->modeset_permission_filep &&
             (drm_crtc_mask(crtc) & possible_crtcs)) {
             freeHeadBits |= NVBIT(nv_crtc->head);
@@ -1397,15 +1470,11 @@ static int nv_drm_grant_modeset_permission(struct drm_device *dev,
         freeHeadBits = targetHeadBit;
     } else {
         /* Otherwise, remove heads that are in use by other connectors. */
-#if defined(NV_DRM_CONNECTOR_LIST_ITER_PRESENT)
-        nv_drm_connector_list_iter_begin(dev, &conn_iter);
-#endif
-        nv_drm_for_each_connector(connector, &conn_iter, dev) {
+        drm_connector_list_iter_begin(dev, &conn_iter);
+        drm_for_each_connector_iter(connector, &conn_iter) {
             freeHeadBits &= ~nv_drm_get_head_bit_from_connector(connector);
         }
-#if defined(NV_DRM_CONNECTOR_LIST_ITER_PRESENT)
-        nv_drm_connector_list_iter_end(&conn_iter);
-#endif
+        drm_connector_list_iter_end(&conn_iter);
     }
 
     /* Fail if no heads are available. */
@@ -1439,7 +1508,7 @@ static int nv_drm_grant_modeset_permission(struct drm_device *dev,
 
 done:
     if (target_connector) {
-        nv_drm_connector_put(target_connector);
+        drm_connector_put(target_connector);
     }
 
 #if NV_DRM_MODESET_LOCK_ALL_END_ARGUMENT_COUNT == 3
@@ -1517,7 +1586,7 @@ static int nv_drm_grant_permission_ioctl(struct drm_device *dev, void *data,
 }
 
 static int
-nv_drm_atomic_disable_connector(struct drm_atomic_state *state,
+nv_drm_atomic_disable_connector(nv_drm_atomic_state_base_t *state,
                                 struct nv_drm_connector *nv_connector)
 {
     struct drm_crtc_state *crtc_state;
@@ -1550,13 +1619,11 @@ static int nv_drm_revoke_modeset_permission(struct drm_device *dev,
                                             struct drm_file *filep, NvU32 dpyId)
 {
     struct drm_modeset_acquire_ctx *pctx;
-    struct drm_atomic_state *state;
+    nv_drm_atomic_state_base_t *state;
     struct drm_connector *connector;
     struct drm_crtc *crtc;
     int ret = 0;
-#if defined(NV_DRM_CONNECTOR_LIST_ITER_PRESENT)
     struct drm_connector_list_iter conn_iter;
-#endif
 #if NV_DRM_MODESET_LOCK_ALL_END_ARGUMENT_COUNT == 3
     struct drm_modeset_acquire_ctx ctx;
     DRM_MODESET_LOCK_ALL_BEGIN(dev, ctx, DRM_MODESET_ACQUIRE_INTERRUPTIBLE,
@@ -1567,7 +1634,7 @@ static int nv_drm_revoke_modeset_permission(struct drm_device *dev,
     pctx = dev->mode_config.acquire_ctx;
 #endif
 
-    state = drm_atomic_state_alloc(dev);
+    state = nv_drm_atomic_state_base_alloc(dev);
     if (!state) {
         ret = -ENOMEM;
         goto done;
@@ -1578,10 +1645,8 @@ static int nv_drm_revoke_modeset_permission(struct drm_device *dev,
      * If dpyId is set, only revoke those specific resources. Otherwise,
      * it is from closing the file so revoke all resources for that filep.
      */
-#if defined(NV_DRM_CONNECTOR_LIST_ITER_PRESENT)
-    nv_drm_connector_list_iter_begin(dev, &conn_iter);
-#endif
-    nv_drm_for_each_connector(connector, &conn_iter, dev) {
+    drm_connector_list_iter_begin(dev, &conn_iter);
+    drm_for_each_connector_iter(connector, &conn_iter) {
         struct nv_drm_connector *nv_connector = to_nv_connector(connector);
         if (nv_connector->modeset_permission_filep == filep &&
             (!dpyId || nv_drm_connector_is_dpy_id(connector, dpyId))) {
@@ -1594,9 +1659,7 @@ static int nv_drm_revoke_modeset_permission(struct drm_device *dev,
             nv_drm_connector_revoke_permissions(dev, nv_connector);
         }
     }
-#if defined(NV_DRM_CONNECTOR_LIST_ITER_PRESENT)
-    nv_drm_connector_list_iter_end(&conn_iter);
-#endif
+    drm_connector_list_iter_end(&conn_iter);
 
     nv_drm_for_each_crtc(crtc, dev) {
         struct nv_drm_crtc *nv_crtc = to_nv_crtc(crtc);
@@ -1607,22 +1670,7 @@ static int nv_drm_revoke_modeset_permission(struct drm_device *dev,
 
     ret = drm_atomic_commit(state);
 done:
-#if defined(NV_DRM_ATOMIC_STATE_REF_COUNTING_PRESENT)
-    drm_atomic_state_put(state);
-#else
-    if (ret != 0) {
-        drm_atomic_state_free(state);
-    } else {
-        /*
-         * In case of success, drm_atomic_commit() takes care to cleanup and
-         * free @state.
-         *
-         * Comment placed above drm_atomic_commit() says: The caller must not
-         * free or in any other way access @state. If the function fails then
-         * the caller must clean up @state itself.
-         */
-    }
-#endif
+    nv_drm_atomic_state_base_put(state);
 
 #if NV_DRM_MODESET_LOCK_ALL_END_ARGUMENT_COUNT == 3
     DRM_MODESET_LOCK_ALL_END(dev, ctx, ret);
@@ -1703,7 +1751,6 @@ static void nv_drm_postclose(struct drm_device *dev, struct drm_file *filep)
         nv_drm_revoke_modeset_permission(dev, filep, 0);
     }
 }
-#endif /* NV_DRM_ATOMIC_MODESET_AVAILABLE */
 
 static int nv_drm_open(struct drm_device *dev, struct drm_file *filep)
 {
@@ -1716,7 +1763,6 @@ static int nv_drm_open(struct drm_device *dev, struct drm_file *filep)
     return 0;
 }
 
-#if defined(NV_DRM_MASTER_HAS_LEASES)
 static struct drm_master *nv_drm_find_lessee(struct drm_master *master,
                                              int lessee_id)
 {
@@ -1812,9 +1858,7 @@ static void nv_drm_finish_revoking_objects(struct drm_device *dev,
 {
     struct drm_connector *connector;
     struct drm_crtc *crtc;
-#if defined(NV_DRM_CONNECTOR_LIST_ITER_PRESENT)
     struct drm_connector_list_iter conn_iter;
-#endif
 #if NV_DRM_MODESET_LOCK_ALL_END_ARGUMENT_COUNT == 3
     int ret = 0;
     struct drm_modeset_acquire_ctx ctx;
@@ -1824,19 +1868,15 @@ static void nv_drm_finish_revoking_objects(struct drm_device *dev,
     mutex_lock(&dev->mode_config.mutex);
 #endif
 
-#if defined(NV_DRM_CONNECTOR_LIST_ITER_PRESENT)
-    nv_drm_connector_list_iter_begin(dev, &conn_iter);
-#endif
-    nv_drm_for_each_connector(connector, &conn_iter, dev) {
+    drm_connector_list_iter_begin(dev, &conn_iter);
+    drm_for_each_connector_iter(connector, &conn_iter) {
         struct nv_drm_connector *nv_connector = to_nv_connector(connector);
         if (nv_connector->modeset_permission_filep &&
             nv_drm_is_in_objects(connector->base.id, objects, objects_count)) {
             nv_drm_connector_revoke_permissions(dev, nv_connector);
         }
     }
-#if defined(NV_DRM_CONNECTOR_LIST_ITER_PRESENT)
-    nv_drm_connector_list_iter_end(&conn_iter);
-#endif
+    drm_connector_list_iter_end(&conn_iter);
 
     nv_drm_for_each_crtc(crtc, dev) {
         struct nv_drm_crtc *nv_crtc = to_nv_crtc(crtc);
@@ -1852,38 +1892,6 @@ static void nv_drm_finish_revoking_objects(struct drm_device *dev,
     mutex_unlock(&dev->mode_config.mutex);
 #endif
 }
-#endif /* NV_DRM_MASTER_HAS_LEASES */
-
-#if defined(NV_DRM_BUS_PRESENT)
-
-#if defined(NV_DRM_BUS_HAS_GET_IRQ)
-static int nv_drm_bus_get_irq(struct drm_device *dev)
-{
-    return 0;
-}
-#endif
-
-#if defined(NV_DRM_BUS_HAS_GET_NAME)
-static const char *nv_drm_bus_get_name(struct drm_device *dev)
-{
-    return "nvidia-drm";
-}
-#endif
-
-static struct drm_bus nv_drm_bus = {
-#if defined(NV_DRM_BUS_HAS_BUS_TYPE)
-    .bus_type     = DRIVER_BUS_PCI,
-#endif
-#if defined(NV_DRM_BUS_HAS_GET_IRQ)
-    .get_irq      = nv_drm_bus_get_irq,
-#endif
-#if defined(NV_DRM_BUS_HAS_GET_NAME)
-    .get_name     = nv_drm_bus_get_name,
-#endif
-    .set_busid    = nv_drm_pci_set_busid,
-};
-
-#endif /* NV_DRM_BUS_PRESENT */
 
 /*
  * Wrapper around drm_ioctl to hook in to upstream ioctl.
@@ -1894,7 +1902,6 @@ static long nv_drm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
     long retcode;
 
-#if defined(NV_DRM_MASTER_HAS_LEASES)
     struct drm_file *file_priv = filp->private_data;
     struct drm_device *dev = file_priv->minor->dev;
     int *objects = NULL;
@@ -1905,11 +1912,9 @@ static long nv_drm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         nv_drm_get_revoked_objects(dev, file_priv, cmd, arg, &objects,
                                    &objects_count);
     }
-#endif
 
     retcode = drm_ioctl(filp, cmd, arg);
 
-#if defined(NV_DRM_MASTER_HAS_LEASES)
     if (cmd == DRM_IOCTL_MODE_REVOKE_LEASE && objects) {
         if (retcode == 0) {
             // If revoking was successful, finish revoking the objects.
@@ -1918,9 +1923,13 @@ static long nv_drm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         }
         nv_drm_free(objects);
     }
-#endif
 
     return retcode;
+}
+
+static int nv_drm_load_noop(struct drm_device *dev, unsigned long flags)
+{
+    return 0;
 }
 
 static const struct file_operations nv_drm_fops = {
@@ -1933,9 +1942,7 @@ static const struct file_operations nv_drm_fops = {
     .compat_ioctl   = drm_compat_ioctl,
 #endif
 
-#if defined(NV_DRM_ATOMIC_MODESET_AVAILABLE)
     .mmap           = nv_drm_mmap,
-#endif
 
     .poll           = drm_poll,
     .read           = drm_read,
@@ -1948,12 +1955,9 @@ static const struct file_operations nv_drm_fops = {
 };
 
 static const struct drm_ioctl_desc nv_drm_ioctls[] = {
-#if defined(NV_DRM_ATOMIC_MODESET_AVAILABLE)
     DRM_IOCTL_DEF_DRV(NVIDIA_GEM_IMPORT_NVKMS_MEMORY,
                       nv_drm_gem_import_nvkms_memory_ioctl,
                       DRM_RENDER_ALLOW|DRM_UNLOCKED),
-#endif /* NV_DRM_ATOMIC_MODESET_AVAILABLE */
-
     DRM_IOCTL_DEF_DRV(NVIDIA_GEM_IMPORT_USERSPACE_MEMORY,
                       nv_drm_gem_import_userspace_memory_ioctl,
                       DRM_RENDER_ALLOW|DRM_UNLOCKED),
@@ -1967,7 +1971,6 @@ static const struct drm_ioctl_desc nv_drm_ioctls[] = {
                       nv_drm_get_drm_file_unique_id_ioctl,
                       DRM_RENDER_ALLOW|DRM_UNLOCKED),
 
-#if defined(NV_DRM_FENCE_AVAILABLE)
     DRM_IOCTL_DEF_DRV(NVIDIA_FENCE_SUPPORTED,
                       nv_drm_fence_supported_ioctl,
                       DRM_RENDER_ALLOW|DRM_UNLOCKED),
@@ -1989,7 +1992,12 @@ static const struct drm_ioctl_desc nv_drm_ioctls[] = {
     DRM_IOCTL_DEF_DRV(NVIDIA_SEMSURF_FENCE_ATTACH,
                       nv_drm_semsurf_fence_attach_ioctl,
                       DRM_RENDER_ALLOW|DRM_UNLOCKED),
-#endif
+    DRM_IOCTL_DEF_DRV(NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT,
+                      nv_drm_semsurf_export_to_syncobj_point_ioctl,
+                      DRM_RENDER_ALLOW|DRM_UNLOCKED),
+    DRM_IOCTL_DEF_DRV(NVIDIA_SYNCOBJ_GET_SYNCFD,
+                      nv_drm_syncobj_get_syncfd_ioctl,
+                      DRM_RENDER_ALLOW|DRM_UNLOCKED),
 
     /*
      * DRM_UNLOCKED is implicit for all non-legacy DRM driver IOCTLs since Linux
@@ -2006,7 +2014,6 @@ static const struct drm_ioctl_desc nv_drm_ioctls[] = {
                       nv_drm_get_client_capability_ioctl,
                       0),
 
-#if defined(NV_DRM_ATOMIC_MODESET_AVAILABLE)
     DRM_IOCTL_DEF_DRV(NVIDIA_GET_CRTC_CRC32,
                       nv_drm_get_crtc_crc32_ioctl,
                       DRM_RENDER_ALLOW|DRM_UNLOCKED),
@@ -2040,7 +2047,6 @@ static const struct drm_ioctl_desc nv_drm_ioctls[] = {
     DRM_IOCTL_DEF_DRV(NVIDIA_REVOKE_PERMISSIONS,
                       nv_drm_revoke_permission_ioctl,
                       DRM_UNLOCKED|DRM_MASTER),
-#endif /* NV_DRM_ATOMIC_MODESET_AVAILABLE */
 };
 
 static struct drm_driver nv_drm_driver = {
@@ -2114,22 +2120,12 @@ static struct drm_driver nv_drm_driver = {
     .gem_prime_res_obj      = nv_drm_gem_prime_res_obj,
 #endif
 
-#if defined(NV_DRM_DRIVER_HAS_SET_BUSID)
-    .set_busid              = nv_drm_pci_set_busid,
-#endif
+    .load                   = nv_drm_load_noop,
 
-    .load                   = nv_drm_load,
-    .unload                 = nv_drm_unload,
-#if defined(NV_DRM_ATOMIC_MODESET_AVAILABLE)
     .postclose              = nv_drm_postclose,
-#endif
     .open                   = nv_drm_open,
 
     .fops                   = &nv_drm_fops,
-
-#if defined(NV_DRM_BUS_PRESENT)
-    .bus                    = &nv_drm_bus,
-#endif
 
     .name                   = "nvidia-drm",
 
@@ -2139,9 +2135,7 @@ static struct drm_driver nv_drm_driver = {
     .date                   = "20160202",
 #endif
 
-#if defined(NV_DRM_DRIVER_HAS_DEVICE_LIST)
-    .device_list            = LIST_HEAD_INIT(nv_drm_driver.device_list),
-#elif defined(NV_DRM_DRIVER_HAS_LEGACY_DEV_LIST)
+#if defined(NV_DRM_DRIVER_HAS_LEGACY_DEV_LIST)
     .legacy_dev_list        = LIST_HEAD_INIT(nv_drm_driver.legacy_dev_list),
 #endif
 // XXX implement nvidia-drm's own .fbdev_probe callback that uses NVKMS kapi directly
@@ -2160,8 +2154,6 @@ static struct drm_driver nv_drm_driver = {
  */
 void nv_drm_update_drm_driver_features(void)
 {
-#if defined(NV_DRM_ATOMIC_MODESET_AVAILABLE)
-
     if (!nv_drm_modeset_module_param) {
         return;
     }
@@ -2176,7 +2168,6 @@ void nv_drm_update_drm_driver_features(void)
 #if defined(NV_DRM_DRIVER_HAS_DUMB_DESTROY)
     nv_drm_driver.dumb_destroy     = nv_drm_dumb_destroy;
 #endif /* NV_DRM_DRIVER_HAS_DUMB_DESTROY */
-#endif /* NV_DRM_ATOMIC_MODESET_AVAILABLE */
 }
 
 
@@ -2208,9 +2199,7 @@ void nv_drm_register_drm_device(const struct NvKmsKapiGpuInfo *gpu_info)
     nv_dev->gpu_info = gpu_info->gpuInfo;
     nv_dev->gpu_mig_device = gpu_info->migDevice;
 
-#if defined(NV_DRM_ATOMIC_MODESET_AVAILABLE)
     mutex_init(&nv_dev->lock);
-#endif
 
     /* Allocate DRM device */
 
@@ -2236,6 +2225,11 @@ void nv_drm_register_drm_device(const struct NvKmsKapiGpuInfo *gpu_info)
         dev->pdev = to_pci_dev(device);
     }
 #endif
+
+    /* Load DRM device before registering it */
+    if (nv_drm_dev_load(dev) != 0) {
+        goto failed_drm_load;
+    }
 
     /* Register DRM device to DRM sub-system */
 
@@ -2281,6 +2275,7 @@ void nv_drm_register_drm_device(const struct NvKmsKapiGpuInfo *gpu_info)
 #elif defined(NV_APERTURE_REMOVE_CONFLICTING_DEVICES_PRESENT)
                 aperture_remove_conflicting_devices(base, size, nv_drm_driver.name);
 #endif
+                nvKms->framebufferConsoleDisabled(nv_dev->pDevice);
             } else {
                 NV_DRM_DEV_LOG_INFO(nv_dev, "Invalid framebuffer console info");
             }
@@ -2292,19 +2287,32 @@ void nv_drm_register_drm_device(const struct NvKmsKapiGpuInfo *gpu_info)
         #elif defined(NV_DRM_FBDEV_GENERIC_AVAILABLE)
         drm_fbdev_generic_setup(dev, 32);
         #endif
+
+        /*
+         * The fbdev setup functions above may override the
+         * `pm_vt_switch_required` state of our PCI device. For now, a VT switch
+         * is required during suspend and resume.
+         */
+        pm_vt_switch_required(dev->dev, true);
     }
 #endif /* defined(NV_DRM_FBDEV_AVAILABLE) */
 
     /* Add NVIDIA-DRM device into list */
 
+    mutex_lock(&dev_list_mutex);
     nv_dev->next = dev_list;
     dev_list = nv_dev;
+    mutex_unlock(&dev_list_mutex);
 
     return; /* Success */
 
 failed_drm_register:
 
-    nv_drm_dev_free(dev);
+    nv_drm_dev_unload(dev);
+
+failed_drm_load:
+
+    drm_dev_put(dev);
 
 failed_drm_alloc:
 
@@ -2317,64 +2325,125 @@ failed_drm_alloc:
 #if defined(NV_LINUX)
 int nv_drm_probe_devices(void)
 {
-    struct NvKmsKapiGpuInfo *gpu_info = NULL;
-    NvU32 gpu_count = 0;
-    NvU32 i;
-
-    int ret = 0;
+    NvU32 gpu_count;
 
     nv_drm_update_drm_driver_features();
 
-    /* Enumerate NVIDIA GPUs */
-
-    gpu_info = nv_drm_calloc(NV_MAX_GPUS, sizeof(*gpu_info));
-
-    if (gpu_info == NULL) {
-        ret = -ENOMEM;
-
-        NV_DRM_LOG_ERR("Failed to allocate gpu ids arrays");
-        goto done;
-    }
-
-    gpu_count = nvKms->enumerateGpus(gpu_info);
+    /* Register DRM device for each NVIDIA GPU available via NVKMS. */
+    gpu_count = nvKms->enumerateGpus(nv_drm_register_drm_device);
 
     if (gpu_count == 0) {
-        NV_DRM_LOG_INFO("Not found NVIDIA GPUs");
-        goto done;
+        NV_DRM_LOG_INFO("No NVIDIA GPUs found");
     }
 
-    WARN_ON(gpu_count > NV_MAX_GPUS);
-
-    /* Register DRM device for each NVIDIA GPU */
-
-    for (i = 0; i < gpu_count; i++) {
-        nv_drm_register_drm_device(&gpu_info[i]);
-    }
-
-done:
-
-    nv_drm_free(gpu_info);
-
-    return ret;
+    return 0;
 }
 #endif
+
+static struct nv_drm_device*
+nv_drm_pop_device(void)
+{
+    struct nv_drm_device *nv_dev;
+
+    mutex_lock(&dev_list_mutex);
+
+    nv_dev = dev_list;
+    if (nv_dev) {
+        dev_list = nv_dev->next;
+        nv_dev->next = NULL;
+    }
+
+    mutex_unlock(&dev_list_mutex);
+    return nv_dev;
+}
+
+static struct nv_drm_device*
+nv_drm_find_and_remove_device(NvU32 gpuId)
+{
+    struct nv_drm_device **pPrev = &dev_list;
+    struct nv_drm_device *nv_dev;
+
+    mutex_lock(&dev_list_mutex);
+    nv_dev = *pPrev;
+
+    while (nv_dev) {
+        if (nv_dev->gpu_info.gpu_id == gpuId) {
+            /* Remove it from the linked list */
+            *pPrev = nv_dev->next;
+            nv_dev->next = NULL;
+            break;
+        }
+
+        pPrev = &nv_dev->next;
+        nv_dev = *pPrev;
+    }
+
+    mutex_unlock(&dev_list_mutex);
+    return nv_dev;
+}
+
+static void nv_drm_dev_destroy(struct nv_drm_device *nv_dev)
+{
+    struct drm_device *dev = nv_dev->dev;
+
+    nv_drm_dev_unload(dev);
+    drm_dev_put(dev);
+    nv_drm_free(nv_dev);
+}
+
+/*
+ * Unregister a single NVIDIA DRM device.
+ */
+void nv_drm_remove(NvU32 gpuId)
+{
+    struct nv_drm_device *nv_dev = nv_drm_find_and_remove_device(gpuId);
+
+    if (nv_dev) {
+        NV_DRM_DEV_LOG_INFO(nv_dev, "Removing device");
+        drm_dev_unplug(nv_dev->dev);
+        nv_drm_dev_destroy(nv_dev);
+    }
+}
 
 /*
  * Unregister all NVIDIA DRM devices.
  */
 void nv_drm_remove_devices(void)
 {
-    while (dev_list != NULL) {
-        struct nv_drm_device *next = dev_list->next;
-        struct drm_device *dev = dev_list->dev;
+    struct nv_drm_device *nv_dev;
 
-        drm_dev_unregister(dev);
-        nv_drm_dev_free(dev);
-
-        nv_drm_free(dev_list);
-
-        dev_list = next;
+    while ((nv_dev = nv_drm_pop_device())) {
+        drm_dev_unregister(nv_dev->dev);
+        nv_drm_dev_destroy(nv_dev);
     }
+}
+
+/*
+ * Mark the connection status of all connectors dirty and schedule a
+ * hotplug event, so that both the fbdev helper and userspace DRM clients
+ * re-detect connectors and restore modes as appropriate.
+ */
+static void nv_drm_reprobe_connectors(struct nv_drm_device *nv_dev)
+{
+    struct drm_device *dev = nv_dev->dev;
+    struct drm_connector *connector = NULL;
+    struct drm_connector_list_iter conn_iter;
+
+    drm_connector_list_iter_begin(dev, &conn_iter);
+    drm_for_each_connector_iter(connector, &conn_iter) {
+        nv_drm_connector_mark_connection_status_dirty(
+            to_nv_connector(connector));
+    }
+    drm_connector_list_iter_end(&conn_iter);
+
+    /*
+     * Delay the hotplug event: this is called from the resume path while
+     * other devices are still resuming, and the system workqueue is not
+     * frozen.  An immediate hotplug event could drive a modeset (fbdev
+     * helper or DRM client) concurrently with the device-resume phase.
+     */
+    schedule_delayed_work(&nv_dev->hotplug_event_work,
+                          msecs_to_jiffies(2000));
 }
 
 /*
@@ -2395,11 +2464,10 @@ void nv_drm_remove_devices(void)
  */
 void nv_drm_suspend_resume(NvBool suspend)
 {
-    static DEFINE_MUTEX(nv_drm_suspend_mutex);
     static NvU32 nv_drm_suspend_count = 0;
     struct nv_drm_device *nv_dev;
 
-    mutex_lock(&nv_drm_suspend_mutex);
+    mutex_lock(&dev_list_mutex);
 
     /*
      * Count the number of times the driver is asked to suspend. Suspend all DRM
@@ -2420,7 +2488,6 @@ void nv_drm_suspend_resume(NvBool suspend)
         }
     }
 
-#if defined(NV_DRM_ATOMIC_MODESET_AVAILABLE)
     nv_dev = dev_list;
 
     /*
@@ -2444,12 +2511,34 @@ void nv_drm_suspend_resume(NvBool suspend)
             drm_fb_helper_set_suspend_unlocked(dev->fb_helper, 0);
 #endif
             drm_kms_helper_poll_enable(dev);
+
+            /*
+             * XXX: Workaround for bug 6422321, tracked for removal by
+             * bug 6556017.
+             *
+             * On resume, the affected devices come up with all heads
+             * shut down and the modeset owner is never notified, and
+             * display detection can trust a stale deasserted HPD and
+             * skip DDC (bug 6490670), so a monitor that dropped HPD
+             * during suspend stays undetected.  If a sink stays
+             * connected across suspend, resume generates no HPD edge,
+             * and NVKMS only re-detects DisplayPort connectors on
+             * resume (nvRmResumeDP()).  Any connector probe that raced
+             * with resume may also have latched a stale "disconnected"
+             * status.  Force a re-probe of all connectors and send a
+             * hotplug event so the DRM client re-detects and restores
+             * the mode, like nv_drm_dev_load() does at boot.  Restrict
+             * this to SoC products with dGPU-class display so other
+             * GPUs keep the stock resume behavior.
+             */
+            if (nv_dev->isSocDgpuDisplayNeedingWar) {
+                nv_drm_reprobe_connectors(nv_dev);
+            }
         }
     }
-#endif /* NV_DRM_ATOMIC_MODESET_AVAILABLE */
 
 done:
-    mutex_unlock(&nv_drm_suspend_mutex);
+    mutex_unlock(&dev_list_mutex);
 }
 
 #endif /* NV_DRM_AVAILABLE */

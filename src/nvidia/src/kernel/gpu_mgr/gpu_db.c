@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2021 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -133,6 +133,7 @@ gpudbRegisterGpu(const NvU8 *pUuid, const NBADDR *pUpstreamPortPciInfo, NvU64 pc
 
     // Initialize all compute polcies with default values
     pNode->policyInfo.timeslice = NV2080_CTRL_CMD_GPU_COMPUTE_TIMESLICE_DEFAULT;
+    pNode->policyInfo.schedulingPriority = NV2080_CTRL_CMD_GPU_COMPUTE_SCHEDULING_PRIORITY_DEFAULT;
 
     // Initialize all choesnIdx to _INVALID
     for (i = 0; i < GPUDB_CLK_PROP_TOP_POLS_COUNT; ++i)
@@ -140,6 +141,9 @@ gpudbRegisterGpu(const NvU8 *pUuid, const NBADDR *pUpstreamPortPciInfo, NvU64 pc
         ct_assert(sizeof(pNode->clkPropTopPolsControl.chosenIdx[0]) == sizeof(NvU8));
         pNode->clkPropTopPolsControl.chosenIdx[i] = NV_U8_MAX;
     }
+
+    // Initialize rusd permanent polling mask to 0
+    pNode->rusd.permanentPolledDataMask = 0;
 
 done:
     portSyncMutexRelease(pGpuDb->pLock);
@@ -189,6 +193,10 @@ gpudbSetGpuComputePolicyConfig
     {
         case NV2080_CTRL_GPU_COMPUTE_POLICY_TIMESLICE:
             pNode->policyInfo.timeslice = policyInfo->timeslice;
+            status = NV_OK;
+            break;
+        case NV2080_CTRL_GPU_COMPUTE_POLICY_SCHEDULING_PRIORITY:
+            pNode->policyInfo.schedulingPriority = policyInfo->schedulingPriority;
             status = NV_OK;
             break;
         default:
@@ -368,3 +376,91 @@ done:
     portSyncMutexRelease(pGpuDb->pLock);
     return status;
 }
+
+/*!
+*  @brief Update/Set the RUSD settings for a GPU
+*
+*  @param[in]   uuid        GPU uuid
+*  @param[in]   pRusd       pointer to rusd settings
+*
+*  @return NV_OK                           Config updated successfully
+*  @return NV_ERR_INVALID_ARGUMENT         Invalid argument specified
+*  @return NV_ERR_OBJECT_NOT_FOUND         GPU entry in db not found
+*/
+NV_STATUS
+gpudbSetRusdSettings
+(
+    const NvU8              *pUuid,
+    GPU_DB_RUSD_SETTINGS    *pRusd
+)
+{
+    OBJSYS *pSys = SYS_GET_INSTANCE();
+    GpuDb *pGpuDb = SYS_GET_GPUDB(pSys);
+    GPU_INFO_LIST_NODE *pNode;
+    NV_STATUS status = NV_OK;
+
+    if (pUuid == NULL)
+    {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+
+    portSyncMutexAcquire(pGpuDb->pLock);
+
+    pNode = _gpudbFindGpuInfoByUuid(pUuid);
+    if (pNode == NULL)
+    {
+        status = NV_ERR_OBJECT_NOT_FOUND;
+        goto done;
+    }
+
+    pNode->rusd = *pRusd;
+
+done:
+    portSyncMutexRelease(pGpuDb->pLock);
+    return status;
+}
+
+/*!
+*  @brief Get all GPU RUSD settings
+*
+*  @param[in]   uuid          GPU uuid
+*  @param[in]   pRusd         pointer to the rusd settings.
+*
+*  @return NV_OK                           Configs retrieved successfully
+*  @return NV_ERR_INVALID_ARGUMENT         Invalid argument specified
+*  @return NV_ERR_OBJECT_NOT_FOUND         GPU entry in db not found
+*/
+NV_STATUS
+gpudbGetRusdSettings
+(
+    const NvU8              *pUuid,
+    GPU_DB_RUSD_SETTINGS    *pRusd
+)
+{
+    OBJSYS *pSys = SYS_GET_INSTANCE();
+    GpuDb *pGpuDb = SYS_GET_GPUDB(pSys);
+    GPU_INFO_LIST_NODE *pNode;
+    NV_STATUS status = NV_OK;
+
+    if (pUuid == NULL)
+    {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+
+    portSyncMutexAcquire(pGpuDb->pLock);
+
+    pNode = _gpudbFindGpuInfoByUuid(pUuid);
+    if (pNode == NULL)
+    {
+        status = NV_ERR_OBJECT_NOT_FOUND;
+        goto done;
+    }
+
+    // Return the policy specific data
+    *pRusd = pNode->rusd;
+
+done:
+    portSyncMutexRelease(pGpuDb->pLock);
+    return status;
+}
+

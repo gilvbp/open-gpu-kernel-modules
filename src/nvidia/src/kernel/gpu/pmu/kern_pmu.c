@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -69,103 +69,8 @@ kpmuReservedMemorySizeGet_IMPL
 )
 {
     return NV_ALIGN_UP64(
-            kpmuReservedMemoryBackingStoreSizeGet(pKernelPmu) +
-                kpmuReservedMemorySurfacesSizeGet(pKernelPmu) +
-                kpmuReservedMemoryMiscSizeGet(pKernelPmu),
+            kpmuReservedMemoryBackingStoreSizeGet_HAL(pKernelPmu),
             KPMU_RESERVED_MEMORY_ALIGNMENT);
-}
-
-NvU32
-kpmuReservedMemoryBackingStoreSizeGet_IMPL
-(
-    KernelPmu *pKernelPmu
-)
-{
-    if (kpmuGetIsSelfInit(pKernelPmu))
-    {
-        //
-        // MMINTS-TODO: cross-reference with this when reserving memory
-        // in pmu_20.c
-        //
-        return 0x800000;
-    }
-
-    return 0U;
-}
-
-NvU32
-kpmuReservedMemorySurfacesSizeGet_IMPL
-(
-    KernelPmu *pKernelPmu
-)
-{
-    if (kpmuGetIsSelfInit(pKernelPmu))
-    {
-        return PMU_RESERVED_MEMORY_SURFACES_SIZE;
-    }
-
-    return 0U;
-}
-
-NvU32
-kpmuReservedMemoryMiscSizeGet_IMPL
-(
-    KernelPmu *pKernelPmu
-)
-{
-    if (kpmuGetIsSelfInit(pKernelPmu))
-    {
-        return (4U * (1U << 10U));
-    }
-
-    return 0U;
-}
-
-NvU64 kpmuReservedMemoryOffsetGet_IMPL
-(
-    OBJGPU *pGpu,
-    KernelPmu *pKernelPmu
-)
-{
-    if (kpmuGetIsSelfInit(pKernelPmu))
-    {
-        MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
-        const NvU64 fbTotalMemSize = (pMemoryManager->Ram.fbTotalMemSizeMb << 20U);
-
-        KernelFsp *pKernelFsp = GPU_GET_KERNEL_FSP(pGpu);
-
-        if ((pKernelFsp != NULL) && !pKernelFsp->getProperty(pKernelFsp, PDB_PROP_KFSP_DISABLE_FRTS_VIDMEM))
-        {
-            // This value should have been populated already
-            NV_ASSERT(pKernelFsp->pCotPayload->frtsVidmemOffset > 0U);
-
-            //
-            // Note: frtsVidmemOffset is an offset of the end of FRTS from the
-            // end of FB. If FRTS is enabled and placed in FB (in WPR2) by FSP,
-            // we want to directly use its offset to place PMU, since the offset
-            // calculation is not always straightforward.
-            // Note that we ensure, in kfspPrepareBootCommands_HAL, that we have
-            // enough space to place PMU after FRTS, so this FRTS offset should
-            // definitely have that accounted for.
-            //
-            // Note that we have to add back in the ExtraReservedMemorySize
-            // because the FSP allocation may extend beyond where the
-            // frtsVidmemOffset claims it stops.
-            //
-            const NvU64 pmuRsvdOffset = fbTotalMemSize -
-                pKernelFsp->pCotPayload->frtsVidmemOffset +
-                kfspGetExtraReservedMemorySize_HAL(pGpu, pKernelFsp);
-            return pmuRsvdOffset;
-        }
-        else
-        {
-            const NvU64 pmuRsvdOffset = fbTotalMemSize -
-                memmgrGetFBEndReserveSizeEstimate_HAL(pGpu, pMemoryManager) -
-                kpmuReservedMemorySizeGet(pKernelPmu);
-            return pmuRsvdOffset;
-        }
-    }
-    return 0U;
 }
 
 /*!
@@ -199,7 +104,7 @@ kpmuInitLibosLoggingStructures_IMPL
     // Add PMU log buffer (use a fake "task name" - NVRISCV)
     libosLogAddLogEx(&pKernelPmu->logDecode, pKernelPmu->pPrintBuf, pKernelPmu->printBufSize,
                      pGpu->gpuInstance, (gpuGetChipArch(pGpu) >> GPU_ARCH_SHIFT), gpuGetChipImpl(pGpu),
-                     "NVRISCV", NULL, 0, NULL);
+                     "NVRISCV", NULL, 0, NULL, LIBOS_LOG_NVLOG_BUFFER_VERSION, 0);
 
     // Finish PMU log init (setting the lossless-print flag and resolve-pointers flag)
     libosLogInitEx(&pKernelPmu->logDecode, pKernelPmu->pLogElf, NV_TRUE, NV_TRUE, NV_TRUE, pKernelPmu->logElfSize);
@@ -257,6 +162,7 @@ NV_STATUS kpmuStateInitLocked_IMPL
     KernelPmu *pKernelPmu
 )
 {
+    NV_STATUS status = NV_OK;
 
-    return NV_OK;
+    return status;
 }

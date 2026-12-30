@@ -29,7 +29,7 @@
 #include "export_nvswitch.h"
 #include "common_nvswitch.h"
 
-#include "nvswitch/ls10/dev_boot.h"
+#include "nvswitch/ls10/dev_pmc.h"
 #include "ctrl_dev_nvswitch.h"
 
 
@@ -191,8 +191,8 @@
 #define SOE_VBIOS_REVLOCK_ISSUE_INGRESS_STOP          0x4C0000
 #define SOE_VBIOS_REVLOCK_TNVL_PRELOCK_COMMAND        0x590000
 #define SOE_VBIOS_REVLOCK_SOE_PRI_CHECKS              0x610000
-#define SOE_VBIOS_REVLOCK_REPORT_EN                   0x6A0000
-#define SOE_VBIOS_REVLOCK_ENGINE_COUNTERS             0x700000
+#define SOE_VBIOS_REVLOCK_REPORT_EN                   0x6E0000
+#define SOE_VBIOS_REVLOCK_ENGINE_COUNTERS             0x6E0000
 
 
 // LS10 Saved LED state

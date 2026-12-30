@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2013-2015 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2013-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -31,9 +31,6 @@ extern "C" {
 #endif
 
 void nvDpyProbeMaxPixelClock(NVDpyEvoPtr pDpyEvo);
-NVEvoPassiveDpDongleType nvDpyGetPassiveDpDongleType(
-    const NVDpyEvoRec *pDpyEvo,
-    NvU32 *passiveDpDongleMaxPclkKHz);
 void nvDpySetValidSyncsEvo(const NVDpyEvoRec *pDpyEvo,
                            struct NvKmsModeValidationValidSyncs *pValidSyncs);
 NVDpyEvoPtr nvAllocDpyEvo(NVDispEvoPtr pDispEvo,
@@ -44,7 +41,7 @@ NVConnectorEvoPtr nvGetConnectorFromDisp(NVDispEvoPtr pDispEvo, NVDpyId dpyId);
 
 void nvDpyAssignSDRInfoFramePayload(NVT_HDR_INFOFRAME_PAYLOAD *pPayload);
 void nvCancelSDRTransitionTimer(NVDpyEvoRec *pDpyEvo);
-void nvUpdateInfoFrames(NVDpyEvoRec *pDpyEvo);
+void nvUpdateInfoFrames(NVDpyEvoRec *pDpyEvo, NvBool flipSynchronized);
 
 NvBool nvDpyRequiresDualLinkEvo(const NVDpyEvoRec *pDpyEvo,
                                 const NVHwModeTimingsEvo *pTimings);
@@ -79,6 +76,10 @@ void nvDpyUpdateCurrentAttributes(NVDpyEvoRec *pDpyEvo);
 NvBool nvDpyIsAdaptiveSync(const NVDpyEvoRec *pDpyEvo);
 
 NvBool nvDpyIsAdaptiveSyncDefaultlisted(const NVDpyEvoRec *pDpyEvo);
+
+void nvDpyUpdateAdaptiveSyncSdp(const NVDpyEvoRec *pDpyEvo,
+                                const NVHwModeTimingsEvo *pTimings,
+                                const NvBool enable);
 
 enum NvKmsDpyAttributeDigitalSignalValue
 nvGetDefaultDpyAttributeDigitalSignalValue(const NVConnectorEvoRec *pConnectorEvo);

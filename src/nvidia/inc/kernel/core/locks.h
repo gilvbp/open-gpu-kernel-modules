@@ -122,8 +122,8 @@ void       rmLocksFree(OBJSYS *);
 NV_STATUS  rmLocksAcquireAll(NvU32 module);
 void       rmLocksReleaseAll(void);
 
-NV_STATUS   workItemLocksAcquire(NvU32 gpuInstance, NvU32 flags, NvU32 *pReleaseLocks, NvU32 *pGpuMask);
-void        workItemLocksRelease(NvU32 releaseLocks, NvU32 gpuMask);
+NV_STATUS   workItemLocksAcquire(NvU32 gpuInstance, OsQueueWorkItemFlags flags, OsQueueWorkItemFlags *pReleaseLocks, NvU32 *pGpuMask);
+void        workItemLocksRelease(OsQueueWorkItemFlags releaseLocks, NvU32 gpuMask);
 
 //
 // Thread priority boosting and throttling:
@@ -154,7 +154,7 @@ void       rmGpuLockInfoDestroy(void);
 NV_STATUS  rmGpuLockAlloc(NvU32);
 void       rmGpuLockFree(NvU32);
 NV_STATUS  rmGpuLocksAcquire(NvU32, NvU32);
-NvU32      rmGpuLocksRelease(NvU32, OBJGPU *);
+NV_STATUS  rmGpuLocksRelease(NvU32, OBJGPU *);
 void       rmGpuLocksFreeze(GPU_MASK);
 void       rmGpuLocksUnfreeze(GPU_MASK);
 NV_STATUS  rmGpuLockHide(NvU32);

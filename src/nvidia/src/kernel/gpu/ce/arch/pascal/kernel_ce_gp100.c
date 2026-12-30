@@ -59,6 +59,8 @@ NV_STATUS kceStateLoad_GP100(OBJGPU *pGpu, KernelCE *pKCe, NvU32 flags)
         NvU32   supportedLceMask;
         NvU32   pcesPerHshub;
 
+        NV2080_CTRL_CE_SHIM_PREFERENCE shimPreference;
+
         NV_ASSERT_OK_OR_RETURN(kceGetPceConfigForLceType(pGpu,
                                                          pKCe,
                                                          NV2080_CTRL_CE_LCE_TYPE_DECOMP,
@@ -66,7 +68,8 @@ NV_STATUS kceStateLoad_GP100(OBJGPU *pGpu, KernelCE *pKCe, NvU32 flags)
                                                          &numLces,
                                                          &supportedPceMask,
                                                          &supportedLceMask,
-                                                         &pcesPerHshub));
+                                                         &pcesPerHshub,
+                                                         &shimPreference));
 
         pKCe->decompPceMask         = supportedPceMask;
         pKCe->shimConnectingHubMask = 0;
@@ -129,7 +132,6 @@ kceIsCeSysmemRead_GP100
 {
     NvU32 sysmemReadCE;
     NvU32 sysmemWriteCE;
-    NvU32 nvlinkP2PCeMask;
     NvU32 gpuMask = NVBIT(pGpu->gpuInstance);
 
     // Initialize to maximum CEs available
@@ -139,7 +141,7 @@ kceIsCeSysmemRead_GP100
                                 gpuMask,
                                 &sysmemReadCE,
                                 &sysmemWriteCE,
-                                &nvlinkP2PCeMask));
+                                NULL));
 
     return (sysmemReadCE == pKCe->publicID);
 }
@@ -159,7 +161,6 @@ kceIsCeSysmemWrite_GP100
 {
     NvU32 sysmemReadCE;
     NvU32 sysmemWriteCE;
-    NvU32 nvlinkP2PCeMask;
     NvU32 gpuMask = NVBIT(pGpu->gpuInstance);
 
     // Initialize to maximum CEs available
@@ -169,7 +170,7 @@ kceIsCeSysmemWrite_GP100
                                 gpuMask,
                                 &sysmemReadCE,
                                 &sysmemWriteCE,
-                                &nvlinkP2PCeMask);
+                                NULL);
 
     return (sysmemWriteCE == pKCe->publicID);
 }

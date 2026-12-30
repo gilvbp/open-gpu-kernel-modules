@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2013-2020 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2013-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -40,6 +40,11 @@ NvBool nvWriteDPCDReg(NVConnectorEvoPtr pConnectorEvo,
                       NvU32 dpcdAddr,
                       NvU8 dpcdData);
 
+enum NvKmsContentProtection nvGetContentProtectionState(const NVDpyEvoRec *pDpyEvo);
+
+void nvGetContentProtectionTopology(NVConnectorEvoPtr pConnectorEvo,
+                                    void *pTopology);
+
 NvBool nvRmRegisterCallback(const NVDevEvoRec *pDevEvo,
                             NVOS10_EVENT_KERNEL_CALLBACK_EX *cb,
                             struct nvkms_ref_ptr *ref_ptr,
@@ -66,19 +71,15 @@ NvBool nvRmSetDpmsEvo(NVDpyEvoPtr pDpyEvo, NvS64 value);
 NvBool nvRmAllocSysmem(NVDevEvoPtr pDevEvo, NvU32 memoryHandle,
                        NvU32 *ctxDmaFlags, void **ppBase, NvU64 size,
                        NvKmsMemoryIsoType isoType);
-NvBool nvRMAllocateBaseChannels(NVDevEvoPtr pDevEvo);
-NvBool nvRMAllocateOverlayChannels(NVDevEvoPtr pDevEvo);
 NvBool nvRMAllocateWindowChannels(NVDevEvoPtr pDevEvo);
 NvBool nvRMSetupEvoCoreChannel(NVDevEvoPtr pDevEvo);
-void nvRMFreeBaseChannels(NVDevEvoPtr pDevEvo);
-void nvRMFreeOverlayChannels(NVDevEvoPtr pDevEvo);
 void nvRMFreeWindowChannels(NVDevEvoPtr pDevEvo);
 void nvRMFreeEvoCoreChannel(NVDevEvoPtr pDevEvo);
 NvBool nvRMSyncEvoChannel(
     NVDevEvoPtr pDevEvo,
     NVEvoChannelPtr pChannel,
     NvU32 errorToken);
-NvBool nvRMIdleBaseChannel(NVDevEvoPtr pDevEvo, NvU32 head, NvU32 sd,
+NvBool nvRMIdleBaseChannel(NVDevEvoPtr pDevEvo, NvU32 head,
                            NvBool *stoppedBase);
 NvBool nvRmEvoClassListCheck(const NVDevEvoRec *pDevEvo, NvU32 classID);
 NvBool nvRmEvoAllocAndBindSyncpt(
@@ -95,13 +96,9 @@ void nvRmEvoFreeSyncpt(NVDevEvoRec *pDevEvo,
                        NVEvoSyncpt *pEvoSyncpt);
 void nvRmEvoFreeDispContextDMA(NVDevEvoPtr pDevEvo,
                                NvU32 *hDispCtxDma);
-void nvRmEvoUnMapVideoMemory(NVDevEvoPtr pDevEvo,
-                             NvU32 memoryHandle,
-                             void *subDeviceAddress[NVKMS_MAX_SUBDEVICES]);
 NvBool nvRmEvoMapVideoMemory(NVDevEvoPtr pDevEvo,
                              NvU32 memoryHandle, NvU64 size,
-                             void *subDeviceAddress[NVKMS_MAX_SUBDEVICES],
-                             NvU32 subDeviceMask);
+                             void **ptr);
 NvBool nvRmAllocDeviceEvo(NVDevEvoPtr pDevEvo,
                           const struct NvKmsAllocDeviceRequest *pRequest);
 void nvRmFreeDeviceEvo(NVDevEvoPtr pDevEvo);
@@ -116,8 +113,7 @@ void nvRmUnmapFbConsoleMemory(NVDevEvoPtr pDevEvo);
 NvBool nvRmAllocEvoDma(NVDevEvoPtr pDevEvo,
                        NVEvoDmaPtr pDma,
                        NvU64 limit,
-                       NvU32 ctxDmaFlags,
-                       NvU32 subDeviceMask);
+                       NvU32 ctxDmaFlags);
 void nvRmFreeEvoDma(NVDevEvoPtr pDevEvo, NVEvoDmaPtr pDma);
 NvBool nvRmQueryDpAuxLog(NVDispEvoRec *pDispEvo, NvS64 *pValue);
 NvU64 nvRmGetGpuTime(NVDevEvoPtr pDevEvo);
@@ -137,6 +133,10 @@ NvU32 nvRmAddVBlankCallback(
     void *pParam2);
 void nvRmRemoveVBlankCallback(const NVDispEvoRec *pDispEvo,
                               NvU32 callbackObjectHandle);
+
+NvBool nvRmRegisterRgInterruptCallback(NVDispEvoPtr pDispEvo);
+void nvRmUnregisterRgInterruptCallback(NVDispEvoPtr pDispEvo);
+
 void nvRmMuxInit(NVDevEvoPtr pDevEvo);
 NvBool nvRmMuxPre(const NVDpyEvoRec *pDpyEvo, NvMuxState state);
 NvBool nvRmMuxSwitch(const NVDpyEvoRec *pDpyEvo, NvMuxState state);
@@ -154,7 +154,8 @@ NvU32 nvRmAllocAndBindSurfaceDescriptor(
     NvU32 hMemory,
     const enum NvKmsSurfaceMemoryLayout layout,
     NvU64 limit,
-    NVSurfaceDescriptor *pSurfaceDesc);
+    NVSurfaceDescriptor *pSurfaceDesc,
+    NvBool mapToDisplayRm);
 
 #ifdef __cplusplus
 };

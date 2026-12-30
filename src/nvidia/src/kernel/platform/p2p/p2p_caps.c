@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -215,27 +215,42 @@ _gpumgrGetP2PCapsStatusOverNvLink
             knvlinkDiscoverPostRxDetLinks_HAL(pFirstGpu, pKernelNvlink, pGpu) == NV_OK)
         {
             // Check to make sure that the links are active
-
-            gpuSetTimeout(pGpu, linkTrainingTimeout, &timeout, IS_SILICON(pGpu) ?
-                (GPU_TIMEOUT_FLAGS_BYPASS_THREAD_STATE | GPU_TIMEOUT_FLAGS_DEFAULT) : 0);
-            do
+            // Direct connect system
+            if (!knvlinkIsGpuConnectedToNvswitch(pFirstGpu, pKernelNvlink) &&
+                pKernelNvlink->getProperty(pKernelNvlink, PDB_PROP_KNVLINK_P2P_CAPS_DIRECT_CONNECT))
             {
-                status = gpuCheckTimeout(pGpu, &timeout);
-
-                if (knvlinkCheckTrainingIsComplete(pFirstGpu, pGpu, pKernelNvlink) == NV_OK)
+                status = knvlinkCheckLinksAreActive(pFirstGpu, pKernelNvlink);
+                if (status != NV_OK)
                 {
-                    break;
-                }
-
-                if (status == NV_ERR_TIMEOUT)
-                {
-                    NV_PRINTF(LEVEL_ERROR,
-                            "Links failed to train for the given gpu pairs!\n");
-                    knvlinkLogAliDebugMessages(pFirstGpu, pKernelNvlink, NV_TRUE);
-                    return status;
+                    *pP2PReadCapStatus  = NV0000_P2P_CAPS_STATUS_NOT_READY;
+                    *pP2PWriteCapStatus = NV0000_P2P_CAPS_STATUS_NOT_READY;
+                    return NV_OK;
                 }
             }
-            while(status != NV_ERR_TIMEOUT);
+            else
+            {
+                // Switch system and legacy direct connect
+                gpuSetTimeout(pGpu, linkTrainingTimeout, &timeout, IS_SILICON(pGpu) ?
+                    (GPU_TIMEOUT_FLAGS_BYPASS_THREAD_STATE | GPU_TIMEOUT_FLAGS_DEFAULT) : 0);
+                do
+                {
+                    status = gpuCheckTimeout(pGpu, &timeout);
+
+                    if (knvlinkCheckTrainingIsComplete(pFirstGpu, pGpu, pKernelNvlink) == NV_OK)
+                    {
+                        break;
+                    }
+
+                    if (status == NV_ERR_TIMEOUT)
+                    {
+                        NV_PRINTF(LEVEL_ERROR,
+                                "Links failed to train for the given gpu pairs!\n");
+                        knvlinkLogAliDebugMessages(pFirstGpu, pKernelNvlink, NV_TRUE);
+                        return status;
+                    }
+                }
+                while(status != NV_ERR_TIMEOUT);
+            }
         }
 
         // Ensure that we can create a NvLink P2P object between the two object
@@ -261,6 +276,54 @@ _gpumgrGetP2PCapsStatusOverNvLink
         }
     }
 
+    *pP2PReadCapStatus  = NV0000_P2P_CAPS_STATUS_OK;
+    *pP2PWriteCapStatus = NV0000_P2P_CAPS_STATUS_OK;
+    return NV_OK;
+}
+
+static NV_STATUS
+_kgetP2PCapsStatusOverC2C
+(
+    NvU32 gpuMask,
+    NvU8 *pP2PWriteCapStatus,
+    NvU8 *pP2PReadCapStatus
+)
+{
+    OBJGPU     *pGpu        = NULL;
+    KernelBif  *pKernelBif  = NULL;
+    NvU32      gpuInstance  = 0;
+    OBJGPU     *pFirstGpu   = gpumgrGetNextGpu(gpuMask, &gpuInstance);
+
+    NV_ASSERT_OR_RETURN(pFirstGpu != NULL, NV_ERR_INVALID_ARGUMENT);
+    pKernelBif = GPU_GET_KERNEL_BIF(pFirstGpu);
+
+    if ((pKernelBif->forceP2PType != NV_REG_STR_RM_FORCE_P2P_TYPE_DEFAULT) &&
+        (pKernelBif->forceP2PType != NV_REG_STR_RM_FORCE_P2P_TYPE_C2C))
+    {
+        *pP2PReadCapStatus  = NV0000_P2P_CAPS_STATUS_NOT_SUPPORTED;
+        *pP2PWriteCapStatus = NV0000_P2P_CAPS_STATUS_NOT_SUPPORTED;
+        return NV_OK;
+    }
+
+    //
+    // Re-initialize to check loop back configuration if only single GPU in
+    // requested mask.
+    //
+    gpuInstance = (gpumgrGetSubDeviceCount(gpuMask) > 1) ? gpuInstance : 0;
+
+    // Check C2C P2P connectivity
+    while ((pGpu = gpumgrGetNextGpu(gpuMask, &gpuInstance)) != NULL)
+    {
+        // Ensure that we can create a C2C P2P object between the two object
+
+        if (!kbifIsC2CP2PSupported_HAL(pFirstGpu, pKernelBif, pGpu))
+        {
+
+            *pP2PReadCapStatus  = NV0000_P2P_CAPS_STATUS_NOT_SUPPORTED;
+            *pP2PWriteCapStatus = NV0000_P2P_CAPS_STATUS_NOT_SUPPORTED;
+            return NV_OK;
+        }
+    }
     *pP2PReadCapStatus  = NV0000_P2P_CAPS_STATUS_OK;
     *pP2PWriteCapStatus = NV0000_P2P_CAPS_STATUS_OK;
     return NV_OK;
@@ -368,12 +431,47 @@ _kp2pCapsGetStatusOverPcie
     OBJHYPERVISOR *pHypervisor = SYS_GET_HYPERVISOR(pSys);
     NvU8 unused; // atomics are never supported for mailbox PCIe.
 
+    //
+    // PCIe P2P is not supported on vGPU platform.
+    // Regkey overrides should also not apply to vGPU.
+    //
+    gpuInstance = 0;
+    while ((pGpu = gpumgrGetNextGpu(gpuMask, &gpuInstance)) != NULL)
+    {
+        if (IS_VIRTUAL(pGpu))
+        {
+            *pP2PReadCapStatus  = NV0000_P2P_CAPS_STATUS_NOT_SUPPORTED;
+            *pP2PWriteCapStatus = NV0000_P2P_CAPS_STATUS_NOT_SUPPORTED;
+
+            NV_PRINTF(LEVEL_INFO, "PCIe P2P is not supported on vGPU\n");
+            return NV_OK;
+        }
+    }
+
     // Check if any overrides are enabled.
     if (_kp2pCapsCheckStatusOverridesForPcie(gpuMask, pP2PWriteCapStatus,
                                             pP2PReadCapStatus, &unused))
     {
         return NV_OK;
     }
+
+    //
+    // PCIe P2P is not supported on self-hosted platforms.
+    //
+    gpuInstance = 0;
+    while ((pGpu = gpumgrGetNextGpu(gpuMask, &gpuInstance)) != NULL)
+    {
+        if (gpuIsSelfHosted(pGpu))
+        {
+            *pP2PReadCapStatus  = NV0000_P2P_CAPS_STATUS_NOT_SUPPORTED;
+            *pP2PWriteCapStatus = NV0000_P2P_CAPS_STATUS_NOT_SUPPORTED;
+
+            NV_PRINTF(LEVEL_INFO, "PCIe P2P is not supported on self-hosted platforms\n");
+            return NV_OK;
+        }
+    }
+
+    gpuInstance = 0;
 
     pGpu = gpumgrGetNextGpu(gpuMask, &gpuInstance);
     if (IS_GSP_CLIENT(pGpu))
@@ -507,18 +605,17 @@ _kp2pCapsGetStatusOverPcie
     gpuInstance = 0;
     while ((pGpu = gpumgrGetNextGpu(gpuMask, &gpuInstance)) != NULL)
     {
-        RM_API *pRmApi = GPU_GET_PHYSICAL_RMAPI(pGpu);
-        NV2080_CTRL_INTERNAL_GET_PCIE_P2P_CAPS_PARAMS p2pCapsParams = {0};
-
-        p2pCapsParams.bCommonPciSwitchFound = bCommonPciSwitchFound;
-
-        NV_ASSERT_OK_OR_GOTO(status, pRmApi->Control(pRmApi,
-            pGpu->hInternalClient,
-            pGpu->hInternalSubdevice,
-            NV2080_CTRL_CMD_INTERNAL_GET_PCIE_P2P_CAPS,
-           &p2pCapsParams,
-            sizeof(NV2080_CTRL_INTERNAL_GET_PCIE_P2P_CAPS_PARAMS)),
-            done);
+        //
+        // If the chipset is not capable AND there is no common PCIe switch,
+        // then P2P is not supported.
+        //
+        if (!gpuGetPcieP2PSkipChipsetCheck(pGpu) &&
+            (!pCl->bPciePeerReadCapable || !pCl->bPciePeerWriteCapable) &&
+            (!bCommonPciSwitchFound))
+        {
+            *pP2PReadCapStatus = NV0000_P2P_CAPS_STATUS_CHIPSET_NOT_SUPPORTED;
+            *pP2PWriteCapStatus = NV0000_P2P_CAPS_STATUS_CHIPSET_NOT_SUPPORTED;
+        }
 
         // GPU specific P2P caps
         pKernelBif = GPU_GET_KERNEL_BIF(pGpu);
@@ -533,9 +630,16 @@ _kp2pCapsGetStatusOverPcie
         // Do not override status from not OK to OK
         //
         if (*pP2PReadCapStatus == NV0000_P2P_CAPS_STATUS_OK)
-            *pP2PReadCapStatus = (p2pCapsParams.p2pReadCapsStatus == NV0000_P2P_CAPS_STATUS_OK ? gpuP2PReadCapsStatus : p2pCapsParams.p2pReadCapsStatus);
+        {
+            *pP2PReadCapStatus = (gpuGetPcieP2PReadCaps(pGpu) == NV0000_P2P_CAPS_STATUS_OK) ?
+                                    gpuP2PReadCapsStatus : gpuGetPcieP2PReadCaps(pGpu);
+        }
+
         if (*pP2PWriteCapStatus == NV0000_P2P_CAPS_STATUS_OK)
-            *pP2PWriteCapStatus =  (p2pCapsParams.p2pWriteCapsStatus == NV0000_P2P_CAPS_STATUS_OK ? gpuP2PWriteCapsStatus : p2pCapsParams.p2pWriteCapsStatus);
+        {
+            *pP2PWriteCapStatus =  (gpuGetPcieP2PWriteCaps(pGpu) == NV0000_P2P_CAPS_STATUS_OK ?
+                                    gpuP2PWriteCapsStatus : gpuGetPcieP2PWriteCaps(pGpu));
+        }
 
         // No need to continue if P2P is not supported
         if ((*pP2PReadCapStatus != NV0000_P2P_CAPS_STATUS_OK) &&
@@ -777,6 +881,20 @@ p2pGetCapsStatus
 
     gpuInstance = 0;
 
+    // Check C2C P2P connectivity
+    if (_kgetP2PCapsStatusOverC2C(gpuMask, pP2PWriteCapStatus,
+                                 pP2PReadCapStatus) == NV_OK)
+    {
+        if (*pP2PWriteCapStatus == NV0000_P2P_CAPS_STATUS_OK &&
+            *pP2PReadCapStatus == NV0000_P2P_CAPS_STATUS_OK)
+        {
+            *pConnectivity = P2P_CONNECTIVITY_C2C;
+            // todo: move this, and other instances to cap check functions.
+            *pP2PAtomicsCapStatus = NV0000_P2P_CAPS_STATUS_OK;
+            return NV_OK;
+        }
+    }
+
     // Check NvLink P2P connectivity.
     if (_gpumgrGetP2PCapsStatusOverNvLink(gpuMask, pP2PWriteCapStatus,
                                           pP2PReadCapStatus) == NV_OK)
@@ -786,6 +904,13 @@ p2pGetCapsStatus
         {
             *pConnectivity = P2P_CONNECTIVITY_NVLINK;
             *pP2PAtomicsCapStatus = NV0000_P2P_CAPS_STATUS_OK;
+            return NV_OK;
+        }
+        else if (*pP2PWriteCapStatus == NV0000_P2P_CAPS_STATUS_NOT_READY &&
+                 *pP2PReadCapStatus == NV0000_P2P_CAPS_STATUS_NOT_READY)
+        {
+            *pConnectivity = P2P_CONNECTIVITY_NVLINK;
+            *pP2PAtomicsCapStatus = NV0000_P2P_CAPS_STATUS_NOT_READY;
             return NV_OK;
         }
     }
@@ -800,10 +925,13 @@ p2pGetCapsStatus
     while ((pGpu = gpumgrGetNextGpu(gpuMask, &gpuInstance)) != NULL)
     {
         pKernelNvlink = GPU_GET_KERNEL_NVLINK(pGpu);
-        if (pKernelNvlink != NULL && knvlinkGetDiscoveredLinkMask(pGpu, pKernelNvlink) != 0 &&
-            (pSys->getProperty(pSys, PDB_PROP_SYS_NVSWITCH_IS_PRESENT) ||
-             knvlinkIsNvswitchProxyPresent(pGpu, pKernelNvlink) ||
-             GPU_IS_NVSWITCH_DETECTED(pGpu)))
+        NVLINK_BIT_VECTOR * pBitVector = knvlinkGetDiscoveredLinkMask(pGpu, pKernelNvlink);
+        if ( (pKernelNvlink != NULL)                &&
+             (pBitVector != NULL)                   &&
+             (!bitVectorTestAllCleared(pBitVector)) &&
+             (pSys->getProperty(pSys, PDB_PROP_SYS_NVSWITCH_IS_PRESENT) ||
+                knvlinkIsNvswitchProxyPresent(pGpu, pKernelNvlink) ||
+                GPU_IS_NVSWITCH_DETECTED(pGpu)))
         {
             *pP2PReadCapStatus = NV0000_P2P_CAPS_STATUS_NOT_SUPPORTED;
             *pP2PWriteCapStatus = NV0000_P2P_CAPS_STATUS_NOT_SUPPORTED;
@@ -860,10 +988,10 @@ p2pGetCapsStatus
     return NV_OK;
 }
 
-static NV_STATUS
-subdeviceGetP2pCaps_VIRTUAL
+NV_STATUS
+subdeviceCtrlCmdGetP2pCaps_VF
 (
-    OBJGPU *pGpu,
+    Subdevice *pSubdevice,
     NV2080_CTRL_GET_P2P_CAPS_PARAMS *pParams
 )
 {
@@ -871,8 +999,21 @@ subdeviceGetP2pCaps_VIRTUAL
     NV_STATUS status = NV_OK;
     CALL_CONTEXT *pCallContext = resservGetTlsCallContext();
     RS_RES_CONTROL_PARAMS_INTERNAL *pControlParams = pCallContext->pControlParams;
-    NV2080_CTRL_GET_P2P_CAPS_PARAMS *pShimParams =
-        portMemAllocNonPaged(sizeof *pShimParams);
+    NV2080_CTRL_GET_P2P_CAPS_PARAMS *pShimParams;
+    OBJGPU *pGpu = gpumgrGetGpuFromSubDeviceInst(pSubdevice->deviceInst,
+                                                 pSubdevice->subDeviceInst);
+
+    NV_CHECK_OR_RETURN(LEVEL_ERROR,
+                       pParams->bAllCaps ||
+                       (pParams->peerGpuCount <= NV0000_CTRL_SYSTEM_MAX_ATTACHED_GPUS),
+                       NV_ERR_INVALID_ARGUMENT);
+    NV_CHECK_OR_RETURN(LEVEL_ERROR, (pParams->bUseUuid == NV_FALSE), NV_ERR_NOT_SUPPORTED);
+
+    // TODO: GPUSWSEC-1433 remove this check to enable this control for baremetal
+    if (!IS_VGPU_GSP_PLUGIN_OFFLOAD_ENABLED(pGpu))
+        return NV_ERR_NOT_SUPPORTED;
+
+    pShimParams = portMemAllocNonPaged(sizeof *pShimParams);
 
     NV_CHECK_OR_RETURN(LEVEL_INFO, pShimParams != NULL, NV_ERR_NO_MEMORY);
 
@@ -946,90 +1087,4 @@ done:
     portMemFree(pShimParams);
 
     return status;
-}
-
-NV_STATUS
-subdeviceCtrlCmdGetP2pCaps_IMPL
-(
-    Subdevice *pSubdevice,
-    NV2080_CTRL_GET_P2P_CAPS_PARAMS *pParams
-)
-{
-    NvU32 i;
-    NvU32 gfid = GPU_GFID_PF;
-    OBJGPU *pGpu = gpumgrGetGpuFromSubDeviceInst(pSubdevice->deviceInst,
-                                                 pSubdevice->subDeviceInst);
-
-    // TODO: GPUSWSEC-1433 remove this check to enable this control for baremetal
-    if (!IS_VGPU_GSP_PLUGIN_OFFLOAD_ENABLED(pGpu))
-        return NV_ERR_NOT_SUPPORTED;
-
-    NV_CHECK_OR_RETURN(LEVEL_ERROR, pGpu != NULL, NV_ERR_INVALID_STATE);
-    NV_CHECK_OK_OR_RETURN(LEVEL_ERROR, vgpuGetCallingContextGfid(pGpu, &gfid));
-
-    NV_CHECK_OR_RETURN(LEVEL_ERROR,
-                       (pParams->bAllCaps ||
-                       (pParams->peerGpuCount <= NV_ARRAY_ELEMENTS(pGpu->P2PPeerGpuCaps))),
-                       NV_ERR_INVALID_ARGUMENT);
-
-    NV_CHECK_OR_RETURN(LEVEL_ERROR, (pParams->bUseUuid == NV_FALSE), NV_ERR_NOT_SUPPORTED);
-
-    if (IS_VIRTUAL(pGpu))
-    {
-        return subdeviceGetP2pCaps_VIRTUAL(pGpu, pParams);
-    }
-
-    NV_CHECK_OR_RETURN(LEVEL_ERROR, RMCFG_FEATURE_PLATFORM_GSP, NV_ERR_NOT_SUPPORTED);
-
-    if (pParams->bAllCaps)
-    {
-        pParams->peerGpuCount = pGpu->P2PPeerGpuCount;
-
-        for (i = 0; i < pParams->peerGpuCount; i++)
-        {
-            pParams->peerGpuCaps[i].gpuId = pGpu->P2PPeerGpuCaps[i].peerGpuId;
-        }
-    }
-
-    for (i = 0; i < pParams->peerGpuCount; i++)
-    {
-        NV2080_CTRL_GPU_P2P_PEER_CAPS_PEER_INFO *pParamsPeerInfo = &pParams->peerGpuCaps[i];
-        GPU_P2P_PEER_GPU_CAPS *pLocalPeerCaps = NULL;
-
-        pLocalPeerCaps = gpuFindP2PPeerGpuCapsByGpuId(pGpu, pParamsPeerInfo->gpuId);
-        NV_CHECK_OR_RETURN(LEVEL_ERROR, pLocalPeerCaps != NULL, NV_ERR_OBJECT_NOT_FOUND);
-
-        //
-        // TODO: Currently, vGPU-GSP Guest only supports NVLINK DIRECT so unset caps for other modes.
-        //       May remove once vGPU adds support for other modes.
-        //
-        if (IS_GFID_VF(gfid) &&
-            !REF_VAL(NV0000_CTRL_SYSTEM_GET_P2P_CAPS_NVLINK_SUPPORTED, pLocalPeerCaps->p2pCaps))
-        {
-            pParamsPeerInfo->p2pCaps = 0;
-            pParamsPeerInfo->p2pOptimalReadCEs = 0;
-            pParamsPeerInfo->p2pOptimalWriteCEs = 0;
-            pParamsPeerInfo->busPeerId = NV0000_CTRL_SYSTEM_GET_P2P_CAPS_INVALID_PEER;
-            pParamsPeerInfo->busEgmPeerId = NV0000_CTRL_SYSTEM_GET_P2P_CAPS_INVALID_PEER;
-
-            portMemSet(pParamsPeerInfo->p2pCapsStatus,
-                       NV0000_P2P_CAPS_STATUS_NOT_SUPPORTED,
-                       sizeof(pParamsPeerInfo->p2pCapsStatus));
-        }
-        else
-        {
-            pParamsPeerInfo->p2pCaps = pLocalPeerCaps->p2pCaps;
-            pParamsPeerInfo->p2pOptimalReadCEs = pLocalPeerCaps->p2pOptimalReadCEs;
-            pParamsPeerInfo->p2pOptimalWriteCEs = pLocalPeerCaps->p2pOptimalWriteCEs;
-            pParamsPeerInfo->busPeerId = pLocalPeerCaps->busPeerId;
-            pParamsPeerInfo->busEgmPeerId = pLocalPeerCaps->busEgmPeerId;
-
-            portMemCopy(pParamsPeerInfo->p2pCapsStatus,
-                        sizeof(pParamsPeerInfo->p2pCapsStatus),
-                        pLocalPeerCaps->p2pCapsStatus,
-                        sizeof(pLocalPeerCaps->p2pCapsStatus));
-        }
-    }
-
-    return NV_OK;
 }

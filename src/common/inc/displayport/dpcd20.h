@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -180,6 +180,9 @@
 #define NV_DPCD20_LANE_ALIGN_STATUS_UPDATED_128B_132B_LT_FAILED_YES                          (0x00000001) /* R-XUV */
 
 #define NV_DPCD20_SINK_STATUS                                                                (0x00000205) /* R-XUR */
+#define NV_DPCD20_SINK_STATUS_STREAM_REGENERATED                                                     2:2  /* R-XUF */
+#define NV_DPCD20_SINK_STATUS_STREAM_REGENERATED_NO                                          (0x00000000) /* R-XUV */
+#define NV_DPCD20_SINK_STATUS_STREAM_REGENERATED_YES                                         (0x00000001) /* R-XUV */
 #define NV_DPCD20_SINK_STATUS_INTRA_HOP_AUX_REPLY                                                    3:3  /* R-XUF */
 #define NV_DPCD20_SINK_STATUS_INTRA_HOP_AUX_REPLY_DPRX                                       (0x00000000) /* R-XUV */
 #define NV_DPCD20_SINK_STATUS_INTRA_HOP_AUX_REPLY_LTTPR                                      (0x00000001) /* R-XUV */
@@ -529,6 +532,15 @@
 #define NV_DPCD20_DPTX_DISPLAY_DRIVER_BW_ALLOCATION_MODE_ENABLE                                7:7 /* R-XUF */
 #define NV_DPCD20_DPTX_DISPLAY_DRIVER_BW_ALLOCATION_MODE_ENABLE_NO                    (0x00000000) /* R-XUV */
 #define NV_DPCD20_DPTX_DISPLAY_DRIVER_BW_ALLOCATION_MODE_ENABLE_YES                   (0x00000001) /* R-XUV */
+
+#define NV_DPCD20_DP_MAX_UNCOMPRESSED_PIXEL_RATE_CAP_1                                (0x0000221C) /* R-XUR */
+#define NV_DPCD20_DP_MAX_UNCOMPRESSED_PIXEL_RATE_CAP_1_VAL                                     7:0 /* R-XUF */
+
+#define NV_DPCD20_DP_MAX_UNCOMPRESSED_PIXEL_RATE_CAP_2                                (0x0000221D) /* R-XUR */
+#define NV_DPCD20_DP_MAX_UNCOMPRESSED_PIXEL_RATE_CAP_2_VAL                                     6:0 /* R-XUF */
+#define NV_DPCD20_DP_MAX_UNCOMPRESSED_PIXEL_RATE_CAP_2_VALID                                   7:7 /* R-XUF */
+#define NV_DPCD20_DP_MAX_UNCOMPRESSED_PIXEL_RATE_CAP_2_VALID_NO                       (0x00000000) /* R-XUV */
+#define NV_DPCD20_DP_MAX_UNCOMPRESSED_PIXEL_RATE_CAP_2_VALID_YES                      (0x00000001) /* R-XUV */
 
 // DPCD Registers for Cable ID
 #define NV_DPCD20_CABLE_ATTRIBUTES_UPDATED_BY_DPTX                                               (0x00000110) /* R-XUR */

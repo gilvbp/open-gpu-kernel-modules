@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -23,7 +23,7 @@
 
 /***************************** HW State Routines ***************************\
 *                                                                           *
-*         Blackwell specific Descriptor List management functions              *
+*         Blackwell specific Descriptor List management functions           *
 *                                                                           *
 \***************************************************************************/
 
@@ -34,24 +34,38 @@
 #include "os/os.h"
 #include "nverror.h"
 #include "nvrm_registry.h"
+#include "gpu/gpu_mods_error.h"
 
-#include "published/blackwell/gb100/dev_boot.h"
-#include "published/blackwell/gb100/dev_boot_addendum.h"
+#include "published/blackwell/gb100/hwproject.h"
+#include "published/blackwell/gb100/dev_vm.h"
+#include "published/blackwell/gb100/dev_pmc_zb.h"
+#include "published/blackwell/gb100/dev_pmc_zb_addendum.h"
+#include "published/blackwell/gb100/dev_mnoc_pri_zb.h"
 #include "published/blackwell/gb100/dev_pcfg_pf0.h"
 #include "published/blackwell/gb100/dev_nv_pcie_config_reg_addendum.h"
+#include "published/blackwell/gb100/dev_fuse_zb.h"
+#include "published/blackwell/gb100/dev_bus_zb.h"
 
+#include "gpu/mem_mgr/mem_mgr.h"
+#include "kernel/gpu/mig_mgr/kernel_mig_manager.h"
 
-static NV_STATUS _gpuFindPcieRegAddr_GB100(OBJGPU *pGpu, NvU32 regId, NvU32 *pRegAddr);
-static NvU32     _gpuGetPciePartitionId_GB100(OBJGPU *pGpu, NvU32 hwDefAddr);
-static NvU32     _gpuGetPcieCfgCapId_GB100(OBJGPU *pGpu, NvU32 hwDefAddr);
-static NvU32     _gpuGetPcieExtCfgCapId_GB100(OBJGPU *pGpu, NvU32 hwDefAddr);
-static NvU32     _gpuGetPcieCfgMsgboxId_GB100(OBJGPU *pGpu, NvU32 hwDefAddr);
-static NV_STATUS _gpuGetPcieCfgCapBaseAddr_GB100(OBJGPU *pGpu, NvU32 hwDefAddr, NvU32 *pCapBaseAddr);
-static void      _gpuGetPcieExtCfgDvsecInfo_GB100(OBJGPU *pGpu, NvU32 hwDefAddr, NvU32 *pVenId, NvU32 *pDvsecLen);
-static NV_STATUS _gpuGetPcieExtCfgCapBaseAddr_GB100(OBJGPU *pGpu, NvU32 hwDefAddr, NvU32 *pCapBaseAddr);
-static NvU32     _gpuGetPcieCfgRegOffset_GB100(OBJGPU *pGpu, NvU32 hwDefAddr);
-static NvU32     _gpuGetPcieExtCfgRegOffset_GB100(OBJGPU *pGpu, NvU32 hwDefAddr);
-
+static NV_STATUS _gpuFindPcieRegAddr_GB100(void *hPci, NvU32 regId, NvU32 *pRegAddr);
+static NvU32     _gpuGetPciePartitionId_GB100(NvU32 hwDefAddr);
+static NvU32     _gpuGetPcieCfgCapId_GB100(NvU32 hwDefAddr);
+static NvU32     _gpuGetPcieExtCfgCapId_GB100(NvU32 hwDefAddr);
+static NvU32     _gpuGetPcieCfgMsgboxId_GB100(NvU32 hwDefAddr);
+static NV_STATUS _gpuGetPcieCfgCapBaseAddr_GB100(void *hPci, NvU32 hwDefAddr, NvU32 *pCapBaseAddr);
+static void      _gpuGetPcieExtCfgDvsecInfo_GB100(NvU32 hwDefAddr, NvU32 *pVenId, NvU32 *pDvsecLen);
+static NV_STATUS _gpuGetPcieExtCfgCapBaseAddr_GB100(void *hPci, NvU32 hwDefAddr, NvU32 *pCapBaseAddr);
+static NvU32     _gpuGetPcieCfgRegOffset_GB100(NvU32 hwDefAddr);
+static NvU32     _gpuGetPcieExtCfgRegOffset_GB100(NvU32 hwDefAddr);
+static NvBool    _gpuMnocMboxSendReceiverCond(OBJGPU *pGpu, void *pCondData);
+static NV_STATUS _gpuMnocMboxSendReceiverReady_GB100(OBJGPU *pGpu, IoAperture *pMboxAperture, NvU32 port, RMTIMEOUT *pTimeout);
+static NvBool    _gpuMnocMboxSendCreditCond(OBJGPU *pGpu, void *pCondData);
+static NV_STATUS _gpuMnocMboxSendCreditCheck_GB100(OBJGPU *pGpu, IoAperture *pMboxAperture, NvU32 port, RMTIMEOUT *pTimeout);
+static NV_STATUS _gpuMnocMboxSendErrorCheck_GB100(OBJGPU *pGpu, IoAperture *pMboxAperture, NvU32 port);
+static NvBool    _gpuMnocMboxPollCond(OBJGPU *pGpu, void *pCondData);
+static NV_STATUS _gpuMnocMboxPollForMsg_GB100(OBJGPU *pGpu, IoAperture *pMboxAperture, NvU32 port, RMTIMEOUT *pTimeout);
 
 //
 // List of GPU children that present for the chip. List entries contain$
@@ -71,6 +85,7 @@ static const GPUCHILDPRESENT gpuChildrenPresent_GB100[] =
     GPU_CHILD_PRESENT(OBJTMR, 1),
     GPU_CHILD_PRESENT(KernelMIGManager, 1),
     GPU_CHILD_PRESENT(KernelGraphicsManager, 1),
+    GPU_CHILD_PRESENT(KernelVbios, 1),
     GPU_CHILD_PRESENT(KernelRc, 1),
     GPU_CHILD_PRESENT(Intr, 1),
     GPU_CHILD_PRESENT(NvDebugDump, 1),
@@ -95,9 +110,12 @@ static const GPUCHILDPRESENT gpuChildrenPresent_GB100[] =
     GPU_CHILD_PRESENT(Spdm, 1),
     GPU_CHILD_PRESENT(ConfidentialCompute, 1),
     GPU_CHILD_PRESENT(KernelFsp, 1),
+    GPU_CHILD_PRESENT(OBJGRIDDISPLAYLESS, 1),
     GPU_CHILD_PRESENT(KernelGsp, 1),
     GPU_CHILD_PRESENT(KernelSec2, 1),
     GPU_CHILD_PRESENT(KernelCcu, 1),
+    GPU_CHILD_PRESENT(TdispMgr, 1),
+    GPU_CHILD_PRESENT(KernelOob, 1),
 };
 
 const GPUCHILDPRESENT *
@@ -126,6 +144,7 @@ static const GPUCHILDPRESENT gpuChildrenPresent_GB102[] =
     GPU_CHILD_PRESENT(OBJTMR, 1),
     GPU_CHILD_PRESENT(KernelMIGManager, 1),
     GPU_CHILD_PRESENT(KernelGraphicsManager, 1),
+    GPU_CHILD_PRESENT(KernelVbios, 1),
     GPU_CHILD_PRESENT(KernelRc, 1),
     GPU_CHILD_PRESENT(Intr, 1),
     GPU_CHILD_PRESENT(NvDebugDump, 1),
@@ -148,11 +167,13 @@ static const GPUCHILDPRESENT gpuChildrenPresent_GB102[] =
     GPU_CHILD_PRESENT(KernelPerf, 1),
     GPU_CHILD_PRESENT(KernelPmu, 1),
     GPU_CHILD_PRESENT(KernelFsp, 1),
+    GPU_CHILD_PRESENT(OBJGRIDDISPLAYLESS, 1),
     GPU_CHILD_PRESENT(KernelGsp, 1),
     GPU_CHILD_PRESENT(KernelSec2, 1),
     GPU_CHILD_PRESENT(Spdm, 1),
     GPU_CHILD_PRESENT(ConfidentialCompute, 1),
     GPU_CHILD_PRESENT(KernelCcu, 1),
+    GPU_CHILD_PRESENT(TdispMgr, 1),
 };
 
 const GPUCHILDPRESENT *
@@ -232,7 +253,7 @@ gpuReadPassThruConfigReg_GB100
 static NV_STATUS
 _gpuFindPcieRegAddr_GB100
 (
-    OBJGPU *pGpu,
+    void   *hPci,
     NvU32   hwDefAddr,
     NvU32  *pRegAddr
 )
@@ -242,31 +263,31 @@ _gpuFindPcieRegAddr_GB100
     NvU32     offset      = 0;
     NvU32     capBaseAddr = 0;
 
-    partitionId = _gpuGetPciePartitionId_GB100(pGpu, hwDefAddr);
+    partitionId = _gpuGetPciePartitionId_GB100(hwDefAddr);
 
     if (partitionId == NV_PCIE_PARTITION_ID_TYPE0_HEADER)
     {
         //
         // In Type0 Header partition, there are no capability groups, so the
         // partition's base address is the base address we need
-        // 
+        //
         capBaseAddr = NV_PCIE_PARTITION_ID_TYPE0_HEADER_BASE_ADDR;
         offset      = hwDefAddr;
     }
     else if (partitionId == NV_PCIE_PARTITION_ID_CFG_SPACE)
     {
-        status = _gpuGetPcieCfgCapBaseAddr_GB100(pGpu, hwDefAddr, &capBaseAddr);
+        status = _gpuGetPcieCfgCapBaseAddr_GB100(hPci, hwDefAddr, &capBaseAddr);
         if (status == NV_OK)
         {
-            offset = _gpuGetPcieCfgRegOffset_GB100(pGpu, hwDefAddr);
+            offset = _gpuGetPcieCfgRegOffset_GB100(hwDefAddr);
         }
     }
     else if (partitionId == NV_PCIE_PARTITION_ID_EXT_CFG_SPACE)
     {
-        status = _gpuGetPcieExtCfgCapBaseAddr_GB100(pGpu, hwDefAddr, &capBaseAddr);
+        status = _gpuGetPcieExtCfgCapBaseAddr_GB100(hPci, hwDefAddr, &capBaseAddr);
         if (status == NV_OK)
         {
-            offset = _gpuGetPcieExtCfgRegOffset_GB100(pGpu, hwDefAddr);
+            offset = _gpuGetPcieExtCfgRegOffset_GB100(hwDefAddr);
         }
     }
     else
@@ -324,17 +345,44 @@ gpuWriteBusConfigCycle_GB100
         return status;
     }
 
+    // Write to the address
+    if (pGpu->hPci == NULL)
+    {
+        pGpu->hPci = osPciInitHandle(domain, bus, device, function, NULL, NULL);
+    }
+
     // Find config register address via linked list traversal
-    status = _gpuFindPcieRegAddr_GB100(pGpu, hwDefAddr, &regAddr);
+    status = _gpuFindPcieRegAddr_GB100(pGpu->hPci, hwDefAddr, &regAddr);
     if (status == NV_OK)
     {
-        // Write to the address
-        if (pGpu->hPci == NULL)
-        {
-            pGpu->hPci = osPciInitHandle(domain, bus, device, function, NULL, NULL);
-        }
-
         osPciWriteDword(pGpu->hPci, regAddr, value);
+    }
+
+    return status;
+}
+
+
+// same as gpuReadBusConfigCycle_GB100 with just a pci handle
+NV_STATUS
+pciReadBusConfigCycle_GB100
+(
+    void   *hPci,
+    NvU32   hwDefAddr,
+    NvU32  *pData
+)
+{
+    // work with just a PCI handle
+    NV_STATUS status   = NV_OK;
+    NvU32     regAddr  = 0;
+
+    // no GM107 fallback
+    // no config access sanity check
+
+    // Find config register address via linked list traversal
+    status = _gpuFindPcieRegAddr_GB100(hPci, hwDefAddr, &regAddr);
+    if (status == NV_OK)
+    {
+        *pData = osPciReadDword(hPci, regAddr);
     }
 
     return status;
@@ -376,16 +424,16 @@ gpuReadBusConfigCycle_GB100
         return status;
     }
 
+    if (pGpu->hPci == NULL)
+    {
+        pGpu->hPci = osPciInitHandle(domain, bus, device, function, NULL, NULL);
+    }
+
     // Find config register address via linked list traversal
-    status = _gpuFindPcieRegAddr_GB100(pGpu, hwDefAddr, &regAddr);
+    status = _gpuFindPcieRegAddr_GB100(pGpu->hPci, hwDefAddr, &regAddr);
     if (status == NV_OK)
     {
         // Read the address
-        if (pGpu->hPci == NULL)
-        {
-            pGpu->hPci = osPciInitHandle(domain, bus, device, function, NULL, NULL);
-        }
-
         *pData = osPciReadDword(pGpu->hPci, regAddr);
     }
 
@@ -393,17 +441,45 @@ gpuReadBusConfigCycle_GB100
 }
 
 /*!
+ * @brief Check if register being accessed is within guest BAR0 space.
+ *
+ * @param[in] pGpu   OBJGPU pointer
+ * @param[in] addr   Address being validated
+ */
+NV_STATUS
+gpuSanityCheckVirtRegAccess_GB100
+(
+    OBJGPU *pGpu,
+    NvU32   addr
+)
+{
+    // Not applicable in PV mode
+    if (IS_VIRTUAL_WITHOUT_SRIOV(pGpu))
+    {
+        return NV_OK;
+    }
+
+    // Check if address in NV_VIRTUAL_FUNCTION range, if not error out.
+    if ((addr < DRF_EXTENT(NV_VIRTUAL_FUNCTION_PRIV)) ||
+        ((addr >= DRF_BASE(NV_VIRTUAL_FUNCTION)) && (addr < DRF_EXTENT(NV_VIRTUAL_FUNCTION))))
+    {
+        return NV_OK;
+    }
+
+    return NV_ERR_INVALID_ADDRESS;
+}
+
+/*!
  * @brief Get the partition ID from PCIE Config Space
- * 
+ *
  * @param[in] pGpu      GPU object pointer
  * @param[in] hwDefAddr HW defined register address
- * 
+ *
  * @return Partition ID for the hwDefAddr
  */
 static NvU32
 _gpuGetPciePartitionId_GB100
 (
-    OBJGPU *pGpu,
     NvU32   hwDefAddr
 )
 {
@@ -429,11 +505,11 @@ _gpuGetPciePartitionId_GB100
 /*!
  * @brief Get the base address of the capability group corresponding to the hwDefAddr
  *        in PCI Config Space partition
- * 
+ *
  * @param[in]  pGpu     GPU object pointer
  * @param[in]  hwDefAddr  Register address
  * @param[out] pRegAddr Final register address to be read
- * 
+ *
  * Overview:
  * 1. Get the details that uniquely identify group of the hwDefAddr i.e, msgboxId & capId
  * 2. Read base address of this partition to get to first node of linklist
@@ -447,14 +523,14 @@ _gpuGetPciePartitionId_GB100
  *     d. The differentiating factor for these registers is the MSGBOX_ID.
  *        Loop over until we find the right MSGBOX_ID, once found, we have
  *        the group address we are looking for, so exit.
- * 
+ *
  * @return NV_OK                   Success
  *         NV_ERR_INVALID_ADDRESS  Unrecognised hwDefAddr
  */
 static NV_STATUS
 _gpuGetPcieCfgCapBaseAddr_GB100
 (
-    OBJGPU *pGpu,
+    void   *hPci,
     NvU32   hwDefAddr,
     NvU32  *pCapBaseAddr
 )
@@ -466,19 +542,10 @@ _gpuGetPcieCfgCapBaseAddr_GB100
     NvU32     curMsgBoxId    = 0;
     NvU32     targetCapId    = 0;
     NvU32     targetMsgBoxId = 0;
-    NvU32     domain         = gpuGetDomain(pGpu);
-    NvU8      bus            = gpuGetBus(pGpu);
-    NvU8      device         = gpuGetDevice(pGpu);
-    NvU8      function       = 0;
     NvU8      regCount       = 0;
 
-    if (pGpu->hPci == NULL)
-    {
-        pGpu->hPci = osPciInitHandle(domain, bus, device, function, NULL, NULL);
-    }
-
     // 1. Get the details that uniquely identify capability group of the hwDefAddr i.e, capId & msgboxId
-    targetCapId = _gpuGetPcieCfgCapId_GB100(pGpu, hwDefAddr);
+    targetCapId = _gpuGetPcieCfgCapId_GB100(hwDefAddr);
     if (targetCapId == 0)
     {
         status = NV_ERR_INVALID_ADDRESS;
@@ -487,10 +554,10 @@ _gpuGetPcieCfgCapBaseAddr_GB100
         return status;
     }
 
-    targetMsgBoxId = _gpuGetPcieCfgMsgboxId_GB100(pGpu, hwDefAddr);
- 
+    targetMsgBoxId = _gpuGetPcieCfgMsgboxId_GB100(hwDefAddr);
+
     // 2. Read base address of this partition to get to first node of linklist
-    regVal = osPciReadDword(pGpu->hPci, capBaseAddr);
+    regVal = osPciReadDword(hPci, capBaseAddr);
     if (regVal == 0xFFFFFFFF)
     {
         NV_PRINTF(LEVEL_INFO, "Register read failed : 0x%x\n", capBaseAddr);
@@ -503,7 +570,7 @@ _gpuGetPcieCfgCapBaseAddr_GB100
     capBaseAddr = (regVal & 0xFF);
     while ((capBaseAddr != 0) && ((regCount++) <= NV_ARRAY_ELEMENTS(pcieCfgRegInfo)))
     {
-        regVal = osPciReadDword(pGpu->hPci, capBaseAddr);
+        regVal = osPciReadDword(hPci, capBaseAddr);
         if (regVal == 0xFFFFFFFF)
         {
             NV_PRINTF(LEVEL_INFO, "Register read failed : 0x%x\n", capBaseAddr);
@@ -558,10 +625,10 @@ _gpuGetPcieCfgCapBaseAddr_GB100
  * @brief Helper function to get the group address of
  *        PCIE Extended Config Space
  *
- * @param[in]  pGpu          GPU object pointer
+ * @param[in]  hPci          GPU PCI handle
  * @param[in]  hwDefAddr     HW defined register address
  * @param[out] pCapBaseAddr  Group address
- * 
+ *
  * Overview of linklist traversal:
  * 1. Get the details that uniquely identify group of the hwDefAddr i.e, capId, targetVendorId, targetDvsecLen
  * 2. Traverse the linked list to get the base address of the capability group
@@ -584,7 +651,7 @@ _gpuGetPcieCfgCapBaseAddr_GB100
 static NV_STATUS
 _gpuGetPcieExtCfgCapBaseAddr_GB100
 (
-    OBJGPU *pGpu,
+    void   *hPci,
     NvU32   hwDefAddr,
     NvU32  *pCapBaseAddr
 )
@@ -600,21 +667,12 @@ _gpuGetPcieExtCfgCapBaseAddr_GB100
     NvU32     targetVendorId = 0;
     NvU32     targetDvsecLen = 0;
     NvU32     targetCapId    = 0;
-    NvU32     domain         = gpuGetDomain(pGpu);
-    NvU8      bus            = gpuGetBus(pGpu);
-    NvU8      device         = gpuGetDevice(pGpu);
-    NvU8      function       = 0;
     NvU8      regCount       = 0;
 
     *pCapBaseAddr = 0;
 
-    if (pGpu->hPci == NULL)
-    {
-        pGpu->hPci = osPciInitHandle(domain, bus, device, function, NULL, NULL);
-    }
-
     // 1. Get the details that uniquely identify group of the hwDefAddr i.e, capId, targetVendorId, targetDvsecLen
-    targetCapId = _gpuGetPcieExtCfgCapId_GB100(pGpu, hwDefAddr);
+    targetCapId = _gpuGetPcieExtCfgCapId_GB100(hwDefAddr);
     if (targetCapId == 0)
     {
         status = NV_ERR_INVALID_ADDRESS;
@@ -625,13 +683,13 @@ _gpuGetPcieExtCfgCapBaseAddr_GB100
 
     if (targetCapId == NV_PCIE_REG_CAP_ID_EXT_CFG_DVSEC_CAP)
     {
-        _gpuGetPcieExtCfgDvsecInfo_GB100(pGpu, hwDefAddr, &targetVendorId, &targetDvsecLen);
+        _gpuGetPcieExtCfgDvsecInfo_GB100(hwDefAddr, &targetVendorId, &targetDvsecLen);
     }
 
     // 2. Traverse the linked list to get the base address of the capability group
     while ((capBaseAddr != 0) && ((regCount++) <= NV_ARRAY_ELEMENTS(pcieExtCfgRegInfo)))
     {
-        regVal = osPciReadDword(pGpu->hPci, capBaseAddr);
+        regVal = osPciReadDword(hPci, capBaseAddr);
         if (regVal == 0xFFFFFFFF)
         {
             NV_PRINTF(LEVEL_INFO, "Register read failed : 0x%x\n", capBaseAddr);
@@ -648,7 +706,7 @@ _gpuGetPcieExtCfgCapBaseAddr_GB100
             if (curCapId == NV_PCIE_REG_CAP_ID_EXT_CFG_DVSEC_CAP)
             {
                 venIdAddr = (capBaseAddr + 0x4);
-                regVal2   = osPciReadDword(pGpu->hPci, venIdAddr);
+                regVal2   = osPciReadDword(hPci, venIdAddr);
                 if (regVal == 0xFFFFFFFF)
                 {
                     NV_PRINTF(LEVEL_INFO, "Register read failed : 0x%x\n", venIdAddr);
@@ -704,16 +762,15 @@ _gpuGetPcieExtCfgCapBaseAddr_GB100
 /*!
  * @brief Get the CAPABILITY_ID corresponding to hwDefAddr
  *        in PCI Config Space partition
- * 
+ *
  * @param[in]  pGpu      GPU object pointer
  * @param[in]  hwDefAddr HW defined register address
- * 
+ *
  * @return CAPABILITY_ID corresponding to the hwDefAddr
  */
 static NvU32
 _gpuGetPcieCfgCapId_GB100
 (
-    OBJGPU *pGpu,
     NvU32   hwDefAddr
 )
 {
@@ -734,16 +791,15 @@ _gpuGetPcieCfgCapId_GB100
 /*!
  * @brief Get the CAPABILITY_ID corresponding to hwDefAddr
  *        in PCI Config Space partition
- * 
+ *
  * @param[in]  pGpu      GPU object pointer
  * @param[in]  hwDefAddr HW defined register address
- * 
+ *
  * @return CAPABILITY_ID corresponding to the hwDefAddr
  */
 static NvU32
 _gpuGetPcieExtCfgCapId_GB100
 (
-    OBJGPU *pGpu,
     NvU32   hwDefAddr
 )
 {
@@ -764,16 +820,15 @@ _gpuGetPcieExtCfgCapId_GB100
 /*!
  * @brief Get the msgbox ID corresponding to hwDefAddr
  *        in PCI Config Space partition
- * 
+ *
  * @param[in] pGpu      GPU object pointer
  * @param[in] hwDefAddr HW defined register address
- * 
+ *
  * @return Msgbox ID for the hwDefAddr
  */
 static NvU32
 _gpuGetPcieCfgMsgboxId_GB100
 (
-    OBJGPU *pGpu,
     NvU32   hwDefAddr
 )
 {
@@ -796,7 +851,7 @@ _gpuGetPcieCfgMsgboxId_GB100
 /*!
  * @brief Get the DVSEC Info corresponding to a DVSEC register
  *        in Extended Config Space partition
- * 
+ *
  * @param[in]  pGpu      GPU object pointer
  * @param[in]  hwDefAddr HW defined register address
  * @param[out] pVenId    Vendor ID of the DVSEC register
@@ -805,7 +860,6 @@ _gpuGetPcieCfgMsgboxId_GB100
 static void
 _gpuGetPcieExtCfgDvsecInfo_GB100
 (
-    OBJGPU *pGpu,
     NvU32   hwDefAddr,
     NvU32  *pVenId,
     NvU32  *pDvsecLen
@@ -830,16 +884,15 @@ _gpuGetPcieExtCfgDvsecInfo_GB100
 /*!
  * @brief Get the offset corresponding to hwDefAddr
  *        in Extended Config Space partition
- * 
+ *
  * @param[in] pGpu      GPU object pointer
  * @param[in] hwDefAddr HW defined register address
- * 
+ *
  * @return Offset of the register away from CAP_GRP base address
  */
 static NvU32
 _gpuGetPcieCfgRegOffset_GB100
 (
-    OBJGPU *pGpu,
     NvU32   hwDefAddr
 )
 {
@@ -862,16 +915,15 @@ _gpuGetPcieCfgRegOffset_GB100
 /*!
  * @brief Get the offset corresponding to hwDefAddr
  *        in Extended Config Space partition
- * 
+ *
  * @param[in] pGpu      GPU object pointer
  * @param[in] hwDefAddr HW defined register address
- * 
+ *
  * @return Offset of the register away from CAP_GRP base address
  */
 static NvU32
 _gpuGetPcieExtCfgRegOffset_GB100
 (
-    OBJGPU *pGpu,
     NvU32   hwDefAddr
 )
 {
@@ -910,6 +962,13 @@ gpuGetIdInfo_GB100(OBJGPU *pGpu)
                 "unable to read NV_PF0_REVISION_ID_AND_CLASS_CODE\n");
         return;
     }
+
+    pGpu->idInfo.PCIProgrammingInterface =
+        GPU_DRF_VAL(_PF0, _REVISION_ID_AND_CLASS_CODE, _PROGRAMMING_INTERFACE, data);
+    pGpu->idInfo.PCISubClass =
+        GPU_DRF_VAL(_PF0, _REVISION_ID_AND_CLASS_CODE, _SUB_CLASS_CODE, data);
+    pGpu->idInfo.PCIBaseClass =
+        GPU_DRF_VAL(_PF0, _REVISION_ID_AND_CLASS_CODE, _BASE_CLASS_CODE, data);
 
     // we only need the FIB and MASK values
     pGpu->idInfo.PCIRevisionID = (data & ~GPU_DRF_SHIFTMASK(NV_PF0_REVISION_ID_AND_CLASS_CODE_PROGRAMMING_INTERFACE)
@@ -970,8 +1029,13 @@ NvBool gpuWaitForBarFirewall_GB100(NvU32 domain, NvU8 bus, NvU8 device, NvU8 fun
 
     while (timeUs < GPU_FSP_BOOT_COMPLETION_TIMEOUT_US)
     {
-        data = osPciReadDword(hPci,
-            NV_PF0_DESIGNATED_VENDOR_SPECIFIC_0_HEADER_2_AND_GENERAL);
+        if (pciReadBusConfigCycle_GB100(hPci, NV_PF0_DESIGNATED_VENDOR_SPECIFIC_0_HEADER_2_AND_GENERAL,
+                                        &data) != NV_OK)
+        {
+            NV_PRINTF(LEVEL_WARNING, "Cannot find BAR firewall capability, falling back to wait for 4 seconds!\n");
+            osDelayUs(GPU_FSP_BOOT_COMPLETION_TIMEOUT_US);
+            return NV_TRUE;
+        }
 
         // Firewall is lowered if 0
         if (DRF_VAL(_PF0_DESIGNATED,
@@ -1009,6 +1073,8 @@ gpuHandleSecFault_GB100
     NV_ASSERT_OK(GPU_BUS_CFG_CYCLE_RD32(pGpu, NV_PF0_DVSEC0_SEC_FAULT_REGISTER_1, &secDebug));
 
     MODS_ARCH_ERROR_PRINTF("NV_PF0_DVSEC0_SEC_FAULT_REGISTER_1:0x%x\n", secDebug);
+    MODS_REPORT_BUS_ERROR(pGpu, MODSDRV_ERROR_SEVERITY_FATAL,
+                          MODSDRV_BUS_ERROR_CODE_SEC_FAULT_REGISTER, 0, secDebug);
     NV_PRINTF(LEVEL_FATAL, "SEC_FAULT lockdown detected. This is fatal. "
                            "RM will now shut down. NV_PF0_DVSEC0_SEC_FAULT_REGISTER_1: 0x%x\n", secDebug);
 
@@ -1016,6 +1082,8 @@ gpuHandleSecFault_GB100
     if (DRF_VAL(_PF0, _DVSEC0_SEC_FAULT_REGISTER_1, field, secDebug) != 0) \
     { \
         MODS_ARCH_ERROR_PRINTF("DVSEC0_SEC_FAULT_REGISTER_1" #field "\n"); \
+        MODS_REPORT_BUS_ERROR(pGpu, MODSDRV_ERROR_SEVERITY_FATAL, \
+                              MODSDRV_BUS_ERROR_CODE_SEC_FAULT_REGISTER, 0, secDebug); \
         NV_PRINTF(LEVEL_FATAL, "SEC_FAULT type: " #field "\n"); \
         nvErrorLog_va((void *)(pGpu), SEC_FAULT_ERROR, \
                       "SEC_FAULT: " #field ); \
@@ -1062,7 +1130,7 @@ gpuHandleSecFault_GB100
     // handleGpuLost first to setGpuDisconnectedProperties so that another reg read does not
     // happen when the notifier is sent below.
     //
-    osHandleGpuLost(pGpu);
+    osHandleGpuLost(pGpu, NV_FALSE);
 
     //
     // Send SEC_FAULT notification. This should tells any MODS test testing for this
@@ -1087,8 +1155,8 @@ gpuIsCCEnabledInHw_GB100
     OBJGPU *pGpu
 )
 {
-    NvU32 val = GPU_REG_RD32(pGpu, NV_PMC_SCRATCH_RESET_2_CC);
-    return FLD_TEST_DRF(_PMC, _SCRATCH_RESET_2_CC, _MODE_ENABLED, _TRUE, val);
+    NvU32 val = GPU_REG_RD32(pGpu, NV_PMC0_PRI_BASE + NV_PMC_ZB_SCRATCH_RESET_2_CC);
+    return FLD_TEST_DRF(_PMC_ZB, _SCRATCH_RESET_2_CC, _MODE_ENABLED, _TRUE, val);
 }
 
 /*!
@@ -1102,12 +1170,12 @@ gpuIsDevModeEnabledInHw_GB100
     OBJGPU *pGpu
 )
 {
-    NvU32 val = GPU_REG_RD32(pGpu, NV_PMC_SCRATCH_RESET_2_CC);
-    return FLD_TEST_DRF(_PMC, _SCRATCH_RESET_2_CC, _DEV_ENABLED, _TRUE, val);
+    NvU32 val = GPU_REG_RD32(pGpu, NV_PMC0_PRI_BASE + NV_PMC_ZB_SCRATCH_RESET_2_CC);
+    return FLD_TEST_DRF(_PMC_ZB, _SCRATCH_RESET_2_CC, _DEV_ENABLED, _TRUE, val);
 }
 
 /*!
- * Check if Nvlink multiGPU mode has been set 
+ * Check if Nvlink multiGPU mode has been set
  *
  * @param[in]  pGpu  GPU object pointer
  */
@@ -1117,9 +1185,9 @@ gpuIsMultiGpuNvleEnabledInHw_GB100
     OBJGPU *pGpu
 )
 {
-    NvU32 data;
-    if ((osReadRegistryDword(pGpu, NV_REG_STR_RM_CC_MULTI_GPU_NVLE_MODE_ENABLED, &data) == NV_OK) &&
-        (data == NV_REG_STR_RM_CC_MULTI_GPU_NVLE_MODE_ENABLED_YES))
+    // NVLink Multi-GPU mode is set when NVLE mode bit is set in HW or CC mode bit is set in HW.
+    if (gpuIsNvleModeEnabledInHw_HAL(pGpu) ||
+        (!RMCFG_FEATURE_MODS_FEATURES && gpuIsCCEnabledInHw_HAL(pGpu)))
     {
         return NV_TRUE;
     }
@@ -1137,7 +1205,706 @@ gpuIsNvleModeEnabledInHw_GB100
     OBJGPU *pGpu
 )
 {
-    NvU32 val = GPU_REG_RD32(pGpu, NV_PMC_SCRATCH_RESET_2_CC);
-    return FLD_TEST_DRF(_PMC, _SCRATCH_RESET_2_CC, _NVLE_MODE_ENABLED, _TRUE, val);
+    NvU32 val = GPU_REG_RD32(pGpu, NV_PMC0_PRI_BASE + NV_PMC_ZB_SCRATCH_RESET_2_CC);
+    return FLD_TEST_DRF(_PMC_ZB, _SCRATCH_RESET_2_CC, _NVLE_MODE_ENABLED, _TRUE, val);
+}
+
+/*
+ * @brief Check if BMSAI bit has been set in the scratch register
+ *
+ * @param[in] pGpu GPU object pointer
+ */
+NvBool
+gpuIsBmsaiEnabledInHw_GB100
+(
+    OBJGPU *pGpu
+)
+{
+    NvU32 val = GPU_REG_RD32(pGpu, NV_PMC0_PRI_BASE + NV_PMC_ZB_SCRATCH_RESET_2_CC);
+    return FLD_TEST_DRF(_PMC_ZB, _SCRATCH_RESET_2_CC, _BMSAI_MODE_ENABLED, _TRUE, val);
+}
+
+/*
+ * @brief Check if the BMSAI-capable bit has been set in the scratch register
+ *
+ * @param[in] pGpu GPU object pointer
+ */
+NvBool
+gpuIsBmsaiCapableInHw_GB100
+(
+    OBJGPU *pGpu
+)
+{
+    NvU32 val = GPU_REG_RD32(pGpu, NV_PMC0_PRI_BASE + NV_PMC_ZB_SCRATCH_RESET_2_CC);
+    return FLD_TEST_DRF(_PMC_ZB, _SCRATCH_RESET_2_CC, _BMSAI_MODE_CAPABLE, _TRUE, val);
+}
+
+
+/*!
+ * @brief Wait before receiving the next message from mailbox
+ *
+ * @param[in]     pGpu     GPU object pointer
+ * @param[in]     pMboxAperture Aperture for accessing mailbox registers
+ * @param[in]     port     MNOC port number [0..3]
+ * @param[in]     pTimeout Timeout for operation
+ * @param[out]    pMsgBuf  Pointer to the message buffer
+ * @param[in/out] pMsgSize Message size in bytes
+ *
+ * @returns NV_OK upon successfully message received
+ */
+NV_STATUS
+gpuMnocMboxSyncRecv_GB100
+(
+    OBJGPU    *pGpu,
+    IoAperture *pMboxAperture,
+    NvU32      port,
+    RMTIMEOUT *pTimeout,
+    void      *pMsgBuf,
+    NvU32     *pMsgSize
+)
+{
+    NV_STATUS status;
+
+    // Wait for new message to be ready
+    status = _gpuMnocMboxPollForMsg_GB100(pGpu, pMboxAperture, port, pTimeout);
+    if (status != NV_OK)
+    {
+        return status;
+    }
+
+    // Read received message
+    return gpuMnocMboxRecv_HAL(pGpu, pMboxAperture, port, pMsgBuf, pMsgSize);
+}
+
+/*!
+ * @brief Send MNOC mailbox message
+ *        This function is used to send MNOC mailbox message
+ *
+ * Send API follows below steps to transmit message-
+ * 1. Polling for the mailbox send port to become ready
+ * 2. Configuring mailbox message size into to mailbox send port INFO register
+ * 3. Transmitting the message, (up to) 4 bytes at a time
+ *    a. Check for mailbox send port buffer overflow
+ * 4. Check for transmit error
+ *
+ * @param[in] pGpu     GPU object pointer
+ * @param[in] pMboxAperture Aperture for accessing mailbox registers
+ * @param[in] port     The mailbox port number [0..3]
+ * @param[in] pMsgBuf  Pointer to the message buffer
+ * @param[in] msgSize  Message size in bytes
+ *
+ * @returns NV_OK upon sending MNOC mailbox message successfully
+ */
+NV_STATUS
+gpuMnocMboxSend_GB100
+(
+    OBJGPU    *pGpu,
+    IoAperture *pMboxAperture,
+    NvU32      port,
+    RMTIMEOUT *pTimeout,
+    void      *pMsgBuf,
+    NvU32      msgSize
+)
+{
+    NvU32 copyDataSize;
+    NvU32 data;
+    NvU32 regVal;
+    NvU32 offset;
+
+    // Sanity check for message and size
+    if ((pMsgBuf == NULL)                         ||
+        (msgSize < gpuMnocMboxMinMessageSize_HAL(pGpu)) ||
+        (msgSize > gpuMnocMboxMaxMessageSize_HAL(pGpu)))
+    {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+
+    // Timeout waiting (polling) for mailbox send port to become ready
+    if (_gpuMnocMboxSendReceiverReady_GB100(pGpu, pMboxAperture, port, pTimeout) != NV_OK)
+    {
+        return NV_ERR_NOT_READY;
+    }
+
+    // Configuring mailbox message size into the mailbox send port INFO register
+    regVal = REG_RD32(pMboxAperture, NV_MNOC_ZB_PRI_MESSAGE_INFO_0_RECEIVEMBOX(port));
+    regVal = FLD_SET_DRF_NUM(_MNOC_ZB_PRI, _MESSAGE_INFO_0_RECEIVEMBOX, _MESSAGE_SIZE,
+                             msgSize, regVal);
+    regVal = FLD_SET_DRF(_MNOC_ZB_PRI, _MESSAGE_INFO_0_RECEIVEMBOX, _MESSAGE_TRIGGER,
+                         _SET, regVal);
+    REG_WR32(pMboxAperture, NV_MNOC_ZB_PRI_MESSAGE_INFO_0_RECEIVEMBOX(port), regVal);
+
+    // Transmitting the message, (up to) 4 bytes at a time
+    offset = 0;
+    while (msgSize > 0)
+    {
+        // Check available credit after every 64 bytes (i.e. 16 dword) transfer
+        if ((offset == NV_ALIGN_UP(offset, 64)) &&
+            _gpuMnocMboxSendCreditCheck_GB100(pGpu, pMboxAperture, port, pTimeout) != NV_OK)
+        {
+            return NV_ERR_TIMEOUT;
+        }
+
+        // Transmitting message
+        data = 0x0;
+        copyDataSize = NV_MIN(sizeof(NvU32), msgSize);
+        portMemCopy(&data, copyDataSize, (NvU8*)((NvU8*)pMsgBuf + offset), copyDataSize);
+        REG_WR32(pMboxAperture, NV_MNOC_ZB_PRI_WDATA_0_RECEIVEMBOX(port), data);
+
+        offset  += copyDataSize;
+        msgSize -= copyDataSize;
+    }
+
+    // Check for transmit error
+    return _gpuMnocMboxSendErrorCheck_GB100(pGpu, pMboxAperture, port);
+}
+
+/*!
+ * @brief Receive MNOC mbox message
+ *        This function is used to receive MNOC mailbox message
+ *
+ * Receive MNOC mailbox API follows below steps
+ * 1. Reading received mailbox message size and sanity check for message size
+ * 2. Receive the whole message, (up to) 4 bytes at a time and copy into the receive buffer
+ *
+ * @param[in]     pGpu     GPU object pointer
+ * @param[in]     pMboxAperture Aperture for accessing mailbox registers
+ * @param[in]     port     The mailbox port number [0..3]
+ * @param[out]    pMsgBuf  Pointer to the message buffer
+ * @param[in/out] pMsgSize Message size in bytes
+ *
+ * @returns NV_OK upon successfully MNOC mbox message received
+ */
+NV_STATUS
+gpuMnocMboxRecv_GB100
+(
+    OBJGPU *pGpu,
+    IoAperture *pMboxAperture,
+    NvU32   port,
+    void   *pMsgBuf,
+    NvU32  *pMsgSize
+)
+{
+    NvU32 regVal;
+    NvU32 offset;
+    NvU32 recvMsgSize;
+    NvU32 copyDataSize;
+
+    // Sanity check for message buffer
+    if (pMsgBuf == NULL)
+    {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+
+    // Sanity check for whether a message is actually available to be received
+    if (!gpuMnocMboxIsMsgAvailable_HAL(pGpu, pMboxAperture, port))
+    {
+        return NV_ERR_NOT_READY;
+    }
+
+    // Reading mailbox message size
+    regVal = REG_RD32(pMboxAperture, NV_MNOC_ZB_PRI_MESSAGE_INFO_0_SENDMBOX(port));
+    recvMsgSize = DRF_VAL(_MNOC_ZB_PRI, _MESSAGE_INFO_0_SENDMBOX, _MESSAGE_SIZE, regVal);
+
+    // Sanity check for received size
+    NV_ASSERT_OR_RETURN(recvMsgSize >= gpuMnocMboxMinMessageSize_HAL(pGpu), NV_ERR_INVALID_STATE);
+    NV_ASSERT_OR_RETURN(recvMsgSize <= gpuMnocMboxMaxMessageSize_HAL(pGpu), NV_ERR_INVALID_STATE);
+
+    // Sanity check for input size
+    if (*pMsgSize < recvMsgSize)
+    {
+        return NV_ERR_INSUFFICIENT_RESOURCES;
+    }
+
+    // Receive the whole message, (up to) 4 bytes at a time
+    offset = 0;
+    while (recvMsgSize > 0)
+    {
+        // Check if there was any error while receiving the message or if _MESSAGE_READY went low
+        regVal = REG_RD32(pMboxAperture, NV_MNOC_ZB_PRI_MESSAGE_INFO_0_SENDMBOX(port));
+
+        if (FLD_TEST_DRF(_MNOC_ZB_PRI, _MESSAGE_INFO_0_SENDMBOX, _ERR, _TRUE, regVal))
+        {
+            return NV_ERR_GENERIC;
+        }
+        if (FLD_TEST_DRF(_MNOC_ZB_PRI, _MESSAGE_INFO_0_SENDMBOX, _MESSAGE_READY, _FALSE, regVal))
+        {
+            NV_PRINTF(LEVEL_ERROR, "AC-DEBUG: message ready went low offset %d msgLeft %d\n", offset, recvMsgSize); 
+            break;
+        }
+
+        // Reading received message from the mailbox receive port
+        regVal = REG_RD32(pMboxAperture, NV_MNOC_ZB_PRI_RDATA_0_SENDMBOX(port));
+        copyDataSize = NV_MIN(sizeof(NvU32), recvMsgSize);
+
+        // Copying mailbox message into receive buffer
+        portMemCopy(((NvU8*)pMsgBuf + offset), copyDataSize,
+                    (NvU8*)&regVal, copyDataSize);
+        offset += copyDataSize;
+        recvMsgSize -= copyDataSize;
+    }
+
+    // Updating how many bytes received
+    *pMsgSize = offset;
+
+    // Check if there was any error while receiving mailbox message
+    if (recvMsgSize > 0)
+    {
+        return NV_ERR_OUT_OF_RANGE;
+    }
+
+    return NV_OK;
+}
+
+/*!
+ * @brief Check if next MNOC mailbox message is available
+ *
+ * @param[in] pGpu     GPU object pointer
+ * @param[in] pMboxAperture Aperture for accessing mailbox registers
+ * @param[in] port     MNOC mailbox port number [0..3]
+ *
+ * @returns   NV_TRUE  New message available
+ *            NV_FALSE New message not available
+ */
+NvBool
+gpuMnocMboxIsMsgAvailable_GB100
+(
+    OBJGPU *pGpu,
+    IoAperture *pMboxAperture,
+    NvU32   port
+)
+{
+    NvU32 regVal;
+
+    regVal = REG_RD32(pMboxAperture, NV_MNOC_ZB_PRI_MESSAGE_INFO_0_SENDMBOX(port));
+
+    return FLD_TEST_DRF(_MNOC_ZB_PRI, _MESSAGE_INFO_0_SENDMBOX, _MESSAGE_READY, _TRUE, regVal);
+}
+
+/*!
+ * @brief Enable MNOC interrupt
+ */
+void
+gpuMnocMboxInterruptEnable_GB100
+(
+    OBJGPU     *pGpu,
+    IoAperture *pMboxAperture,
+    NvU32       port
+)
+{
+    NvU32 regVal;
+
+    // Enable the MNOC mailbox interrupt at source level.
+    regVal = REG_RD32(pMboxAperture, NV_MNOC_ZB_PRI_MESSAGE_INFO_0_SENDMBOX(port));
+    regVal = FLD_SET_DRF(_MNOC_ZB_PRI, _MESSAGE_INFO_0_SENDMBOX, _INTR_ENABLE, _ENABLED, regVal);
+    REG_WR32(pMboxAperture, NV_MNOC_ZB_PRI_MESSAGE_INFO_0_SENDMBOX(port), regVal);
+}
+
+/*!
+ * @brief Disable MNOC interrupt
+ */
+void
+gpuMnocMboxInterruptDisable_GB100
+(
+    OBJGPU     *pGpu,
+    IoAperture *pMboxAperture,
+    NvU32       port
+)
+{
+    NvU32 regVal;
+
+    // Disable the MNOC mailbox interrupt at source level.
+    regVal = REG_RD32(pMboxAperture, NV_MNOC_ZB_PRI_MESSAGE_INFO_0_SENDMBOX(port));
+    regVal = FLD_SET_DRF(_MNOC_ZB_PRI, _MESSAGE_INFO_0_SENDMBOX, _INTR_ENABLE, _DISABLED, regVal);
+    REG_WR32(pMboxAperture, NV_MNOC_ZB_PRI_MESSAGE_INFO_0_SENDMBOX(port), regVal);
+}
+
+/*!
+ * @brief Is mailbox interrupt raised ?
+ */
+NvBool
+gpuMnocMboxInterruptRaised_GB100
+(
+    OBJGPU     *pGpu,
+    IoAperture *pMboxAperture,
+    NvU32       port
+)
+{
+    NvU32 regVal;
+
+    regVal = REG_RD32(pMboxAperture, NV_MNOC_ZB_PRI_MESSAGE_INFO_0_SENDMBOX(port));
+    return FLD_TEST_DRF(_MNOC_ZB_PRI, _MESSAGE_INFO_0_SENDMBOX, _INTR_STATUS, _SET, regVal);
+}
+
+/*!
+ * @brief clear mailbox interrupt
+ */
+void
+gpuMnocMboxInterruptClear_GB100
+(
+    OBJGPU     *pGpu,
+    IoAperture *pMboxAperture,
+    NvU32       port
+)
+{
+    NvU32 regVal;
+
+    regVal = REG_RD32(pMboxAperture, NV_MNOC_ZB_PRI_MESSAGE_INFO_0_SENDMBOX(port));
+    regVal = FLD_SET_DRF(_MNOC_ZB_PRI, _MESSAGE_INFO_0_SENDMBOX, _INTR_STATUS, _W1CLR, regVal);
+    REG_WR32(pMboxAperture, NV_MNOC_ZB_PRI_MESSAGE_INFO_0_SENDMBOX(port), regVal);
+}
+
+/*!
+ * @brief return the minimum transfer size thru MNOC MBOX
+ */
+NvU32
+gpuMnocMboxMinMessageSize_GB100
+(
+    OBJGPU *pGpu
+)
+{
+    return sizeof(NvU32);
+}
+
+/*!
+ * @brief return the maximum transfer size thru MNOC MBOX
+ */
+NvU32
+gpuMnocMboxMaxMessageSize_GB100
+(
+    OBJGPU *pGpu
+)
+{
+    return DRF_MASK(NV_MNOC_ZB_PRI_MESSAGE_INFO_0_SENDMBOX_MESSAGE_SIZE) + 1;
+}
+
+// Used with gpuTimeoutCondWait to wrap the arguments to the timeout condition checks
+typedef struct 
+{
+    IoAperture *pMboxAperture;
+    NvU32       port;
+} MnocWaitArg;
+
+/*!
+ * @brief GpuWaitConditionFunc for MBOX receiver ready
+ *
+ * @param[in] pGpu          GPU object pointer
+ * @param[in] pCondData     Wrapper around the aperture and port
+ *
+ * @returns   NV_TRUE       Receiver is ready
+ */
+NvBool
+_gpuMnocMboxSendReceiverCond
+(
+    OBJGPU *pGpu,
+    void   *pCondData
+)
+{
+    MnocWaitArg *pArg = (MnocWaitArg*) pCondData;
+    NvU32 regVal = REG_RD32(pArg->pMboxAperture, NV_MNOC_ZB_PRI_MESSAGE_INFO_0_RECEIVEMBOX(pArg->port));
+    // Check if receiver is ready for next message
+    return FLD_TEST_DRF(_MNOC_ZB_PRI, _MESSAGE_INFO_0_RECEIVEMBOX, _RECEIVE_READY, _TRUE, regVal);
+}
+
+/*!
+ * @brief Helper function is used to wait until the receiver is ready
+ *
+ * @param[in] pGpu     GPU object pointer
+ * @param[in] pMboxAperture Aperture for accessing mailbox registers
+ * @param[in] port     The mailbox port number [0..3]
+ *
+ * @returns NV_OK when receiver is ready
+ */
+static NV_STATUS
+_gpuMnocMboxSendReceiverReady_GB100
+(
+    OBJGPU     *pGpu,
+    IoAperture *pMboxAperture,
+    NvU32       port,
+    RMTIMEOUT  *pTimeout
+)
+{
+    MnocWaitArg waitArg = {pMboxAperture, port};
+    return gpuTimeoutCondWait(pGpu, _gpuMnocMboxSendReceiverCond, &waitArg, pTimeout);
+}
+
+/*!
+ * @brief GpuWaitConditionFunc for credit available
+ *
+ * @param[in] pGpu          GPU object pointer
+ * @param[in] pCondData     Wrapper around the aperture and port
+ *
+ * @returns   NV_TRUE       Credit is available
+ */
+NvBool
+_gpuMnocMboxSendCreditCond
+(
+    OBJGPU *pGpu,
+    void   *pCondData
+)
+{
+    MnocWaitArg *pArg = (MnocWaitArg*) pCondData;
+    NvU32 regVal = REG_RD32(pArg->pMboxAperture, NV_MNOC_ZB_PRI_MESSAGE_INFO_0_RECEIVEMBOX(pArg->port));
+    return FLD_TEST_DRF(_MNOC_ZB_PRI, _MESSAGE_INFO_0_RECEIVEMBOX, _CREDIT_AVAILABLE, _TRUE, regVal);
+}
+
+/*!
+ * @brief Helper function is used to check the receiver port credit availability
+ *
+ * @param[in] pGpu      GPU object pointer
+ * @param[in] pMboxAperture Aperture for accessing mailbox registers
+ * @param[in] port      The mailbox port number [0..3]
+ *
+ * @returns NV_OK when mailbox send port has send credit
+ */
+static NV_STATUS
+_gpuMnocMboxSendCreditCheck_GB100
+(
+    OBJGPU     *pGpu,
+    IoAperture *pMboxAperture,
+    NvU32       port,
+    RMTIMEOUT  *pTimeout
+)
+{
+    MnocWaitArg waitArg = {pMboxAperture, port};
+    return gpuTimeoutCondWait(pGpu, _gpuMnocMboxSendCreditCond, &waitArg, pTimeout);
+}
+
+/*!
+ * @brief Helper function is used to check message transmit error
+ *
+ * @param[in] pGpu      GPU object pointer
+ * @param[in] pMboxAperture Aperture for accessing mailbox registers
+ * @param[in] port      The mailbox port number [0..3]
+ *
+ * @returns NV_OK upon message successfully sent
+ */
+static NV_STATUS
+_gpuMnocMboxSendErrorCheck_GB100
+(
+    OBJGPU     *pGpu,
+    IoAperture *pMboxAperture,
+    NvU32       port
+)
+{
+    NvU32 regVal;
+
+    regVal = REG_RD32(pMboxAperture, NV_MNOC_ZB_PRI_MESSAGE_INFO_0_RECEIVEMBOX(port));
+
+    // Check if there was any error while sending mailbox message
+    if (FLD_TEST_DRF(_MNOC_ZB_PRI, _MESSAGE_INFO_0_RECEIVEMBOX, _ERR,_TRUE, regVal))
+        return NV_ERR_GENERIC;
+
+    return NV_OK;
+}
+
+/*!
+ * @brief GpuWaitConditionFunc for new MNOC message
+ *
+ * @param[in] pGpu          GPU object pointer
+ * @param[in] pCondData     Wrapper around the aperture and port
+ *
+ * @returns   NV_TRUE       New message ready at mailbox port
+ */
+NvBool
+_gpuMnocMboxPollCond
+(
+    OBJGPU *pGpu,
+    void   *pCondData
+)
+{
+    MnocWaitArg *pArg = (MnocWaitArg*) pCondData;
+    return gpuMnocMboxIsMsgAvailable_HAL(pGpu, pArg->pMboxAperture, pArg->port);
+}
+
+/*!
+ * @brief Poll for new MNOC message
+ *
+ * @param[in] pGpu          GPU object pointer
+ * @param[in] pMboxAperture Aperture for accessing mailbox registers
+ * @param[in] port          MNOC port number [0..3]
+ * @param[in] pTimeout      Timeout for operation
+ *
+ * @returns   NV_OK    New message ready at mailbox port
+ */
+static NV_STATUS
+_gpuMnocMboxPollForMsg_GB100
+(
+    OBJGPU     *pGpu,
+    IoAperture *pMboxAperture,
+    NvU32       port,
+    RMTIMEOUT  *pTimeout
+)
+{
+    MnocWaitArg waitArg = {pMboxAperture, port};
+    return gpuTimeoutCondWait(pGpu, _gpuMnocMboxPollCond, &waitArg, pTimeout);
+}
+
+/*!
+ * @brief Read fuse for display supported status.
+ *        Some chips not marked displayless do not support display
+ */
+NvBool
+gpuFuseSupportsDisplay_GB100
+(
+    OBJGPU *pGpu
+)
+{
+    NvU32 fuseOptDisplay = GPU_REG_RD32(pGpu, gpuGetPrimaryFuseBaseAddr_HAL(pGpu) + NV_FUSE_ZB_STATUS_OPT_DISPLAY);
+    return FLD_TEST_DRF(_FUSE_ZB, _STATUS_OPT_DISPLAY, _DATA, _ENABLE, fuseOptDisplay);
+}
+/*!
+ * Generate uGPU ID data for a GPU.
+ *
+ * @param  [in]  pGpu      OBJGPU pointer
+ * @param  [out] pGidData  data array into which GID should be written
+ * @param  [in]  ugidSize   size of data array
+ * @param  [in]  ugidFlags selects either the SHA-1 or SHA-256 GID
+ * @param  [in]  ugpuId    which uGPU to generate an ID for.
+ *
+ * @return       NV_OK if the GID is generated correctly
+ */
+NV_STATUS
+gpuGenUgidData_GB100
+(
+    OBJGPU *pGpu,
+    NvU8 *pUgidData,
+    NvU32 ugidSize,
+    NvU32 ugidFlags,
+    NvU32 ugpuId
+)
+{
+    if (FLD_TEST_DRF(2080_GPU_CMD, _GPU_GET_GID_FLAGS, _TYPE, _SHA1, ugidFlags) &&
+        GPU_GET_MEMORY_MANAGER(pGpu)->bLocalizedMemorySupported
+        && !IS_MIG_ENABLED(pGpu)
+        )
+    {
+        if ((ugidSize < RM_SHA1_GID_SIZE) || (pUgidData == NULL))
+        {
+            return NV_ERR_INVALID_ARGUMENT;
+        }
+
+        if (ugpuId >= NVOS32_ATTR2_ENABLE_LOCALIZED_MEMORY_UGPU_COUNT)
+        {
+            return NV_ERR_INVALID_INDEX;
+        }
+
+        NvU16 chipId = gpuGetChipId(pGpu);
+        NvU64 pdi64;
+
+        NV_CHECK_OK_OR_RETURN(LEVEL_ERROR, gpuGetPdi_HAL(pGpu, &pdi64));
+
+        NV_CHECK_OK_OR_RETURN(LEVEL_ERROR, nvGenerateUgpuUuid(chipId, ugpuId, pdi64, (NvUuid*)(pUgidData)));
+
+        return NV_OK;
+    }
+
+    return NV_ERR_NOT_SUPPORTED;
+}
+
+/*!
+ * @brief    Reads Pbus SW Scratch register
+ *
+ * @param[in]  pGpu      OBJGPU pointer
+ * @param[in]  idx       Index of Vbios Scratch Register
+ *
+ * @return NvU32    Value stored in Register
+ */
+NvU32
+gpuReadPBusScratch_GB100
+(
+    OBJGPU *pGpu,
+    NvU8 idx
+)
+{
+    return GPU_REG_RD32(pGpu, NV_PBUS0_PRI_BASE + NV_PBUS_ZB_SW_SCRATCH(idx));
+}
+
+/*!
+ *  @brief Get absolute BAR0 address of PMC_BOOT_0.
+ *
+ *  ZB layout: PMC has been relocated; the absolute address is the PMC0
+ *  region base plus the ZB-relative offset.
+ */
+NvU32
+gpuGetPmcBoot0Addr_GB100
+(
+    OBJGPU *pGpu
+)
+{
+    return NV_PMC0_PRI_BASE + NV_PMC_ZB_BOOT_0;
+}
+
+/*!
+* @brief    Writes Pbus SW Scratch register
+*
+* @param[in]  pGpu      OBJGPU pointer
+* @param[in]  idx       Index of Vbios Scratch Register
+* @param[in]  data      Value to write in Register
+*
+* @return Void
+*/
+void
+gpuWritePBusScratch_GB100
+(
+    OBJGPU *pGpu,
+    NvU8 idx,
+    NvU32 data
+)
+{
+    GPU_REG_WR32(pGpu, NV_PBUS0_PRI_BASE + NV_PBUS_ZB_SW_SCRATCH(idx), data);
+}
+
+/*!
+ * @brief: Return base offset of register group
+ *
+ * @param[in]  pGpu          OBJGPU pointer
+ *             regBase       NvU32 value for requested register group
+ * @param[out] offset        NvU32 pointer to return base offset
+ *
+ * @returns NV_OK if the register group is found.
+ */
+NV_STATUS
+gpuGetRegBaseOffset_GB100(OBJGPU *pGpu, NvU32 regBase, NvU32 *pOffset)
+{
+    switch (regBase)
+    {
+        case NV_REG_BASE_USERMODE:
+        {
+            *pOffset = GPU_GET_VREG_OFFSET(pGpu, DRF_BASE(NV_VIRTUAL_FUNCTION));
+            return NV_OK;
+        }
+        case NV_REG_BASE_TIMER:
+        {
+            *pOffset = NV_PTIMER0_PRI_BASE;
+            return NV_OK;
+        }
+        default:
+        {
+            if (!IS_VIRTUAL(pGpu))
+            {
+                if (regBase == NV_REG_BASE_MASTER)
+                {
+                    *pOffset = NV_PMC0_PRI_BASE;
+                    return NV_OK;
+                }
+            }
+            return NV_ERR_NOT_SUPPORTED;
+        }
+    }
+}
+
+NvBool
+gpuWaitForBarFirewallHal_GB100
+(
+    OBJGPU *pGpu,
+    NvU32 domain,
+    NvU8 bus,
+    NvU8 device,
+    NvU8 function,
+    NvU16 devId,
+    NvU16 subsystemId
+)
+{
+    return gpumgrWaitForBarFirewall(domain, bus, device, function, devId, subsystemId);
 }
 

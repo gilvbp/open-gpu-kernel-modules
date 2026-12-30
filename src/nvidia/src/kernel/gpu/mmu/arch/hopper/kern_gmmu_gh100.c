@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -25,7 +25,6 @@
 
 #include "gpu/bus/kern_bus.h"
 #include "gpu/mem_mgr/mem_mgr.h"
-#include "vgpu/vgpu_events.h"
 #include "nv_sriov_defines.h"
 #include "kernel/gpu/intr/intr.h"
 #include "kernel/gpu/gsp/kernel_gsp.h"
@@ -296,46 +295,6 @@ kgmmuTranslatePdePcfFromHw_GH100
     return NV_OK;
 }
 
-/*
- * @brief   Validates fabric base address.
- *
- * @param   pKernelGmmu
- * @param   fabricBaseAddr
- *
- * @returns On success, NV_OK.
- *          On failure, returns NV_ERR_XXX.
- */
-NV_STATUS
-kgmmuValidateFabricBaseAddress_GH100
-(
-    KernelGmmu *pKernelGmmu,
-    NvU64       fabricBaseAddr
-)
-{
-    OBJGPU        *pGpu = ENG_GET_GPU(pKernelGmmu);
-    MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
-    NvU64 fbSizeBytes;
-
-    fbSizeBytes = pMemoryManager->Ram.fbTotalMemSizeMb << 20;
-
-    //
-    // Hopper SKUs will be paired with NVSwitches (Laguna Seca) supporting 2K
-    // mapslots that can cover 512GB each. Make sure that the fabric base
-    // address being used is valid to cover whole frame buffer.
-    //
-
-    // Check if fabric address is aligned to mapslot size.
-    if (fabricBaseAddr & (NVBIT64(39) - 1))
-    {
-        return NV_ERR_INVALID_ARGUMENT;
-    }
-
-    // Align fbSize to mapslot size.
-    fbSizeBytes = RM_ALIGN_UP(fbSizeBytes, NVBIT64(39));
-
-    return NV_OK;
-}
-
 /*!
  * @brief Get the engine ID associated with the Graphics Engine
  */
@@ -474,7 +433,10 @@ kgmmuFaultBufferAllocSharedMemory_GH100
     // On systems with SEV enabled, the fault buffer flush sequence memory should be allocated
     // in unprotected sysmem as GSP will be reading this location to check whether the Replayable buffer is full.
     //
-    flags |= MEMDESC_FLAGS_ALLOC_IN_UNPROTECTED_MEMORY;
+    if (confComputeForceUnprotAlloc(pGpu))
+    {
+        flags |= MEMDESC_FLAGS_ALLOC_IN_UNPROTECTED_MEMORY;
+    }
 
     pClientShadowFaultBuffer = &pKernelGmmu->mmuFaultBuffer[GPU_GFID_PF].clientShadowFaultBuffer[index];
     status = memdescCreate(&pMemDesc, pGpu,
@@ -489,6 +451,16 @@ kgmmuFaultBufferAllocSharedMemory_GH100
     memdescSetPageSize(pMemDesc, AT_GPU, RM_PAGE_SIZE_HUGE);
     memdescTagAlloc(status, NV_FB_ALLOC_RM_INTERNAL_OWNER_UNNAMED_TAG_131, 
                     pMemDesc);
+
+    if (status == NV_ERR_NO_MEMORY)
+    {
+        // TODO: Bug 5299603
+        NV_PRINTF(LEVEL_ERROR, "Allocation failed with big page size, retrying with default page size\n");
+        memdescSetPageSize(pMemDesc, AT_GPU, RM_PAGE_SIZE);
+        memdescTagAlloc(status, NV_FB_ALLOC_RM_INTERNAL_OWNER_UNNAMED_TAG_131,
+                        pMemDesc);
+    }
+
     if (status != NV_OK)
     {
         goto destroy_memdesc;
@@ -542,7 +514,7 @@ kgmmuFaultBufferFreeSharedMemory_GH100
     pMemDesc = pClientShadowFaultBuffer->pFaultBufferSharedMemDesc;
 
     memdescUnmap(pMemDesc,
-                 NV_TRUE, osGetCurrentProcess(),
+                 NV_TRUE,
                  pClientShadowFaultBuffer->pFaultBufferSharedMemoryAddress,
                  pClientShadowFaultBuffer->pFaultBufferSharedMemoryPriv);
 
@@ -943,6 +915,7 @@ kgmmuSignExtendFaultAddress_GH100
             case OOR_ARCH_X86_64:
             case OOR_ARCH_ARM:
             case OOR_ARCH_AARCH64:
+            case OOR_ARCH_RISCV64:
                 *pMmuFaultAddress = (NvU64)(((NvS64)*pMmuFaultAddress << (64 - 57)) >>
                                             (64 - 57));
                 break;

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -23,17 +23,59 @@
 
 /* ------------------------ Includes --------------------------------------- */
 #include "os/os.h"
+
 #include "gpu/subdevice/subdevice.h"
 #include "rmapi/rmapi.h"
 #include "rmapi/rs_utils.h"
 #include "vgpu/rpc.h"
 #include "kernel/gpu/mig_mgr/kernel_mig_manager.h"
 #include "gpu/gpu.h"
+#include "kernel/gpu/perf/kern_perf.h"
+#include "ctrl/ctrl2080/ctrl2080perf.h"
 
 /* ------------------------ Global Variables ------------------------------- */
 /* ------------------------ Static Function Prototypes --------------------- */
 /* ------------------------ Macros ----------------------------------------- */
 /* ------------------------ Public Functions ------------------------------- */
+
+static NvBool
+_kperfIsRatedTdpRequestAuthorized
+(
+    OBJGPU                           *pGpu,
+    RmClient                         *pRmClient,
+    RS_PRIV_LEVEL                     privLevel,
+    NV2080_CTRL_PERF_RATED_TDP_CLIENT client
+)
+{
+    if (rmclientIsAdmin(pRmClient, privLevel))
+    {
+        return NV_TRUE;
+    }
+
+    if (client != NV2080_CTRL_PERF_RATED_TDP_CLIENT_PROFILE)
+    {
+        return NV_FALSE;
+    }
+
+    if (!gpuIsRmProfilingPrivileged(pGpu))
+    {
+        return NV_TRUE;
+    }
+
+    if (osCheckAccess(RS_ACCESS_PERFMON))
+    {
+        return NV_TRUE;
+    }
+
+    if (rmclientIsCapable(pRmClient, NV_RM_CAP_SYS_TRACE_DEVICE) ||
+        rmclientIsCapable(pRmClient, NV_RM_CAP_SYS_PROFILER_DEVICE))
+    {
+        return NV_TRUE;
+    }
+
+    return NV_FALSE;
+}
+
 /*!
  * @brief Retrieving the current requested RATED_TDP action corresponding
  * to the specified client.
@@ -80,12 +122,60 @@ subdeviceCtrlCmdPerfRatedTdpSetControl_KERNEL
         return NV_ERR_INSUFFICIENT_PERMISSIONS;
     }
 
-    if ((!(isAdmin || osCheckAccess(RS_ACCESS_PERFMON))) &&
-        (gpuIsRmProfilingPrivileged(pGpu) && (pControlParams->vPstateType == NV2080_CTRL_PERF_VPSTATE_TURBO_BOOST)))
+    if ((pControlParams->vPstateType == NV2080_CTRL_PERF_VPSTATE_TURBO_BOOST)
+        && !isAdmin && gpuIsRmProfilingPrivileged(pGpu)
+        && !osCheckAccess(RS_ACCESS_PERFMON)
+        && !rmclientIsCapable(pRmClient, NV_RM_CAP_SYS_TRACE_DEVICE)
+        && !rmclientIsCapable(pRmClient, NV_RM_CAP_SYS_PROFILER_DEVICE)
+        )
+
     {
         NV_PRINTF(LEVEL_ERROR,
                 "Non-Privileged clients are not allowed to use Turbo Boost clock controls.\n");
         return NV_ERR_INSUFFICIENT_PERMISSIONS;
+    }
+
+    NV_CHECK_OR_RETURN(LEVEL_INFO,
+        ((pControlParams->client > NV2080_CTRL_PERF_RATED_TDP_CLIENT_RM) &&
+         (pControlParams->client < NV2080_CTRL_PERF_RATED_TDP_CLIENT_NUM_CLIENTS)),
+        NV_ERR_INVALID_ARGUMENT);
+
+    if (!_kperfIsRatedTdpRequestAuthorized(pGpu,
+                                           pRmClient,
+                                           pCallContext->secInfo.privLevel,
+                                           pControlParams->client))
+    {
+        return NV_ERR_INSUFFICIENT_PERMISSIONS;
+    }
+
+    //
+    // Redirect the request to OS layer because
+    // clocks control for GB10Y needs to be handled by OS.
+    //
+    if (IsGB10Y(pGpu))
+    {
+        if (pControlParams->input == NV2080_CTRL_PERF_RATED_TDP_ACTION_DEFAULT)
+        {
+            return osTegraiGpuPerfBoost(pGpu, NV_FALSE, 0, KERNEL_DEVFREQ_BOOST_TYPE_DEFAULT);
+        }
+        else if (pControlParams->input == NV2080_CTRL_PERF_RATED_TDP_ACTION_FORCE_LOCK)
+        {
+            switch (pControlParams->vPstateType)
+            {
+                // lock to FMAX without power profile limitation
+                case NV2080_CTRL_PERF_VPSTATE_TURBO_BOOST:
+                    return osTegraiGpuPerfBoost(pGpu, NV_TRUE, 0, KERNEL_DEVFREQ_BOOST_TYPE_FMAX);
+                // lock to FMAX under current power profile
+                case NV2080_CTRL_PERF_VPSTATE_RATED_TDP:
+                    return osTegraiGpuPerfBoost(pGpu, NV_TRUE, 0, KERNEL_DEVFREQ_BOOST_TYPE_RATED_TDP);
+                default:
+                    return NV_ERR_INVALID_ARGUMENT;
+            }
+        }
+        else
+        {
+            return NV_ERR_INVALID_ARGUMENT;
+        }
     }
 
     //
@@ -200,20 +290,17 @@ subdeviceCtrlCmdPerfSetAuxPowerState_KERNEL
 }
 
 NV_STATUS
-subdeviceCtrlCmdPerfSetPowerstate_KERNEL
+kperfPerfSetPowerstate_KERNEL
 (
-    Subdevice *pSubdevice,
+    OBJGPU     *pGpu,
+    KernelPerf *pKernelPerf,
     NV2080_CTRL_PERF_SET_POWERSTATE_PARAMS *pPowerInfoParams
 )
 {
-    OBJGPU     *pGpu        = GPU_RES_GET_GPU(pSubdevice);
     RM_API     *pRmApi      = GPU_GET_PHYSICAL_RMAPI(pGpu);
-    KernelPerf *pKernelPerf = GPU_GET_KERNEL_PERF(pGpu);
     NV_STATUS   status      = NV_OK;
     NvBool      bSwitchToAC = (pPowerInfoParams->powerStateInfo.powerState ==
                                              NV2080_CTRL_PERF_POWER_SOURCE_AC);
-
-    NV_CHECK_OR_RETURN(LEVEL_INFO, (pKernelPerf != NULL), NV_ERR_NOT_SUPPORTED);
 
     if ((pPowerInfoParams->powerStateInfo.powerState != NV2080_CTRL_PERF_POWER_SOURCE_AC) &&
         (pPowerInfoParams->powerStateInfo.powerState != NV2080_CTRL_PERF_POWER_SOURCE_BATTERY))
@@ -233,8 +320,8 @@ subdeviceCtrlCmdPerfSetPowerstate_KERNEL
 
     // Redirect to Physical RM.
     status = pRmApi->Control(pRmApi,
-                             RES_GET_CLIENT_HANDLE(pSubdevice),
-                             RES_GET_HANDLE(pSubdevice),
+                             pGpu->hInternalClient,
+                             pGpu->hInternalSubdevice,
                              NV2080_CTRL_CMD_PERF_SET_POWERSTATE,
                              pPowerInfoParams,
                              sizeof(*pPowerInfoParams));
@@ -257,4 +344,21 @@ subdeviceCtrlCmdPerfSetPowerstate_KERNEL
 
     return status;
 }
+
+
+NV_STATUS
+subdeviceCtrlCmdPerfSetPowerstate_IMPL
+(
+    Subdevice *pSubdevice,
+    NV2080_CTRL_PERF_SET_POWERSTATE_PARAMS *pPowerInfoParams
+)
+{
+    OBJGPU     *pGpu        = GPU_RES_GET_GPU(pSubdevice);
+    KernelPerf *pKernelPerf = GPU_GET_KERNEL_PERF(pGpu);
+    
+    NV_CHECK_OR_RETURN(LEVEL_INFO, (pKernelPerf != NULL), NV_ERR_NOT_SUPPORTED);
+
+    return kperfPerfSetPowerstate(pGpu, pKernelPerf, pPowerInfoParams);
+}
+
 /* ------------------------- Private Functions ------------------------------ */

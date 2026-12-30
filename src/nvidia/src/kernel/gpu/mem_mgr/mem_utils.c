@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2020-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2020-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -22,6 +22,8 @@
  */
 
 #include "gpu/mem_mgr/mem_mgr.h"
+#include "core/system.h"
+#include "gpu/mem_mgr/carveout_mgr.h"
 #include "gpu/mem_mgr/heap_base.h"
 #include "gpu/mem_mgr/mem_utils.h"
 #include "gpu/mem_mgr/virt_mem_allocator_common.h"
@@ -39,6 +41,7 @@
 #include "gpu/mem_mgr/ce_utils.h"
 
 #include "kernel/gpu/conf_compute/ccsl.h"
+#include "gpu/conf_compute/conf_compute.h"
 
 #include "kernel/gpu/mig_mgr/kernel_mig_manager.h"
 #include "virtualization/hypervisor/hypervisor.h"
@@ -70,7 +73,8 @@ memmgrGetMemTransferType
     KernelBus    *pKernelBus          = GPU_GET_KERNEL_BUS(pGpu);
 
     if ((pDst == NULL || memdescGetAddressSpace(pDst->pMemDesc) == ADDR_SYSMEM) &&
-        (pSrc == NULL || memdescGetAddressSpace(pSrc->pMemDesc) == ADDR_SYSMEM))
+        (pSrc == NULL || memdescGetAddressSpace(pSrc->pMemDesc) == ADDR_SYSMEM) &&
+        !RMCFG_FEATURE_PLATFORM_GSP)
     {
         //
         // If the operation only touches sysmem, use processor copy
@@ -79,7 +83,7 @@ memmgrGetMemTransferType
     }
     else if (flags & TRANSFER_FLAGS_PREFER_CE)
     {
-        if (IS_SIMULATION(pGpu) && pSrc != NULL)
+        if (IS_SIMULATION(pGpu) && pSrc != NULL && !KBUS_BAR0_PRAMIN_DISABLED(pGpu))
         {
             //
             // This is significantly faster on fmodel for S/R (5min vs. 5sec) because of the
@@ -112,7 +116,7 @@ memmgrGetMemTransferType
             !IS_MIG_ENABLED(pGpu)
             )
         {
-            NV_PRINTF(LEVEL_WARNING, "Can't copy using CE, falling back to other methods\n");
+            NV_PRINTF(LEVEL_INFO, "Can't copy using CE, falling back to other methods\n");
         }
     }
     else if (kbusIsBarAccessBlocked(pKernelBus) &&
@@ -157,7 +161,10 @@ _memmgrAllocAndMapSurface
     NV_ASSERT_OR_RETURN(ppMap != NULL, NV_ERR_INVALID_ARGUMENT);
     NV_ASSERT_OR_RETURN(ppPriv != NULL, NV_ERR_INVALID_ARGUMENT);
 
-    flags = MEMDESC_FLAGS_ALLOC_IN_UNPROTECTED_MEMORY;
+    if (confComputeForceUnprotAlloc(pGpu))
+    {
+        flags |= MEMDESC_FLAGS_ALLOC_IN_UNPROTECTED_MEMORY;
+    }
 
     NV_ASSERT_OK_OR_RETURN(
         memdescCreate(ppMemDesc, pGpu, size, RM_PAGE_SIZE, NV_TRUE,
@@ -195,7 +202,7 @@ _memmgrUnmapAndFreeSurface
     void              *pPriv
 )
 {
-    memdescUnmapOld(pMemDesc, NV_TRUE, 0, pMap, pPriv);
+    memdescUnmapOld(pMemDesc, NV_TRUE, pMap, pPriv);
 
     memdescFree(pMemDesc);
     memdescDestroy(pMemDesc);
@@ -417,7 +424,7 @@ _memmgrMemcpyWithGsp
         }
 
         // Be sure to unmap memory before potentially taking cleanup path
-        memdescUnmapOld(pSrc->pMemDesc, NV_TRUE, 0, (void*)pMap, pPriv);
+        memdescUnmapOld(pSrc->pMemDesc, NV_TRUE, (void*)pMap, pPriv);
         NV_ASSERT_OK_OR_GOTO(status, status, failed);
 
         // Source surface in unprotected sysmem
@@ -503,7 +510,7 @@ _memmgrMemcpyWithGsp
         }
 
         // Be sure to unmap memory before potentially taking cleanup path
-        memdescUnmapOld(pDst->pMemDesc, NV_TRUE, 0, (void*)pMap, pPriv);
+        memdescUnmapOld(pDst->pMemDesc, NV_TRUE, (void*)pMap, pPriv);
         NV_ASSERT_OK_OR_GOTO(status, status, failed);
     }
 
@@ -568,7 +575,7 @@ memmgrMemCopyWithTransferType
     MemoryManager    *pMemoryManager,
     TRANSFER_SURFACE *pDstInfo,
     TRANSFER_SURFACE *pSrcInfo,
-    NvU32             size,
+    NvU64             size,
     TRANSFER_TYPE     transferType,
     NvU32             flags
 )
@@ -625,9 +632,6 @@ memmgrMemCopyWithTransferType
 
                 return ceutilsMemcopy(pMemoryManager->pCeUtils, &params);
             }
-            break;
-        case TRANSFER_TYPE_CE_PRI:
-            NV_ASSERT_OR_RETURN(0, NV_ERR_INVALID_STATE);
             break;
         case TRANSFER_TYPE_BAR0:
             NV_ASSERT_OR_RETURN(0, NV_ERR_INVALID_STATE);
@@ -741,9 +745,6 @@ memmgrMemSetWithTransferType
                 return ceutilsMemset(pMemoryManager->pCeUtils, &params);
             }
             break;
-        case TRANSFER_TYPE_CE_PRI:
-            NV_ASSERT_OR_RETURN(0, NV_ERR_INVALID_STATE);
-            break;
         case TRANSFER_TYPE_BAR0:
             NV_PRINTF(LEVEL_ERROR, "BAR0 memset unimplemented\n");
             NV_ASSERT(0);
@@ -806,7 +807,6 @@ memmgrMemWriteWithTransferType
             }
             break;
         case TRANSFER_TYPE_CE:
-        case TRANSFER_TYPE_CE_PRI:
         case TRANSFER_TYPE_BAR0:
             NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
                 _memmgrMemReadOrWriteUsingStagingBuffer(pMemoryManager, pDstInfo, pBuf, size,
@@ -869,7 +869,6 @@ memmgrMemReadWithTransferType
             }
             break;
         case TRANSFER_TYPE_CE:
-        case TRANSFER_TYPE_CE_PRI:
         case TRANSFER_TYPE_BAR0:
             NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
                 _memmgrMemReadOrWriteUsingStagingBuffer(pMemoryManager, pSrcInfo, pBuf, size,
@@ -960,7 +959,6 @@ void memUtilsInitFBAllocInfo
     pFbAllocInfo->comprCovg         = pAllocParams->comprCovg;
     pFbAllocInfo->zcullCovg         = 0;
     pFbAllocInfo->ctagOffset        = pAllocParams->ctagOffset;
-    pFbAllocInfo->bIsKernelAlloc    = NV_FALSE;
     pFbAllocInfo->internalflags     = 0;
     pFbAllocInfo->hClient           = hClient;
     pFbAllocInfo->hDevice           = hDevice;
@@ -1078,7 +1076,7 @@ memmgrMemCopy_IMPL
     MemoryManager    *pMemoryManager,
     TRANSFER_SURFACE *pDstInfo,
     TRANSFER_SURFACE *pSrcInfo,
-    NvU32             size,
+    NvU64             size,
     NvU32             flags
 )
 {
@@ -1169,6 +1167,16 @@ memmgrMemReadOrWriteInBlocks
         {
             NV_ASSERT_OK_OR_RETURN(
                 memdescCreateSubMem(&pSubMemDesc, pMemDesc, pMemDesc->pGpu, offset + baseOffset, copySize));
+
+            if (memdescGetPageSize(pSubMemDesc, AT_GPU) > RM_PAGE_SIZE_HUGE)
+            {
+                //
+                // Downgrade page size if more than 2MB because BAR2
+                // cannot handle massive page sizes in the copy
+                //
+                memdescSetPageSize(pSubMemDesc, AT_GPU, RM_PAGE_SIZE_HUGE);
+            }
+
             tmpSurf.pMemDesc = pSubMemDesc;
             tmpSurf.offset = 0;
         }
@@ -1329,7 +1337,6 @@ memmgrMemBeginTransfer_IMPL
             break;
         case TRANSFER_TYPE_GSP_DMA:
         case TRANSFER_TYPE_CE:
-        case TRANSFER_TYPE_CE_PRI:
         case TRANSFER_TYPE_BAR0:
             if (flags & TRANSFER_FLAGS_SHADOW_ALLOC)
             {
@@ -1384,7 +1391,7 @@ memmgrMemEndTransfer_IMPL
         case TRANSFER_TYPE_PROCESSOR:
             if (flags & TRANSFER_FLAGS_USE_BAR1)
             {
-                memdescUnmap(pMemDesc, NV_TRUE, 0, pTransferInfo->pMapping, pTransferInfo->pMappingPriv);
+                memdescUnmap(pMemDesc, NV_TRUE, pTransferInfo->pMapping, pTransferInfo->pMappingPriv);
             }
             else
             {
@@ -1393,7 +1400,6 @@ memmgrMemEndTransfer_IMPL
             break;
         case TRANSFER_TYPE_GSP_DMA:
         case TRANSFER_TYPE_CE:
-        case TRANSFER_TYPE_CE_PRI:
         case TRANSFER_TYPE_BAR0:
             NV_ASSERT_OK(memmgrMemWrite(pMemoryManager, pTransferInfo, pTransferInfo->pMapping, memSz, flags));
             portMemFree(pTransferInfo->pMapping);
@@ -1531,64 +1537,67 @@ memmgrAllocResources_IMPL
         pFbAllocInfo->retAttr = FLD_SET_DRF(OS32, _ATTR, _LOCATION, _ANY, pFbAllocInfo->retAttr);
     }
 
-    // Fetch RM page size
-    pageSize = memmgrDeterminePageSize(pMemoryManager, pFbAllocInfo->hClient, pFbAllocInfo->size,
-                                       pFbAllocInfo->format, pFbAllocInfo->pageFormat->flags,
-                                       &pFbAllocInfo->retAttr, &pFbAllocInfo->retAttr2);
-    if (!IsAMODEL(pGpu) && pageSize == 0)
+    if (!pGpu->getProperty(pGpu, PDB_PROP_GPU_TEGRA_SOC_NVDISPLAY))
     {
-        status = NV_ERR_INVALID_STATE;
-        NV_PRINTF(LEVEL_ERROR, "memmgrDeterminePageSize failed, status: 0x%x\n", status);
-        goto failed;
-    }
+        // Fetch RM page size
+        pageSize = memmgrDeterminePageSize(pMemoryManager, pFbAllocInfo->hClient, pFbAllocInfo->size,
+                                           pFbAllocInfo->format, pFbAllocInfo->pageFormat->flags,
+                                           &pFbAllocInfo->retAttr, &pFbAllocInfo->retAttr2);
+        if (!IsAMODEL(pGpu) && pageSize == 0)
+        {
+            status = NV_ERR_INVALID_STATE;
+            NV_PRINTF(LEVEL_ERROR, "memmgrDeterminePageSize failed, status: 0x%x\n", status);
+            goto failed;
+        }
 
-    // Fetch memory alignment
-    status = memmgrAllocDetermineAlignment_HAL(pGpu, pMemoryManager, &pFbAllocInfo->size, &pFbAllocInfo->align,
-                                               pFbAllocInfo->alignPad, pFbAllocInfo->pageFormat->flags,
-                                               pFbAllocInfo->retAttr, pFbAllocInfo->retAttr2, 0);
-    if (status != NV_OK)
-    {
-        NV_PRINTF(LEVEL_ERROR, "memmgrAllocDetermineAlignment failed, status: 0x%x\n", status);
-        goto failed;
-    }
+        // Fetch memory alignment
+        status = memmgrAllocDetermineAlignment_HAL(pGpu, pMemoryManager, &pFbAllocInfo->size, &pFbAllocInfo->align,
+                                                   pFbAllocInfo->alignPad, pFbAllocInfo->pageFormat->flags,
+                                                   pFbAllocInfo->retAttr, pFbAllocInfo->retAttr2, 0);
+        if (status != NV_OK)
+        {
+            NV_PRINTF(LEVEL_ERROR, "memmgrAllocDetermineAlignment failed, status: 0x%x\n", status);
+            goto failed;
+        }
 
-    //
-    // Call into HAL to reserve any hardware resources for
-    // the specified memory pVidHeapAlloc->type.
-    // If the alignment was changed due to a HW limitation, and the
-    // flag NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE is set, bad_argument
-    // will be passed back from the HAL
-    //
-    status = memmgrAllocHwResources(pGpu, pMemoryManager, pFbAllocInfo);
-    bAllocedHwRes = NV_TRUE;
-
-    pVidHeapAlloc->attr  = pFbAllocInfo->retAttr;
-    pVidHeapAlloc->attr2 = pFbAllocInfo->retAttr2;
-    pVidHeapAlloc->format = pFbAllocInfo->format;
-    pVidHeapAlloc->comprCovg = pFbAllocInfo->comprCovg;
-    pVidHeapAlloc->zcullCovg = pFbAllocInfo->zcullCovg;
-
-    if (status != NV_OK)
-    {
         //
-        // probably means we passed in a bogus pVidHeapAlloc->type or no tiling resources available
-        // when tiled memory attribute was set to REQUIRED
+        // Call into HAL to reserve any hardware resources for
+        // the specified memory pVidHeapAlloc->type.
+        // If the alignment was changed due to a HW limitation, and the
+        // flag NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE is set, bad_argument
+        // will be passed back from the HAL
         //
-        NV_PRINTF(LEVEL_ERROR, "fbAlloc failure!\n");
-        goto failed;
-    }
+        status = memmgrAllocHwResources(pGpu, pMemoryManager, pFbAllocInfo);
+        bAllocedHwRes = NV_TRUE;
 
-    // call HAL to set resources
-    status = memmgrSetAllocParameters_HAL(pGpu, pMemoryManager, pFbAllocInfo);
+        pVidHeapAlloc->attr  = pFbAllocInfo->retAttr;
+        pVidHeapAlloc->attr2 = pFbAllocInfo->retAttr2;
+        pVidHeapAlloc->format = pFbAllocInfo->format;
+        pVidHeapAlloc->comprCovg = pFbAllocInfo->comprCovg;
+        pVidHeapAlloc->zcullCovg = pFbAllocInfo->zcullCovg;
 
-    if (status != NV_OK)
-    {
-        //
-        // Two possibilties: either some attribute was set to REQUIRED, ran out of resources,
-        // or unaligned address / size was passed down. Free up memory and fail this call.
-        // heapFree will fix up heap pointers.
-        //
-        goto failed;
+        if (status != NV_OK)
+        {
+            //
+            // probably means we passed in a bogus pVidHeapAlloc->type or no tiling resources available
+            // when tiled memory attribute was set to REQUIRED
+            //
+            NV_PRINTF(LEVEL_ERROR, "fbAlloc failure!\n");
+            goto failed;
+        }
+
+        // call HAL to set resources
+        status = memmgrSetAllocParameters_HAL(pGpu, pMemoryManager, pFbAllocInfo);
+
+        if (status != NV_OK)
+        {
+            //
+            // Two possibilties: either some attribute was set to REQUIRED, ran out of resources,
+            // or unaligned address / size was passed down. Free up memory and fail this call.
+            // heapFree will fix up heap pointers.
+            //
+            goto failed;
+        }
     }
 
     //
@@ -1654,6 +1663,41 @@ failed:
     return status;
 }
 
+NvBool
+memUtilsShouldUseScanoutCarveout
+(
+    OBJGPU *pGpu,
+    NvU32   attr2
+)
+{
+    CarveoutMgr *pCarveoutMgr = SYS_GET_CARVEOUT_MGR(SYS_GET_INSTANCE());
+    NvBool bIsSdm = pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_SOC_SDM);
+
+    //
+    // Carveout heap management is handled by the Carveout manager.
+    // So if the carveout manager is not present or the GPU is not attached to it,
+    // do not use the scanout carveout.
+    //
+    if (!pCarveoutMgr || !carveoutmgrIsGpuAttached(pCarveoutMgr, pGpu))
+    {
+        return NV_FALSE;
+    }
+
+    if (bIsSdm && FLD_TEST_DRF(OS32, _ATTR2, _USE_SCANOUT_CARVEOUT, _TRUE, attr2))
+    {
+        return NV_TRUE;
+    }
+
+    if (!FLD_TEST_DRF(OS32, _ATTR2, _ISO, _YES, attr2))
+    {
+        return NV_FALSE;
+    }
+
+    // For MDM, if ISO flag is set, use carveout memory.
+    return bIsSdm ? pGpu->getProperty(pGpu, PDB_PROP_GPU_ALLOC_ISO_SYS_MEM_FROM_CARVEOUT) : NV_TRUE;
+    return NV_FALSE;
+}
+
 /*!
  * @brief This function is used to create a memory descriptor if needed.
  *
@@ -1690,9 +1734,22 @@ memUtilsAllocMemDesc
     {
         NvU64 memDescFlags = MEMDESC_FLAGS_SKIP_RESOURCE_COMPUTE;
 
-        if (FLD_TEST_DRF(OS32, _ATTR2, _USE_EGM, _TRUE, pFbAllocInfo->retAttr2))
+        if (memUtilsShouldUseScanoutCarveout(pGpu, pFbAllocInfo->retAttr2))
         {
-            memDescFlags |= MEMDESC_FLAGS_ALLOC_FROM_EGM;
+            memDescFlags |= MEMDESC_FLAGS_ALLOC_FROM_SCANOUT_CARVEOUT;
+        }
+
+        //
+        // SKIP_IOMMU_MAPPING is honored when NV_VERIF_FEATURES is enabled (MODS builds)
+        // or when RM test-only code is enabled via registry key (rmtest)
+        //
+        if (FLD_TEST_DRF(OS32, _ATTR2, _SKIP_IOMMU_MAPPING, _YES, pFbAllocInfo->retAttr2))
+        {
+            OBJSYS *pSys = SYS_GET_INSTANCE();
+            if (pSys->getProperty(pSys, PDB_PROP_SYS_ENABLE_RM_TEST_ONLY_CODE))
+            {
+                memDescFlags |= MEMDESC_FLAGS_SKIP_IOMMU_MAPPING;
+            }
         }
 
         //
@@ -1770,7 +1827,7 @@ memUtilsMemSetNoBAR2(OBJGPU *pGpu, PMEMORY_DESCRIPTOR pMemDesc, NvU8 value)
             // saving off the location to where the BAR0 window was
             // previously pointing.
             //
-            physAddr = memdescGetPhysAddr(pMemDesc, AT_GPU, 0);
+            physAddr = memdescGetPtePhysAddr(pMemDesc, AT_GPU, 0);
             NV_ASSERT((physAddr & (sizeOfDWord-1)) == 0);
 
             physAddrOrig = kbusGetBAR0WindowVidOffset_HAL(pGpu, pKernelBus);
@@ -1812,7 +1869,7 @@ memUtilsMemSetNoBAR2(OBJGPU *pGpu, PMEMORY_DESCRIPTOR pMemDesc, NvU8 value)
                               (void **)&pMap,
                               &pPriv));
             portMemSet(pMap, value, NvU64_LO32(pMemDesc->Size));
-            memdescUnmapOld(pMemDesc, 1, 0, pMap, pPriv);
+            memdescUnmapOld(pMemDesc, 1, pMap, pPriv);
             break;
 
         default:

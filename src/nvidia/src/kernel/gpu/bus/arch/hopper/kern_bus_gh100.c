@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -22,6 +22,7 @@
  */
 
 #include "core/core.h"
+#include "core/locks.h"
 #include "gpu/gpu.h"
 
 #include <class/cl00fc.h>      // FABRIC_VASPACE_A
@@ -43,12 +44,16 @@
 #include "mem_mgr/mem_multicast_fabric.h"
 
 #include "gpu/gpu_fabric_probe.h"
+
+#include "published/hopper/gh100/hwproject.h"
 #include "published/hopper/gh100/dev_ram.h"
-#include "published/hopper/gh100/pri_nv_xal_ep.h"
-#include "published/hopper/gh100/pri_nv_xal_ep_p2p.h"
+#include "published/hopper/gh100/dev_nv_xal_ep_zb.h"
+#include "published/hopper/gh100/dev_nv_xal_ep_p2p_zb.h"
+#include "published/hopper/gh100/dev_nv_xal_zb_addendum.h"
 #include "published/hopper/gh100/dev_xtl_ep_pcfg_gpu.h"
 #include "published/hopper/gh100/dev_vm.h"
 #include "published/hopper/gh100/dev_mmu.h"
+#include "published/hopper/gh100/dev_fb.h"
 #include "ctrl/ctrl2080/ctrl2080fla.h" // NV2080_CTRL_CMD_FLA_SETUP_INSTANCE_MEM_BLOCK
 
 #include "nvrm_registry.h"
@@ -59,8 +64,117 @@
      PCIE_P2P_WRITE_MAILBOX_SIZE)
 
 // RM reserved memory region is mapped separately as it is not added to the kernel
-#define COHERENT_CPU_MAPPING_RM_RESV_REGION             COHERENT_CPU_MAPPING_REGION_1
+#define COHERENT_CPU_MAPPING_RM_RESV_REGION_START       COHERENT_CPU_MAPPING_REGION_1
 #define COHERENT_CPU_MAPPING_RM_KERNEL_ONLINED_REGION   COHERENT_CPU_MAPPING_REGION_0
+
+#define NV_WPR_BLOCK_GRANULARITY 0x20000ULL
+
+/*!
+ * @brief Bind BAR1 to an invalid instance block
+ *
+ * BMSAI runs with the MMU CC checks disabled, so a BAR left resolvable after
+ * the driver is gone is a direct vidmem window for the untrusted host. GSP-FMC
+ * binds both BARs to an invalid instance block at bring-up
+ * (bmsaiRebindBar_GB100); RM restores that state on teardown. Bug 6801329.
+ *
+ * @param[in] pGpu  OBJGPU pointer
+ *
+ * @returns NV_OK on success.
+ */
+static NV_STATUS
+_kbusBindBar1ToInvalidInstBlk_GH100(OBJGPU *pGpu)
+{
+    RMTIMEOUT timeout;
+    NvU32     temp;
+    NV_STATUS status = NV_OK;
+
+    // LOW must be written first; the write to HIGH triggers the bind.
+    GPU_VREG_WR32(pGpu, NV_VIRTUAL_FUNCTION_PRIV_FUNC_BAR1_BLOCK_LOW_ADDR,
+            DRF_NUM(_VIRTUAL_FUNCTION_PRIV_FUNC, _BAR1_BLOCK_LOW_ADDR, _PTR, 0xfffff) |
+            DRF_DEF(_VIRTUAL_FUNCTION_PRIV_FUNC, _BAR1_BLOCK_LOW_ADDR, _MODE, _VIRTUAL) |
+            DRF_DEF(_VIRTUAL_FUNCTION_PRIV_FUNC, _BAR1_BLOCK_LOW_ADDR, _TARGET, _VID_MEM));
+
+    GPU_VREG_WR32(pGpu, NV_VIRTUAL_FUNCTION_PRIV_FUNC_BAR1_BLOCK_HIGH_ADDR,
+            DRF_NUM(_VIRTUAL_FUNCTION_PRIV_FUNC, _BAR1_BLOCK_HIGH_ADDR, _PTR, 0xffffffff));
+
+    osFlushCpuWriteCombineBuffer();
+
+    gpuSetTimeout(pGpu, GPU_TIMEOUT_DEFAULT, &timeout, 0);
+    do
+    {
+        temp = GPU_VREG_RD32(pGpu, NV_VIRTUAL_FUNCTION_PRIV_FUNC_BAR1_BLOCK_LOW_ADDR);
+
+        if (FLD_TEST_DRF(_VIRTUAL_FUNCTION_PRIV_FUNC, _BAR1_BLOCK_LOW_ADDR, _BAR1_PENDING, _EMPTY, temp) &&
+            FLD_TEST_DRF(_VIRTUAL_FUNCTION_PRIV_FUNC, _BAR1_BLOCK_LOW_ADDR, _BAR1_OUTSTANDING, _FALSE, temp))
+        {
+            break;
+        }
+
+        if (status == NV_ERR_TIMEOUT)
+        {
+            NV_PRINTF(LEVEL_ERROR, "timed out binding BAR1 to the invalid instance block\n");
+            DBG_BREAKPOINT();
+            break;
+        }
+
+        status = gpuCheckTimeout(pGpu, &timeout);
+        osSpinLoop();
+    } while (1);
+
+    return status;
+}
+
+/*!
+ * @brief Bind BAR2 to an invalid instance block
+ *
+ * BAR2 counterpart of _kbusBindBar1ToInvalidInstBlk_GH100. Note the HIGH_ADDR
+ * PTR field is only 19:0 here, unlike BAR1's 31:0.
+ *
+ * @param[in] pGpu  OBJGPU pointer
+ *
+ * @returns NV_OK on success.
+ */
+static NV_STATUS
+_kbusBindBar2ToInvalidInstBlk_GH100(OBJGPU *pGpu)
+{
+    RMTIMEOUT timeout;
+    NvU32     temp;
+    NV_STATUS status = NV_OK;
+
+    GPU_VREG_WR32(pGpu, NV_VIRTUAL_FUNCTION_PRIV_FUNC_BAR2_BLOCK_LOW_ADDR,
+            DRF_NUM(_VIRTUAL_FUNCTION_PRIV_FUNC, _BAR2_BLOCK_LOW_ADDR, _PTR, 0xfffff) |
+            DRF_DEF(_VIRTUAL_FUNCTION_PRIV_FUNC, _BAR2_BLOCK_LOW_ADDR, _MODE, _VIRTUAL) |
+            DRF_DEF(_VIRTUAL_FUNCTION_PRIV_FUNC, _BAR2_BLOCK_LOW_ADDR, _TARGET, _VID_MEM));
+
+    GPU_VREG_WR32(pGpu, NV_VIRTUAL_FUNCTION_PRIV_FUNC_BAR2_BLOCK_HIGH_ADDR,
+            DRF_NUM(_VIRTUAL_FUNCTION_PRIV_FUNC, _BAR2_BLOCK_HIGH_ADDR, _PTR, 0xfffff));
+
+    osFlushCpuWriteCombineBuffer();
+
+    gpuSetTimeout(pGpu, GPU_TIMEOUT_DEFAULT, &timeout, 0);
+    do
+    {
+        temp = GPU_VREG_RD32(pGpu, NV_VIRTUAL_FUNCTION_PRIV_FUNC_BAR2_BLOCK_LOW_ADDR);
+
+        if (FLD_TEST_DRF(_VIRTUAL_FUNCTION_PRIV_FUNC, _BAR2_BLOCK_LOW_ADDR, _BAR2_PENDING, _EMPTY, temp) &&
+            FLD_TEST_DRF(_VIRTUAL_FUNCTION_PRIV_FUNC, _BAR2_BLOCK_LOW_ADDR, _BAR2_OUTSTANDING, _FALSE, temp))
+        {
+            break;
+        }
+
+        if (status == NV_ERR_TIMEOUT)
+        {
+            NV_PRINTF(LEVEL_ERROR, "timed out binding BAR2 to the invalid instance block\n");
+            DBG_BREAKPOINT();
+            break;
+        }
+
+        status = gpuCheckTimeout(pGpu, &timeout);
+        osSpinLoop();
+    } while (1);
+
+    return status;
+}
 
 /*!
  * @brief Tear Down BAR1 Mailbox
@@ -80,6 +194,16 @@ kbusTeardownMailbox_GH100
 )
 {
     NvU32 bar1Block = 0;
+
+    //
+    // Under BMSAI vidmem must stay unreachable from PCIe after unload, so
+    // rebind rather than falling through to physical mode. Bug 6801329.
+    //
+    if (gpuIsBaremetalSecureAiEnabled(pGpu) && !gpuIsCCDevToolsModeEnabled(pGpu))
+    {
+        (void)_kbusBindBar1ToInvalidInstBlk_GH100(pGpu);
+        return;
+    }
 
     // set bar1 mode to physical and vidmem so we don't accidentally corrupt sysmem
     bar1Block = GPU_VREG_RD32(pGpu, NV_VIRTUAL_FUNCTION_PRIV_FUNC_BAR1_BLOCK_LOW_ADDR);
@@ -106,7 +230,7 @@ kbusTeardownMailbox_GH100
 NvU32
 kbusGetP2PWriteMailboxAddressSize_GH100(OBJGPU *pGpu)
 {
-    return DRF_SIZE(NV_XAL_EP_P2P_WMBOX_ADDR_ADDR);
+    return DRF_SIZE(NV_XAL_EP_P2P_ZB_WMBOX_ADDR_ADDR);
 }
 
 /*!
@@ -126,7 +250,8 @@ kbusWriteBAR0WindowBase_GH100
     NvU32      base
 )
 {
-    GPU_FLD_WR_DRF_NUM(pGpu, _XAL_EP, _BAR0_WINDOW, _BASE, base);
+    IoAperture *pXalAperture = kbusGetXalAperture_HAL(pGpu, pKernelBus, XAL_BASE);
+    REG_FLD_WR_DRF_NUM(pXalAperture, _XAL_EP_ZB, _BAR0_WINDOW, _BASE, base);
     return NV_OK;
 }
 
@@ -145,7 +270,8 @@ kbusReadBAR0WindowBase_GH100
     KernelBus *pKernelBus
 )
 {
-    return GPU_REG_RD_DRF(pGpu, _XAL_EP, _BAR0_WINDOW, _BASE);
+    IoAperture *pXalAperture = kbusGetXalAperture_HAL(pGpu, pKernelBus, XAL_BASE);
+    return REG_RD_DRF(pXalAperture, _XAL_EP_ZB, _BAR0_WINDOW, _BASE);
 }
 
 /*!
@@ -165,7 +291,7 @@ kbusValidateBAR0WindowBase_GH100
     NvU32      base
 )
 {
-    return base <= DRF_MASK(NV_XAL_EP_BAR0_WINDOW_BASE);
+    return base <= DRF_MASK(NV_XAL_EP_ZB_BAR0_WINDOW_BASE);
 }
 
 NV_STATUS
@@ -183,16 +309,16 @@ kbusSetBAR0WindowVidOffset_GH100
     }
 
     NV_ASSERT((vidOffset & 0xffff)==0);
-    NV_ASSERT(kbusValidateBAR0WindowBase_HAL(pGpu, pKernelBus, vidOffset >> NV_XAL_EP_BAR0_WINDOW_BASE_SHIFT));
+    NV_ASSERT(kbusValidateBAR0WindowBase_HAL(pGpu, pKernelBus, vidOffset >> NV_XAL_EP_ZB_BAR0_WINDOW_BASE_SHIFT));
 
     //
     // RM initialises cachedBar0WindowVidOffset with 0. Refresh its value with
-    // current NV_XAL_EP_BAR0_WINDOW_BASE.
+    // current NV_XAL_ZB_EP_BAR0_WINDOW_BASE.
     //
     if (pKernelBus->cachedBar0WindowVidOffset == 0)
     {
         pKernelBus->cachedBar0WindowVidOffset = ((NvU64) kbusReadBAR0WindowBase_HAL(pGpu, pKernelBus))
-            << NV_XAL_EP_BAR0_WINDOW_BASE_SHIFT;
+            << NV_XAL_EP_ZB_BAR0_WINDOW_BASE_SHIFT;
     }
 
     // Update only if the new offset is different from the cached value
@@ -222,12 +348,12 @@ kbusGetBAR0WindowVidOffset_GH100
 
     //
     // RM initialises cachedBar0WindowVidOffset with 0. Refresh its value with
-    // current NV_XAL_EP_BAR0_WINDOW_BASE.
+    // current NV_XAL_ZB_EP_BAR0_WINDOW_BASE.
     //
     if (pKernelBus->cachedBar0WindowVidOffset == 0)
     {
         pKernelBus->cachedBar0WindowVidOffset = ((NvU64) kbusReadBAR0WindowBase_HAL(pGpu, pKernelBus))
-            << NV_XAL_EP_BAR0_WINDOW_BASE_SHIFT;
+            << NV_XAL_EP_ZB_BAR0_WINDOW_BASE_SHIFT;
     }
 
     vidOffset = pKernelBus->cachedBar0WindowVidOffset;
@@ -270,7 +396,7 @@ kbusVerifyBar2_GH100
     NvU32             testData         = 0;
     NvU32             temp             = 0;
     NV_ADDRESS_SPACE  testAddrSpace    = ADDR_FBMEM;
-    NvBool            bIsStandaloneTest;
+    NvBool            bIsStandaloneTest = NV_FALSE;
     const NvU32       SAMPLEDATA       = 0xabcdabcd;
     const NvU32       FBSIZETESTED     = 0x10;
     NvU64             bar0TestAddr     = 0;
@@ -317,7 +443,6 @@ kbusVerifyBar2_GH100
             DBG_BREAKPOINT();
             return NV_ERR_INVALID_ARGUMENT;
         }
-        bIsStandaloneTest = NV_FALSE;
         pOffset = pCpuPtrIn;
         pMemDesc = pMemDescIn;
     }
@@ -334,24 +459,25 @@ kbusVerifyBar2_GH100
         {
             memdescCreateExisting(&memDesc, pGpu, size, ADDR_FBMEM, NV_MEMORY_UNCACHED, MEMDESC_FLAGS_NONE);
         }
-        memdescTagAlloc(status, NV_FB_ALLOC_RM_INTERNAL_OWNER_UNNAMED_TAG_95, 
+        bIsStandaloneTest = NV_TRUE;
+        pMemDesc = &memDesc;
+
+        memdescTagAlloc(status, NV_FB_ALLOC_RM_INTERNAL_OWNER_UNNAMED_TAG_95,
                         (&memDesc));
         if (status != NV_OK)
         {
             NV_PRINTF(LEVEL_ERROR,
                       "Could not allocate vidmem to test bar2 with\n");
             DBG_BREAKPOINT();
-            return NV_ERR_GENERIC;
+            goto kbusVerifyBar2_failed;
         }
 
-        bIsStandaloneTest = NV_TRUE;
         pOffset = kbusMapRmAperture_HAL(pGpu, &memDesc);
         if (pOffset == NULL)
         {
             status = NV_ERR_INSUFFICIENT_RESOURCES;
             goto kbusVerifyBar2_failed;
         }
-        pMemDesc = &memDesc;
     }
     testMemoryOffset = memdescGetPhysAddr(pMemDesc, AT_GPU, 0) + offset;
     testMemorySize   = NvU64_LO32(size);
@@ -360,7 +486,7 @@ kbusVerifyBar2_GH100
     if (testAddrSpace != NV_MMU_PTE_APERTURE_VIDEO_MEMORY)
     {
         NV_PRINTF(LEVEL_ERROR,
-            "Test is not supported. NV_XAL_EP_BAR0_WINDOW only supports vidmem\n");
+            "Test is not supported. NV_XAL_EP_ZB_BAR0_WINDOW only supports vidmem\n");
         DBG_BREAKPOINT();
         status = NV_ERR_NOT_SUPPORTED;
         goto kbusVerifyBar2_failed;
@@ -496,10 +622,13 @@ kbusVerifyBar2_GH100
 
     kbusWriteBAR0WindowBase_HAL(pGpu, pKernelBus, NvU64_LO32(testMemoryOffset >> 16));
 
+#if NV_PRINTF_LEVEL_ENABLED(LEVEL_INFO)
+    IoAperture        *pXalAperture = kbusGetXalAperture_HAL(pGpu, pKernelBus, XAL_BASE);
     NV_PRINTF(LEVEL_INFO,
               "bar0Window = 0x%llx, testMemoryOffset = 0x%llx, testAddrSpace = %d, "
-              "_XAL_EP_BAR0_WINDOW = 0x%08x\n", bar0Window, testMemoryOffset,
-              testAddrSpace, GPU_REG_RD32(pGpu, NV_XAL_EP_BAR0_WINDOW));
+              "_XAL_EP_ZB_BAR0_WINDOW = 0x%08x\n", bar0Window, testMemoryOffset,
+              testAddrSpace, REG_RD32(pXalAperture, NV_XAL_EP_ZB_BAR0_WINDOW));
+#endif
 
     temp = (DRF_BASE(NV_PRAMIN) + (NvU32)(testMemoryOffset & 0xffff));
     for(index = 0; index < testMemorySize; index += 4)
@@ -610,6 +739,7 @@ kbusTeardownBar2CpuAperture_GH100
         pKernelBus->virtualBar2[gfid].pPageLevels = NULL;
     }
 
+    kfifoUnmapVfPage(pGpu, GPU_GET_KERNEL_FIFO(pGpu));
     kbusDestroyCpuPointerForBusFlush_HAL(pGpu, pKernelBus);
 
     kbusFlushVirtualBar2_HAL(pGpu, pKernelBus, NV_FALSE, gfid);
@@ -632,6 +762,15 @@ kbusTeardownBar2CpuAperture_GH100
     //
     if (!pGpu->getProperty(pGpu, PDB_PROP_GPU_BROKEN_FB))
     {
+        //
+        // There is no VESA console to preserve on a BMSAI part, and a physical
+        // BAR2 would expose vidmem to the untrusted host. Bug 6801329.
+        //
+        if (gpuIsBaremetalSecureAiEnabled(pGpu) && !gpuIsCCDevToolsModeEnabled(pGpu))
+        {
+            return _kbusBindBar2ToInvalidInstBlk_GH100(pGpu);
+        }
+
         GPU_VREG_FLD_WR_DRF_DEF(pGpu, _VIRTUAL_FUNCTION_PRIV_FUNC, _BAR2_BLOCK_LOW_ADDR, _MODE, _PHYSICAL);
         // bug 1738008: temporary fix to unblock -inst_in_sys argument
         // we tried to correct bar2 unbind sequence but didn't fix the real issue
@@ -772,19 +911,10 @@ kbusSetupP2PDomainAccess_GH100
     PMEMORY_DESCRIPTOR *ppP2PDomMemDesc
 )
 {
+    IoAperture *pXalAperture = kbusGetXalAperture_HAL(pGpu0, pKernelBus0, XAL_P2P_BASE);
     return kbusSetupPeerBarAccess(pGpu0, pGpu1,
-                pGpu0->busInfo.gpuPhysAddr + DRF_BASE(NV_XAL_EP_P2P),
-                DRF_SIZE(NV_XAL_EP_P2P), ppP2PDomMemDesc);
-}
-
-NV_STATUS
-kbusFlushPcieForBar0Doorbell_GH100
-(
-    OBJGPU      *pGpu,
-    KernelBus   *pKernelBus
-)
-{
-    return kbusFlush_HAL(pGpu, pKernelBus, BUS_FLUSH_VIDEO_MEMORY);
+                pGpu0->busInfo.gpuPhysAddr + pXalAperture->baseAddress,
+                DRF_SIZE(NV_XAL_EP_P2P_ZB), ppP2PDomMemDesc);
 }
 
 /*!
@@ -945,6 +1075,45 @@ kbusIsPeerIdValid_GH100
     return kbusIsPeerIdValid_GP100(pGpu, pKernelBus, peerId);
 }
 
+void
+kbusCarveoutWprs_GH100
+(
+    OBJGPU    *pGpu,
+    KernelBus *pKernelBus,
+    NV_RANGE  *pWprRegions
+)
+{
+    NvU32 data;
+    NvU64 start;
+    NvU64 end;
+
+    data = GPU_REG_RD32(pGpu, NV_PFB_PRI_MMU_WPR1_ADDR_LO);
+    data = DRF_VAL(_PFB, _PRI_MMU_WPR1_ADDR_LO, _VAL, data);
+    start = (NvU64)data << NV_PFB_PRI_MMU_WPR1_ADDR_LO_ALIGNMENT;
+
+    data = GPU_REG_RD32(pGpu, NV_PFB_PRI_MMU_WPR1_ADDR_HI);
+    data = DRF_VAL(_PFB, _PRI_MMU_WPR1_ADDR_HI, _VAL, data);
+    end = ((NvU64)data << NV_PFB_PRI_MMU_WPR1_ADDR_HI_ALIGNMENT) + NV_WPR_BLOCK_GRANULARITY;
+
+    if (start != end && end != 0)
+        pWprRegions[0] = rangeMake(start, end - 1);
+    else
+        pWprRegions[0] = NV_RANGE_EMPTY;
+
+    data = GPU_REG_RD32(pGpu, NV_PFB_PRI_MMU_WPR2_ADDR_LO);
+    data = DRF_VAL(_PFB, _PRI_MMU_WPR2_ADDR_LO, _VAL, data);
+    start = (NvU64)data << NV_PFB_PRI_MMU_WPR2_ADDR_LO_ALIGNMENT;
+
+    data = GPU_REG_RD32(pGpu, NV_PFB_PRI_MMU_WPR2_ADDR_HI);
+    data = DRF_VAL(_PFB, _PRI_MMU_WPR2_ADDR_HI, _VAL, data);
+    end = ((NvU64)data << NV_PFB_PRI_MMU_WPR2_ADDR_HI_ALIGNMENT) + NV_WPR_BLOCK_GRANULARITY;
+
+    if (start != end && end != 0)
+        pWprRegions[1] = rangeMake(start, end - 1);
+    else
+        pWprRegions[1] = NV_RANGE_EMPTY;
+}
+
 /*!
  * @brief Create C2C mappings for FB memory
  * When this is called, we should not have any BAR1/BAR2 mappings
@@ -953,6 +1122,7 @@ kbusIsPeerIdValid_GH100
  * @param[in] pKernelBus            Kernel bus pointer
  * @param[in] numaOnlineMemorySize  Size of FB memory to online in
  *                                  kernel as a NUMA node
+ * @param[in] cpuVisibleFbSize      FB size allowed to be accessed by CPU
  * @param[in] bFlush                Flush CPU cache or not
  *
  * @return 'NV_OK' if successful, an RM error code otherwise.
@@ -963,6 +1133,7 @@ kbusCreateCoherentCpuMapping_GH100
     OBJGPU    *pGpu,
     KernelBus *pKernelBus,
     NvU64     numaOnlineMemorySize,
+    NvU64     cpuVisibleFbSize,
     NvBool    bFlush
 )
 {
@@ -971,11 +1142,15 @@ kbusCreateCoherentCpuMapping_GH100
     NV_STATUS           status                     = NV_OK;
     KernelBif          *pKernelBif                 = GPU_GET_KERNEL_BIF(pGpu);
     NvP64               pCpuMapping                = NvP64_NULL;
-    NvU64               fbSize;
     NvU64               busAddrStart[COHERENT_CPU_MAPPING_TOTAL_REGIONS];
     NvU64               busAddrSize[COHERENT_CPU_MAPPING_TOTAL_REGIONS];
     NvU32               i;
     NvU64               memblockSize;
+    NvU64               start;
+    NvU64               end;
+    NV_RANGE            wprRegions[2];
+    NV_RANGE            reservedRegions[COHERENT_CPU_MAPPING_TOTAL_REGIONS - 1];
+    NvU32               numReservedRegions = 0;
     NvU32               cachingMode[COHERENT_CPU_MAPPING_TOTAL_REGIONS];
 
     NV_ASSERT_OR_RETURN(gpuIsSelfHosted(pGpu) && pKernelBif->getProperty(pKernelBif, PDB_PROP_KBIF_IS_C2C_LINK_UP), NV_ERR_INVALID_STATE);
@@ -986,21 +1161,52 @@ kbusCreateCoherentCpuMapping_GH100
     NV_ASSERT_OR_RETURN(listCount(&pKernelBus->virtualBar2[GPU_GFID_PF].usedMapList) == 0,
                         NV_ERR_INVALID_STATE);
 
-    fbSize = (pMemoryManager->Ram.fbTotalMemSizeMb << 20);
+    if (osNumaOnliningEnabled(pGpu->pOsGpuInfo))
+    {
+        NV_ASSERT_OK_OR_RETURN(osNumaMemblockSize(&memblockSize));
+    }
 
-    NV_ASSERT_OK_OR_RETURN(osNumaMemblockSize(&memblockSize));
-
-    pKernelBus->coherentCpuMapping.nrMapping = 2;
-
+    // NUMA region
     pKernelBus->coherentCpuMapping.physAddr[COHERENT_CPU_MAPPING_REGION_0] = pMemoryManager->Ram.fbRegion[0].base;
     pKernelBus->coherentCpuMapping.size[COHERENT_CPU_MAPPING_REGION_0] = numaOnlineMemorySize;
     cachingMode[COHERENT_CPU_MAPPING_REGION_0] = NV_MEMORY_CACHED;
 
-    pKernelBus->coherentCpuMapping.physAddr[COHERENT_CPU_MAPPING_RM_RESV_REGION] =
-        pKernelBus->coherentCpuMapping.physAddr[COHERENT_CPU_MAPPING_REGION_0] +
-        pKernelBus->coherentCpuMapping.size[COHERENT_CPU_MAPPING_REGION_0];
-    pKernelBus->coherentCpuMapping.size[COHERENT_CPU_MAPPING_RM_RESV_REGION] =
-        fbSize - pKernelBus->coherentCpuMapping.size[COHERENT_CPU_MAPPING_REGION_0];
+    pKernelBus->coherentCpuMapping.nrMapping = 1;
+
+    start = pMemoryManager->Ram.fbRegion[0].base + numaOnlineMemorySize;
+    end = pMemoryManager->Ram.fbRegion[0].base + cpuVisibleFbSize;
+
+    // reserved regions
+    if (start != end)
+    {
+        numReservedRegions = 1;
+        reservedRegions[0] = rangeMake(start, end - 1);
+
+        if (!IS_VIRTUAL(pGpu))
+        {
+            // carving out WPRs
+            kbusCarveoutWprs_HAL(pGpu, pKernelBus, wprRegions);
+
+            NV_PRINTF(LEVEL_INFO, "wpr1 0x%llx->0x%llx, wpr2 0x%llx->0x%llx\n",
+                wprRegions[0].lo, wprRegions[0].hi, wprRegions[1].lo, wprRegions[1].hi);
+
+            status = rangesCarveout(
+                reservedRegions, COHERENT_CPU_MAPPING_TOTAL_REGIONS - 1,
+                &numReservedRegions, wprRegions, 2);
+
+            NV_ASSERT_OR_RETURN(status == NV_OK, NV_ERR_GENERIC);
+            NV_ASSERT(numReservedRegions <= COHERENT_CPU_MAPPING_TOTAL_REGIONS - 1);
+        }
+
+        for (i = 0; i < numReservedRegions; ++i)
+        {
+            pKernelBus->coherentCpuMapping.physAddr[pKernelBus->coherentCpuMapping.nrMapping] =
+                reservedRegions[i].lo;
+            pKernelBus->coherentCpuMapping.size[pKernelBus->coherentCpuMapping.nrMapping] =
+                rangeLength(reservedRegions[i]);
+            pKernelBus->coherentCpuMapping.nrMapping++;
+        }
+    }
 
     for (i = COHERENT_CPU_MAPPING_REGION_0; i < pKernelBus->coherentCpuMapping.nrMapping; ++i)
     {
@@ -1017,8 +1223,14 @@ kbusCreateCoherentCpuMapping_GH100
             // For passthrough case, reserved memory guest physical address
             // comes from BAR1 address.
             //
-            busAddrStart[COHERENT_CPU_MAPPING_RM_RESV_REGION] =
-                pKernelMemorySystem->coherentRsvdFbBase;
+            //
+            NvU64 originalBase = busAddrStart[COHERENT_CPU_MAPPING_RM_RESV_REGION_START];
+            NvU64 shiftBase = pKernelMemorySystem->coherentRsvdFbBase;
+
+            for (i = COHERENT_CPU_MAPPING_RM_RESV_REGION_START; i < pKernelBus->coherentCpuMapping.nrMapping; ++i)
+            {
+                busAddrStart[i] = busAddrStart[i] - originalBase + shiftBase;
+            }
         }
 
         //
@@ -1027,11 +1239,17 @@ kbusCreateCoherentCpuMapping_GH100
         // kernel ioremap_wc which actually uses the normal non-cacheable type
         // PROT_NORMAL_NC
         //
-        cachingMode[COHERENT_CPU_MAPPING_RM_RESV_REGION] = NV_MEMORY_WRITECOMBINED;
+        for (i = COHERENT_CPU_MAPPING_RM_RESV_REGION_START; i < pKernelBus->coherentCpuMapping.nrMapping; ++i)
+        {
+            cachingMode[i] = NV_MEMORY_WRITECOMBINED;
+        }
     }
     else
     {
-        cachingMode[COHERENT_CPU_MAPPING_RM_RESV_REGION] = NV_MEMORY_CACHED;
+        for (i = COHERENT_CPU_MAPPING_RM_RESV_REGION_START; i < pKernelBus->coherentCpuMapping.nrMapping; ++i)
+        {
+            cachingMode[i] = NV_MEMORY_CACHED;
+        }
     }
 
     for (i = COHERENT_CPU_MAPPING_REGION_0; i < pKernelBus->coherentCpuMapping.nrMapping; ++i)
@@ -1097,8 +1315,9 @@ kbusVerifyCoherentLink_GH100
     }
 
     memdescCreateExisting(&memDesc, pGpu, size, ADDR_FBMEM, NV_MEMORY_CACHED, MEMDESC_FLAGS_NONE);
+    pMemDesc = &memDesc;
 
-    memdescTagAlloc(status, NV_FB_ALLOC_RM_INTERNAL_OWNER_UNNAMED_TAG_95, 
+    memdescTagAlloc(status, NV_FB_ALLOC_RM_INTERNAL_OWNER_UNNAMED_TAG_95,
                     (&memDesc));
     if (status != NV_OK)
     {
@@ -1115,8 +1334,6 @@ kbusVerifyCoherentLink_GH100
         status = NV_ERR_INSUFFICIENT_RESOURCES;
         goto busVerifyCoherentLink_failed;
     }
-    pMemDesc = &memDesc;
-
     NV_PRINTF_COND(IS_EMULATION(pGpu), LEVEL_ERROR, LEVEL_INFO,
                    "Coherent link test buffer PA: 0x%llx\n",
                    memdescGetPhysAddr(pMemDesc, AT_CPU, 0));
@@ -1127,7 +1344,7 @@ kbusVerifyCoherentLink_GH100
     }
 
     // Ensure the writes are flushed out of the CPU caches.
-    osFlushGpuCoherentCpuCacheRange(pGpu->pOsGpuInfo, (NvUPtr)pOffset, size);
+    kmemsysFlushCoherentCpuCache(pGpu, pKernelMemorySystem, (NvUPtr)pOffset, size);
 
     // L2 invalidate registers are not present in VF BAR0. PF driver should have tested this on host so
     // skipping this on SRIOV guest
@@ -1244,17 +1461,16 @@ kbusMapCoherentCpuMapping_GH100
     RmPhysAddr startAddr    = memdescGetPhysAddr(pMemDesc, FORCE_VMMU_TRANSLATION(pMemDesc, AT_GPU), offset);
     NvU8       i            = 0;
 
-    //
-    // VGPU does not online memory, yet has multiple regions, so we need to use
-    // static mapping for the "onlined" region.
-    //
-    if (!hypervisorIsVgxHyper())
+    // Use osMapSystemMemory if GPU FB is onlined to kernel as a NUMA node OR running on MODS
+    // without static mapping override, else use static mapping.
+    if (osNumaOnliningEnabled(pGpu->pOsGpuInfo) || (RMCFG_FEATURE_MODS_FEATURES &&
+         !pKernelBus->bCoherentFbStaticKernelMapping))
     {
         if (_kbusMemoryIsInFbRegion(pKernelBus, pMemDesc, offset, COHERENT_CPU_MAPPING_RM_KERNEL_ONLINED_REGION))
         {
             return osMapSystemMemory(pMemDesc, offset, length, NV_TRUE, protect, ppAddress, ppPriv);
         }
-        regionIndex = COHERENT_CPU_MAPPING_RM_RESV_REGION;
+        regionIndex = COHERENT_CPU_MAPPING_RM_RESV_REGION_START;
     }
 
     NV_ASSERT_OR_RETURN(memdescGetContiguity(pMemDesc, AT_CPU), NV_ERR_NOT_SUPPORTED);
@@ -1300,23 +1516,22 @@ kbusUnmapCoherentCpuMapping_GH100
     NvP64                pPriv
 )
 {
-    NvU8 regionIndex = COHERENT_CPU_MAPPING_RM_KERNEL_ONLINED_REGION;
-    NvU8 i           = 0;
+    NvU8  regionIndex   = COHERENT_CPU_MAPPING_RM_KERNEL_ONLINED_REGION;
+    NvU8  i             = 0;
 
-    //
-    // VGPU does not online memory, yet has multiple regions, so we need to use
-    // static mapping for the "onlined" region.
-    //
-    if (!hypervisorIsVgxHyper())
+    // Use osMapSystemMemory if GPU FB is onlined to kernel as a NUMA node OR running on MODS
+    // without static mapping override, else use static mapping.
+    if (osNumaOnliningEnabled(pGpu->pOsGpuInfo) || (RMCFG_FEATURE_MODS_FEATURES &&
+         !pKernelBus->bCoherentFbStaticKernelMapping))
     {
         if (_kbusMemoryIsInFbRegion(pKernelBus, pMemDesc, 0, COHERENT_CPU_MAPPING_RM_KERNEL_ONLINED_REGION))
         {
             kbusFlush_HAL(pGpu, GPU_GET_KERNEL_BUS(pGpu), BUS_FLUSH_VIDEO_MEMORY);
-            osUnmapSystemMemory(pMemDesc, NV_TRUE, 0, pAddress, pPriv);
+            osUnmapSystemMemory(pMemDesc, NV_TRUE, pAddress, pPriv);
             kbusFlush_HAL(pGpu, GPU_GET_KERNEL_BUS(pGpu), BUS_FLUSH_VIDEO_MEMORY);
             return;
         }
-        regionIndex = COHERENT_CPU_MAPPING_RM_RESV_REGION;
+        regionIndex = COHERENT_CPU_MAPPING_RM_RESV_REGION_START;
     }
 
     NV_ASSERT_OR_RETURN_VOID(memdescGetContiguity(pMemDesc, AT_CPU));
@@ -1362,8 +1577,16 @@ kbusIsPcieBar1P2PMappingSupported_GH100
     KernelBus *pKernelBus1
 )
 {
-    NvU32   gpuInst0 = gpuGetInstance(pGpu0);
-    NvU32   gpuInst1 = gpuGetInstance(pGpu1);
+    NvU32      gpuInst0   = gpuGetInstance(pGpu0);
+    NvU32      gpuInst1   = gpuGetInstance(pGpu1);
+    KernelBif *pKernelBif = GPU_GET_KERNEL_BIF(pGpu0);
+
+    // Only support if available by default, or if forced by regkey.
+    if ((pKernelBif->pcieP2PType != NV_REG_STR_RM_PCIEP2P_TYPE_BAR1) &&
+        !pKernelBus0->getProperty(pKernelBus0, PDB_PROP_KBUS_SUPPORT_BAR1_P2P_BY_DEFAULT))
+    {
+        return NV_FALSE;
+    }
 
     // Not loopback support
     if (pGpu0 == pGpu1)
@@ -1479,8 +1702,8 @@ _kbusCreateStaticBar1IOMMUMapping
                                            pSrcGpu->busInfo.iovaspaceId));
 
     // To get the peer DMA address of the memory for the GPU was mapped to
-    memdescGetPhysAddrsForGpu(pPeerDmaMemDesc, pSrcGpu,
-                              AT_GPU, 0, 0, 1, &peerDmaAddr);
+    memdescGetPtePhysAddrsForGpu(pPeerDmaMemDesc, pSrcGpu,
+                                 AT_GPU, 0, 0, 1, &peerDmaAddr);
 
     // Check the if it is aligned to max RM_PAGE_SIZE 512M.
     if (!NV_IS_ALIGNED64(peerDmaAddr, RM_PAGE_SIZE_512M))
@@ -1579,8 +1802,8 @@ NV_STATUS kbusGetBar1P2PDmaInfo_GH100
     NV_ASSERT_OR_RETURN(pPeerDmaMemDesc != NULL, NV_ERR_NOT_SUPPORTED);
 
     // Get the peer GPU DMA address for the source GPU
-    memdescGetPhysAddrsForGpu(pPeerDmaMemDesc, pSrcGpu,
-                              AT_GPU, 0, 0, 1, pDmaAddress);
+    memdescGetPtePhysAddrsForGpu(pPeerDmaMemDesc, pSrcGpu,
+                                 AT_GPU, 0, 0, 1, pDmaAddress);
 
     *pDmaSize = memdescGetSize(pPeerDmaMemDesc);
 
@@ -1606,8 +1829,16 @@ kbusHasPcieBar1P2PMapping_GH100
     KernelBus *pKernelBus1
 )
 {
-    return ((pKernelBus0->p2pPcieBar1.busBar1PeerRefcount[gpuGetInstance(pGpu1)] != 0) &&
-            (pKernelBus1->p2pPcieBar1.busBar1PeerRefcount[gpuGetInstance(pGpu0)] != 0));
+    NvU32 gpuInst0 = gpuGetInstance(pGpu0);
+    NvU32 gpuInst1 = gpuGetInstance(pGpu1);
+
+    NV_ASSERT_OR_RETURN(rmGpuLockIsOwner() ||
+                        (rmDeviceGpuLockIsOwner(gpuInst0) &&
+                         rmDeviceGpuLockIsOwner(gpuInst1)),
+                        NV_FALSE);
+
+    return ((pKernelBus0->p2pPcieBar1.busBar1PeerRefcount[gpuInst1] != 0) &&
+            (pKernelBus1->p2pPcieBar1.busBar1PeerRefcount[gpuInst0] != 0));
 }
 
 /*!
@@ -1640,6 +1871,11 @@ kbusCreateP2PMappingForBar1P2P_GH100
     {
         return NV_ERR_NOT_SUPPORTED;
     }
+
+    NV_ASSERT_OR_RETURN(rmGpuLockIsOwner() ||
+                        (rmDeviceGpuLockIsOwner(gpuInst0) &&
+                         rmDeviceGpuLockIsOwner(gpuInst1)),
+                        NV_ERR_INVALID_LOCK_STATE);
 
     if (!kbusIsPcieBar1P2PMappingSupported_HAL(pGpu0, pKernelBus0, pGpu1, pKernelBus1))
     {
@@ -1694,6 +1930,11 @@ kbusRemoveP2PMappingForBar1P2P_GH100
     gpuInst0 = gpuGetInstance(pGpu0);
     gpuInst1 = gpuGetInstance(pGpu1);
 
+    NV_ASSERT_OR_RETURN(rmGpuLockIsOwner() ||
+                        (rmDeviceGpuLockIsOwner(gpuInst0) &&
+                         rmDeviceGpuLockIsOwner(gpuInst1)),
+                        NV_ERR_INVALID_LOCK_STATE);
+
     if ((pKernelBus0->p2pPcieBar1.busBar1PeerRefcount[gpuInst1] == 0) ||
         (pKernelBus1->p2pPcieBar1.busBar1PeerRefcount[gpuInst0] == 0))
     {
@@ -1742,6 +1983,90 @@ _kbusGetC2CP2PPeerId
 )
 {
     NV_STATUS  status       = NV_OK;
+    KernelBif *pKernelBif0  = GPU_GET_KERNEL_BIF(pGpu0);
+    NvU32      peerId       = 0;
+
+    if (c2cPeer == NULL)
+    {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+
+    if (pKernelBif0 == NULL ||
+        kbifIsC2CP2PSupported_HAL(pGpu0, pKernelBif0, pGpu1) == NV_FALSE)
+    {
+        *c2cPeer = BUS_INVALID_PEER;
+        return NV_OK;
+    }
+
+    // Return if a peer ID is already allocated for P2P from pGpu0 to pGpu1
+    peerId = kbusGetPeerId_HAL(pGpu0, pKernelBus0, pGpu1);
+
+    if (peerId != BUS_INVALID_PEER)
+    {
+        status = NV_OK;
+        goto busGetC2CP2PPeerId_end;
+    }
+
+    // Peer ID 0 is used when the GPU is connected to itself through C2C (loopback)
+    if (pGpu0 == pGpu1)
+    {
+        if (pKernelBus0->p2pMapSpecifyId)
+        {
+            peerId = pKernelBus0->p2pMapPeerId;
+        }
+        else
+        {
+            peerId = 0;
+        }
+        goto busReserveC2CP2PPeerId;
+    }
+
+    //
+    // If no peer ID has been assigned yet and peer ID is not passed by the
+    // client, find the first unused peer ID.
+    //
+    if (*c2cPeer == BUS_INVALID_PEER)
+    {
+        peerId = kbusGetUnusedPeerId_HAL(pGpu0, pKernelBus0);
+
+        // If could not find a free peer ID, return error
+        if (peerId == BUS_INVALID_PEER)
+        {
+            NV_PRINTF(LEVEL_ERROR,
+                      "GPU%d: peerID not available for C2C P2P\n",
+                      pGpu0->gpuInstance);
+            return NV_ERR_GENERIC;
+        }
+    }
+    else
+    {
+        peerId = *c2cPeer;
+    }
+
+busReserveC2CP2PPeerId:
+
+    // Reserve the peer ID for C2C use
+    status = kbusReserveP2PPeerIds_HAL(pGpu0, pKernelBus0, NVBIT(peerId));
+
+busGetC2CP2PPeerId_end:
+    if (status == NV_OK)
+    {
+        if (*c2cPeer == BUS_INVALID_PEER)
+        {
+            NV_PRINTF(LEVEL_INFO, "- P2P: Using Default RM mapping for P2P.\n");
+            *c2cPeer = peerId;
+        }
+        else
+        {
+            if (*c2cPeer != peerId)
+            {
+                NV_PRINTF(LEVEL_ERROR, "- P2P: Incorrect PeerId: %d passed down to RM\n",
+                          *c2cPeer);
+                return NV_ERR_INVALID_ARGUMENT;
+            }
+        }
+    }
+
     return status;
 }
 
@@ -1986,10 +2311,11 @@ kbusWriteP2PWmbTag_GH100
     NvU64      p2pWmbTag
 )
 {
+    IoAperture *pXalAperture = kbusGetXalAperture_HAL(pGpu, pKernelBus, XAL_P2P_BASE);
     // See bug 3558208 comment 34 and 50
-    GPU_REG_RD32(pGpu, NV_XAL_EP_P2P_WREQMB_L(remote2Local));
-    GPU_REG_WR32(pGpu, NV_XAL_EP_P2P_WREQMB_L(remote2Local), NvU64_LO32(p2pWmbTag));
-    GPU_REG_WR32(pGpu, NV_XAL_EP_P2P_WREQMB_H(remote2Local), NvU64_HI32(p2pWmbTag));
+    REG_RD32(pXalAperture, NV_XAL_EP_P2P_ZB_WREQMB_L(remote2Local));
+    REG_WR32(pXalAperture, NV_XAL_EP_P2P_ZB_WREQMB_L(remote2Local), NvU64_LO32(p2pWmbTag));
+    REG_WR32(pXalAperture, NV_XAL_EP_P2P_ZB_WREQMB_H(remote2Local), NvU64_HI32(p2pWmbTag));
 }
 
 /*!
@@ -2009,7 +2335,7 @@ kbusDetermineFlaRangeAndAllocate_GH100
     NvU64      size
 )
 {
-    NV_STATUS      status        = NV_OK;
+    NV_STATUS      status = NV_OK;
 
     OBJSYS *pSys = SYS_GET_INSTANCE();
 
@@ -2019,7 +2345,10 @@ kbusDetermineFlaRangeAndAllocate_GH100
         return kbusDetermineFlaRangeAndAllocate_GA100(pGpu, pKernelBus, base, size);
     }
 
-    NV_ASSERT_OK_OR_RETURN(kbusAllocateFlaVaspace_HAL(pGpu, pKernelBus, 0x0, NVBIT64(52)));
+    base = 0x0;
+    size = NVBIT64(52);
+
+    NV_ASSERT_OK_OR_RETURN(kbusAllocateFlaVaspace_HAL(pGpu, pKernelBus, base, size));
 
     return status;
 }
@@ -2048,7 +2377,6 @@ kbusAllocateFlaVaspace_GH100
     KernelGmmu  *pKernelGmmu  = GPU_GET_KERNEL_GMMU(pGpu);
     INST_BLK_INIT_PARAMS pInstblkParams = {0};
     FABRIC_VASPACE *pFabricVAS;
-    RM_API   *pRmApi = rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL);
 
     NV_ASSERT_OR_RETURN(pGpu != NULL, NV_ERR_INVALID_ARGUMENT);
     NV_ASSERT_OR_RETURN(size != 0, NV_ERR_INVALID_ARGUMENT);
@@ -2065,11 +2393,8 @@ kbusAllocateFlaVaspace_GH100
         return kbusAllocateFlaVaspace_GA100(pGpu, pKernelBus, base, size);
     }
 
-    // TODO: Remove allocating legaccy FLA Vaspace once CUDA removes the dependency
-    NV_ASSERT_OK_OR_RETURN(kbusAllocateLegacyFlaVaspace_HAL(pGpu, pKernelBus, base, size));
-
     // Allocate a FABRIC_VASPACE_A object
-    status = vmmCreateVaspace(pVmm, FABRIC_VASPACE_A, pGpu->gpuId, gpumgrGetGpuMask(pGpu),
+    status = vmmCreateVaspace(pVmm, FABRIC_VASPACE_A, pGpu->gpuId, pGpu,
                               base, base + size - 1, 0, 0, NULL, 0,
                               &pGpu->pFabricVAS);
 
@@ -2101,10 +2426,11 @@ kbusAllocateFlaVaspace_GH100
 
     pFabricVAS = dynamicCast(pGpu->pFabricVAS, FABRIC_VASPACE);
 
-    // Instantiate Inst Blk for pFlaVAS
+    // Instantiate Inst Blk for the fabric VAS
     status = kgmmuInstBlkInit(pKernelGmmu,
                                 pKernelBus->flaInfo.pInstblkMemDesc,
-                                pFabricVAS->pGVAS, FIFO_PDB_IDX_BASE,
+                                pFabricVAS->pGVAS, NULL,
+                                FIFO_PDB_IDX_BASE,
                                 &pInstblkParams);
     if (status != NV_OK)
     {
@@ -2173,9 +2499,6 @@ cleanup:
         pGpu->pFabricVAS = NULL;
     }
 
-    // TODO: remove this once legacy FLA VAS support is removed.
-    pRmApi->Free(pRmApi, pKernelBus->flaInfo.hClient, pKernelBus->flaInfo.hClient);
-
     pKernelBus->flaInfo.bFlaAllocated = NV_FALSE;
 
     NV_PRINTF(LEVEL_ERROR, "failed allocating FLA VASpace status=0x%x\n",
@@ -2193,7 +2516,6 @@ kbusDestroyFla_GH100
 {
     OBJSYS *pSys   = SYS_GET_INSTANCE();
     OBJVMM *pVmm   = SYS_GET_VMM(pSys);
-    RM_API   *pRmApi = rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL);
 
     if (pGpu->pFabricVAS != NULL)
     {
@@ -2212,8 +2534,6 @@ kbusDestroyFla_GH100
             vmmDestroyVaspace(pVmm, pGpu->pFabricVAS);
 
             pGpu->pFabricVAS = NULL;
-            // TODO: Remove this once legacy FLA  VAS support is deprecated
-            pRmApi->Free(pRmApi, pKernelBus->flaInfo.hClient, pKernelBus->flaInfo.hClient);
             portMemSet(&pKernelBus->flaInfo, 0, sizeof(pKernelBus->flaInfo));
         }
     }
@@ -2477,6 +2797,79 @@ kbusRestoreBAR1ResizeSize_WAR_BUG_3249028_GH100
 }
 
 /*!
+ * @brief Program BAR2 block registers with the given bind address
+ *
+ * @param[in] pGpu        OBJGPU pointer
+ * @param[in] pKernelBus  KernelBus pointer
+ * @param[in] bindAddress Address to bind BAR2 to
+ *
+ * @returns NV_OK on success, NV_ERR_TIMEOUT on timeout
+ */
+NV_STATUS
+kbusWriteBar2BlockRegisters_GH100
+(
+    OBJGPU    *pGpu,
+    KernelBus *pKernelBus,
+    NvU64      bindAddress
+)
+{
+    NV_STATUS         status = NV_OK;
+    RMTIMEOUT         timeout;
+    NvU32             temp;
+    NvU32             valueLowAddr;
+    NvU32             valueHighAddr;
+
+    valueLowAddr = NvU64_LO32(bindAddress);
+    valueHighAddr = NvU64_HI32(bindAddress);
+    //
+    // For BAR1 and BAR2 binds, NV_VIRTUAL_FUNCTION_PRIV_FUNC_BAR1_BLOCK_LOW_ADDR should be written
+    // first followed with the HIGH. Write to the HIGH register triggers the bind.
+    //
+    GPU_VREG_WR32(pGpu, NV_VIRTUAL_FUNCTION_PRIV_FUNC_BAR2_BLOCK_LOW_ADDR, valueLowAddr);
+    GPU_VREG_WR32(pGpu, NV_VIRTUAL_FUNCTION_PRIV_FUNC_BAR2_BLOCK_HIGH_ADDR, valueHighAddr);
+    osFlushCpuWriteCombineBuffer();
+
+    // Skip the wait if we are in the reset path (GPU most likely in a bad state)
+    if (!IS_VIRTUAL(pGpu) && API_GPU_IN_RESET_SANITY_CHECK(pGpu))
+    {
+        return status;
+    }
+
+    gpuSetTimeout(pGpu, GPU_TIMEOUT_DEFAULT, &timeout, 0);
+    do
+    {
+        //
+        // To avoid deadlocks and non-deterministic virtual address
+        // translation behavior, after writing BAR2_BLOCK to bind BAR2 to a
+        // virtual address space, SW must ensure that the bind has completed
+        // prior to issuing any further BAR2 requests by polling for both
+        // NV_VIRTUAL_FUNCTION_PRIV_FUNC_BAR2_BLOCK_LOW_ADDR_PENDING to return to EMPTY and
+        // NV_VIRTUAL_FUNCTION_PRIV_FUNC_BAR2_BLOCK_LOW_ADDR_OUTSTANDING to return to NV_FALSE.
+        //
+        // BAR2_PENDING indicates a Bar2 bind is waiting to be sent.
+        // BAR2_OUTSTANDING indicates a Bar2 bind is outstanding to FB.
+        //
+        temp = GPU_VREG_RD32(pGpu, NV_VIRTUAL_FUNCTION_PRIV_FUNC_BAR2_BLOCK_LOW_ADDR);
+        if (FLD_TEST_DRF(_VIRTUAL_FUNCTION_PRIV_FUNC, _BAR2_BLOCK_LOW_ADDR, _BAR2_PENDING, _EMPTY, temp) &&
+            FLD_TEST_DRF(_VIRTUAL_FUNCTION_PRIV_FUNC, _BAR2_BLOCK_LOW_ADDR, _BAR2_OUTSTANDING, _FALSE, temp))
+        {
+            status = NV_OK;
+            break;
+        }
+        if (status == NV_ERR_TIMEOUT)
+        {
+            NV_PRINTF(LEVEL_ERROR, "timed out waiting for bar2 binding to complete\n");
+            DBG_BREAKPOINT();
+            break;
+        }
+        status = gpuCheckTimeout(pGpu, &timeout);
+        osSpinLoop();
+    } while (1);
+
+    return status;
+}
+
+/*!
  * @brief Bind BAR2
  *
  * @param[in] pGpu        OBJGPU pointer
@@ -2494,13 +2887,11 @@ kbusBindBar2_GH100
 )
 {
     NvU32             gfid;
-    RMTIMEOUT         timeout;
-    NvU32             temp;
     NvU32             valueLowAddr;
     NvU32             valueHighAddr;
+    NvU64             bindAddress;
     NvU32             instBlkAperture = 0;
     NvU64             instBlkAddr     = 0;
-    NV_STATUS         status          = NV_OK;
     NvBool            bIsModePhysical;
     MEMORY_DESCRIPTOR *pMemDesc;
 
@@ -2542,57 +2933,9 @@ kbusBindBar2_GH100
 
     valueHighAddr = NvU64_HI32(instBlkAddr);
 
-    //
-    // For BAR1 and BAR2 binds, NV_VIRTUAL_FUNCTION_PRIV_FUNC_BAR1_BLOCK_LOW_ADDR should be written
-    // first followed with the HIGH. Write to the HIGH register triggers the bind.
-    //
-    GPU_VREG_WR32(pGpu, NV_VIRTUAL_FUNCTION_PRIV_FUNC_BAR2_BLOCK_LOW_ADDR, valueLowAddr);
-    GPU_VREG_WR32(pGpu, NV_VIRTUAL_FUNCTION_PRIV_FUNC_BAR2_BLOCK_HIGH_ADDR, valueHighAddr);
+    bindAddress = NvU64_BUILD(valueHighAddr, valueLowAddr);
 
-    osFlushCpuWriteCombineBuffer();
-
-    // Skip the wait if we are in the reset path (GPU most likely in a bad state)
-    if (!IS_VIRTUAL(pGpu) && API_GPU_IN_RESET_SANITY_CHECK(pGpu))
-    {
-        return status;
-    }
-
-    gpuSetTimeout(pGpu, GPU_TIMEOUT_DEFAULT, &timeout, 0);
-    do
-    {
-        //
-        // To avoid deadlocks and non-deterministic virtual address
-        // translation behavior, after writing BAR2_BLOCK to bind BAR2 to a
-        // virtual address space, SW must ensure that the bind has completed
-        // prior to issuing any further BAR2 requests by polling for both
-        // NV_VIRTUAL_FUNCTION_PRIV_FUNC_BAR2_BLOCK_LOW_ADDR_PENDING to return to EMPTY and
-        // NV_VIRTUAL_FUNCTION_PRIV_FUNC_BAR2_BLOCK_LOW_ADDR_OUTSTANDING to return to NV_FALSE.
-        //
-        // BAR2_PENDING indicates a Bar2 bind is waiting to be sent.
-        // BAR2_OUTSTANDING indicates a Bar2 bind is outstanding to FB.
-        //
-        temp = GPU_VREG_RD32(pGpu, NV_VIRTUAL_FUNCTION_PRIV_FUNC_BAR2_BLOCK_LOW_ADDR);
-
-        if (FLD_TEST_DRF(_VIRTUAL_FUNCTION_PRIV_FUNC, _BAR2_BLOCK_LOW_ADDR, _BAR2_PENDING, _EMPTY, temp) &&
-            FLD_TEST_DRF(_VIRTUAL_FUNCTION_PRIV_FUNC, _BAR2_BLOCK_LOW_ADDR, _BAR2_OUTSTANDING, _FALSE, temp))
-        {
-            status = NV_OK;
-            break;
-        }
-
-        if (status == NV_ERR_TIMEOUT)
-        {
-            NV_PRINTF(LEVEL_ERROR,
-                      "timed out waiting for bar2 binding to complete\n");
-            DBG_BREAKPOINT();
-            break;
-        }
-
-        status = gpuCheckTimeout(pGpu, &timeout);
-        osSpinLoop();
-    } while (1);
-
-    return status;
+    return kbusWriteBar2BlockRegisters_HAL(pGpu, pKernelBus, bindAddress);
 }
 
 /*!
@@ -2719,20 +3062,195 @@ kbusBar1InstBlkBind_GH100
 NvU32
 kbusGetEccCounts_GH100
 (
-    OBJGPU *pGpu,
+    OBJGPU    *pGpu,
     KernelBus *pKernelBus
 )
 {
     NvU32 regVal;
     NvU32 count = 0;
+    IoAperture *pXalAperture = kbusGetXalAperture_HAL(pGpu, pKernelBus, XAL_BASE);
 
     // PCIE RE ORDER
-    regVal = GPU_REG_RD32(pGpu, NV_XAL_EP_REORDER_ECC_UNCORRECTED_ERR_COUNT);
-    count += DRF_VAL(_XAL_EP, _REORDER_ECC, _UNCORRECTED_ERR_COUNT_UNIQUE, regVal);
+    regVal = REG_RD32(pXalAperture, NV_XAL_EP_ZB_REORDER_ECC_UNCORRECTED_ERR_COUNT);
+    count += DRF_VAL(_XAL_EP_ZB, _REORDER_ECC, _UNCORRECTED_ERR_COUNT_UNIQUE, regVal);
 
     // PCIE P2PREQ
-    regVal = GPU_REG_RD32(pGpu, NV_XAL_EP_P2PREQ_ECC_UNCORRECTED_ERR_COUNT);
-    count += DRF_VAL(_XAL_EP, _P2PREQ_ECC, _UNCORRECTED_ERR_COUNT_UNIQUE, regVal);
+    regVal = REG_RD32(pXalAperture, NV_XAL_EP_ZB_P2PREQ_ECC_UNCORRECTED_ERR_COUNT);
+    count += DRF_VAL(_XAL_EP_ZB, _P2PREQ_ECC, _UNCORRECTED_ERR_COUNT_UNIQUE, regVal);
 
     return count;
+}
+
+/*!
+ * @brief This function issues an XAL-UFLUSH-based sysmembar by writing to
+ * NV_XAL_EP_UFLUSH_FB_FLUSH, which tells HOST unit to flush all outstanding
+ * writes to the GPU from the PCIE path. It guarantees any writes to the FB
+ * before the sysmembar has taken effect on the GPU on the PCIE path.
+ *
+ * Hopper replaces common pending/outstanding bit in memops with a token system.
+ * To trigger a memop, SW issues a read of the register as opposed to write of
+ * the memop. This read would trigger an injection of the memop in HW. Once HW
+ * injects the memop into the pipeline a free running token counter is
+ * incremented. The read return value for this memop would be the value of the
+ * trigger token.
+ *
+ * NOTE: Must be called inside a SLI loop
+ *
+ * @param[in] pGpu        OBJGPU pointer
+ * @param[in] pKernelBus  KernelBus pointer
+ *
+ * @returns NV_STATUS - Status
+ */
+NV_STATUS
+kbusSendSysmembarSingleWithXalUflush_GH100
+(
+    OBJGPU    *pGpu,
+    KernelBus *pKernelBus
+)
+{
+    NV_STATUS    status = NV_OK;
+    NV_STATUS    timeoutStatus = NV_OK;
+    NvU32        cnt = 0;
+    RMTIMEOUT    timeout;
+    NvU32        startToken = 0;
+    NvU32        completedToken = 0;
+    IoAperture   *pXalAperture = kbusGetXalAperture_HAL(pGpu, pKernelBus, XAL_BASE);
+
+    if (API_GPU_IN_RESET_SANITY_CHECK(pGpu) || API_GPU_IN_RECOVERY_SANITY_CHECK(pGpu) ||
+        !API_GPU_ATTACHED_SANITY_CHECK(pGpu))
+    {
+        //
+        // When the GPU is in full chip reset or lost.
+        // We have the same check in busFlush path. But driver can send
+        // sysmembar without going through the flush path.
+        //
+        return NV_OK;
+    }
+
+    //
+    // XXX - This call can take an extended period of time,
+    // or is called near the bottom of the stack,
+    // so reset the timeout until we can address this.
+    //
+    threadStateResetTimeout(pGpu);
+    gpuSetTimeout(pGpu, GPU_TIMEOUT_DEFAULT, &timeout, 0);
+
+    startToken = REG_RD32(pXalAperture, NV_XAL_EP_ZB_UFLUSH_FB_FLUSH);
+    startToken = DRF_VAL( _XAL_EP_ZB, _UFLUSH_FB_FLUSH, _TOKEN, startToken);
+
+    while (((completedToken = REG_RD32(pXalAperture, NV_XAL_EP_ZB_UFLUSH_FB_FLUSH_COMPLETED)) &
+                DRF_SHIFTMASK(NV_XAL_EP_ZB_UFLUSH_FB_FLUSH_COMPLETED_STATUS))
+            == (NvU32)DRF_DEF(_XAL_EP_ZB, _UFLUSH_FB_FLUSH_COMPLETED, _STATUS, _BUSY) )
+    {
+        completedToken = DRF_VAL( _XAL_EP_ZB, _UFLUSH_FB_FLUSH_COMPLETED, _TOKEN, completedToken);
+
+        //
+        // When completedToken > startToken(including the wrapping around case), due to the nature
+        // of unsigned number, the value of "(startToken - completeToken) & tokenMask" will be
+        // at top of token range which will be bigger than NV_XAL_EP_MEMOP_MAX_OUTSTANDING. So it
+        // will break out from the loop.
+        //
+        // The loop will wait only when completedToken in the range of
+        // [startToken-NV_XAL_EP_MEMOP_MAX_OUTSTANDING, startToken].
+        //
+        if (((startToken - completedToken) & DRF_MASK(NV_XAL_EP_ZB_UFLUSH_FB_FLUSH_TOKEN)) > NV_XAL_EP_ZB_MEMOP_MAX_OUTSTANDING)
+        {
+            break;
+        }
+
+        //
+        // If there is a timeout, make sure we check the HW status one last
+        // time, in case our thread is preempted during heavy CPU load, and we
+        // don't get to run again until after the timeout has expired.  (Bug
+        // 467744.)
+        //
+        if (timeoutStatus == NV_ERR_TIMEOUT)
+        {
+#ifdef DEBUG
+            // to aid in debug, probe a normally harmless reg to trigger on
+            REG_RD32(pXalAperture, NV_XAL_EP_ZB_ZEROS);
+#endif
+
+            //
+            // This should not timeout, except for a HW bug.  Famous last words.
+            // On !DEBUG we just keep trucking, it's the best we can do.
+            // We don't want this breakpoint when a debug build is being used by special test
+            // equipment (e.g. ATE) that expects to hit this situation.  Bug 672073
+            //
+            NV_PRINTF(LEVEL_ERROR,
+                      "- timeout error waiting for startToken = 0x%x cnt=%d\n", startToken, cnt);
+
+            DBG_BREAKPOINT_REASON(NV_ERR_FATAL_ERROR);
+            status = NV_ERR_TIMEOUT;
+            break;
+        }
+
+        //
+        // If the GPU is in full chip reset or has fallen off the bus
+        // since the start of the loop, return to avoid hanging forever. In
+        // those cases the flush is meaningless, so just return success.
+        // See bugs 1557278 and 1598019.
+        //
+        NV_ASSERT_OR_RETURN(!API_GPU_IN_RESET_SANITY_CHECK(pGpu), NV_OK);
+        NV_ASSERT_OR_RETURN(API_GPU_ATTACHED_SANITY_CHECK(pGpu), NV_OK);
+
+        timeoutStatus = gpuCheckTimeout(pGpu, &timeout);
+        osSpinLoop();
+        cnt++;
+    }
+
+    return status;
+}
+
+/*!
+ * @brief This function issues an XAL-UFLUSH-based sysmembar, which tells HOST
+ * unit to flush all outstanding writes to the GPU from the PCIE path. It
+ * guarantees any writes to the FB before the sysmembar has taken effect on the
+ * GPU on the PCIE path. See implementation of
+ * kbusSendSysmembarSingleWithXalUflush_GH100 for details.
+ *
+ * @param[in] pGpu        OBJGPU pointer
+ * @param[in] pKernelBus  KernelBus pointer
+ *
+ * @returns NV_STATUS - Status
+ */
+NV_STATUS
+kbusSendSysmembarSingle_GH100
+(
+    OBJGPU    *pGpu,
+    KernelBus *pKernelBus
+)
+{
+    return kbusSendSysmembarSingleWithXalUflush_HAL(pGpu, pKernelBus);
+}
+
+NV_STATUS
+kbusConstructXalApertures_GH100
+(
+    OBJGPU    *pGpu,
+    KernelBus *pKernelBus
+)
+{
+    pKernelBus->xalApertureCount = XAL_BASE_TYPE_COUNT;
+    pKernelBus->xalApertures = portMemAllocNonPaged(XAL_BASE_TYPE_COUNT * sizeof(*pKernelBus->xalApertures));
+    NV_CHECK_OR_RETURN(LEVEL_ERROR, pKernelBus->xalApertures != NULL, NV_ERR_NO_MEMORY);
+    portMemSet(pKernelBus->xalApertures, 0, XAL_BASE_TYPE_COUNT * sizeof(*pKernelBus->xalApertures));
+
+    ioaprtInit(&(pKernelBus->xalApertures[XAL_BASE]), pGpu->pIOApertures[DEVICE_INDEX_GPU],
+                 NV_XAL_BASE_ADDRESS, DRF_SIZE(NV_XAL_EP_ZB));
+    ioaprtInit(&(pKernelBus->xalApertures[XAL_P2P_BASE]), pGpu->pIOApertures[DEVICE_INDEX_GPU],
+                 NV_XAL_P2P_BASE_ADDRESS, DRF_SIZE(NV_XAL_EP_P2P_ZB));
+    return NV_OK;
+}
+
+IoAperture*
+kbusGetXalAperture_GH100
+(
+    OBJGPU *pGpu,
+    KernelBus *pKernelBus,
+    XAL_BASE_TYPE baseType
+)
+{
+    NV_ASSERT_OR_RETURN((NvU32)baseType < pKernelBus->xalApertureCount, NULL);
+    return &(pKernelBus->xalApertures[baseType]);
 }

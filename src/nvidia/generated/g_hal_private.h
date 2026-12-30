@@ -5,7 +5,7 @@
 // Profile:  shipping-gpus-openrm
 // Template: templates/gt_hal_private.h
 //
-// Chips:    TU10X, GA100, GA102, GA103, GA104, GA106, GA107, AD102, AD103, AD104, AD106, AD107, GH10X, GB100, GB102, GB10B, GB110, GB112, GB202, GB203, GB205, GB206, GB207, GB20B
+// Chips:    TU10X, GA100, GA102, GA103, GA104, GA106, GA107, AD10X, GH10X, GB10X, GB202, GB203, GB205, GB206, GB207, GB20B, GB20C, GR10X, T23XD, T26XD
 //
 
 //
@@ -30,6 +30,9 @@
 #  define RMCFG_HAL_SETUP_GH10X          1
 #  define RMCFG_HAL_SETUP_GB10X          1
 #  define RMCFG_HAL_SETUP_GB20X          1
+#  define RMCFG_HAL_SETUP_GR10X          1
+#  define RMCFG_HAL_SETUP_T23XD          1
+#  define RMCFG_HAL_SETUP_T26XD          1
 #endif   // RMCFG_HAL_SETUP_ALL
 
 //
@@ -69,6 +72,7 @@
 #  define RMCFG_HAL_SETUP_GB100          1
 #  define RMCFG_HAL_SETUP_GB102          1
 #  define RMCFG_HAL_SETUP_GB10B          1
+#  define RMCFG_HAL_SETUP_GB10C          1
 #  define RMCFG_HAL_SETUP_GB110          1
 #  define RMCFG_HAL_SETUP_GB112          1
 #endif // GB10X
@@ -80,7 +84,22 @@
 #  define RMCFG_HAL_SETUP_GB206          1
 #  define RMCFG_HAL_SETUP_GB207          1
 #  define RMCFG_HAL_SETUP_GB20B          1
+#  define RMCFG_HAL_SETUP_GB20C          1
 #endif // GB20X
+
+#if defined(RMCFG_HAL_SETUP_GR10X)
+#  define RMCFG_HAL_SETUP_GR100          1
+#  define RMCFG_HAL_SETUP_GR102          1
+#endif // GR10X
+
+#if defined(RMCFG_HAL_SETUP_T23XD)
+#  define RMCFG_HAL_SETUP_T234D          1
+#  define RMCFG_HAL_SETUP_T238D          1
+#endif // T23XD
+
+#if defined(RMCFG_HAL_SETUP_T26XD)
+#  define RMCFG_HAL_SETUP_T264D          1
+#endif // T26XD
 
 #endif  // RMCFG_ENGINE_SETUP
 
@@ -416,6 +435,22 @@ NV_STATUS registerHalModule_GB10B(void)
 
 #endif  // GB10X or GB10B
 
+#if defined(RMCFG_HAL_SETUP_GB10C)
+
+static const HAL_IFACE_SETUP halIface_GB10C = {
+
+    rpcHalIfacesSetup_GB10C,
+    rpcstructurecopyHalIfacesSetup_GB10C,
+
+};
+
+NV_STATUS registerHalModule_GB10C(void)
+{
+    return registerHalModule(HAL_IMPL_GB10C, &halIface_GB10C);
+}
+
+#endif  // GB10X or GB10C
+
 #if defined(RMCFG_HAL_SETUP_GB110)
 
 static const HAL_IFACE_SETUP halIface_GB110 = {
@@ -543,6 +578,102 @@ NV_STATUS registerHalModule_GB20B(void)
 }
 
 #endif  // GB20X or GB20B
+
+#if defined(RMCFG_HAL_SETUP_GB20C)
+
+static const HAL_IFACE_SETUP halIface_GB20C = {
+
+    rpcHalIfacesSetup_GB20C,
+    rpcstructurecopyHalIfacesSetup_GB20C,
+
+};
+
+NV_STATUS registerHalModule_GB20C(void)
+{
+    return registerHalModule(HAL_IMPL_GB20C, &halIface_GB20C);
+}
+
+#endif  // GB20X or GB20C
+
+#if defined(RMCFG_HAL_SETUP_GR100)
+
+static const HAL_IFACE_SETUP halIface_GR100 = {
+
+    rpcHalIfacesSetup_GR100,
+    rpcstructurecopyHalIfacesSetup_GR100,
+
+};
+
+NV_STATUS registerHalModule_GR100(void)
+{
+    return registerHalModule(HAL_IMPL_GR100, &halIface_GR100);
+}
+
+#endif  // GR10X or GR100
+
+#if defined(RMCFG_HAL_SETUP_GR102)
+
+static const HAL_IFACE_SETUP halIface_GR102 = {
+
+    rpcHalIfacesSetup_GR102,
+    rpcstructurecopyHalIfacesSetup_GR102,
+
+};
+
+NV_STATUS registerHalModule_GR102(void)
+{
+    return registerHalModule(HAL_IMPL_GR102, &halIface_GR102);
+}
+
+#endif  // GR10X or GR102
+
+#if defined(RMCFG_HAL_SETUP_T234D)
+
+static const HAL_IFACE_SETUP halIface_T234D = {
+
+    rpcHalIfacesSetup_T234D,
+    rpcstructurecopyHalIfacesSetup_T234D,
+
+};
+
+NV_STATUS registerHalModule_T234D(void)
+{
+    return registerHalModule(HAL_IMPL_T234D, &halIface_T234D);
+}
+
+#endif  // T23XD or T234D
+
+#if defined(RMCFG_HAL_SETUP_T238D)
+
+static const HAL_IFACE_SETUP halIface_T238D = {
+
+    rpcHalIfacesSetup_T238D,
+    rpcstructurecopyHalIfacesSetup_T238D,
+
+};
+
+NV_STATUS registerHalModule_T238D(void)
+{
+    return registerHalModule(HAL_IMPL_T238D, &halIface_T238D);
+}
+
+#endif  // T23XD or T238D
+
+#if defined(RMCFG_HAL_SETUP_T264D)
+
+static const HAL_IFACE_SETUP halIface_T264D = {
+
+    rpcHalIfacesSetup_T264D,
+    rpcstructurecopyHalIfacesSetup_T264D,
+
+};
+
+NV_STATUS registerHalModule_T264D(void)
+{
+    return registerHalModule(HAL_IMPL_T264D, &halIface_T264D);
+}
+
+#endif  // T26XD or T264D
 
 
 

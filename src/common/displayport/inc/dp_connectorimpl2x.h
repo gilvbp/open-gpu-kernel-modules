@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -33,60 +33,65 @@
 
 #include "dp_connector.h"
 #include "ctrl/ctrl0073/ctrl0073dp.h"
+#include "dp_hashmap.h"
 
 namespace DisplayPort
 {
     struct ConnectorImpl2x : public ConnectorImpl
     {
-        virtual void configInit();
-        virtual void populateAllDpConfigs();
-        virtual LinkRates* importDpLinkRates();
-        virtual LinkConfiguration getMaxLinkConfig();
+        void configInit() override;
+        void populateAllDpConfigs() override;
+        LinkRates* importDpLinkRates() override;
+        LinkConfiguration getMaxLinkConfig() override;
 
-        virtual bool train(const LinkConfiguration & lConfig, bool force,
-                           LinkTrainingType trainType = NORMAL_LINK_TRAINING);
+        bool train(const LinkConfiguration & lConfig, bool force,
+                   LinkTrainingType trainType = NORMAL_LINK_TRAINING,
+                   bool bAllowFullFallback = false) override;
 
-        virtual bool allocateTimeslice(GroupImpl * targetGroup);
-        virtual bool checkIsModePossibleMST(GroupImpl * group);
-        virtual bool compoundQueryAttachMSTGeneric(Group * target,
-                                                   const DpModesetParams &modesetParams,       // Modeset info
-                                                   CompoundQueryAttachMSTInfo * info,          // local info with updates for DSC
-                                                   DscParams *pDscParams = NULL,               // DSC parameters
-                                                   DP_IMP_ERROR *pErrorCode = NULL);           // Error Status code
+        bool allocateTimeslice(GroupImpl * targetGroup) override;
+        bool checkIsModePossibleMST(GroupImpl * group) override;
+        void beginCompoundQuery(const bool bForceEnableFEC = false) override;
+        bool compoundQueryAttachMSTGeneric(Group * target,
+                                           const DpModesetParams &modesetParams,       // Modeset info
+                                           CompoundQueryAttachMSTInfo * info,          // local info with updates for DSC
+                                           DscParams *pDscParams = NULL,               // DSC parameters
+                                           DP_IMP_ERROR *pErrorCode = NULL) override;  // Error Status code
 
-        virtual bool notifyAttachBegin(Group *target, const DpModesetParams &modesetParams);
+        bool notifyAttachBegin(Group *target, const DpModesetParams &modesetParams) override;
 
-        virtual void notifyAttachEnd(bool modesetCancelled);
-        virtual void notifyDetachBegin(Group *target);
-        virtual void notifyDetachEnd(bool bKeepOdAlive);
+        void notifyAttachEnd(bool modesetCancelled) override;
+        void notifyDetachBegin(Group *target) override;
+        void notifyDetachEnd(bool bKeepOdAlive,  bool bKeepLinkOn = false) override;
 
-        virtual bool beforeAddStream(GroupImpl * group, bool test = false, bool forFlushMode = false);
-        virtual void afterAddStream(GroupImpl * group);
-        virtual void beforeDeleteStream(GroupImpl * group, bool forFlushMode);
-        virtual void afterDeleteStream(GroupImpl * group);
-        virtual bool willLinkSupportModeSST(const LinkConfiguration &linkConfig, const ModesetInfo &modesetInfo,
-                                            const DscParams *pDscParams = NULL);
+        bool beforeAddStream(GroupImpl * group, bool test = false, bool forFlushMode = false) override;
+        void afterAddStream(GroupImpl * group) override;
+        void beforeDeleteStream(GroupImpl * group, bool forFlushMode) override;
+        void afterDeleteStream(GroupImpl * group) override;
+        bool willLinkSupportModeSST(const LinkConfiguration &linkConfig, const ModesetInfo &modesetInfo,
+                                    const DscParams *pDscParams = NULL) override;
 
         bool willLinkSupportMode(const LinkConfiguration &linkConfig, const ModesetInfo &modesetInfo,
                                  NvU32 headIndex = 0, Watermark *watermark = NULL, const DscParams *pDscParams = NULL);
-        virtual bool getValidLowestLinkConfig(LinkConfiguration &lConfig, LinkConfiguration &lowestSelected,
-                                              ModesetInfo queryModesetInfo, const DscParams *pDscParams = NULL);
+        bool getValidLowestLinkConfig(LinkConfiguration &lConfig, LinkConfiguration &lowestSelected,
+                                      ModesetInfo queryModesetInfo, const DscParams *pDscParams = NULL) override;
 
-        virtual bool handlePhyPatternRequest();
-        virtual bool handleTestLinkTrainRequest();
+        bool handlePhyPatternRequest() override;
+        bool handleTestLinkTrainRequest() override;
 
         ConnectorImpl2x(MainLink * main, AuxBus * auxBus, Timer * timer, Connector::EventSink * sink);
 
-        bool validateLinkConfiguration(const LinkConfiguration & lConfig);
-        bool enableFlush();
-        void disableFlush(bool test = false);
+        bool validateLinkConfiguration(const LinkConfiguration & lConfig) override;
+        bool enableFlush() override;
+        void disableFlush(bool test = false) override;
         // "data" is an array of NV0073_CTRL_MAX_LANES unsigned ints
-        virtual bool getDp2xLaneConfig(NvU32 *numLanes, NvU32 *data);
-        virtual bool setDp2xLaneConfig(NvU32 numLanes, NvU32 *data);
+        bool getDp2xLaneConfig(NvU32 *numLanes, NvU32 *data) override;
+        bool setDp2xLaneConfig(NvU32 numLanes, NvU32 *data) override;
         void applyDP2xRegkeyOverrides();
-        virtual void applyOuiWARs();
-        virtual void handleEdidWARs(Edid &edid, DiscoveryManager::Device &device);
-        virtual void applyTimeslotWAR(unsigned &slot_count);
+        void applyOuiWARs() override;
+        void handleEdidWARs(Edid &edid, DiscoveryManager::Device &device) override;
+        void applyTimeslotWAR(unsigned &slot_count) override;
+
+        bool avoidHeadShutdownForLinkConfig(const LinkConfiguration &targetLc) override;
 
         bool    bSupportUHBR2_50;               // Support UHBR2.5 for internal testing.
         bool    bSupportUHBR2_70;               // Support UHBR2.7 for internal testing.
@@ -95,17 +100,92 @@ namespace DisplayPort
 
         bool    bMstTimeslotBug4968411;
         bool    bApplyManualTimeslotBug4968411;
+        //
+        //  Set the policy of reading DID2x on MST devices.
+        //  Valid values are 0-1.
+        //  0 - DID2X then EDID.     (Read DID2x first, then read EDID regardless of DID2x availability before reporting device to client.)
+        //  1 - DID2X only.          (Read DID2x first, then read EDID only if DID2x is not available.)
+        //  Default value is 0.
+        //
+        DISPLAYID2_MST_POLICY displayId2MSTPolicy;
+        void discoveryNewDevice(const DiscoveryManager::Device &device) override;
+
+        bool    bApplyStuffDummySymbolsWAR;
+        bool    bStuffDummySymbolsFor128b132b;
+        bool    bStuffDummySymbolsFor8b10b;
+        bool    bDisableWatermarkCaching;
 
         // Do not enable downspread while link training.
         bool    bDisableDownspread;
 
-        virtual void setDisableDownspread(bool _bDisableDownspread)
+        void setDisableDownspread(bool _bDisableDownspread) override
         {
             this->bDisableDownspread = _bDisableDownspread;
         }
-        virtual bool getDownspreadDisabled()
+        bool getDownspreadDisabled() override
         {
             return this->bDisableDownspread;
+        }
+
+    private:
+        class WatermarkCacheElement : public HashMapElement
+        {
+        public:
+            LinkConfiguration m_linkConfig;
+            ModesetInfo m_modesetInfo;
+            bool m_forcedDscParamsValid;
+            DSC_INFO::FORCED_DSC_PARAMS m_forcedDscParams;
+            NV0073_CTRL_DP_IMP_WATERMARK m_watermark;
+
+            WatermarkCacheElement(
+                const LinkConfiguration &linkConfig, const ModesetInfo &modesetInfo,
+                const DscParams *pDscParams) :
+                m_linkConfig(linkConfig), m_modesetInfo(modesetInfo), m_forcedDscParamsValid(false),
+                m_forcedDscParams{}, m_watermark{}
+            {
+                if (pDscParams != NULL && pDscParams->forcedParams != NULL)
+                {
+                    m_forcedDscParamsValid = true;
+                    m_forcedDscParams = *(pDscParams->forcedParams);
+                }
+            }
+            WatermarkCacheElement(
+                const LinkConfiguration &linkConfig, const ModesetInfo &modesetInfo,
+                const DscParams *pDscParams, const NV0073_CTRL_DP_IMP_WATERMARK &watermark) :
+                m_linkConfig(linkConfig), m_modesetInfo(modesetInfo), m_forcedDscParamsValid(false),
+                m_forcedDscParams{}, m_watermark(watermark)
+            {
+                if (pDscParams != NULL && pDscParams->forcedParams != NULL)
+                {
+                    m_forcedDscParamsValid = true;
+                    m_forcedDscParams = *(pDscParams->forcedParams);
+                }
+            }
+            virtual ~WatermarkCacheElement() = default;
+
+            unsigned int hash() const override;
+            bool isEqual(const HashMapElement *other) const override;
+        };
+
+        HashMap m_watermarkCache;
+    };
+    //
+    //  New devices may not get a DeviceImpl created until after the Did2 read has completed.
+    //   This object is used to track the necessary state.
+    //
+    struct DevicePendingDID2Read : protected DID2ReadMultistream::DID2ReadMultistreamEventSink, public ListElement
+    {
+        ConnectorImpl2x *           parent;
+        DiscoveryManager::Device    device;
+        DID2ReadMultistream         reader;
+
+        void mstDid2Completed(DID2ReadMultistream * from);
+        void mstDid2ReadFailed(DID2ReadMultistream * from);
+
+    public:
+        DevicePendingDID2Read(ConnectorImpl2x *  _parent, MessageManager * manager, DiscoveryManager::Device dev)
+            : parent(_parent), device(dev), reader(_parent->timer, manager, this, dev.address)
+        {
         }
     };
 }

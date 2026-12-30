@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -124,7 +124,7 @@ dispchnConstruct_IMPL
     DISPCHNCLASS    internalDispChnClass;
     void           *pAllocParams = pParams->pAllocParams;
     RsResourceRef  *pParentRef = RES_GET_REF(pDispChannel)->pParentRef;
-    DispObject     *pDispObject = dynamicCast(pParentRef->pResource, DispObject);
+    NvDispApi      *pNvDispApi = dynamicCast(pParentRef->pResource, NvDispApi);
     ContextDma     *pBufferContextDma = NULL;
     NvU32           hClass = RES_GET_EXT_CLASS_ID(pDispChannel);
     ChannelPBSize   channelPBSize;
@@ -133,7 +133,9 @@ dispchnConstruct_IMPL
     NvHandle        hChannel;
     NvU32           dispChannelNum;
 
-    NV_ASSERT_OR_RETURN(pDispObject, NV_ERR_INVALID_OBJECT_HANDLE);
+    NvU32 prevGpuInst = gpumgrSetCurrentGpuInstance(pGpu->gpuInstance);
+
+    NV_ASSERT_TRUE_OR_GOTO(rmStatus, pNvDispApi != NULL, NV_ERR_INVALID_OBJECT_HANDLE, done);
 
     if (pParams->pSecInfo->privLevel < RS_PRIV_LEVEL_USER_ROOT)
     {
@@ -148,7 +150,8 @@ dispchnConstruct_IMPL
         //
         osAssertFailed();
 
-        return NV_ERR_INSUFFICIENT_PERMISSIONS;
+        rmStatus =  NV_ERR_INSUFFICIENT_PERMISSIONS;
+        goto done;
     }
 
     //
@@ -159,11 +162,12 @@ dispchnConstruct_IMPL
     if (!gpuIsClassSupported(pGpu, RES_GET_EXT_CLASS_ID(pDispChannel)))
     {
         NV_PRINTF(LEVEL_ERROR, "Unsupported class in\n");
-        return NV_ERR_INVALID_CLASS;
+        rmStatus = NV_ERR_INVALID_CLASS;
+        goto done;
     }
 
     // Move params into RM's address space
-    pDispChannel->pDispObject = pDispObject;
+    pDispChannel->pNvDispApi = pNvDispApi;
     pDispChannel->bIsDma = bIsDma;
     dispchnParseAllocParams(pDispChannel, pAllocParams,
                             &channelInstance,
@@ -178,7 +182,7 @@ dispchnConstruct_IMPL
                                          RES_GET_EXT_CLASS_ID(pDispChannel),
                                         &internalDispChnClass);
     if (rmStatus != NV_OK)
-        return rmStatus;
+        goto done;
 
     if (internalDispChnClass == dispChnClass_Any)
     {
@@ -188,7 +192,8 @@ dispchnConstruct_IMPL
         //
         pDispChannel->DispClass        = internalDispChnClass;
         pDispChannel->InstanceNumber   = channelInstance;
-        return NV_OK;
+        rmStatus = NV_OK;
+        goto done;
     }
 
     API_GPU_FULL_POWER_SANITY_CHECK(pGpu, NV_TRUE, NV_FALSE);
@@ -205,7 +210,7 @@ dispchnConstruct_IMPL
                                             channelPBSize,
                                             subDeviceId);
         if (rmStatus != NV_OK)
-           return rmStatus;
+           goto done;
     }
     SLI_LOOP_END
 
@@ -223,7 +228,7 @@ dispchnConstruct_IMPL
                   "disp channel[0x%x] alloc failed. Return status = 0x%x\n",
                   channelInstance, rmStatus);
 
-        return rmStatus;
+        goto done;
     }
 
     // Channel allocation is successful, initialize new channel's data structures
@@ -255,7 +260,7 @@ dispchnConstruct_IMPL
         if (rmStatus != NV_OK)
         {
             NV_PRINTF(LEVEL_ERROR, "kdispGetChannelNum_HAL failed!\n");
-            return rmStatus;
+            goto done;
         }
 
         pKernelDisplay->pClientChannelTable[dispChannelNum].pClient = pClient;
@@ -265,6 +270,9 @@ dispchnConstruct_IMPL
         NV_PRINTF(LEVEL_INFO, "Mapped hclient: %p hchannel: 0x%x channleNum: 0x%x\n",
                                 pClient, hChannel, dispChannelNum);
     }
+
+done:
+    gpumgrSetCurrentGpuInstance(prevGpuInst);
 
     return rmStatus;
 }
@@ -436,12 +444,28 @@ kdispMapDispChannel_IMPL
     // Only need the map for the parent GPU since we require the client to
     // use RmMapMemory for subdevice channel mapping.
     //
-    rmStatus = osMapGPU(pGpu, privLevel,
-                        pDispChannel->ControlOffset,
-                        pDispChannel->ControlLength,
-                        NV_PROTECT_READ_WRITE,
-                       &pDispChannel->pControl,
-                       &pDispChannel->pPriv);
+#if defined(NV_UNIX) && (!defined(NV_MODS))
+    if (privLevel < RS_PRIV_LEVEL_KERNEL)
+    {
+        //
+        // The client creates the userspace mapping through RmMapMemory.
+        // Return the first physical address without creating an mmap context.
+        //
+        pDispChannel->pControl =
+            (NvP64)(pGpu->busInfo.gpuPhysAddr + pDispChannel->ControlOffset);
+        pDispChannel->pPriv = NvP64_NULL;
+        rmStatus = NV_OK;
+    }
+    else
+#endif
+    {
+        rmStatus = osMapGPU(pGpu, privLevel,
+                            pDispChannel->ControlOffset,
+                            pDispChannel->ControlLength,
+                            NV_PROTECT_READ_WRITE,
+                           &pDispChannel->pControl,
+                           &pDispChannel->pPriv);
+    }
     if (rmStatus != NV_OK)
     {
         NV_PRINTF(LEVEL_ERROR,
@@ -476,8 +500,14 @@ void kdispUnbindUnmapDispChannel_IMPL
     dispchnUnbindAllCtx(pGpu, pDispChannel);
 
     // Unmap the channel
-    osUnmapGPU(pGpu->pOsGpuInfo, privLevel, pDispChannel->pControl,
-               pDispChannel->ControlLength, pDispChannel->pPriv);
+#if defined(NV_UNIX) && (!defined(NV_MODS))
+    // No allocation-time mapping was created for a userspace client.
+    if (privLevel >= RS_PRIV_LEVEL_KERNEL)
+#endif
+    {
+        osUnmapGPU(pGpu->pOsGpuInfo, privLevel, pDispChannel->pControl,
+                   pDispChannel->ControlLength, pDispChannel->pPriv);
+    }
 }
 
 void
@@ -493,6 +523,20 @@ dispchnDestruct_IMPL
     NvU32               dispChannelNum;
 
     LOCK_METER_DATA(FREE_CHANNEL_DISP, pDispChannel->DispClass, 0, 0);
+
+    //
+    // Any channel is kernel only channel. dispchnConstruct returns early for it:
+    // no pClientChannelTable entry, no channel mapping and no HW channel were
+    // set up. Mirror that here. In particular, the channel number returned by
+    // kdispGetChannelNum() for ANY (NV_PDISP_CHN_NUM_ANY) is only the ctx dma hash
+    // channel id and is not a valid pClientChannelTable index. Ctx dmas can be
+    // bound to an ANY channel, so those still need to be unbound.
+    //
+    if (pDispChannel->DispClass == dispChnClass_Any)
+    {
+        dispchnUnbindAllCtx(pGpu, pDispChannel);
+        return;
+    }
 
     //
     // Before freeing the CORE channel, make sure all satellite channels are
@@ -527,7 +571,7 @@ dispchnDestruct_IMPL
             {
                 RS_ITERATOR    dispIt;
                 RsResourceRef *pResourceRef;
-                DispObject    *pDispObject;
+                NvDispApi     *pNvDispApi;
 
                 pDevice = dynamicCast(it.pResourceRef->pResource, Device);
 
@@ -535,11 +579,11 @@ dispchnDestruct_IMPL
                 if (pTmpGpu != pGpu)
                     continue;
 
-                rmStatus = dispobjGetByDevice(pRsClient, pDevice, &pDispObject);
+                rmStatus = nvdispapiGetByDevice(pRsClient, pDevice, &pNvDispApi);
                 if (rmStatus != NV_OK)
                     continue;
 
-                pResourceRef = RES_GET_REF(pDispObject);
+                pResourceRef = RES_GET_REF(pNvDispApi);
 
                 dispIt = clientRefIter(pRsClient, pResourceRef, classId(DispChannel), RS_ITERATE_CHILDREN, NV_FALSE);
 

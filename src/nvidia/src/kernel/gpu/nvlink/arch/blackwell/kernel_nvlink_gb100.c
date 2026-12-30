@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -26,109 +26,21 @@
 #include "kernel/gpu/nvlink/kernel_nvlink.h"
 #include "kernel/diagnostics/nv_debug_dump.h"
 #include "kernel/gpu_mgr/gpu_mgr.h"
+#include "kernel/gpu/gpu.h"
+#include "kernel/gpu/bus/p2p_api.h"
+#include "kernel/gpu/fifo/kernel_fifo.h"
+#include "gpu/gpu_fabric_probe.h"
+#include "events/gpu/nvlink/nvlink_events.h"
+#include "nvoc/event_bus.h"
+#include "rmapi/rs_utils.h"
 
-NV_STATUS
-knvlinkGetSupportedCounters_GB100
-(
-    OBJGPU *pGpu,
-    KernelNvlink *pKernelNvlink,
-    NV2080_CTRL_NVLINK_GET_SUPPORTED_COUNTERS_PARAMS *pParams
-)
-{
-    portMemSet(pParams->counterMask, 0x0, sizeof(pParams->counterMask));
+#include "lib/protobuf/prb_util.h"
+#include "g_nvdebug_pb.h"
 
-#define SET_COUNTER_MASK(masks, bit)                                                                                            \
-    (masks)[NV2080_CTRL_NVLINK_COUNTER_V2_GROUP(bit)] |= NV2080_CTRL_NVLINK_COUNTER_V2_COUNTER_MASK(bit);                       \
+#define NVLINK_FABRIC_HEALTH_MASK_TIMER_DELAY_NS    60000000000ULL
 
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_XMIT_PACKETS);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_XMIT_BYTES);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_RCV_PACKETS);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_RCV_BYTES);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_LINK_ERROR_RECOVERY_COUNTER);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_LINK_DOWNED_COUNTER);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_LINK_RECOVERY_SUCCESSFUL_COUNTER);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_RCV_ERRORS);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_RCV_REMOTE_ERRORS);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_RCV_GENERAL_ERRORS);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_RCV_MALFORMED_PKT_ERROR);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_RCV_BUFFER_OVERRUN_ERROR);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_RCV_VL15DROPPED_ERROR);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_LINK_INTEGRITY_ERRORS);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_BUFFER_OVERRUN_ERRORS);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_XMIT_WAIT_TIME);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_XMIT_ERRORS);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_SINGLE_ERROR_BLOCKS);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_CORRECTED_BLOCKS);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_UNCORRECTED_BLOCKS);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_CORRECTED_SYMBOLS_LANE_0);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_CORRECTED_SYMBOLS_LANE_1);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_CORRECTED_SYMBOLS_TOTAL);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_RAW_ERRORS_LANE_0);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_RAW_ERRORS_LANE_1);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_CORRECTED_BITS);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_RAW_BER_LANE_0);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_RAW_BER_LANE_1);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_RAW_BER_TOTAL);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_NO_ERROR_BLOCKS);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_EFFECTIVE_ERRORS);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_EFFECTIVE_BER);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_SYMBOL_ERRORS);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_SYMBOL_BER);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_RECEIVED_BITS);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_SYNC_HEADER_ERRORS);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_PLR_RCV_BLOCKS);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_PLR_RCV_BLOCKS_WITH_UNCORRECTABLE_ERRORS);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_PLR_RCV_BLOCKS_WITH_ERRORS);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_PLR_XMIT_BLOCKS);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_PLR_XMIT_RETRY_BLOCKS);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_PLR_XMIT_RETRY_EVENTS);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_PLR_BW_LOSS);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_NVLE_RX_GOOD);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_NVLE_RX_ERROR);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_NVLE_RX_AUTH);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_NVLE_TX_GOOD);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_NVLE_TX_ERROR);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_HISTORY_0);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_HISTORY_1);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_HISTORY_2);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_HISTORY_3);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_HISTORY_4);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_HISTORY_5);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_HISTORY_6);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_HISTORY_7);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_HISTORY_8);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_HISTORY_9);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_HISTORY_10);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_HISTORY_11);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_HISTORY_12);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_HISTORY_13);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_HISTORY_14);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_HISTORY_15);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_TP_RX_DATA);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_TP_TX_DATA);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_TP_RX_RAW);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_TP_TX_RAW);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_L1_ENTRY);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_L1_ENTRY_FORCE);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_L1_EXIT);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_L1_EXIT_RECAL);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_L1_EXIT_REMOTE);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_L1_LP_STEADY_STATE_TIME);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_L1_HIGH_SPEED_STEADY_STATE_TIME);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_L1_OTHER_STATE_TIME);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_LP_LOCAL_ENTRY_TIME);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_LP_LOCAL_EXIT_TIME);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_LP_LOCAL_FULL_BW_ENTRY_TIME);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_LP_LOCAL_FULL_BW_EXIT_TIME);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_LP_REMOTE_ENTRY_TIME);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_LP_REMOTE_EXIT_TIME);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_LP_REMOTE_FULL_BW_ENTRY_TIME);
-    SET_COUNTER_MASK(pParams->counterMask, NV2080_CTRL_NVLINK_COUNTER_LP_REMOTE_FULL_BW_EXIT_TIME);
-
-#undef SET_COUNTER_MASK
-
-    return NV_OK;
-}
+static void _knvlinkP2PIdleCallback(OBJGPU *pGpu, void *pArgs);
+void knvlinkABM_WORKITEM(OBJGPU *pGpu, void *pArgs);
 
 /*!
  * @brief Report a link training failure and dump error info to logs
@@ -143,10 +55,10 @@ knvlinkLogAliDebugMessages_GB100
 {
     NV_STATUS status;
     NV2080_CTRL_NVLINK_GET_ERR_INFO_PARAMS *pParams;
-    NvU32 linkMask;
-    NvU32 failures[7];
-    NvU32 failure;
     NvU32 link;
+    NvU8 goeFailureLinkIds[NVLINK_ALI_TRAINING_FAILURE_MAX_ENTRIES];
+    NvU32 goeFailures[NVLINK_ALI_TRAINING_FAILURE_MAX_ENTRIES];
+    NvU32 goeFailureCount = 0;
 
     pParams = portMemAllocNonPaged(sizeof(NV2080_CTRL_NVLINK_GET_ERR_INFO_PARAMS));
     if (pParams == NULL)
@@ -163,11 +75,7 @@ knvlinkLogAliDebugMessages_GB100
         portMemFree(pParams);
         return status; );
 
-    linkMask = 0x0;
-    failure = 0;
-    portMemSet(failures, 0x0, sizeof(failures));
-
-    FOR_EACH_INDEX_IN_MASK(32, link, KNVLINK_GET_MASK(pKernelNvlink, postRxDetLinkMask, 32))
+    FOR_EACH_IN_BITVECTOR(&pKernelNvlink->postRxDetLinkMask, link)
     {
         if ((pParams->linkErrInfo[link].DLStatMN00 & 0xffff) != 0x0)
         {
@@ -176,30 +84,187 @@ knvlinkLogAliDebugMessages_GB100
                       link,
                       pParams->linkErrInfo[link].DLStatMN00);
 
-            if (failure < NV_ARRAY_ELEMENTS(failures))
-                failures[failure++] = pParams->linkErrInfo[link].DLStatMN00;
-
-            linkMask |= NVBIT32(link);
+            if (goeFailureCount < NVLINK_ALI_TRAINING_FAILURE_MAX_ENTRIES)
+            {
+                goeFailures[goeFailureCount] = pParams->linkErrInfo[link].DLStatMN00;
+                goeFailureLinkIds[goeFailureCount] = (NvU8)link;
+                goeFailureCount++;
+            }
         }
     }
-    FOR_EACH_INDEX_IN_MASK_END;
+    FOR_EACH_IN_BITVECTOR_END();
 
     if (bFinal)
     {
-        nvErrorLog_va((void *)pGpu, ALI_TRAINING_FAIL,
-                      "NVLink: Link training failed for links 0x%x (0x%x, 0x%x, 0x%x, 0x%x, 0x%x, 0x%x, 0x%x)\n",
-                      linkMask,
-                      failures[0],
-                      failures[1],
-                      failures[2],
-                      failures[3],
-                      failures[4],
-                      failures[5],
-                      failures[6]);
+        eventEmit(NvlinkAliTrainingFailure,
+                  pKernelNvlink,
+                  OPERATIONAL_EVENT_SEVERITY_FATAL,
+                  goeFailureCount,
+                  1,
+                  goeFailureLinkIds,
+                  goeFailures);
+        eventEmit(NvlinkAliTrainingFailureLegacy,
+                  pKernelNvlink,
+                  OPERATIONAL_EVENT_SEVERITY_FATAL,
+                  goeFailureCount,
+                  1,
+                  goeFailureLinkIds,
+                  goeFailures,
+                  ALI_TRAINING_FAIL);
         gpuNotifySubDeviceEvent(pGpu, NV2080_NOTIFIERS_NVLINK_ERROR_FATAL, NULL, 0, 0x0, ALI_TRAINING_FAIL);
     }
 
     portMemFree(pParams);
+    return NV_OK;
+}
+
+/**  Dumps out the network config regs and remap table for each link in raw bytes format
+ * Format of bytes per link
+ * Dword 0: Link id
+ * Dword 1-10: Network config regs
+ * Dword 11: FLA Remap Table Address
+ * Dword 12: FLA Remap Table Data0
+ * Dword 13: FLA Remap Table Data1
+ * ... repeats for all 4096 entries
+ * Dword 12,288: NODE Remap Table Address
+ * Dword 12,289: NODE Remap Table Data0
+ * Dword 12,290: NODE Remap Table Data1
+ * ... repeats for all 64 entries
+ */
+static NV_STATUS
+_knvlinkDumpRemapTableEngineFunc
+(
+    OBJGPU *pGpu,
+    PRB_ENCODER *pPrbEnc,
+    NVD_STATE   *pNvDumpState,
+    void        *pvData
+)
+{
+    KernelNvlink *pKernelNvlink = (KernelNvlink *)pvData;
+    NvU8 startingDepth = prbEncNestingLevel(pPrbEnc);
+    NV_STATUS status = NV_OK;
+    NvBool bRemapTableStart = NV_FALSE;
+    NV2080_CTRL_INTERNAL_NVLINK_GET_REMAP_TABLE_DUMP_PARAMS *pParams;
+    NVLINK_BIT_VECTOR *pEnabledLinksVec;
+    NvU32 link;
+    NvU32 i;
+
+    NV_ASSERT_OR_RETURN((pGpu != NULL) && (pKernelNvlink != NULL), NV_ERR_INVALID_ARGUMENT);
+
+    // Skip dumping remap table if NVLE is enabled
+    if (knvlinkIsNvleEnabled_HAL(pGpu, pKernelNvlink))
+    {
+        return NV_OK;
+    }
+
+    pParams = portMemAllocNonPaged(sizeof(NV2080_CTRL_INTERNAL_NVLINK_GET_REMAP_TABLE_DUMP_PARAMS));
+    if (pParams == NULL)
+    {
+        NV_PRINTF(LEVEL_ERROR, "Failed to allocate memory for remap table dump params\n");
+        goto exit;
+    }
+
+    NV_CHECK_OK_OR_GOTO(status, LEVEL_ERROR, 
+        prbEncNestedStart(pPrbEnc, NVDEBUG_GPUINFO_ENG_NVLINK_REMAP_TABLE), exit);
+    bRemapTableStart = NV_TRUE;
+
+    // dump out remap table
+    pEnabledLinksVec = knvlinkGetEnabledLinkMask(pGpu, pKernelNvlink);
+    FOR_EACH_IN_BITVECTOR(pEnabledLinksVec, link)
+    {
+        portMemSet(pParams, 0, sizeof(*pParams));
+        pParams->linkId = link;
+        status = knvlinkExecGspRmRpc(pGpu, pKernelNvlink,
+                                            NV2080_CTRL_CMD_INTERNAL_NVLINK_GET_REMAP_TABLE_DUMP,
+                                            (void *)pParams,
+                                            sizeof(NV2080_CTRL_INTERNAL_NVLINK_GET_REMAP_TABLE_DUMP_PARAMS));
+        if (status != NV_OK)
+        {
+            NV_PRINTF(LEVEL_ERROR, "NV2080_CTRL_CMD_NVLINK_GET_REMAP_TABLE_DUMP failed with status: 0x%x\n", status);
+            goto exit;
+        }
+
+        // Dump link id
+        status = prbEncAddBytes(pPrbEnc, NVDEBUG_ENG_NVLINKREMAPTABLE_REMAP_TABLE, (NvU8 *)&link, sizeof(NvU32));
+        if (status != NV_OK)
+        {
+            NV_PRINTF(LEVEL_ERROR, "Failed to dump link id, status=%x\n", status);
+            goto exit;
+        }
+
+        // Dump network config regs
+        for (i = 0; i < NV_ARRAY_ELEMENTS(pParams->networkConfigRegs); i++)
+        {
+            status = prbEncAddBytes(pPrbEnc, NVDEBUG_ENG_NVLINKREMAPTABLE_REMAP_TABLE, (NvU8 *)&pParams->networkConfigRegs[i], sizeof(NvU32));
+            if (status != NV_OK)
+            {
+                NV_PRINTF(LEVEL_ERROR, "Failed to dump network config reg %d, status=%x\n", i, status);
+                goto exit;
+            }
+        }
+
+        // Dump remap table data
+        for (i = 0; i < NV2080_CTRL_INTERNAL_NVLINK_FLA_REMAP_TABLE_MAX_REMAP_ENTRIES; i++)
+        {
+            status = prbEncAddBytes(pPrbEnc, NVDEBUG_ENG_NVLINKREMAPTABLE_REMAP_TABLE, (NvU8 *)&i, sizeof(NvU32));
+            if (status != NV_OK)
+            {
+                NV_PRINTF(LEVEL_ERROR, "Failed to dump FLA remap table index %d, status=%x\n", i, status);
+                goto exit;
+            }
+            status = prbEncAddBytes(pPrbEnc, NVDEBUG_ENG_NVLINKREMAPTABLE_REMAP_TABLE, (NvU8 *)&pParams->flaRemapData0[i], sizeof(NvU32));
+            if (status != NV_OK)
+            {
+                NV_PRINTF(LEVEL_ERROR, "Failed to dump FLA remap table index %d data 0, status=%x\n", i, status);
+                goto exit;
+            }
+            status = prbEncAddBytes(pPrbEnc, NVDEBUG_ENG_NVLINKREMAPTABLE_REMAP_TABLE, (NvU8 *)&pParams->flaRemapData1[i], sizeof(NvU32));
+            if (status != NV_OK)
+            {
+                NV_PRINTF(LEVEL_ERROR, "Failed to dump FLA remap table index %d data 1, status=%x\n", i, status);
+                goto exit;
+            }
+        }
+
+        // Dump node table data
+        for (i = 0; i < NV2080_CTRL_INTERNAL_NVLINK_NODE_REMAP_TABLE_MAX_REMAP_ENTRIES; i++)
+        {
+            status = prbEncAddBytes(pPrbEnc, NVDEBUG_ENG_NVLINKREMAPTABLE_REMAP_TABLE, (NvU8 *)&i, sizeof(NvU32));
+            if (status != NV_OK)
+            {
+                NV_PRINTF(LEVEL_ERROR, "Failed to dump node remap table index %d, status=%x\n", i, status);
+                goto exit;
+            }
+            status = prbEncAddBytes(pPrbEnc, NVDEBUG_ENG_NVLINKREMAPTABLE_REMAP_TABLE, (NvU8 *)&pParams->nodeRemapData0[i], sizeof(NvU32));
+            if (status != NV_OK)
+            {
+                NV_PRINTF(LEVEL_ERROR, "Failed to dump node remap table index %d data, status=%x\n", i, status);
+                goto exit;
+            }
+            status = prbEncAddBytes(pPrbEnc, NVDEBUG_ENG_NVLINKREMAPTABLE_REMAP_TABLE, (NvU8 *)&pParams->nodeRemapData1[i], sizeof(NvU32));
+            if (status != NV_OK)
+            {
+                NV_PRINTF(LEVEL_ERROR, "Failed to dump node remap table index %d data, status=%x\n", i, status);
+                goto exit;
+            }
+        }
+    }
+    FOR_EACH_IN_BITVECTOR_END();
+
+exit:
+    if (bRemapTableStart)
+    {
+        // Unwind the protobuf to the correct depth.
+        NV_CHECK_OK_OR_CAPTURE_FIRST_ERROR(status, LEVEL_ERROR,
+            prbEncUnwindNesting(pPrbEnc, startingDepth));
+    }
+
+    if (pParams != NULL)
+    {
+        portMemFree(pParams);
+        pParams = NULL;
+    }
+    // Squash status to ensure remainder of dump can be collected
     return NV_OK;
 }
 
@@ -223,7 +288,7 @@ knvlinkDumpCallbackRegister_GB100
     // See if already registered (can be if have multiple)
     if ((nvdFindEngine(pGpu, pNvd, NVDUMP_COMPONENT_ENG_NVLINK, &pEngineCallback) == NV_OK) &&
         (pEngineCallback != NULL))
-        return;
+        goto engine_signup_remap_table;;
 
     // Required to sign up for nvlink callback in Kernel RM in order to dump contents in GSP RM
     nvdEngineSignUp(pGpu,
@@ -232,6 +297,21 @@ knvlinkDumpCallbackRegister_GB100
                     NVDUMP_COMPONENT_ENG_NVLINK,
                     REF_DEF(NVD_ENGINE_FLAGS_PRIORITY, _MED) |
                     REF_DEF(NVD_ENGINE_FLAGS_SOURCE,   _GSP),
+                    (void *)pKernelNvlink);
+
+engine_signup_remap_table:
+    // See if already registered (can be if have multiple)
+    if ((nvdFindEngine(pGpu, pNvd, NVDUMP_COMPONENT_ENG_NVLINK_REMAP_TABLE, &pEngineCallback) == NV_OK) &&
+        (pEngineCallback != NULL))
+        return;
+
+    // Required to sign up for nvlink callback in Kernel RM in order to dump contents in GSP RM
+    nvdEngineSignUp(pGpu,
+                    pNvd,
+                    _knvlinkDumpRemapTableEngineFunc,
+                    NVDUMP_COMPONENT_ENG_NVLINK_REMAP_TABLE,
+                    REF_DEF(NVD_ENGINE_FLAGS_PRIORITY, _MED) |
+                    REF_DEF(NVD_ENGINE_FLAGS_SOURCE,   _CPU),
                     (void *)pKernelNvlink);
 }
 
@@ -259,10 +339,11 @@ knvlinkIsBwModeSupported_GB100
 (
     OBJGPU *pGpu,
     KernelNvlink *pKernelNvlink,
-    NvU8    mode
+    NvU16    mode
 )
 {
     NvU32 i;
+    NvU8 linkCount = DRF_VAL(_GPU, _NVLINK, _BW_MODE_LINK_COUNT, mode);
 
     // Legacy BW modes are not supported except _FULL
     if ((DRF_VAL(_GPU, _NVLINK, _BW_MODE, mode) != GPU_NVLINK_BW_MODE_LINK_COUNT) &&
@@ -279,10 +360,10 @@ knvlinkIsBwModeSupported_GB100
     }
 
     // Check if requested BW mode link count is supported by GFM
-    if (DRF_VAL(_GPU, _NVLINK, _BW_MODE_LINK_COUNT, mode) > pKernelNvlink->maxRbmLinks)
+    if (linkCount > pKernelNvlink->maxRbmLinks)
     {
         NV_PRINTF(LEVEL_ERROR, "RBM not supported by GFM. LinkCount: %d; MaxLinkCount: %d\n",
-                  DRF_VAL(_GPU, _NVLINK, _BW_MODE_LINK_COUNT, mode),
+                  linkCount,
                   pKernelNvlink->maxRbmLinks);
         return NV_FALSE;
     }
@@ -297,7 +378,7 @@ knvlinkIsBwModeSupported_GB100
     }
 
     NV_PRINTF(LEVEL_ERROR, "RBM requested is not supported. LinkCount: %d\n",
-              DRF_VAL(_GPU, _NVLINK, _BW_MODE_LINK_COUNT, mode));
+              linkCount);
     return NV_FALSE;
 }
 
@@ -316,12 +397,14 @@ knvlinkGetHshubSupportedRbmModes_GB100
 
     //
     // TODO: Update hardcoded list with list retrieved from HSHUB query rpc.
-    // Current supported link counts: 0, 4, 8, 12
+    // Current supported link counts: 0, 2, 4, 6, 8, 12
     //
     const NvU8 gpuNvlinkHshubSupportedRbmList[] =
     {
         _nvlinkLinkCountToRbmMode(0),
+        _nvlinkLinkCountToRbmMode(2),
         _nvlinkLinkCountToRbmMode(4),
+        _nvlinkLinkCountToRbmMode(6),
         _nvlinkLinkCountToRbmMode(8),
         _nvlinkLinkCountToRbmMode(12)
     };
@@ -333,6 +416,44 @@ knvlinkGetHshubSupportedRbmModes_GB100
     pKernelNvlink->totalRbmModes = NV_ARRAY_ELEMENTS(gpuNvlinkHshubSupportedRbmList);
 
     return status;
+}
+
+/**
+ * @brief Calculate the effective peer link mask for HS_HUB configuration
+ *
+ * @param[in]   pGpu               OBJGPU pointer of local GPU
+ * @param[in]   pKernelNvlink      reference of KernelNvlink
+ * @param[in]   pRemoteGpu         OBJGPU pointer of remote GPU
+ * @param[in/out] pPeerLinkMask    reference of peerLinkMask
+ */
+void
+knvlinkGetEffectivePeerLinkMask_GB100
+(
+    OBJGPU *pGpu,
+    KernelNvlink *pKernelNvlink,
+    OBJGPU *pRemoteGpu,
+    NVLINK_BIT_VECTOR *pPeerLinkMask
+)
+{
+    NVLINK_BIT_VECTOR linkMaskToBeReduced;
+    NV_STATUS status = NV_OK;
+
+    if (knvlinkIsGpuConnectedToNvswitch(pGpu, pKernelNvlink))
+    {
+        if (gpuFabricProbeGetlinkMaskToBeReduced(pGpu->pGpuFabricProbeInfoKernel,
+                                                 &linkMaskToBeReduced) == NV_OK)
+        {
+            NVLINK_BIT_VECTOR complementLinkMaskToBeReducedVec;
+            NV_CHECK_OK_OR_ELSE(status, LEVEL_ERROR,
+                bitVectorComplement(&complementLinkMaskToBeReducedVec, &linkMaskToBeReduced),
+                return; );
+            NV_CHECK_OK_OR_ELSE(status, LEVEL_ERROR,
+                bitVectorAnd(pPeerLinkMask, pPeerLinkMask, &complementLinkMaskToBeReducedVec),
+                return; );
+            NV_PRINTF(LEVEL_INFO, "Reducing nvlinkMask from "NV_BITVECTOR_INLINE_FMTX" to updated "NV_BITVECTOR_INLINE_FMTX"\n",
+                NV_BITVECTOR_INLINE_PRINTF_ARG(&linkMaskToBeReduced), NV_BITVECTOR_INLINE_PRINTF_ARG(pPeerLinkMask));
+        }
+    }
 }
 
 /*!
@@ -366,6 +487,281 @@ knvlinkGetSupportedBwMode_GB100
     return NV_OK;
 }
 
+NV_STATUS
+knvlinkSetDirectConnectBaseAddress_GB100
+(
+    OBJGPU       *pGpu,
+    KernelNvlink *pKernelNvlink
+)
+{
+    if (gpuIsSelfHosted(pGpu))
+    {
+        //
+        // There are 64 entries in the GPA remap table of size 4TB each.
+        // For direct-connect nvlink5 systems, we use zero-based EGM GPA addresses,
+        // So remap slot 0 is used by EGM, and remap slot 1 is use for vidmem
+        // that requires 4TB as base address.
+        //
+        pKernelNvlink->vidmemDirectConnectBaseAddr = NVBIT64(42);
+    }
+
+    return NV_OK;
+}
+
+NV_STATUS
+knvlinkValidateFabricBaseAddress_GB100
+(
+    OBJGPU       *pGpu,
+    KernelNvlink *pKernelNvlink,
+    NvU64         fabricBaseAddr
+)
+{
+    // Check if fabric address is aligned to mapslot size.
+    if (fabricBaseAddr & (NVBIT64(42) - 1))
+    {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+
+    return NV_OK;
+
+}
+
+void
+knvlinkABMIdle_WORKITEM
+(
+    NvU32 gpuInstance,
+    void *pArgs
+)
+{
+    OBJGPU *pGpu = gpumgrGetGpu(gpuInstance);
+    KernelNvlink *pKernelNvlink = GPU_GET_KERNEL_NVLINK(pGpu);
+    NVLINK_BIT_VECTOR linkMask;
+
+    NVLINK_BIT_VECTOR *pEnabledLinksVec = knvlinkGetEnabledLinkMask(pGpu, pKernelNvlink);
+
+    if (knvlinkIsP2PActive_IMPL(pGpu, pKernelNvlink))
+    {
+        pGpu->setProperty(pGpu, PDB_PROP_GPU_RECOVERY_SQUASH_XID154, NV_TRUE);
+        gpuSetRecoveryDrainP2P(pGpu, NV_TRUE);
+        pGpu->setProperty(pGpu, PDB_PROP_GPU_RECOVERY_SQUASH_XID154, NV_FALSE);
+        return;
+    }
+
+    bitVectorAnd(&linkMask, pEnabledLinksVec, &pKernelNvlink->pendingAbmLinkMaskToBeReduced);
+    NV_PRINTF(LEVEL_NOTICE, "GPU%u Detected fabric idle. Applying linkMask "NV_BITVECTOR_INLINE_FMTX" and Unmarking Drain P2P.\n",
+                gpuInstance, NV_BITVECTOR_INLINE_PRINTF_ARG(&linkMask));
+
+    // Reuse linkMaskToBeReduced so RBM/ABM flows are the same
+    gpuFabricProbeSetlinkMaskToBeReduced(pGpu->pGpuFabricProbeInfoKernel, &pKernelNvlink->pendingAbmLinkMaskToBeReduced);
+
+    pGpu->setProperty(pGpu, PDB_PROP_GPU_RECOVERY_SQUASH_XID154, NV_TRUE);
+    gpuUnmarkDeviceForDrainP2P(pGpu);
+    pGpu->setProperty(pGpu, PDB_PROP_GPU_RECOVERY_SQUASH_XID154, NV_FALSE);
+
+    osRemove1HzCallback(pGpu, knvlinkABM_WORKITEM, pArgs);
+
+    knvlinkSetAmapUpdateStatus(pGpu, pKernelNvlink,
+        NVLINK_INBAND_GPU_GET_CURRENT_STATE_GPU_STATE_FLAGS_READY_FOR_TRAFFIC_TRUE,
+        NVLINK_INBAND_GPU_GET_CURRENT_STATE_GPU_STATE_FLAGS_AMAP_UPDATE_PENDING_FALSE,
+        NVLINK_INBAND_GPU_GET_CURRENT_STATE_GPU_STATE_FLAGS_AMAP_UPDATE_FAILED_FALSE);
+}
+
+void
+knvlinkABM_WORKITEM
+(
+    OBJGPU *pGpu,
+    void *pArgs
+)
+{
+    // Queue a work item to check P2P with proper locks
+    NV_STATUS status = osQueueWorkItem(pGpu,
+                                      knvlinkABMIdle_WORKITEM,
+                                      NULL,
+                                      (OsQueueWorkItemFlags){
+                                          .bLockSema = NV_TRUE,
+                                          .bLockGpus = NV_TRUE,
+                                          .apiLock = WORKITEM_FLAGS_API_LOCK_READ_ONLY
+                                      });
+
+    if (status != NV_OK)
+    {
+        knvlinkSetAmapUpdateStatus(pGpu, GPU_GET_KERNEL_NVLINK(pGpu),
+            NVLINK_INBAND_GPU_GET_CURRENT_STATE_GPU_STATE_FLAGS_READY_FOR_TRAFFIC_FALSE,
+            NVLINK_INBAND_GPU_GET_CURRENT_STATE_GPU_STATE_FLAGS_AMAP_UPDATE_PENDING_FALSE,
+            NVLINK_INBAND_GPU_GET_CURRENT_STATE_GPU_STATE_FLAGS_AMAP_UPDATE_FAILED_TRUE);
+        NV_PRINTF(LEVEL_ERROR, "Failed to queue P2P idle check.\n");
+    }
+}
+
+NV_STATUS
+knvlinkABMLinkMaskUpdate_GB100
+(
+    OBJGPU *pGpu,
+    KernelNvlink *pKernelNvlink,
+    NvBool bNeedsRCRecovery
+)
+{
+    RM_API *pRmApi = GPU_GET_PHYSICAL_RMAPI(pGpu);
+
+    // Need to kill channels with AMAP of 16 on switch tray removal
+    if (bNeedsRCRecovery)
+    {
+        // Perform PF GFID RC error recovery on all usermode channels.
+        NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
+            pRmApi->Control(pRmApi,
+                            pGpu->hInternalClient,
+                            pGpu->hInternalSubdevice,
+                            NV2080_CTRL_CMD_INTERNAL_NVLINK_RC_USER_MODE_CHANNELS,
+                            NULL,
+                            0));
+    }
+
+    // Launch repeated 1Hz workitem to await drainP2P completion and apply link mask
+    (void)osSchedule1HzCallback(pGpu, knvlinkABM_WORKITEM, NULL, NV_OS_1HZ_REPEAT);
+
+    return NV_OK;
+}
+
+static NvBool
+_knvlinkIsGfmLinkMaskActive
+(
+    OBJGPU *pGpu
+)
+{
+    KernelNvlink *pKernelNvlink = GPU_GET_KERNEL_NVLINK(pGpu);
+    NVLINK_BIT_VECTOR linkMaskToBeReduced;
+    NVLINK_BIT_VECTOR complementLinkMaskToBeReducedVec;
+    NVLINK_BIT_VECTOR activeLinkMaskVec;
+    NvU32  i;
+    NvBool bIsGfmLinkMaskActive = NV_TRUE;
+    NV_STATUS status = NV_OK;
+
+    NVLINK_BIT_VECTOR *pEnabledLinksVec = knvlinkGetEnabledLinkMask(pGpu, pKernelNvlink);
+    bitVectorClrAll(&activeLinkMaskVec);
+    bitVectorClrAll(&complementLinkMaskToBeReducedVec);
+    bitVectorClrAll(&linkMaskToBeReduced);
+
+    // Check if active link mask matches link mask from GFM
+    gpuFabricProbeGetlinkMaskToBeReduced(pGpu->pGpuFabricProbeInfoKernel, &linkMaskToBeReduced);
+    bitVectorComplement(&complementLinkMaskToBeReducedVec, &linkMaskToBeReduced);
+    bitVectorAnd(&activeLinkMaskVec, pEnabledLinksVec, &complementLinkMaskToBeReducedVec);
+
+    NV2080_CTRL_INTERNAL_NVLINK_ARE_LINKS_TRAINED_PARAMS linkTrainedParams;
+
+    portMemSet(&linkTrainedParams, 0, sizeof(linkTrainedParams));
+    linkTrainedParams.bActiveOnly = NV_TRUE;
+
+    NV_CHECK_OK_OR_ELSE(status, LEVEL_ERROR,
+        convertBitVectorToLinkMasks(&activeLinkMaskVec, NULL, 0, &linkTrainedParams.linkMask), return NV_FALSE;);
+
+
+    NV_CHECK_OK_OR_ELSE(status, LEVEL_ERROR,
+        knvlinkExecGspRmRpc(pGpu, pKernelNvlink,
+                                     NV2080_CTRL_CMD_INTERNAL_NVLINK_ARE_LINKS_TRAINED,
+                                     &linkTrainedParams, sizeof(linkTrainedParams)),
+                                     return NV_FALSE;);
+
+    FOR_EACH_IN_BITVECTOR(&activeLinkMaskVec, i)
+    {
+        if (!linkTrainedParams.bIsLinkActive[i])
+        {
+            bIsGfmLinkMaskActive = NV_FALSE;
+            break;
+        }
+    }
+    FOR_EACH_IN_BITVECTOR_END();
+
+    return bIsGfmLinkMaskActive;
+}
+
+static NV_STATUS
+knvlinkFabricHealthMask_WORKITEM
+(
+    OBJGPU *pGpu,
+    OBJTMR *pTmr,
+    TMR_EVENT *pEvent
+)
+{
+    KernelNvlink *pKernelNvlink = GPU_GET_KERNEL_NVLINK(pGpu);
+    NvU32 healthStatusMask = 0;
+
+    // Get current fabric health status mask
+    gpuFabricProbeGetFabricHealthStatus(pGpu->pGpuFabricProbeInfoKernel, &healthStatusMask);
+    healthStatusMask = FLD_SET_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _ROUTE_UPDATE,
+        _FALSE, healthStatusMask);
+
+    if (!_knvlinkIsGfmLinkMaskActive(pGpu))
+    {
+        healthStatusMask = FLD_SET_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _INCORRECT_CONFIGURATION,
+                                           _INSUFFICIENT_NVLINKS, healthStatusMask);
+        gpuFabricProbeDegradeCliques(pGpu);
+    }
+
+    gpuFabricProbeOverrideFabricHealthStatus(pGpu->pGpuFabricProbeInfoKernel, healthStatusMask);
+    tmrEventDestroy(pTmr, pEvent);
+    pKernelNvlink->pFabricHealthMaskTmrEvent = NULL;
+    return NV_OK;
+}
+
+NV_STATUS
+knvlinkAbmFabricHealthMaskUpdate_GB100
+(
+    OBJGPU *pGpu,
+    KernelNvlink *pKernelNvlink
+)
+{
+    OBJTMR *pTmr = GPU_GET_TIMER(pGpu);
+    NV_STATUS status;
+
+    if (!gpuFabricProbeIsReceived(pGpu->pGpuFabricProbeInfoKernel))
+    {
+        return NV_OK;
+    }
+
+    if (_knvlinkIsGfmLinkMaskActive(pGpu))
+    {
+        return NV_OK;
+    }
+
+    if (pKernelNvlink->pFabricHealthMaskTmrEvent == NULL)
+    {
+        NvU32 healthStatusMask = 0;
+
+        NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
+            tmrEventCreate(pTmr, &pKernelNvlink->pFabricHealthMaskTmrEvent,
+                           knvlinkFabricHealthMask_WORKITEM, NULL, TMR_FLAGS_NONE));
+
+        status = tmrEventScheduleRel(pTmr, pKernelNvlink->pFabricHealthMaskTmrEvent,
+                                     NVLINK_FABRIC_HEALTH_MASK_TIMER_DELAY_NS);
+        if (status != NV_OK)
+        {
+            tmrEventDestroy(pTmr, pKernelNvlink->pFabricHealthMaskTmrEvent);
+            pKernelNvlink->pFabricHealthMaskTmrEvent = NULL;
+            return status;
+        }
+
+        gpuFabricProbeGetFabricHealthStatus(pGpu->pGpuFabricProbeInfoKernel, &healthStatusMask);
+        healthStatusMask = FLD_SET_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _ROUTE_UPDATE,
+                                           _TRUE, healthStatusMask);
+        gpuFabricProbeOverrideFabricHealthStatus(pGpu->pGpuFabricProbeInfoKernel, healthStatusMask);
+    }
+    else
+    {
+        // Cancel running timer event if new link error occurs before 60 seconds and kick off new timer event
+        tmrEventCancel(pTmr, pKernelNvlink->pFabricHealthMaskTmrEvent);
+        status = tmrEventScheduleRel(pTmr, pKernelNvlink->pFabricHealthMaskTmrEvent,
+                                     NVLINK_FABRIC_HEALTH_MASK_TIMER_DELAY_NS);
+        if (status != NV_OK)
+        {
+            tmrEventDestroy(pTmr, pKernelNvlink->pFabricHealthMaskTmrEvent);
+            pKernelNvlink->pFabricHealthMaskTmrEvent = NULL;
+            return status;
+        }
+    }
+
+    return NV_OK;
+}
+
 /*!
  * @brief   Validates fabric EGM base address.
  *
@@ -392,6 +788,118 @@ knvlinkValidateFabricEgmBaseAddress_GB100
     }
 
     return NV_OK;
+}
+
+/**
+ * @brief Check if ENCRYPT_EN bit is set
+ *
+ * @param[in] pGpu           OBJGPU pointer
+ * @param[in] pKernelNvlink  KernelNvlink pointer
+ *
+ * @return  NV_TRUE is ENCRYPT_EN is set, else NV_FALSE
+ */
+NV_STATUS
+knvlinkGetEncryptionBits_GB100
+(
+    OBJGPU       *pGpu,
+    KernelNvlink *pKernelNvlink
+)
+{
+    NV2080_CTRL_NVLINK_GET_NVLE_ENCRYPT_EN_INFO_PARAMS params;
+    NV_STATUS status;
+    portMemSet(&params, 0, sizeof(params));
+
+    status = knvlinkExecGspRmRpc(pGpu, pKernelNvlink,
+                                NV2080_CTRL_CMD_NVLINK_GET_NVLE_ENCRYPT_EN_INFO,
+                                (void *)&params, sizeof(params));
+    if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR, "Failed to execute RPC to get Nvlink Encrypt Enable Info\n");
+        return status;
+    }
+
+    pKernelNvlink->bMmuNvlinkEncryptEn = params.bMmuNvlinkEncryptEn;
+    pKernelNvlink->bNvlinkTlwEncryptEn = params.bNvlinkTlwEncryptEn;
+    pKernelNvlink->bNvlinkTlwSelectiveEncryptionEn = params.bNvlinkTlwSelectiveEncryptionEn;
+
+    return NV_OK;
+}
+
+/*!
+ * @brief  Check if NVLE PDB Property is set
+ *
+ * @param[in]  pGpu              OBJGPU pointer
+ * @param[in]  pKernelNvlink     KernelNvlink pointer
+ *
+ */
+NvBool
+knvlinkIsNvleEnabled_GB100
+(
+    OBJGPU *pGpu,
+    KernelNvlink *pKernelNvlink
+)
+{
+    NV2080_CTRL_NVLINK_SET_NVLE_ENABLED_STATE_PARAMS params;
+    NV_STATUS status;
+
+    if (pKernelNvlink->getProperty(pKernelNvlink, PDB_PROP_KNVLINK_ENCRYPTION_ENABLED))
+    {
+        //
+        // On MODS and for NVLE Qual mode verification, update PDB_PROP_KNVLINK_ENCRYPTION_ENABLED
+        // from HW readback bits. For other use-cases, check the following settings as well.
+        //
+        if (!RMCFG_FEATURE_MODS_FEATURES && !pKernelNvlink->bNvleQualModeRegkey)
+        {
+            //
+            // Disable Nvlink encryption if :
+            //   1. Nvlink TLW Encrypt Enable Bit is not set by FSP, OR
+            //   2. Nvlink encryption needs to be enabled with CC, but both NVLE and CC are disabled, OR
+            //   3. Nvlink encryption can be enabled without CC, but both NVLE and TLW Encrypt Enable bit are disabled
+            //
+            if (!pKernelNvlink->bNvlinkTlwEncryptEn
+                || (pKernelNvlink->getProperty(pKernelNvlink, PDB_PROP_KNVLINK_ENABLE_ENCRYPTION_WITH_CC) &&
+                    !gpuIsNvleModeEnabledInHw_HAL(pGpu) && !gpuIsCCEnabledInHw_HAL(pGpu))
+                || (!pKernelNvlink->getProperty(pKernelNvlink, PDB_PROP_KNVLINK_ENABLE_ENCRYPTION_WITH_CC) &&
+                   (!gpuIsNvleModeEnabledInHw_HAL(pGpu) && !pKernelNvlink->bNvlinkTlwEncryptEn))
+                )
+            {
+                // This is an error case
+                NV_PRINTF(LEVEL_ERROR,
+                          "Disabling Nvlink encryption, since, either TLW Encrypt Enable bit is not set"
+                          " OR CC is disabled OR NVLE bit is not set\n");
+                pKernelNvlink->setProperty(pKernelNvlink, PDB_PROP_KNVLINK_ENCRYPTION_ENABLED, NV_FALSE);
+            }
+
+            if (pKernelNvlink->bNvlinkTlwEncryptEn && pKernelNvlink->bNvlinkTlwSelectiveEncryptionEn)
+            {
+                pKernelNvlink->setProperty(pKernelNvlink, PDB_PROP_KNVLINK_SELECTIVE_ENCRYPTION_ENABLED, pKernelNvlink->bNvlinkTlwSelectiveEncryptionEn);
+            }
+        }
+        else
+        {
+            NvBool bNvleEnabled = pKernelNvlink->bMmuNvlinkEncryptEn &&
+                                  pKernelNvlink->bNvlinkTlwEncryptEn;
+
+            pKernelNvlink->setProperty(pKernelNvlink, PDB_PROP_KNVLINK_ENCRYPTION_ENABLED, bNvleEnabled);
+            pKernelNvlink->setProperty(pKernelNvlink, PDB_PROP_KNVLINK_SELECTIVE_ENCRYPTION_ENABLED,
+                                       bNvleEnabled && pKernelNvlink->bNvlinkTlwSelectiveEncryptionEn);
+        }
+    }
+
+    params.bIsNvleEnabled = pKernelNvlink->getProperty(pKernelNvlink, PDB_PROP_KNVLINK_ENCRYPTION_ENABLED);
+
+    // Update NVLE enablement status in GSP-RM
+    status = knvlinkExecGspRmRpc(pGpu, pKernelNvlink,
+                                 NV2080_CTRL_CMD_NVLINK_SET_NVLE_ENABLED_STATE,
+                                 (void *)&params, sizeof(params));
+
+    if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR, "Failed to execute RPC to set Nvlink Enablement Status\n");
+        return NV_FALSE;
+    }
+
+    return pKernelNvlink->getProperty(pKernelNvlink, PDB_PROP_KNVLINK_ENCRYPTION_ENABLED);
 }
 
 /*!
@@ -444,68 +952,118 @@ knvlinkPostSchedulingEnableCallbackUnregister_GB100
         _knvlinkHandlePostSchedulingEnableCallback_GB100, NULL, NULL, NULL);
 }
 
-/**
- * @brief Check if ENCRYPT_EN bit is set
- *
- * @param[in] pGpu           OBJGPU pointer
- * @param[in] pKernelNvlink  KernelNvlink pointer
- *
- * @return  NV_TRUE is ENCRYPT_EN is set, else NV_FALSE
+/*!
+ * @brief Get supported core link states for this device
  */
-
-NvBool
-knvlinkIsEncryptEnSet_GB100
+NvU32
+knvlinkGetSupportedCoreLinkStateMask_GB100
 (
     OBJGPU *pGpu,
     KernelNvlink *pKernelNvlink
 )
 {
-    NV2080_CTRL_NVLINK_GET_NVLE_ENCRYPT_EN_INFO_PARAMS params;
-    NvU32 status;
-    portMemSet(&params, 0, sizeof(params));
+#if defined(INCLUDE_NVLINK_LIB)
+    return NVBIT32(NVLINK_LINKSTATE_OFF) |
+           NVBIT32(NVLINK_LINKSTATE_HS) |
+           NVBIT32(NVLINK_LINKSTATE_SLEEP) |
+           NVBIT32(NVLINK_LINKSTATE_DETECT) |
+           NVBIT32(NVLINK_LINKSTATE_ALI) |
+           NVBIT32(NVLINK_LINKSTATE_FAULT);
+#else
+    return 0x0;
+#endif // defined(INCLUDE_NVLINK_LIB)
+}
 
-    status = knvlinkExecGspRmRpc(pGpu, pKernelNvlink,
-                                NV2080_CTRL_CMD_NVLINK_GET_NVLE_ENCRYPT_EN_INFO,
-                                (void *)&params, sizeof(params));
-    if (status != NV_OK)
+void
+knvlinkP2PIdleCheck_WORKITEM
+(
+    NvU32 gpuInstance,
+    void *pArgs
+)
+{
+    OBJGPU *pGpu = gpumgrGetGpu(gpuInstance);
+    KernelNvlink *pKernelNvlink = GPU_GET_KERNEL_NVLINK(pGpu);
+
+    if (knvlinkIsP2PActive_IMPL(pGpu, pKernelNvlink))
     {
-        NV_PRINTF(LEVEL_ERROR, "Failed to execute GSP-RM GPC to get Nvlink Encrypt Enable Info\n");
-        return NV_FALSE;
+        pGpu->setProperty(pGpu, PDB_PROP_GPU_RECOVERY_SQUASH_XID154, NV_TRUE);
+        gpuSetRecoveryDrainP2P(pGpu, NV_TRUE);
+        pGpu->setProperty(pGpu, PDB_PROP_GPU_RECOVERY_SQUASH_XID154, NV_FALSE);
+        return;
     }
 
-    return params.bEncryptEnSet;
+    // Invalidate/Suspend probe
+    gpuFabricProbeSuspend(pGpu->pGpuFabricProbeInfoKernel);
+    gpuFabricProbeInvalidate(pGpu->pGpuFabricProbeInfoKernel);
+
+    pGpu->setProperty(pGpu, PDB_PROP_GPU_RECOVERY_SQUASH_XID154, NV_TRUE);
+    gpuUnmarkDeviceForDrainP2P(pGpu);
+    pGpu->setProperty(pGpu, PDB_PROP_GPU_RECOVERY_SQUASH_XID154, NV_FALSE);
+
+    // Send requested probe
+    NV_ASSERT_OK(gpuFabricProbeResume(pGpu->pGpuFabricProbeInfoKernel));
+
+    osRemove1HzCallback(pGpu, _knvlinkP2PIdleCallback, NULL);
+}
+
+static void
+_knvlinkP2PIdleCallback
+(
+    OBJGPU *pGpu,
+    void *pArgs
+)
+{
+    // Queue a work item to check P2P with proper locks
+    NV_STATUS status = osQueueWorkItem(pGpu,
+                                      knvlinkP2PIdleCheck_WORKITEM,
+                                      NULL,
+                                      (OsQueueWorkItemFlags){
+                                          .bLockSema = NV_TRUE,
+                                          .apiLock = WORKITEM_FLAGS_API_LOCK_READ_ONLY,
+                                          .bLockGpus = NV_TRUE
+                                      });
+
+    if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR, "Failed to queue P2P idle check.\n");
+    }
+}
+
+NV_STATUS
+knvlinkTriggerProbeRequest_GB100
+(
+    OBJGPU *pGpu,
+    KernelNvlink *pKernelNvlink
+)
+{
+    (void)osSchedule1HzCallback(pGpu, _knvlinkP2PIdleCallback, NULL, NV_OS_1HZ_REPEAT);
+
+    return NV_OK;
 }
 
 /*!
- * @brief  Check if NVLE PDB Property is set
- * 
- * @param[in]  pGpu              OBJGPU pointer
- * @param[in]  pKernelNvlink     KernelNvlink pointer
+ * Gets the platform info for the GPU, this is needed while getting port mappings
  *
+ * @param[in] pGpu           OBJGPU pointer
+ * @param[in] pKernelNvlink  KernelNvlink pointer
  */
-NvBool
-knvlinkIsNvleEnabled_GB100
+NV_STATUS
+knvlinkGetPlatformInfo_GB100
 (
-    OBJGPU *pGpu,
+    OBJGPU       *pGpu,
     KernelNvlink *pKernelNvlink
 )
 {
-    if (!(pKernelNvlink->getProperty(pKernelNvlink, PDB_PROP_KNVLINK_ENCRYPTION_ENABLED)))
-    {
-        //
-        // Nvlink Encryption PDB PROP is set when 
-        // 1. Nvlink Encryption regkey has been enabled AND
-        // 2. Encrypt Enable Bit is set by FSP AND
-        // 3. Secure Scratch Register Bit is set by FSP after reading the NVLE PRC Knob
-        //
+    NV2080_CTRL_NVLINK_GET_PLATFORM_INFO_PARAMS params;
+    portMemSet(&params, 0, sizeof(params));
 
-        if (knvlinkIsEncryptEnSet_HAL(pGpu, pKernelNvlink) &&
-            gpuIsNvleModeEnabledInHw_HAL(pGpu)
-            )
-        {
-            pKernelNvlink->setProperty(pKernelNvlink, PDB_PROP_KNVLINK_ENCRYPTION_ENABLED, NV_TRUE);
-        }
-    }
+    NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
+                          knvlinkExecGspRmRpc(pGpu, pKernelNvlink,
+                                              NV2080_CTRL_CMD_NVLINK_GET_PLATFORM_INFO,
+                                              (void *)&params, sizeof(params)));
 
-    return pKernelNvlink->getProperty(pKernelNvlink, PDB_PROP_KNVLINK_ENCRYPTION_ENABLED);
+    portMemCopy(&pKernelNvlink->platformInfo, sizeof(NV2080_CTRL_NVLINK_GET_PLATFORM_INFO_PARAMS),
+                &params, sizeof(NV2080_CTRL_NVLINK_GET_PLATFORM_INFO_PARAMS));
+
+    return NV_OK;
 }

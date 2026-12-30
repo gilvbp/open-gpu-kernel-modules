@@ -1,5 +1,5 @@
 /*******************************************************************************
-    Copyright (c) 2013-2024 NVIDIA Corporation
+    Copyright (c) 2013-2025 NVIDIA Corporation
 
     Permission is hereby granted, free of charge, to any person obtaining a copy
     of this software and associated documentation files (the "Software"), to
@@ -157,7 +157,7 @@ void on_uvm_assert(void);
 #define UVM_ASSERT_MSG_IGNORE(expr, fmt, ...)   \
     do {                                        \
         UVM_IGNORE_EXPR(expr);                  \
-        UVM_NO_PRINT(fmt, ##__VA_ARGS__);       \
+        no_printk(fmt, ##__VA_ARGS__);          \
     } while (0)
 
 // UVM_ASSERT and UVM_ASSERT_MSG are only enabled on non-release and Coverity
@@ -328,7 +328,7 @@ typedef struct
 } uvm_rm_user_object_t;
 
 // Macro used to compare two values for types that support less than operator.
-// It returns -1 if a < b, 1 if a > b and 0 if a == 0
+// It returns -1 if a < b, 1 if a > b and 0 if a == b
 #define UVM_CMP_DEFAULT(a,b)              \
 ({                                        \
     typeof(a) _a = a;                     \
@@ -369,16 +369,8 @@ static void uvm_get_unaddressable_range(NvU32 num_va_bits, NvU64 *first, NvU64 *
     UVM_ASSERT(first);
     UVM_ASSERT(outer);
 
-    // Maxwell GPUs (num_va_bits == 40b) do not support canonical form address
-    // even when plugged into platforms using it.
-    if (num_va_bits > 40) {
-        *first = 1ULL << (num_va_bits - 1);
-        *outer = (NvU64)((NvS64)(1ULL << 63) >> (64 - num_va_bits));
-    }
-    else {
-        *first = 1ULL << num_va_bits;
-        *outer = ~0Ull;
-    }
+    *first = 1ULL << (num_va_bits - 1);
+    *outer = (NvU64)((NvS64)(1ULL << 63) >> (64 - num_va_bits));
 }
 
 static void uvm_cpu_get_unaddressable_range(NvU64 *first, NvU64 *outer)

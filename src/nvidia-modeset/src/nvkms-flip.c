@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2014 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2014-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -25,7 +25,6 @@
 #include "nvkms-evo.h"
 #include "nvkms-flip.h"
 #include "nvkms-hw-flip.h"
-#include "nvkms-utils-flip.h"
 #include "nvkms-lut.h"
 #include "nvkms-prealloc.h"
 #include "nvkms-private.h"
@@ -41,11 +40,9 @@
 NvBool nvCheckLayerPermissions(
     const struct NvKmsPerOpenDev *pOpenDev,
     const NVDevEvoRec *pDevEvo,
-    const NvU32 sd,
     const NvU32 apiHead,
     const NvU8 changedLayersMask)
 {
-    const int dispIndex = pDevEvo->gpus[sd].pDispEvo->displayOwner;
     const struct NvKmsFlipPermissions *pFlipPermissions =
         nvGetFlipPermissionsFromOpenDev(pOpenDev);
     const struct NvKmsModesetPermissions *pModesetPermissions =
@@ -53,14 +50,13 @@ NvBool nvCheckLayerPermissions(
     const NvU8 allLayersMask = NVBIT(pDevEvo->apiHead[apiHead].numLayers) - 1;
     NvU8 layerMask = 0;
 
-    layerMask = pFlipPermissions->disp[dispIndex].head[apiHead].layerMask;
+    layerMask = pFlipPermissions->head[apiHead].layerMask;
 
     /*
-     * If the client has modeset permissions for this disp+head, allow
+     * If the client has modeset permissions for this head, allow
      * the client to also perform flips on any layer.
      */
-    if (!nvDpyIdListIsEmpty(pModesetPermissions->disp[dispIndex].
-                            head[apiHead].dpyIdList)) {
+    if (!nvDpyIdListIsEmpty(pModesetPermissions->head[apiHead].dpyIdList)) {
         layerMask = allLayersMask;
     }
 
@@ -88,7 +84,6 @@ NvBool nvCheckLayerPermissions(
 NvBool nvCheckFlipPermissions(
     const struct NvKmsPerOpenDev *pOpenDev,
     const NVDevEvoRec *pDevEvo,
-    const NvU32 sd,
     const NvU32 apiHead,
     const struct NvKmsFlipCommonParams *pParams)
 {
@@ -102,7 +97,7 @@ NvBool nvCheckFlipPermissions(
         (pParams->lut.input.specified)  ||
         (pParams->lut.output.specified)) {
         return nvCheckLayerPermissions(pOpenDev, pDevEvo,
-                                       sd, apiHead,
+                                       apiHead,
                                        allLayersMask);
     }
 
@@ -113,20 +108,19 @@ NvBool nvCheckFlipPermissions(
     }
 
     return nvCheckLayerPermissions(pOpenDev, pDevEvo,
-                                   sd, apiHead,
+                                   apiHead,
                                    changedLayersMask);
 }
 
 static void FillPostSyncptReplyOneApiHead(
     NVDevEvoRec *pDevEvo,
-    const NvU32 sd,
     const NvU32 apiHead,
     const struct NvKmsFlipCommonParams *pRequestParams,
     struct NvKmsFlipCommonReplyOneHead *pReplyParams,
     const struct NvKmsFlipWorkArea *pWorkArea)
 {
     /* XXX[2Heads1OR] Return per hardware-head post syncpt */
-    const NvU32 head = nvGetPrimaryHwHead(pDevEvo->gpus[sd].pDispEvo, apiHead);
+    const NvU32 head = nvGetPrimaryHwHead(pDevEvo->gpus[0].pDispEvo, apiHead);
     NvU32 layer;
 
     /*! check for valid config */
@@ -136,7 +130,7 @@ static void FillPostSyncptReplyOneApiHead(
 
     for (layer = 0; layer < ARRAY_LEN(pRequestParams->layer); layer++) {
         const NVFlipEvoHwState *pFlipState =
-            &pWorkArea->sd[sd].head[head].newState;
+            &pWorkArea->sd[0].head[head].newState;
 
         if (!pRequestParams->layer[layer].syncObjects.specified ||
             !pRequestParams->layer[layer].syncObjects.val.useSyncpt) {
@@ -175,10 +169,39 @@ static NvBool UpdateProposedFlipStateOneApiHead(
         pProposedApiHead->hdr.dpyColor.colorimetry = pParams->colorimetry.val;
     }
 
+    if (pParams->dithering.specified) {
+        pProposedApiHead->dirty.dithering = TRUE;
+        pProposedApiHead->dithering.state = pParams->dithering.state;
+        pProposedApiHead->dithering.mode = pParams->dithering.mode;
+    }
+
     if (pParams->hdrInfoFrame.specified) {
         pProposedApiHead->dirty.hdr = TRUE;
         pProposedApiHead->hdr.infoFrameOverride =
             pParams->hdrInfoFrame.enabled;
+    }
+
+    if (pParams->hdmiVsifMetadata.specified) {
+        pProposedApiHead->dirty.hdmiVsifMetadata = TRUE;
+        pProposedApiHead->hdmiVsifMetadataEnabled =
+            pParams->hdmiVsifMetadata.vsifMetadata.payloadSize != 0;
+    }
+
+    if (pParams->allmMode.specified) {
+        if (pParams->allmMode.mode > NVKMS_ALLM_MODE_ENABLED_FORCED) {
+            return FALSE;
+        }
+
+        if (pParams->allmMode.mode != NVKMS_ALLM_MODE_DISABLED) {
+            const NVDpyEvoRec *pDpyEvoIter;
+            FOR_ALL_EVO_DPYS(pDpyEvoIter, pApiHeadState->activeDpys, pDispEvo) {
+                if (!pDpyEvoIter->allmCapable) {
+                    return FALSE;
+                }
+            }
+        }
+        pProposedApiHead->dirty.allmMode = TRUE;
+        pProposedApiHead->allmMode = pParams->allmMode.mode;
     }
 
     for (layer = 0; layer < pDevEvo->apiHead[apiHead].numLayers; layer++) {
@@ -197,15 +220,9 @@ static NvBool UpdateProposedFlipStateOneApiHead(
     if (pProposedApiHead->dirty.hdr) {
         // If enabling HDR output TF...
         if (pProposedApiHead->hdr.tf == NVKMS_OUTPUT_TF_PQ) {
-            // Cannot be an SLI configuration.
-            // XXX HDR TODO: Test SLI Mosaic + HDR and remove this check
-            if (pDevEvo->numSubDevices > 1) {
-                return FALSE;
-            }
-
-            /* NVKMS_OUTPUT_TF_PQ requires the RGB color space */
+            /* NVKMS_OUTPUT_TF_PQ requires the RGB color format */
             if (pProposedApiHead->hdr.dpyColor.format !=
-                    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_RGB) {
+                    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB) {
                 return FALSE;
             }
         }
@@ -228,12 +245,10 @@ static NvBool UpdateProposedFlipStateOneApiHead(
             }
         }
 
-        if (!nvChooseColorRangeEvo(pDpyEvo->requestedColorRange,
-                                   pProposedApiHead->hdr.dpyColor.format,
-                                   pProposedApiHead->hdr.dpyColor.bpc,
-                                   &pProposedApiHead->hdr.dpyColor.range)) {
-            return FALSE;
-        }
+        nvChooseColorRangeEvo(pDpyEvo->requestedColorRange,
+                              pProposedApiHead->hdr.dpyColor.format,
+                              pProposedApiHead->hdr.dpyColor.bpc,
+                              &pProposedApiHead->hdr.dpyColor.range);
     }
 
     if (pParams->viewPortIn.specified) {
@@ -246,64 +261,19 @@ static NvBool UpdateProposedFlipStateOneApiHead(
     }
     pProposedApiHead->lut = pParams->lut;
 
+    /* Propagate the postcomp passthrough mode to the API head. */
+    if (pParams->postcompColorPassthrough.specified) {
+        pProposedApiHead->dirty.postcompColorPassthrough = TRUE;
+        pProposedApiHead->postcompColorPassthrough =
+            pParams->postcompColorPassthrough.enabled;
+    }
+
     return TRUE;
-}
-
-static NvBool GetAllowVrr(const NVDevEvoRec *pDevEvo,
-                          const struct NvKmsFlipRequestOneHead *pFlipHead,
-                          NvU32 numFlipHeads)
-{
-    NvU32 sd, i;
-    const NVDispEvoRec *pDispEvo;
-    const NvU32 requestedApiHeadCount = numFlipHeads;
-    NvU32 activeApiHeadCount, dirtyMainLayerCount;
-    NvBool allowVrr = TRUE;
-
-    if (!pDevEvo->hal->caps.supportsDisplayRate)
-    {
-        /*!
-         * Count active heads so we can make a decision about VRR
-         * and register syncpts if specified.
-         */
-        activeApiHeadCount = dirtyMainLayerCount = 0;
-
-        FOR_ALL_EVO_DISPLAYS(pDispEvo, sd, pDevEvo) {
-            NvU32 apiHead;
-            for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
-                if (nvApiHeadIsActive(pDispEvo, apiHead)) {
-                    activeApiHeadCount++;
-                }
-            }
-        }
-
-        for (i = 0; i < numFlipHeads; i++) {
-            if (nvIsLayerDirty(&pFlipHead[i].flip, NVKMS_MAIN_LAYER)) {
-                dirtyMainLayerCount++;
-            }
-        }
-
-        /*
-         * Deactivate VRR if only a subset of the heads are requested,
-         * only a subset of the heads are being flipped, or only a subset
-         * of the heads are allowed a VRR flip.
-         */
-        if ((activeApiHeadCount != requestedApiHeadCount) ||
-                (activeApiHeadCount != dirtyMainLayerCount)) {
-            allowVrr = FALSE;
-        }
-    }
-
-    if (!pDevEvo->vrr.enabled) {
-        allowVrr = FALSE;
-    }
-
-    return allowVrr;
 }
 
 static void FillNvKmsFlipReply(NVDevEvoRec *pDevEvo,
                                struct NvKmsFlipWorkArea *pWorkArea,
                                const NvBool applyAllowVrr,
-                               const NvS32 vrrSemaphoreIndex,
                                const struct NvKmsFlipRequestOneHead *pFlipHead,
                                NvU32 numFlipHeads,
                                struct NvKmsFlipReply *reply)
@@ -315,24 +285,16 @@ static void FillNvKmsFlipReply(NVDevEvoRec *pDevEvo,
     }
 
     for (i = 0; i < numFlipHeads; i++) {
-        const NvU32 sd = pFlipHead[i].sd;
         const NvU32 apiHead = pFlipHead[i].head;
 
         FillPostSyncptReplyOneApiHead(pDevEvo,
-                                      sd,
                                       apiHead,
                                       &pFlipHead[i].flip,
                                       &reply->flipHead[i],
                                       pWorkArea);
     }
 
-    if (applyAllowVrr) {
-        reply->vrrFlipType = nvGetActiveVrrType(pDevEvo);
-        reply->vrrSemaphoreIndex = vrrSemaphoreIndex;
-    } else {
-        reply->vrrFlipType = NV_KMS_VRR_FLIP_NON_VRR;
-        reply->vrrSemaphoreIndex = -1;
-    }
+    reply->vrrFlip = nvAnyActiveVrrHeads(pDevEvo) && applyAllowVrr;
 }
 
 static void InitNvKmsFlipWorkArea(const NVDevEvoRec *pDevEvo,
@@ -370,6 +332,10 @@ static void InitNvKmsFlipWorkArea(const NVDevEvoRec *pDevEvo,
                 pApiHeadState->hdrInfoFrameOverride;
             pProposedApiHead->hdr.staticMetadataLayerMask =
                 pApiHeadState->hdrStaticMetadataLayerMask;
+            pProposedApiHead->hdmiVsifMetadataEnabled =
+                pApiHeadState->hdmiVsifMetadataEnabled;
+
+            pProposedApiHead->allmMode = pApiHeadState->allmMode;
 
             pProposedApiHead->viewPortPointIn =
                 pApiHeadState->viewPortPointIn;
@@ -378,6 +344,9 @@ static void InitNvKmsFlipWorkArea(const NVDevEvoRec *pDevEvo,
                 FALSE;
             pProposedApiHead->lut.output.specified =
                 FALSE;
+
+            pProposedApiHead->postcompColorPassthrough =
+                pApiHeadState->postcompColorPassthrough;
         }
     }
 }
@@ -420,6 +389,8 @@ static void FlipEvoOneApiHead(NVDispEvoRec *pDispEvo,
     const NVT_EDID_INFO *pInfo = &pDpyEvo->parsedEdid.info;
     const NVT_HDR_STATIC_METADATA *pHdrInfo =
         &pInfo->hdr_static_metadata_info;
+    NvBool flipSynchronized = pDevEvo->supportsFlipSynchronizedInfoframes;
+    NvBool updateInfoFrames = FALSE;
 
     nvAssert(nvApiHeadIsActive(pDispEvo, apiHead));
 
@@ -437,9 +408,10 @@ static void FlipEvoOneApiHead(NVDispEvoRec *pDispEvo,
                          allowFlipLock,
                          pUpdateState);
 
-        if (pProposedApiHead->dirty.hdr) {
-            /* Update hardware's current colorSpace and colorRange */
-            nvUpdateCurrentHardwareColorSpaceAndRangeEvo(
+        if (pProposedApiHead->dirty.hdr ||
+            pProposedApiHead->dirty.postcompColorPassthrough) {
+            /* Update hardware's current color format and colorRange */
+            nvUpdateCurrentHardwareColorFormatAndRangeEvo(
                 pDispEvo,
                 head,
                 &pProposedApiHead->hdr.dpyColor,
@@ -456,12 +428,64 @@ static void FlipEvoOneApiHead(NVDispEvoRec *pDispEvo,
         pApiHeadState->hdrStaticMetadataLayerMask =
             pProposedApiHead->hdr.staticMetadataLayerMask;
 
-        nvUpdateInfoFrames(pDpyEvo);
+        updateInfoFrames = TRUE;
+    }
+
+    if (pProposedApiHead->dirty.hdmiVsifMetadata) {
+        pApiHeadState->hdmiVsifMetadataEnabled =
+            pProposedApiHead->hdmiVsifMetadataEnabled;
+
+        updateInfoFrames = TRUE;
+    }
+
+    if (pProposedApiHead->dirty.allmMode) {
+        pApiHeadState->allmMode = pProposedApiHead->allmMode;
+
+        updateInfoFrames = TRUE;
+    }
+
+    if (updateInfoFrames) {
+        nvUpdateCoreFid(
+            pDispEvo,
+            apiHead,
+            pUpdateState
+        );
+        nvUpdateInfoFrames(pDpyEvo, flipSynchronized);
+    }
+
+    if (pProposedApiHead->dirty.postcompColorPassthrough) {
+        pApiHeadState->postcompColorPassthrough =
+            pProposedApiHead->postcompColorPassthrough;
     }
 
     if (pProposedApiHead->dirty.viewPortPointIn) {
         pApiHeadState->viewPortPointIn =
             pProposedApiHead->viewPortPointIn;
+    }
+
+    if (pProposedApiHead->dirty.dithering) {
+        /* Update requested dithering on all dpys for this head */
+        NVDpyEvoRec *pDpyEvoIter;
+        FOR_ALL_EVO_DPYS(pDpyEvoIter, pApiHeadState->activeDpys, pDispEvo) {
+            pDpyEvoIter->requestedDithering.state =
+                pProposedApiHead->dithering.state;
+            pDpyEvoIter->requestedDithering.mode =
+                pProposedApiHead->dithering.mode;
+        }
+
+        /* Choose and apply dithering */
+        nvChooseDitheringEvo(pDpyEvo->pConnectorEvo,
+                             pApiHeadState->attributes.color.bpc,
+                             pApiHeadState->attributes.color.colorimetry,
+                             &pDpyEvo->requestedDithering,
+                             &pApiHeadState->attributes.dithering);
+
+        FOR_EACH_EVO_HW_HEAD_IN_MASK(pApiHeadState->hwHeadsMask, head) {
+            nvSetDitheringEvo(pDispEvo,
+                              head,
+                              &pApiHeadState->attributes.dithering,
+                              pUpdateState);
+        }
     }
 }
 
@@ -533,19 +557,15 @@ NvBool nvFlipEvo(NVDevEvoPtr pDevEvo,
                  NvBool skipUpdate,
                  NvBool allowFlipLock)
 {
-    NvS32 vrrSemaphoreIndex = -1;
-    NvU32 apiHead, sd;
     NvBool ret = FALSE;
     enum NvKmsFlipResult result = NV_KMS_FLIP_RESULT_INVALID_PARAMS;
+
     NvBool changed = FALSE;
-    NvBool vrrOnSubsetOfHeads; 
-    NVDispEvoPtr pDispEvo;
-    const NvBool allowVrrDev =
-        GetAllowVrr(pDevEvo, pFlipHead, numFlipHeads);
+    NvBool replyApplyVrr = FALSE;
     struct NvKmsFlipWorkArea *pWorkArea;
-    NvU32 i;
-    
-    vrrOnSubsetOfHeads = pDevEvo->hal->caps.supportsDisplayRate;
+
+    NvU32 allowVrrApiHeadMask = 0;
+    NvU32 applyAllowVrrApiHeadMask = 0;
 
     /*
      * Do not execute NVKMS_IOCTL_FLIP if the display channel yet has not
@@ -566,51 +586,24 @@ NvBool nvFlipEvo(NVDevEvoPtr pDevEvo,
                               sizeof(*pWorkArea));
     InitNvKmsFlipWorkArea(pDevEvo, pWorkArea);
 
-    NvU32 allowVrrApiHeadMasks[NVKMS_MAX_SUBDEVICES];
-    NvU32 applyAllowVrrApiHeadMasks[NVKMS_MAX_SUBDEVICES];
-
-    nvkms_memset(allowVrrApiHeadMasks, 0, sizeof(allowVrrApiHeadMasks));
-    nvkms_memset(applyAllowVrrApiHeadMasks, 0, sizeof(applyAllowVrrApiHeadMasks));
-
     /* Validate the flip parameters and update the work area. */
-    
-    /*
-     * In the pre-displayrate case, any head requesting a VRR flip means
-     * all heads within pDevEvo request a VRR flip. Similarly, any head
-     * with a dirty main layer means allowVrr must be applied to all heads.
-     */
-    NvBool anyAllowVrrHead = FALSE;
-    NvBool anyDirtyMainLayer = FALSE;
-    for (i = 0; i < numFlipHeads; i++) {
-        if (pFlipHead[i].flip.allowVrr) {
-            anyAllowVrrHead = TRUE;
-        }
-        if (nvIsLayerDirty(&pFlipHead[i].flip, NVKMS_MAIN_LAYER)) {
-            anyDirtyMainLayer = TRUE;
-        }
-    }
 
-    for (i = 0; i < numFlipHeads; i++) {
+    for (NvU32 i = 0; i < numFlipHeads; i++) {
         const NvU32 apiHead = pFlipHead[i].head;
-        const NvU32 sd = pFlipHead[i].sd;
+        NvU32 head;
+
         const NvBool allowVrrHead = pFlipHead[i].flip.allowVrr;
         const NvBool dirtyMainLayer = nvIsLayerDirty(&pFlipHead[i].flip, NVKMS_MAIN_LAYER);
-        const NvBool allowVrr = allowVrrDev && 
-                                (vrrOnSubsetOfHeads ? allowVrrHead : anyAllowVrrHead);
+        const NvBool allowVrr = pDevEvo->vrr.enabled && allowVrrHead;
 
-        const NvBool applyAllowVrr = (vrrOnSubsetOfHeads ? 
-                                      dirtyMainLayer : anyDirtyMainLayer);
-
-        NVDispEvoPtr pDispEvo = pDevEvo->pDispEvo[sd];
-        NvU32 head;
-        const NVDispApiHeadStateEvoRec *pApiHeadState =
-            &pDispEvo->apiHeadState[apiHead];
+        const NVDispEvoPtr pDispEvo = pDevEvo->pDispEvo[0];
+        const NVDispApiHeadStateEvoRec *pApiHeadState = &pDispEvo->apiHeadState[apiHead];
 
         if (!nvApiHeadIsActive(pDispEvo, apiHead)) {
             goto done;
         }
 
-        if (!nvCheckFlipPermissions(pOpenDev, pDevEvo, sd, apiHead,
+        if (!nvCheckFlipPermissions(pOpenDev, pDevEvo, apiHead,
                                     &pFlipHead[i].flip)) {
             goto done;
         }
@@ -619,28 +612,28 @@ NvBool nvFlipEvo(NVDevEvoPtr pDevEvo,
                 pDispEvo,
                 apiHead,
                 &pFlipHead[i].flip,
-                &pWorkArea->disp[sd].apiHead[apiHead].proposedFlipState)) {
+                &pWorkArea->disp[0].apiHead[apiHead].proposedFlipState)) {
             goto done;
         }
 
         FOR_EACH_EVO_HW_HEAD_IN_MASK(pApiHeadState->hwHeadsMask, head) {
             if (!nvAssignNVFlipEvoHwState(pDevEvo,
                                           pOpenDev,
-                                          sd,
+                                          0 /* sd */,
                                           head,
                                           &pFlipHead[i].flip,
                                           allowVrr,
-                                          &pWorkArea->sd[sd].head[head].newState)) {
+                                          &pWorkArea->sd[0].head[head].newState)) {
                 goto done;
             }
         }
-        if (applyAllowVrr) {
-            applyAllowVrrApiHeadMasks[sd] |= (1 << apiHead);
+        if (dirtyMainLayer) {
+            applyAllowVrrApiHeadMask |= (1 << apiHead);
             if (allowVrr) {
-                allowVrrApiHeadMasks[sd] |= (1 << apiHead);
+                allowVrrApiHeadMask |= (1 << apiHead);
             }
         }
-        pWorkArea->sd[sd].changed = TRUE;
+        pWorkArea->sd[0].changed = TRUE;
         changed = TRUE;
     }
 
@@ -668,9 +661,9 @@ NvBool nvFlipEvo(NVDevEvoPtr pDevEvo,
      *
      * See bug 4054546 for efforts to update this system.
      */
-    for (sd = 0; sd < pDevEvo->numSubDevices; sd++) {
-        pDispEvo = pDevEvo->gpus[sd].pDispEvo;
-        for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
+    for (NvU32 sd = 0; sd < pDevEvo->numSubDevices; sd++) {
+        const NVDispEvoPtr pDispEvo = pDevEvo->gpus[sd].pDispEvo;
+        for (NvU32 apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
             const NVProposedFlipStateOneApiHead *pProposedApiHead =
                 &pWorkArea->disp[sd].apiHead[apiHead].proposedFlipState;
 
@@ -712,17 +705,16 @@ NvBool nvFlipEvo(NVDevEvoPtr pDevEvo,
     ret = TRUE;
     result = NV_KMS_FLIP_RESULT_SUCCESS;
 
-    nvPreFlip(pDevEvo, pWorkArea, applyAllowVrrApiHeadMasks, 
-              allowVrrApiHeadMasks, skipUpdate);
+    nvPreFlip(pDevEvo, pWorkArea, applyAllowVrrApiHeadMask,
+              allowVrrApiHeadMask, skipUpdate);
 
-    for (sd = 0; sd < pDevEvo->numSubDevices; sd++) {
+    for (NvU32 sd = 0; sd < pDevEvo->numSubDevices; sd++) {
         NvU32 flip2Heads1OrApiHeadsMask = 0x0;
+        const NVDispEvoPtr pDispEvo = pDevEvo->gpus[sd].pDispEvo;
 
         if (!pWorkArea->sd[sd].changed) {
             continue;
         }
-
-        pDispEvo = pDevEvo->gpus[sd].pDispEvo;
 
         flip2Heads1OrApiHeadsMask =
             FlipEvo2Head1OrOneDisp(pDispEvo, pWorkArea, skipUpdate);
@@ -736,7 +728,7 @@ NvBool nvFlipEvo(NVDevEvoPtr pDevEvo,
          */
         nvEvoClearStagedLUTNotifiers(pDispEvo);
 
-        for (apiHead = 0; apiHead < NVKMS_MAX_HEADS_PER_DISP; apiHead++) {
+        for (NvU32 apiHead = 0; apiHead < NVKMS_MAX_HEADS_PER_DISP; apiHead++) {
             if (!nvApiHeadIsActive(pDispEvo, apiHead) ||
                     ((NVBIT(apiHead) & flip2Heads1OrApiHeadsMask) != 0x0)) {
                 continue;
@@ -751,20 +743,12 @@ NvBool nvFlipEvo(NVDevEvoPtr pDevEvo,
         }
     }
 
-    nvPostFlip(pDevEvo, pWorkArea, skipUpdate, applyAllowVrrApiHeadMasks,
-               &vrrSemaphoreIndex);
+    nvPostFlip(pDevEvo, pWorkArea, skipUpdate, applyAllowVrrApiHeadMask);
 
-    NvBool replyApplyVrr = NV_FALSE;
+    replyApplyVrr = (applyAllowVrrApiHeadMask != 0);
 
-    for (sd = 0; sd < pDevEvo->numSubDevices; sd++) {
-        if (applyAllowVrrApiHeadMasks[sd] > 0) {
-            replyApplyVrr = NV_TRUE;
-            break;
-        }
-    }
-
-    FillNvKmsFlipReply(pDevEvo, pWorkArea, replyApplyVrr, vrrSemaphoreIndex,
-                       pFlipHead, numFlipHeads, reply);
+    FillNvKmsFlipReply(pDevEvo, pWorkArea, replyApplyVrr, pFlipHead,
+                       numFlipHeads, reply);
 
     /* fall through */
 
@@ -875,11 +859,9 @@ void nvApiHeadSetViewportPointIn(const NVDispEvoRec *pDispEvo,
             nvAssert(hwViewportInWidth == pTimings->viewPort.in.width);
         }
 
-        nvPushEvoSubDevMaskDisp(pDispEvo);
         pDevEvo->hal->SetViewportPointIn(pDevEvo, head,
             x + (hwViewportInWidth * pHeadState->mergeHeadSection), y,
             &updateState);
-        nvPopEvoSubDevMask(pDevEvo);
 
         firstHead = NV_FALSE;
     }
@@ -916,31 +898,27 @@ NvU32 nvApiHeadGetActiveViewportOffset(NVDispEvoRec *pDispEvo,
 }
 
 void nvApiHeadIdleMainLayerChannels(NVDevEvoRec *pDevEvo,
-    const NvU32 apiHeadMaskPerSd[NVKMS_MAX_SUBDEVICES])
+                                    const NvU32 apiHeadMask)
 {
-    NVEvoChannelMask idleChannelMaskPerSd[NVKMS_MAX_SUBDEVICES] = { };
-    const NVDispEvoRec *pDispEvo;
-    NvU32 dispIndex, apiHead;
+    NVEvoChannelMask idleChannelMask = 0;
+    const NVDispEvoRec *pDispEvo = pDevEvo->pDispEvo[0];
+    NvU32 apiHead;
     NvBool found = FALSE;
 
-    FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
-        for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
-            const NVDispApiHeadStateEvoRec *pApiHeadState =
-                &pDispEvo->apiHeadState[apiHead];
-            NvU32 head;
+    for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
+        const NVDispApiHeadStateEvoRec *pApiHeadState =
+            &pDispEvo->apiHeadState[apiHead];
+        NvU32 head;
 
-            if ((apiHeadMaskPerSd[pDispEvo->displayOwner] &
-                    NVBIT(apiHead)) == 0x0) {
-                continue;
-            }
+        if ((apiHeadMask & NVBIT(apiHead)) == 0x0) {
+            continue;
+        }
 
-            FOR_EACH_EVO_HW_HEAD_IN_MASK(pApiHeadState->hwHeadsMask, head) {
-                NVEvoChannelPtr pMainLayerChannel =
-                    pDevEvo->head[head].layer[NVKMS_MAIN_LAYER];
-                idleChannelMaskPerSd[pDispEvo->displayOwner] |=
-                    pMainLayerChannel->channelMask;
-                found = TRUE;
-            }
+        FOR_EACH_EVO_HW_HEAD_IN_MASK(pApiHeadState->hwHeadsMask, head) {
+            NVEvoChannelPtr pMainLayerChannel =
+                pDevEvo->head[head].layer[NVKMS_MAIN_LAYER];
+            idleChannelMask |= pMainLayerChannel->channelMask;
+            found = TRUE;
         }
     }
 
@@ -948,56 +926,51 @@ void nvApiHeadIdleMainLayerChannels(NVDevEvoRec *pDevEvo,
         return;
     }
 
-    nvIdleMainLayerChannels(pDevEvo, idleChannelMaskPerSd,
+    nvIdleMainLayerChannels(pDevEvo, idleChannelMask,
                             FALSE /* allowForceIdle */);
 }
 
 void nvApiHeadUpdateFlipLock(NVDevEvoRec *pDevEvo,
-                             const NvU32 apiHeadMaskPerSd[NVKMS_MAX_SUBDEVICES],
+                             const NvU32 apiHeadMask,
                              const NvBool enable)
 {
-    NvU32 dispIndex;
-    NVDispEvoPtr pDispEvo;
-    NvU32 headMaskPerSd[NVKMS_MAX_SUBDEVICES] = { };
-    NVEvoChannelMask channelMaskPerSd[NVKMS_MAX_SUBDEVICES] = { };
+    NVDispEvoPtr pDispEvo = pDevEvo->pDispEvo[0];
+    NvU32 headMask = 0;
+    NVEvoChannelMask channelMask = 0;
     NvBool found = FALSE;
 
     /* Determine which channels need to enable or disable fliplock. */
-    FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
-        NvU32 apiHead;
-        for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
-            const NVDispApiHeadStateEvoRec *pApiHeadState =
-                &pDispEvo->apiHeadState[apiHead];
-            NvU32 head;
+    NvU32 apiHead;
+    for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
+        const NVDispApiHeadStateEvoRec *pApiHeadState =
+            &pDispEvo->apiHeadState[apiHead];
+        NvU32 head;
 
-            if ((apiHeadMaskPerSd[pDispEvo->displayOwner] &
-                    NVBIT(apiHead)) == 0x0) {
+        if ((apiHeadMask & NVBIT(apiHead)) == 0x0) {
+            continue;
+        }
+
+        FOR_EACH_EVO_HW_HEAD_IN_MASK(pApiHeadState->hwHeadsMask, head) {
+            NVEvoChannelPtr pMainLayerChannel =
+                pDevEvo->head[head].layer[NVKMS_MAIN_LAYER];
+
+            if (!nvNeedToToggleFlipLock(pDispEvo, head, enable)) {
                 continue;
             }
 
-            FOR_EACH_EVO_HW_HEAD_IN_MASK(pApiHeadState->hwHeadsMask, head) {
-                NVEvoChannelPtr pMainLayerChannel =
-                    pDevEvo->head[head].layer[NVKMS_MAIN_LAYER];
-
-                if (!nvNeedToToggleFlipLock(pDispEvo, head, enable)) {
-                    continue;
-                }
-
-                if (enable) {
-                    /*
-                     * Override the prohibition of fliplock on pDispEvos with
-                     * headsurface enabled (calculated earlier in
-                     * HsConfigAllowFlipLock) to allow enabling fliplock for
-                     * headSurface swapgroups.
-                     */
-                    nvAllowFlipLockEvo(pDispEvo, TRUE /* allowFlipLock */);
-                }
-
-                headMaskPerSd[pDispEvo->displayOwner] |= NVBIT(head);
-                channelMaskPerSd[pDispEvo->displayOwner] |=
-                    pMainLayerChannel->channelMask;
-                found = TRUE;
+            if (enable) {
+                /*
+                 * Override the prohibition of fliplock on pDispEvos with
+                 * headsurface enabled (calculated earlier in
+                 * HsConfigAllowFlipLock) to allow enabling fliplock for
+                 * headSurface swapgroups.
+                 */
+                nvAllowFlipLockEvo(pDispEvo, TRUE /* allowFlipLock */);
             }
+
+            headMask |= NVBIT(head);
+            channelMask |= pMainLayerChannel->channelMask;
+            found = TRUE;
         }
     }
 
@@ -1010,14 +983,10 @@ void nvApiHeadUpdateFlipLock(NVDevEvoRec *pDevEvo,
      * idle.  This shouldn't timeout if we're enabling fliplock while bringing
      * up swapgroups on a new head.
      */
-    nvIdleMainLayerChannels(pDevEvo, channelMaskPerSd, !enable /* forceIdle */);
+    nvIdleMainLayerChannels(pDevEvo, channelMask, !enable /* forceIdle */);
 
     /* Now that all channels are idle, update fliplock. */
-    FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
-        nvToggleFlipLockPerDisp(pDispEvo,
-                                headMaskPerSd[pDispEvo->displayOwner],
-                                enable);
-    }
+    nvToggleFlipLockPerDisp(pDispEvo, headMask, enable);
 }
 
 NvBool nvIdleMainLayerChannelCheckIdleOneApiHead(NVDispEvoPtr pDispEvo,
@@ -1107,33 +1076,29 @@ NvU32 nvCollectSurfaceUsageMaskOneApiHead(const NVDispEvoRec *pDispEvo,
 }
 
 void nvIdleLayerChannels(NVDevEvoRec *pDevEvo,
-    NvU32 layerMaskPerSdApiHead[NVKMS_MAX_SUBDEVICES][NVKMS_MAX_HEADS_PER_DISP])
+    NvU32 layerMaskPerApiHead[NVKMS_MAX_HEADS_PER_DISP])
 {
-    NVEvoChannelMask channelMaskPerSd[NVKMS_MAX_SUBDEVICES] = { };
-    const NVDispEvoRec *pDispEvo;
-    NvU32 sd;
+    NVEvoChannelMask channelMask = 0;
+    const NVDispEvoRec *pDispEvo = pDevEvo->pDispEvo[0];
     NvU64 startTime = 0;
     const NvU32 timeout = 500000; // .5 seconds
     NvBool allIdle;
 
-    FOR_ALL_EVO_DISPLAYS(pDispEvo, sd, pDevEvo) {
-        for (NvU32 apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
-            const NVDispApiHeadStateEvoRec *pApiHeadState =
-                &pDispEvo->apiHeadState[apiHead];
-            NvU32 head;
+    for (NvU32 apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
+        const NVDispApiHeadStateEvoRec *pApiHeadState =
+            &pDispEvo->apiHeadState[apiHead];
+        NvU32 head;
 
-            if (!nvApiHeadIsActive(pDispEvo, apiHead)) {
-                continue;
-            }
+        if (!nvApiHeadIsActive(pDispEvo, apiHead)) {
+            continue;
+        }
 
-            FOR_EACH_EVO_HW_HEAD_IN_MASK(pApiHeadState->hwHeadsMask, head) {
-                for (NvU32 layer = 0;
-                     layer < pDevEvo->head[head].numLayers; layer++) {
-                    if ((NVBIT(layer) &
-                            layerMaskPerSdApiHead[sd][apiHead]) != 0x0) {
-                        channelMaskPerSd[sd] |=
-                            pDevEvo->head[head].layer[layer]->channelMask;
-                    }
+        FOR_EACH_EVO_HW_HEAD_IN_MASK(pApiHeadState->hwHeadsMask, head) {
+            for (NvU32 layer = 0;
+                 layer < pDevEvo->head[head].numLayers; layer++) {
+                if ((NVBIT(layer) & layerMaskPerApiHead[apiHead]) != 0x0) {
+                    channelMask |=
+                        pDevEvo->head[head].layer[layer]->channelMask;
                 }
             }
         }
@@ -1141,35 +1106,33 @@ void nvIdleLayerChannels(NVDevEvoRec *pDevEvo,
 
     do {
         allIdle = TRUE;
-        FOR_ALL_EVO_DISPLAYS(pDispEvo, sd, pDevEvo) {
 
-            for (NvU32 head = 0; head < pDevEvo->numHeads; head++) {
-                NvU32 layer;
+        for (NvU32 head = 0; head < pDevEvo->numHeads; head++) {
+            NvU32 layer;
 
-                if (!nvHeadIsActive(pDispEvo, head)) {
+            if (!nvHeadIsActive(pDispEvo, head)) {
+                continue;
+            }
+
+            for (layer = 0;
+                 layer < pDevEvo->head[head].numLayers; layer++) {
+                NVEvoChannelPtr pLayerChannel =
+                    pDevEvo->head[head].layer[layer];
+                NvBool isMethodPending;
+
+                if ((pLayerChannel->channelMask &
+                        channelMask) == 0x0) {
                     continue;
                 }
 
-                for (layer = 0;
-                     layer < pDevEvo->head[head].numLayers; layer++) {
-                    NVEvoChannelPtr pLayerChannel =
-                        pDevEvo->head[head].layer[layer];
-                    NvBool isMethodPending;
+                if (pDevEvo->hal->IsChannelMethodPending(pDevEvo,
+                        pLayerChannel, 0, &isMethodPending) &&
+                        isMethodPending) {
 
-                    if ((pLayerChannel->channelMask &
-                            channelMaskPerSd[sd]) == 0x0) {
-                        continue;
-                    }
-
-                    if (pDevEvo->hal->IsChannelMethodPending(pDevEvo,
-                            pLayerChannel, sd, &isMethodPending) &&
-                            isMethodPending) {
-
-                        allIdle = FALSE;
-                    } else {
-                        /* This has been completed, no need to keep trying */
-                        channelMaskPerSd[sd] &= ~pLayerChannel->channelMask;
-                    }
+                    allIdle = FALSE;
+                } else {
+                    /* This has been completed, no need to keep trying */
+                    channelMask &= ~pLayerChannel->channelMask;
                 }
             }
         }
@@ -1187,26 +1150,21 @@ void nvIdleLayerChannels(NVDevEvoRec *pDevEvo,
         NVEvoIdleChannelState idleChannelState = { };
         NvBool tryToForceIdle = FALSE;
 
-        FOR_ALL_EVO_DISPLAYS(pDispEvo, sd, pDevEvo) {
+        for (NvU32 head = 0; head < pDevEvo->numHeads; head++) {
+            NvU32 layer;
 
-            for (NvU32 head = 0; head < pDevEvo->numHeads; head++) {
-                NvU32 layer;
+            if (!nvHeadIsActive(pDispEvo, head)) {
+                continue;
+            }
 
-                if (!nvHeadIsActive(pDispEvo, head)) {
-                    continue;
-                }
+            for (layer = 0;
+                 layer < pDevEvo->head[head].numLayers; layer++) {
+                NVEvoChannelPtr pLayerChannel =
+                    pDevEvo->head[head].layer[layer];
 
-                for (layer = 0;
-                     layer < pDevEvo->head[head].numLayers; layer++) {
-                    NVEvoChannelPtr pLayerChannel =
-                        pDevEvo->head[head].layer[layer];
-
-                    if ((pLayerChannel->channelMask &
-                            channelMaskPerSd[sd]) != 0x0) {
-                        idleChannelState.subdev[sd].channelMask |=
-                            pLayerChannel->channelMask;
-                        tryToForceIdle = TRUE;
-                    }
+                if ((pLayerChannel->channelMask & channelMask) != 0x0) {
+                    idleChannelState.channelMask |= pLayerChannel->channelMask;
+                    tryToForceIdle = TRUE;
                 }
             }
         }
@@ -1234,18 +1192,11 @@ void nvEvoClearSurfaceUsage(NVDevEvoRec *pDevEvo,
 
     /*
      * If the core channel is no longer allocated, we don't need to
-     * clear usage/sync. This assumes the channels are allocated/deallocated
+     * sync. This assumes the channels are allocated/deallocated
      * together.
      */
     if (pDevEvo->core) {
-
-        if (pDevEvo->hal->ClearSurfaceUsage != NULL) {
-            pDevEvo->hal->ClearSurfaceUsage(pDevEvo, pSurfaceEvo);
-        }
-
-        /* HALs with ClearSurfaceUsage() require sync to ensure completion. */
-        if (!skipSync ||
-            (pDevEvo->hal->ClearSurfaceUsage != NULL)) {
+        if (!skipSync) {
             nvRMSyncEvoChannel(pDevEvo, pDevEvo->core, __LINE__);
 
             for (head = 0; head < pDevEvo->numHeads; head++) {
@@ -1274,8 +1225,7 @@ NvBool nvIdleBaseChannelOneApiHead(NVDispEvoRec *pDispEvo, NvU32 apiHead,
     *pStoppedBase = FALSE;
     FOR_EACH_EVO_HW_HEAD_IN_MASK(pApiHeadState->hwHeadsMask, head) {
         NvBool stoppedBase = FALSE;
-        if (!nvRMIdleBaseChannel(pDevEvo, head,
-                pDispEvo->displayOwner, &stoppedBase)) {
+        if (!nvRMIdleBaseChannel(pDevEvo, head, &stoppedBase)) {
             ret = FALSE;
         } else if (stoppedBase) {
             *pStoppedBase = TRUE;

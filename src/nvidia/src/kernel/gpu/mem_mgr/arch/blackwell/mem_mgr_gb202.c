@@ -25,15 +25,14 @@
 #include "gpu/gpu.h"
 #include "gpu/mem_mgr/mem_mgr.h"
 #include "gpu/mem_sys/kern_mem_sys.h"
-#include "nvRmReg.h"
+#include "nvrm_registry.h"
 
 #include "published/blackwell/gb202/kind_macros.h"
 #include "published/blackwell/gb202/dev_mmu.h"
 
 /*!
  * @brief Determine the kind of uncompressed PTE for a given allocation.
- * GB20X only supported GMK or GMK compression kinds. If bOverrideToGMK is true, only return GMK otherwise
- * call the _TU102 function.
+ * GB20X only supports GMK.
  *
  * @param[in] pFbAllocPageFormat FB_ALLOC_PAGE_FORMAT pointer
  *
@@ -65,13 +64,16 @@ memmgrChooseKindCompressZ_GB202
     FB_ALLOC_PAGE_FORMAT *pFbAllocPageFormat
 )
 {
+    if (pMemoryManager->bDisableCompressiblePteKinds)
+    {
+        return NV_MMU_PTE_KIND_GENERIC_MEMORY;
+    }
+
     return NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE;
 }
 
 /*
- * @brief Return an uncompressible kind for the given kind.  
- * GB20X only supports GMK or compressible-GMK. Return GMK if bOverrideToGMK
- * is set or if mods want to bypass uncompression, otherwise call the _TU102 function.
+ * @brief Return a non-compressible kind for the given kind
  * @param[in] NvU32   - PTE kind
  * @param[in] NvBool  - ReleaseReacquire / full-fledge mode
  *
@@ -99,7 +101,12 @@ memmgrGetCompressedKind_GB202
     NvU32          kind,
     NvBool         bDisablePlc
 )
-{
+{    
+    if (pMemoryManager->bDisableCompressiblePteKinds)
+    {
+        return NV_MMU_PTE_KIND_GENERIC_MEMORY;
+    }
+
     return bDisablePlc ? NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC
                        : NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE;
 }
@@ -118,17 +125,22 @@ memmgrGetMaxContextSize_GB202
 {
     NvU64  size = memmgrGetMaxContextSize_GA100(pGpu, pMemoryManager);
 
-    // Increase reserved memory pool for non-client RM enabled platforms (MODS, non-GSP-RM)
-    if (!gpuIsClientRmAllocatedCtxBufferEnabled(pGpu))
+    if (RMCFG_FEATURE_PLATFORM_WINDOWS)
     {
-        // Need this extra 100MBs to meet max GR buffer allocation requirement
-        size += 100 * 1024 * 1024;
+        size += 10 * 1024 * 1024;
     }
-    else if (!RMCFG_FEATURE_PLATFORM_GSP)
+
+    if (IS_GSP_CLIENT(pGpu) && gpuIsClientRmAllocatedCtxBufferEnabled(pGpu))
     {
         // We need extra 50MBs to meet max GR buffer allocation requirement
         // as global ctx buffers are allocated from RM heap for non-MIG.
         size += 50 * 1024 * 1024;
+    }
+
+    if ((pMemoryManager->overrideMaxContextSizeRsvdMemory > 0) && (pMemoryManager->overrideMaxContextSizeRsvdMemory <= size))   
+    {
+        NV_PRINTF(LEVEL_ERROR, "Max context size set from %llu MB to %llu MB\n", size/1024/1024, pMemoryManager->overrideMaxContextSizeRsvdMemory/1024/1024);
+        size = pMemoryManager->overrideMaxContextSizeRsvdMemory;
     }
 
     return size;

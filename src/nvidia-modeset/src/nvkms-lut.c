@@ -170,8 +170,7 @@ static NVSurfaceEvoPtr AllocLutSurfaceEvoInVidmem(NVDevEvoPtr pDevEvo)
      */
     if (!nvRmEvoMapVideoMemory(pDevEvo,
                                pSurfEvo->planes[0].rmHandle,
-                               size, pSurfEvo->cpuAddress,
-                               SUBDEVICE_MASK_ALL)) {
+                               size, &pSurfEvo->cpuAddress[0])) {
         goto fail;
     }
 
@@ -254,13 +253,6 @@ static NVSurfaceEvoPtr AllocLutSurfaceEvoInSysmem(NVDevEvoPtr pDevEvo)
         goto fail;
     }
 
-    /*
-     * AllocLutSurfaceEvoInSysmem() will only be called if
-     * pDevEvo->requiresAllAllocationsInSysmem is TRUE. NVKMS will only set this
-     * cap bit for SOC display devices, and these devices should only have one
-     * subdevice.
-     */
-    nvAssert(pDevEvo->numSubDevices == 1);
     pSurfEvo->cpuAddress[0] = pBase;
 
     return pSurfEvo;
@@ -331,19 +323,14 @@ void nvFreeUnrefedTmoLutSurfacesEvo(NVDevEvoPtr pDevEvo,
 
 void nvInvalidateDefaultLut(NVDevEvoPtr pDevEvo)
 {
-    NvU32 sd;
-
-    for (sd = 0; sd < NVKMS_MAX_SUBDEVICES; sd++) {
-        pDevEvo->lut.defaultBaseLUTState[sd] =
-        pDevEvo->lut.defaultOutputLUTState[sd] =
-            NvKmsLUTStateUninitialized;
-    }
+    pDevEvo->lut.defaultBaseLUTState =
+    pDevEvo->lut.defaultOutputLUTState =
+        NvKmsLUTStateUninitialized;
 }
 
 NvBool nvAllocLutSurfacesEvo(NVDevEvoPtr pDevEvo)
 {
-    NVDispEvoPtr pDispEvo;
-    NvU32 apiHead, dispIndex, i;
+    NvU32 apiHead, i;
 
     for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
         for (i = 0; i < ARRAY_LEN(pDevEvo->lut.apiHead[apiHead].LUT); i++) {
@@ -355,29 +342,25 @@ NvBool nvAllocLutSurfacesEvo(NVDevEvoPtr pDevEvo)
             }
         }
 
-        FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
-            // No palette has been loaded yet, so disable the LUT.
-            pDevEvo->lut.apiHead[apiHead].disp[dispIndex].waitForPreviousUpdate = FALSE;
-            pDevEvo->lut.apiHead[apiHead].disp[dispIndex].curBaseLutEnabled = FALSE;
-            pDevEvo->lut.apiHead[apiHead].disp[dispIndex].curOutputLutEnabled = FALSE;
-        }
+        // No palette has been loaded yet, so disable the LUT.
+        pDevEvo->lut.apiHead[apiHead].waitForPreviousUpdate = FALSE;
+        pDevEvo->lut.apiHead[apiHead].curBaseLutEnabled = FALSE;
+        pDevEvo->lut.apiHead[apiHead].curOutputLutEnabled = FALSE;
     }
 
     // Zero-initalize the LUT notifier state - ensure there's no stale data
     nvkms_memset(&pDevEvo->lut.notifierState, 0,
                  sizeof(pDevEvo->lut.notifierState));
 
-    if (pDevEvo->hal->caps.needDefaultLutSurface) {
-        pDevEvo->lut.defaultLut = AllocLutSurfaceEvo(pDevEvo);
-        if (pDevEvo->lut.defaultLut == NULL) {
-            nvFreeLutSurfacesEvo(pDevEvo);
-            return FALSE;
-        }
-
-        nvInvalidateDefaultLut(pDevEvo);
-
-        pDevEvo->hal->InitDefaultLut(pDevEvo);
+    pDevEvo->lut.defaultLut = AllocLutSurfaceEvo(pDevEvo);
+    if (pDevEvo->lut.defaultLut == NULL) {
+        nvFreeLutSurfacesEvo(pDevEvo);
+        return FALSE;
     }
+
+    nvInvalidateDefaultLut(pDevEvo);
+
+    pDevEvo->hal->InitDefaultLut(pDevEvo);
 
     return TRUE;
 }
@@ -424,12 +407,10 @@ void nvFreeLutSurfacesEvo(NVDevEvoPtr pDevEvo)
 }
 
 void nvUploadDataToLutSurfaceEvo(NVSurfaceEvoPtr pSurfEvo,
-                                 const NVEvoLutDataRec *pLUTBuffer,
-                                 NVDispEvoPtr pDispEvo)
+                                 const NVEvoLutDataRec *pLUTBuffer)
 {
     const NvU32* data = (const NvU32*)pLUTBuffer;
     size_t size = sizeof(*pLUTBuffer);
-    const int sd = pDispEvo->displayOwner;
     NvU32 *dst;
     const NvU32 *src;
     int dword;
@@ -439,18 +420,18 @@ void nvUploadDataToLutSurfaceEvo(NVSurfaceEvoPtr pSurfEvo,
         return;
     }
 
-    nvAssert(pSurfEvo->cpuAddress[sd]);
+    nvAssert(pSurfEvo->cpuAddress[0]);
 
     /* The size to copy should not be larger than the surface. */
     nvAssert(size <= pSurfEvo->planes[0].rmObjectSizeInBytes);
 
     /* The source, destination, and size should be 4-byte aligned. */
     nvAssert((((NvUPtr)data) & 0x3) == 0);
-    nvAssert((((NvUPtr)pSurfEvo->cpuAddress[sd]) & 0x3) == 0);
+    nvAssert((((NvUPtr)pSurfEvo->cpuAddress[0]) & 0x3) == 0);
     nvAssert((size % 4) == 0);
 
     src = data;
-    dst = (NvU32*)pSurfEvo->cpuAddress[sd];
+    dst = (NvU32*)pSurfEvo->cpuAddress[0];
 
     for (dword = 0; dword < (size/4); dword++) {
         *(dst++) = *(src++);

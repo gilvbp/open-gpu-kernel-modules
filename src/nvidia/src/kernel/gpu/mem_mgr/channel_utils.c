@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2013-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -76,9 +76,6 @@ channelSetupIDs
 
     NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
                           serverutilGenResourceHandle(pChannel->hClient, &pChannel->pushBufferId));
-
-    NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
-                          serverutilGenResourceHandle(pChannel->hClient, &pChannel->doorbellRegionHandle));
 
     NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
                           serverutilGenResourceHandle(pChannel->hClient, &pChannel->hUserD));
@@ -240,7 +237,7 @@ channelSetupChannelBufferSizes
 
     // These sizes depend on size of each block of pushbuffer methods
     pChannel->channelPbSize = pChannel->methodSizePerBlock * NUM_COPY_BLOCKS;
-    pChannel->channelSize = pChannel->channelPbSize + GPFIFO_SIZE + 
+    pChannel->channelSize = pChannel->channelPbSize + GPFIFO_SIZE +
                             CHANNEL_HOST_SEMAPHORE_SIZE + CHANNEL_ENGINE_SEMAPHORE_SIZE;
     if (pChannel->type == SWL_SCRUBBER_CHANNEL)
     {
@@ -354,13 +351,13 @@ channelWaitForFinishPayload
     NV_STATUS status = NV_OK;
 
     gpuSetTimeout(pGpu, GPU_TIMEOUT_DEFAULT, &timeout, GPU_TIMEOUT_FLAGS_BYPASS_THREAD_STATE);
-    while (1) 
+    while (1)
     {
         if (READ_CHANNEL_PAYLOAD_SEMA(pChannel) >= targetPayload)
         {
             break;
         }
-        
+
         status = gpuCheckTimeout(pGpu, &timeout);
         if (status == NV_ERR_TIMEOUT)
         {
@@ -417,13 +414,13 @@ channelWaitForFreeEntry
         {
             break;
         }
-        
+
         status = gpuCheckTimeout(pGpu, &timeout);
         if (status == NV_ERR_TIMEOUT)
         {
             break;
         }
-        
+
         if (rmDeviceGpuLockIsOwner(pGpu->gpuInstance))
         {
             if (!kfifoIsLiteModeEnabled_HAL(pGpu, GPU_GET_KERNEL_FIFO(pGpu)))
@@ -460,7 +457,6 @@ channelFillGpFifo
 {
     OBJGPU *pGpu = pChannel->pGpu;
     KernelFifo *pKernelFifo = GPU_GET_KERNEL_FIFO(pGpu);
-    KernelBus *pKernelBus = GPU_GET_KERNEL_BUS(pGpu);
     MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
     NvBool bReleaseMapping = NV_FALSE;
     NvU32  *pGpEntry;
@@ -488,14 +484,14 @@ channelFillGpFifo
 
     pbPutOffset = (pChannel->pbGpuVA + (putIndex * pChannel->methodSizePerBlock));
 
-    GpEntry0 = DRF_DEF(906F, _GP_ENTRY0, _NO_CONTEXT_SWITCH, _FALSE) | 
+    GpEntry0 = DRF_DEF(906F, _GP_ENTRY0, _NO_CONTEXT_SWITCH, _FALSE) |
                DRF_NUM(906F, _GP_ENTRY0, _GET, NvU64_LO32(pbPutOffset) >> 2);
 
-    GpEntry1 = DRF_NUM(906F, _GP_ENTRY1, _GET_HI, NvU64_HI32(pbPutOffset)) | 
+    GpEntry1 = DRF_NUM(906F, _GP_ENTRY1, _GET_HI, NvU64_HI32(pbPutOffset)) |
                DRF_NUM(906F, _GP_ENTRY1, _LENGTH, methodsLength >> 2) |
                DRF_DEF(906F, _GP_ENTRY1, _LEVEL, _MAIN);
 
-    pGpEntry = (NvU32 *)(((NvU8 *)pChannel->pbCpuVA) + pChannel->channelPbSize + 
+    pGpEntry = (NvU32 *)(((NvU8 *)pChannel->pbCpuVA) + pChannel->channelPbSize +
                 (pChannel->lastSubmittedEntry * NV906F_GP_ENTRY__SIZE));
 
     MEM_WR32(&pGpEntry[0], GpEntry0);
@@ -503,7 +499,7 @@ channelFillGpFifo
 
     if (bReleaseMapping)
     {
-        memmgrMemDescEndTransfer(pMemoryManager, pChannel->pChannelBufferMemdesc, 
+        memmgrMemDescEndTransfer(pMemoryManager, pChannel->pChannelBufferMemdesc,
                                  transferFlags);
         pChannel->pbCpuVA = NULL;
     }
@@ -513,7 +509,7 @@ channelFillGpFifo
     // write GP put
     if (pChannel->pControlGPFifo == NULL)
     {
-        pChannel->pControlGPFifo = 
+        pChannel->pControlGPFifo =
             (void *)memmgrMemDescBeginTransfer(pMemoryManager, pChannel->pUserdMemdesc,
                                                transferFlags);
         NV_ASSERT_OR_RETURN(pChannel->pControlGPFifo != NULL, NV_ERR_INVALID_STATE);
@@ -530,16 +526,6 @@ channelFillGpFifo
 
     osFlushCpuWriteCombineBuffer();
 
-    //
-    // On some architectures, if doorbell is mapped via bar0, we need to send
-    // an extra flush
-    //
-    if (kbusFlushPcieForBar0Doorbell_HAL(pGpu, pKernelBus) != NV_OK)
-    {
-        NV_PRINTF(LEVEL_ERROR, "Busflush failed in _scrubFillGpFifo\n");
-        return NV_ERR_GENERIC;
-    }
-
     if (RMCFG_FEATURE_PLATFORM_GSP ||
         kfifoIsLiteModeEnabled_HAL(pGpu, pKernelFifo))
     {
@@ -554,17 +540,17 @@ channelFillGpFifo
         if (pKernelFifo->bDoorbellsSupported)
         {
             NV_ASSERT_OK_OR_RETURN(
-                kfifoRingChannelDoorBell_HAL(pGpu,
-                                             pKernelFifo,
-                                             pKernelChannel));
+                kfifoRingChannelDoorbell(pGpu,
+                                         pKernelFifo,
+                                         pKernelChannel));
         }
     }
-    else if (pChannel->bUseDoorbellRegister)
+    else if (pKernelFifo->bDoorbellsSupported)
     {
         if (pChannel->pTokenFromNotifier == NULL)
         {
-            NvU8 *pErrNotifierCpuVA = 
-                (void *)memmgrMemDescBeginTransfer(pMemoryManager, 
+            NvU8 *pErrNotifierCpuVA =
+                (void *)memmgrMemDescBeginTransfer(pMemoryManager,
                     pChannel->pErrNotifierMemdesc, transferFlags);
 
             NV_ASSERT_OR_RETURN(pErrNotifierCpuVA != NULL, NV_ERR_INVALID_STATE);
@@ -577,7 +563,7 @@ channelFillGpFifo
         }
 
         // Use the token from notifier memory for VM migration support.
-        MEM_WR32(pChannel->pDoorbellRegisterOffset, 
+        kfifoUpdateUsermodeDoorbell(pGpu, pKernelFifo,
                  MEM_RD32(&(pChannel->pTokenFromNotifier->info32)));
 
         if (bReleaseMapping)
@@ -590,11 +576,12 @@ channelFillGpFifo
     return NV_OK;
 }
 
+
 NvU32
 channelFillPbFastScrub
 (
     OBJCHANNEL      *pChannel,
-    NvU32            putIndex, 
+    NvU32            putIndex,
     NvBool           bPipelined,
     NvBool           bInsertFinishPayload,
     CHANNEL_PB_INFO *pChannelPbInfo
@@ -607,6 +594,7 @@ channelFillPbFastScrub
     NvU32   semaValue      = 0;
     NvU32   data           = 0;
     NvU64   pSemaAddr      = 0;
+    NvU32   intrValue      = 0;
 
     NV_PRINTF(LEVEL_INFO, "PutIndex: %x, PbOffset: %x\n", putIndex,
                putIndex * pChannel->methodSizePerBlock);
@@ -624,8 +612,20 @@ channelFillPbFastScrub
                   DRF_DEF(C8B5, _SET_REMAP_COMPONENTS, _COMPONENT_SIZE, _ONE)     |
                   DRF_DEF(C8B5, _SET_REMAP_COMPONENTS, _NUM_DST_COMPONENTS, _ONE));
 
-    NV_PUSH_INC_1U(RM_SUBCHANNEL, NVC8B5_SET_DST_PHYS_MODE,
-                  DRF_DEF(C8B5, _SET_DST_PHYS_MODE, _TARGET, _LOCAL_FB));
+    if (pChannelPbInfo->dstAddressSpace == ADDR_FBMEM)
+    {
+        data = DRF_DEF(B0B5, _SET_DST_PHYS_MODE, _TARGET, _LOCAL_FB);
+    }
+    else if (pChannelPbInfo->dstCpuCacheAttrib == NV_MEMORY_CACHED)
+    {
+        data = DRF_DEF(B0B5, _SET_DST_PHYS_MODE, _TARGET, _COHERENT_SYSMEM);
+    }
+    else
+    {
+        data = DRF_DEF(B0B5, _SET_DST_PHYS_MODE, _TARGET, _NONCOHERENT_SYSMEM);
+    }
+
+    NV_PUSH_INC_1U(RM_SUBCHANNEL, NVC8B5_SET_DST_PHYS_MODE, data);
 
     semaValue = (bInsertFinishPayload) ?
         DRF_DEF(C8B5, _LAUNCH_DMA, _SEMAPHORE_TYPE, _RELEASE_ONE_WORD_SEMAPHORE) : 0;
@@ -640,6 +640,11 @@ channelFillPbFastScrub
     else
         flushValue = DRF_DEF(B0B5, _LAUNCH_DMA, _FLUSH_ENABLE, _FALSE);
 
+    if (pChannelPbInfo->pCompletionCallback != NULL)
+    {
+        intrValue = DRF_DEF(B0B5, _LAUNCH_DMA, _INTERRUPT_TYPE, _NON_BLOCKING);
+    }
+
     NV_PUSH_INC_2U(RM_SUBCHANNEL,
         NVC8B5_OFFSET_OUT_UPPER, NvU64_HI32(pChannelPbInfo->dstAddr),
         NVC8B5_OFFSET_OUT_LOWER, NvU64_LO32(pChannelPbInfo->dstAddr));
@@ -648,9 +653,21 @@ channelFillPbFastScrub
 
     if (semaValue)
     {
+        NvU64 finishSemaAddr;
+        if (pChannel->pFinishPayloadSemaMemDesc != NULL)
+        {
+            finishSemaAddr = pChannel->finishPayloadSemaGpuVA + NV_CEUTILS_SEMA_PAGE_PAYLOAD_OFFSET;
+            NV_PRINTF(LEVEL_NOTICE,
+                "CEUTILS_SCRUB: CePb(C8B5) finishSemaAddr=0x%llx payload=%u\n",
+                finishSemaAddr, pChannelPbInfo->payload);
+        }
+        else
+        {
+            finishSemaAddr = pChannel->pbGpuVA + pChannel->finishPayloadOffset;
+        }
         NV_PUSH_INC_3U(RM_SUBCHANNEL,
-            NVC8B5_SET_SEMAPHORE_A,       NvU64_HI32(pChannel->pbGpuVA + pChannel->finishPayloadOffset),
-            NVC8B5_SET_SEMAPHORE_B,       NvU64_LO32(pChannel->pbGpuVA + pChannel->finishPayloadOffset),
+            NVC8B5_SET_SEMAPHORE_A,       NvU64_HI32(finishSemaAddr),
+            NVC8B5_SET_SEMAPHORE_B,       NvU64_LO32(finishSemaAddr),
             NVC8B5_SET_SEMAPHORE_PAYLOAD, pChannelPbInfo->payload);
     }
 
@@ -668,6 +685,7 @@ channelFillPbFastScrub
             DRF_DEF(C8B5, _LAUNCH_DMA, _SRC_TYPE, _PHYSICAL)          |
             pipelinedValue                                            |
             flushValue                                                |
+            intrValue                                                 |
             semaValue);
 
     //
@@ -694,11 +712,12 @@ channelFillPbFastScrub
     return methodSize;
 }
 
+
 static void
 channelAddHostSema
 (
     OBJCHANNEL *pChannel,
-    NvU32       putIndex, 
+    NvU32       putIndex,
     NvU32     **ppPtr
 )
 {
@@ -782,7 +801,7 @@ NvU32
 channelFillCePb
 (
     OBJCHANNEL      *pChannel,
-    NvU32            putIndex, 
+    NvU32            putIndex,
     NvBool           bPipelined,
     NvBool           bInsertFinishPayload,
     CHANNEL_PB_INFO *pChannelPbInfo
@@ -808,14 +827,27 @@ channelFillCePb
 
     if (bInsertFinishPayload)
     {
+        NvU64 finishSemaAddr;
+        if (pChannel->pFinishPayloadSemaMemDesc != NULL)
+        {
+            finishSemaAddr = pChannel->finishPayloadSemaGpuVA + NV_CEUTILS_SEMA_PAGE_PAYLOAD_OFFSET;
+            NV_PRINTF(LEVEL_NOTICE,
+                "CEUTILS_SCRUB: CePb(B0B5) finishSemaAddr=0x%llx payload=%u\n",
+                finishSemaAddr, pChannelPbInfo->payload);
+        }
+        else
+        {
+            finishSemaAddr = pChannel->pbGpuVA + pChannel->finishPayloadOffset;
+        }
+
         semaValue = DRF_DEF(B0B5, _LAUNCH_DMA, _SEMAPHORE_TYPE, _RELEASE_ONE_WORD_SEMAPHORE);
-        
+
         // Do not support client semaphore for now
         NV_ASSERT(pChannelPbInfo->clientSemaAddr == 0);
 
         NV_PUSH_INC_3U(RM_SUBCHANNEL,
-            NVB0B5_SET_SEMAPHORE_A,       NvU64_HI32(pChannel->pbGpuVA + pChannel->finishPayloadOffset),
-            NVB0B5_SET_SEMAPHORE_B,       NvU64_LO32(pChannel->pbGpuVA + pChannel->finishPayloadOffset),
+            NVB0B5_SET_SEMAPHORE_A,       NvU64_HI32(finishSemaAddr),
+            NVB0B5_SET_SEMAPHORE_B,       NvU64_LO32(finishSemaAddr),
             NVB0B5_SET_SEMAPHORE_PAYLOAD, pChannelPbInfo->payload);
     }
 
@@ -921,7 +953,7 @@ channelFillSec2Pb
     execute |= FLD_SET_DRF(CBA2, _EXECUTE, _PHYSICAL_SCRUBBER, _ENABLE, execute);
     NV_ASSERT_OK_OR_GOTO(status, addMethodsToMethodBuf(NVCBA2_EXECUTE, execute, pMethods, methodIdx++), cleanup);
 
-    NvU32 hmacBufferSizeBytes = 2 * methodIdx * sizeof(NvU32); 
+    NvU32 hmacBufferSizeBytes = 2 * methodIdx * sizeof(NvU32);
     NvU8  hmacDigest[SHA_256_HASH_SIZE_BYTE] = {0};
     NvU8* pBufScrub = &pScrubMethdAuthTagBuf[scrubAuthTagBufoffset];
 
@@ -940,7 +972,7 @@ channelFillSec2Pb
         NvU32 semaD = 0;
         methodIdx = 0;
         portMemSet(pMethods, 0, (sizeof(NvU32) * SEC2_WL_METHOD_ARRAY_SIZE * 2));
-        semaD |= FLD_SET_DRF(CBA2, _SEMAPHORE_D, _FLUSH_DISABLE, _FALSE, execute);
+        semaD |= FLD_SET_DRF(CBA2, _SEMAPHORE_D, _FLUSH_DISABLE, _FALSE, semaD);
         NV_ASSERT_OK_OR_GOTO(status, addMethodsToMethodBuf(NVCBA2_METHOD_STREAM_AUTH_TAG_ADDR_HI, NvU64_HI32(semaMthdAuthTagBufGpuVA + semaAuthTagBufoffset), pMethods, methodIdx++), cleanup);
         NV_ASSERT_OK_OR_GOTO(status, addMethodsToMethodBuf(NVCBA2_METHOD_STREAM_AUTH_TAG_ADDR_LO, NvU64_LO32(semaMthdAuthTagBufGpuVA + semaAuthTagBufoffset), pMethods, methodIdx++), cleanup);
         NV_ASSERT_OK_OR_GOTO(status, addMethodsToMethodBuf(NVCBA2_SEMAPHORE_A, NvU64_HI32(pChannel->pbGpuVA + pChannel->finishPayloadOffset), pMethods, methodIdx++), cleanup);
@@ -948,7 +980,7 @@ channelFillSec2Pb
         NV_ASSERT_OK_OR_GOTO(status, addMethodsToMethodBuf(NVCBA2_SET_SEMAPHORE_PAYLOAD_LOWER, pChannelPbInfo->payload, pMethods, methodIdx++), cleanup);
         NV_ASSERT_OK_OR_GOTO(status, addMethodsToMethodBuf(NVCBA2_SEMAPHORE_D, semaD, pMethods, methodIdx++), cleanup);
 
-        hmacBufferSizeBytes = 2 * methodIdx * sizeof(NvU32); 
+        hmacBufferSizeBytes = 2 * methodIdx * sizeof(NvU32);
         portMemSet(&hmacDigest[0], 0, SHA_256_HASH_SIZE_BYTE);
         NvU8* pBufSema = &pSemaAuthTagBuf[semaAuthTagBufoffset];
 
@@ -959,14 +991,15 @@ channelFillSec2Pb
         for (NvU32 i = 0; i < methodIdx; i++)
         {
             NV_PUSH_INC_1U(RM_SUBCHANNEL, pMethods[i*2 + 0], pMethods[i*2 + 1]);
-        }        
+        }
     }
 
     channelAddHostSema(pChannel, putIndex, &pPtr);
 
     *pMethodLength = 0;
     NvU32 methodSize = (NvU32)((NvU8*)pPtr - (NvU8*)pStartPtr);
-    NV_ASSERT_OR_RETURN(methodSize <= pChannel->methodSizePerBlock, NV_ERR_INVALID_STATE);
+    NV_ASSERT_TRUE_OR_GOTO(status, methodSize <= pChannel->methodSizePerBlock,
+        NV_ERR_INVALID_STATE, cleanup);
     *pMethodLength = methodSize;
 
 cleanup:
@@ -983,7 +1016,7 @@ cleanup:
 }
 
 /*** Implementation for static methods ***/
-static NvU32 
+static NvU32
 channelPushMemoryProperties
 (
     OBJCHANNEL      *pChannel,
@@ -1001,7 +1034,7 @@ channelPushMemoryProperties
     NvU32 data = 0;
     NvU32 retVal = 0;
     NvU32 *pPtr = *ppPtr;
-    
+
     if (!pChannelPbInfo->bCeMemcopy)
     {
         // If memset, push remap components
@@ -1026,7 +1059,7 @@ channelPushMemoryProperties
         {
             data = DRF_DEF(B0B5, _SET_SRC_PHYS_MODE, _TARGET, _NONCOHERENT_SYSMEM);
         }
-        
+
         NV_PUSH_INC_1U(RM_SUBCHANNEL, NVB0B5_SET_SRC_PHYS_MODE, data);
 
         if (pChannel->bUseVasForCeCopy && srcAddressSpace == ADDR_FBMEM)
@@ -1057,7 +1090,7 @@ channelPushMemoryProperties
     {
         data = DRF_DEF(B0B5, _SET_DST_PHYS_MODE, _TARGET, _NONCOHERENT_SYSMEM);
     }
-    
+
     NV_PUSH_INC_1U(RM_SUBCHANNEL, NVB0B5_SET_DST_PHYS_MODE, data);
 
     if (pChannel->bUseVasForCeCopy && dstAddressSpace == ADDR_FBMEM)
@@ -1133,8 +1166,8 @@ channelPushMethod
         launchParams =  DRF_DEF(B0B5, _LAUNCH_DMA, _REMAP_ENABLE, _TRUE) | disablePlcKind;
     }
 
-    NV_PUSH_INC_1U(RM_SUBCHANNEL, NVB0B5_LAUNCH_DMA, 
-                   launchParams | 
+    NV_PUSH_INC_1U(RM_SUBCHANNEL, NVB0B5_LAUNCH_DMA,
+                   launchParams |
                    DRF_DEF(B0B5, _LAUNCH_DMA, _SRC_MEMORY_LAYOUT, _PITCH) |
                    DRF_DEF(B0B5, _LAUNCH_DMA, _DST_MEMORY_LAYOUT, _PITCH) |
                    DRF_DEF(B0B5, _LAUNCH_DMA, _MULTI_LINE_ENABLE, _FALSE) |
@@ -1144,4 +1177,23 @@ channelPushMethod
                    semaValue |
                    copyType);
     *ppPtr = pPtr;
+}
+
+NvU32
+channelReadFinishPayloadSema(OBJCHANNEL *pChannel)
+{
+    if (pChannel->pFinishPayloadSemaMemDesc != NULL)
+    {
+        MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pChannel->pGpu);
+        NvU32 transferFlags = (pChannel->bUseBar1 ? TRANSFER_FLAGS_USE_BAR1 : TRANSFER_FLAGS_NONE) |
+                               TRANSFER_FLAGS_SHADOW_ALLOC |
+                               TRANSFER_FLAGS_SHADOW_INIT_MEM;
+        NvU8 *pVA = (NvU8 *)memmgrMemDescBeginTransfer(
+            pMemoryManager, pChannel->pFinishPayloadSemaMemDesc, transferFlags);
+        NV_ASSERT_OR_RETURN(pVA != NULL, 0);
+        NvU32 val = MEM_RD32(pVA + NV_CEUTILS_SEMA_PAGE_PAYLOAD_OFFSET);
+        memmgrMemDescEndTransfer(pMemoryManager, pChannel->pFinishPayloadSemaMemDesc, transferFlags);
+        return val;
+    }
+    return channelReadChannelMemdesc(pChannel, pChannel->finishPayloadOffset);
 }

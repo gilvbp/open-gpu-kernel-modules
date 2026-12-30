@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -41,15 +41,17 @@
 #include "platform/nvpcf.h"
 #include "mem_mgr/mem.h"
 #include "nvsecurityinfo.h"
+#include "diagnostics/op_event_log.h"
+#include "cper/cper.h"
 #include "kernel/gpu/rc/kernel_rc.h"
 #include "resource_desc.h"
 #include "platform/sli/sli.h"
 
-#include "mem_mgr/fla_mem.h"
-
 #include "vgpu/vgpu_version.h"
 #include "virtualization/kernel_vgpu_mgr.h"
 
+#include "ctrl/ctrl2080/ctrl2080perf.h"
+#include "kernel/gpu/perf/kern_perf.h"
 #include "platform/chipset/chipset_info.h"
 #include "platform/chipset/chipset.h"
 #include "platform/cpu.h"
@@ -389,6 +391,11 @@ CliGetSystemP2pCaps
             goto done;
         }
 
+        if (pGpuLocalLoop->getProperty(pGpu, PDB_PROP_GPU_TEGRA_SOC_NVDISPLAY))
+        {
+            continue;
+        }
+
         gpuMask |= NVBIT(gpuGetInstance(pGpuLocalLoop));
 
         for (peerGpuIndex = 0; peerGpuIndex < gpuCount; peerGpuIndex++)
@@ -400,6 +407,11 @@ CliGetSystemP2pCaps
                           gpuIds[peerGpuIndex]);
                 rmStatus = NV_ERR_INVALID_ARGUMENT;
                 goto done;
+            }
+
+            if (pGpuPeer->getProperty(pGpu, PDB_PROP_GPU_TEGRA_SOC_NVDISPLAY))
+            {
+                continue;
             }
 
             if (pBusPeerIds != NULL)
@@ -426,6 +438,11 @@ CliGetSystemP2pCaps
         goto done;
     }
 
+    if (pGpuLocal->getProperty(pGpuLocal, PDB_PROP_GPU_TEGRA_SOC_NVDISPLAY))
+    {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+
     rmStatus = p2pGetCapsStatus(gpuMask, &p2pWriteCapStatus,
                                 &p2pReadCapStatus, &p2pAtomicCapStatus, &connectivity
                                 );
@@ -450,7 +467,16 @@ CliGetSystemP2pCaps
 
         if (p2pCapsStatus != NULL)
         {
-            p2pCapsStatus[NV0000_CTRL_P2P_CAPS_INDEX_NVLINK] = NV0000_P2P_CAPS_STATUS_OK;
+            if (p2pWriteCapStatus == NV0000_P2P_CAPS_STATUS_NOT_READY &&
+                p2pReadCapStatus == NV0000_P2P_CAPS_STATUS_NOT_READY)
+            {
+                p2pCapsStatus[NV0000_CTRL_P2P_CAPS_INDEX_NVLINK] = NV0000_P2P_CAPS_STATUS_NOT_READY;
+            }
+            else
+            {
+                p2pCapsStatus[NV0000_CTRL_P2P_CAPS_INDEX_NVLINK] = NV0000_P2P_CAPS_STATUS_OK;
+            }
+
             if (p2pAtomicCapStatus == NV0000_P2P_CAPS_STATUS_OK)
             {
                 p2pCapsStatus[NV0000_CTRL_P2P_CAPS_INDEX_ATOMICS] = NV0000_P2P_CAPS_STATUS_OK;
@@ -1123,6 +1149,24 @@ cliresCtrlCmdSystemGetChipsetInfo_IMPL
         pChipsetInfo->flags = FLD_SET_DRF(0000, _CTRL_SYSTEM_CHIPSET_FLAG, _HAS_RESIZABLE_BAR_ISSUE, _NO, pChipsetInfo->flags);
     }
 
+    pChipsetInfo->flags = FLD_SET_DRF(0000, _CTRL_SYSTEM_CHIPSET_FLAG,
+                                      _BAR1_UNALIGNED_ACCESS, _YES, pChipsetInfo->flags);
+
+#if defined(NVCPU_AARCH64)
+    //
+    // Unaligned accesses on Aarch64 platforms are supported only when the BAR
+    // is not mapped as Device type. When PDB_PROP_CL_DISABLE_IOMAP_WC is set,
+    // it is mapped as Device type.
+    //
+    if (pCl->getProperty(pCl, PDB_PROP_CL_DISABLE_IOMAP_WC))
+    {
+        pChipsetInfo->flags = FLD_SET_DRF(0000, _CTRL_SYSTEM_CHIPSET_FLAG,
+                                          _BAR1_UNALIGNED_ACCESS, _NO, pChipsetInfo->flags);
+    }
+#endif
+
+    pChipsetInfo->chipsetId = pCl->Chipset;
+
     return NV_OK;
 }
 
@@ -1244,7 +1288,61 @@ cliresCtrlCmdSystemNotifyEvent_IMPL
         }
 
         case NV0000_CTRL_SYSTEM_EVENT_TYPE_POWER_SOURCE:
-            status = NV_ERR_NOT_SUPPORTED;
+        {
+            OBJGPU     *pGpu      = NULL;
+            NvU32       gpuMask   = 0;
+            NvU32       gpuIndex  = 0;
+            NvU32       gpuCount  = 0;
+
+            NV2080_CTRL_PERF_SET_POWERSTATE_PARAMS params = {0};
+
+            params.powerStateInfo.powerState = (pParams->eventData == NV0000_CTRL_SYSTEM_EVENT_DATA_POWER_BATTERY) ?
+                                               NV2080_CTRL_PERF_POWER_SOURCE_BATTERY :
+                                               NV2080_CTRL_PERF_POWER_SOURCE_AC;
+
+            // First check to make sure all GPUs are powered up
+            gpumgrGetGpuAttachInfo(&gpuCount, &gpuMask);
+            pGpu = gpumgrGetNextGpu(gpuMask, &gpuIndex);
+            while (pGpu)
+            {
+                if (!gpuIsGpuFullPower(pGpu))
+                {
+                    status = NV_ERR_GPU_NOT_FULL_POWER;
+                    break;
+                }
+                pGpu = gpumgrGetNextGpu(gpuMask, &gpuIndex);
+            }
+
+            // Skip any extra work if we're not in full power
+            if (status == NV_ERR_GPU_NOT_FULL_POWER)
+            {
+                NV_PRINTF(LEVEL_WARNING,
+                          "NV0000_CTRL_SYSTEM_EVENT_TYPE_POWER_SOURCE called in power down state.\n");
+                NV_PRINTF(LEVEL_WARNING,
+                          "      Returning NV_ERR_GPU_NOT_FULL_POWER.\n");
+                break;
+            }
+
+            gpuMask   = 0;
+            gpuIndex  = 0;
+            gpuCount  = 0;
+
+            // OK, we need to loop over all gpus in the system
+            gpumgrGetGpuAttachInfo(&gpuCount, &gpuMask);
+            pGpu = gpumgrGetNextGpu(gpuMask, &gpuIndex);
+            while (pGpu)
+            {
+                KernelPerf *pKernelPerf  = GPU_GET_KERNEL_PERF(pGpu);
+
+                if (pKernelPerf)
+                {
+                    NV_CHECK_OK(status, LEVEL_ERROR,
+                                kperfPerfSetPowerstate(pGpu, pKernelPerf, &params));
+                }
+
+                pGpu = gpumgrGetNextGpu(gpuMask, &gpuIndex);
+            }
+        }
             break;
 
         default:
@@ -1307,7 +1405,7 @@ cliresCtrlCmdSystemDebugCtrlRmMsg_IMPL
     {
         case NV0000_CTRL_SYSTEM_DEBUG_RMMSG_CTRL_CMD_GET:
         {
-            len = (NvU32)portStringLength(RmMsg);
+            len = (NvU32)portStringLengthSafe(RmMsg, NV0000_CTRL_SYSTEM_DEBUG_RMMSG_SIZE);
             portMemCopy(pParams->data, len, RmMsg, len);
             pParams->count = len;
             break;
@@ -1328,6 +1426,7 @@ cliresCtrlCmdSystemDebugCtrlRmMsg_IMPL
             }
 #endif
             portMemCopy(RmMsg, NV0000_CTRL_SYSTEM_DEBUG_RMMSG_SIZE, pParams->data, NV0000_CTRL_SYSTEM_DEBUG_RMMSG_SIZE);
+            RmMsg[NV0000_CTRL_SYSTEM_DEBUG_RMMSG_SIZE - 1] = '\0';
             break;
         }
         default:
@@ -1729,7 +1828,6 @@ cliresCtrlCmdGpuDetachIds_IMPL
             else
             {
                 // XXX add callback to detach logic on Windows
-                break;
             }
         }
     }
@@ -1737,29 +1835,6 @@ cliresCtrlCmdGpuDetachIds_IMPL
 done:
     portMemFree(pGpuAttachedIds);
     return status;
-}
-
-NV_STATUS
-cliresCtrlCmdGpuGetSvmSize_IMPL
-(
-    RmClientResource *pRmCliRes,
-    NV0000_CTRL_GPU_GET_SVM_SIZE_PARAMS *pSvmSizeGetParams
-)
-{
-    OBJGPU *pGpu = NULL;
-
-    // error check incoming gpu id
-    pGpu = gpumgrGetGpuFromId(pSvmSizeGetParams->gpuId);
-    if (pGpu == NULL)
-    {
-        NV_PRINTF(LEVEL_WARNING, "GET_SVM_SIZE: bad gpuid: 0x%x\n",
-                  pSvmSizeGetParams->gpuId);
-        return NV_ERR_INVALID_ARGUMENT;
-    }
-
-    // Get the SVM size in MB.
-    pSvmSizeGetParams->svmSize = 0;
-    return NV_OK;
 }
 
 NV_STATUS
@@ -1801,13 +1876,12 @@ cliresCtrlCmdEventGetSystemEventData_IMPL
     NV0000_CTRL_GET_SYSTEM_EVENT_DATA_PARAMS *pSystemEventDataParams
 )
 {
-    NvHandle hClient = RES_GET_CLIENT_HANDLE(pRmCliRes);
-    RmClient *pClient = serverutilGetClientUnderLock(hClient);
+    RmClient *pRmClient = dynamicCast(RES_GET_CLIENT(pRmCliRes), RmClient);
 
-    if (pClient == NULL)
+    if (pRmClient == NULL)
         return NV_ERR_INVALID_CLIENT;
 
-    return eventSystemDequeueEvent(&pClient->CliSysEventInfo.eventQueue,
+    return eventSystemDequeueEvent(&pRmClient->CliSysEventInfo.eventQueue,
                                    pSystemEventDataParams);
 }
 
@@ -1892,6 +1966,55 @@ cliresCtrlCmdGpuAcctGetProcAccountingInfo_IMPL
     }
 
     return gpuacctGetProcAcctInfo(pGpuAcct, pAcctInfoParams);
+}
+
+NV_STATUS
+cliresCtrlCmdGpuAcctGetProcAccountingInfo_v2_IMPL
+(
+    RmClientResource *pRmCliRes,
+    NV0000_CTRL_GPUACCT_GET_PROC_ACCOUNTING_INFO_V2_PARAMS *pAcctInfoParams
+)
+{
+    OBJSYS        *pSys = SYS_GET_INSTANCE();
+    GpuAccounting *pGpuAcct = SYS_GET_GPUACCT(pSys);
+    OBJGPU        *pGpu;
+    CALL_CONTEXT  *pCallContext;
+    RmCtrlParams  *pRmCtrlParams;
+    RM_API        *pRmApi;
+
+    NV_ASSERT_OR_RETURN(rmapiLockIsOwner(), NV_ERR_INVALID_LOCK_STATE);
+
+    pGpu = gpumgrGetGpuFromId(pAcctInfoParams->gpuId);
+    if (pGpu == NULL)
+    {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+
+    // Only lookup pid for baremetal case
+    if (pAcctInfoParams->subPid == 0)
+        pAcctInfoParams->pid = lookupPid(pAcctInfoParams->pid);
+
+    if (IS_VIRTUAL(pGpu))
+    {
+        // vGpu team to add support here
+        return NV_ERR_NOT_READY;
+    }
+    else if (IS_GSP_CLIENT(pGpu) && IS_VGPU_GSP_PLUGIN_OFFLOAD_ENABLED(pGpu) &&
+             (pAcctInfoParams->subPid != 0))
+    {
+        pCallContext  = resservGetTlsCallContext();
+        pRmCtrlParams = pCallContext->pControlParams;
+        pRmApi        = GPU_GET_PHYSICAL_RMAPI(pGpu);
+
+        return pRmApi->Control(pRmApi,
+                               pRmCtrlParams->hClient,
+                               pRmCtrlParams->hObject,
+                               pRmCtrlParams->cmd,
+                               pRmCtrlParams->pParams,
+                               pRmCtrlParams->paramsSize);
+    }
+
+    return gpuacctGetProcAcctInfo_v2(pGpuAcct, pAcctInfoParams);
 }
 
 NV_STATUS
@@ -2221,6 +2344,83 @@ cliresCtrlCmdSystemPfmreqhndlrBatchControl_IMPL
     controlParams->succeeded = cnt;
 
     return NV_OK;
+}
+
+static void
+_controllerBuildConfig_StaticTable_1x
+(
+    CONTROLLER_STATIC_TABLE_ENTRY_1X *pEntry,
+    NV0000_CTRL_SYSTEM_NVPCF_GET_POWER_MODE_INFO_PARAMS *pParams
+)
+{
+    pParams->samplingMulti =
+        (NvU16)pEntry->samplingMulti;
+
+    pParams->filterType =
+        (NvU8)DRF_VAL(PCF_CONTROLLER_STATIC_TABLE_ENTRY_1X, _FILTER, _TYPE,
+                      pEntry->filterParams);
+
+    pParams->filterReserved =
+        (NvU16)DRF_VAL(PCF_CONTROLLER_STATIC_TABLE_ENTRY_1X, _FILTER, _RESERVED,
+                       pEntry->filterParams);
+
+    switch (pParams->filterType)
+    {
+        case NVPCF0100_CTRL_CONTROLLER_FILTER_TYPE_EMWA:
+        {
+            pParams->filterParam.weight =
+                (NvU8)DRF_VAL(PCF_CONTROLLER_STATIC_TABLE_ENTRY_1X, _FILTERPARAM, _EWMA_WEIGHT,
+                              pEntry->filterParams);
+            break;
+        }
+
+        case NVPCF0100_CTRL_CONTROLLER_FILTER_TYPE_MOVING_MAX:
+        default:
+        {
+            pParams->filterParam.windowSize =
+                (NvU8)DRF_VAL(PCF_CONTROLLER_STATIC_TABLE_ENTRY_1X, _FILTERPARAM, _WINDOW_SIZE,
+                              pEntry->filterParams);
+            break;
+        }
+    }
+}
+
+static void
+_controllerBuildQboostConfig_StaticTable_1x
+(
+    CONTROLLER_STATIC_TABLE_ENTRY_1X *pEntry,
+    NV0000_CTRL_SYSTEM_NVPCF_GET_POWER_MODE_INFO_PARAMS *pParams
+)
+{
+    pParams->bIsBoostController = NV_TRUE;
+
+    // Gains from 1x Param5
+    pParams->incRatio =
+        (NvUFXP4_12)DRF_VAL(PCF_CONTROLLER_STATIC_TABLE_ENTRY_1X, _PARAM5, _QBOOST_INCREASE_GAIN,
+                            pEntry->param5);
+    pParams->decRatio =
+        (NvUFXP4_12)DRF_VAL(PCF_CONTROLLER_STATIC_TABLE_ENTRY_1X, _PARAM5, _QBOOST_DECREASE_GAIN,
+                            pEntry->param5);
+
+    // 1x table has no DC support bit; Windows also treats DC support as false for v1.0.
+    pParams->bSupportBatt = NV_FALSE;
+}
+
+static void
+_controllerBuildCtgpConfig_StaticTable_1x
+(
+    NV0000_CTRL_SYSTEM_NVPCF_GET_POWER_MODE_INFO_PARAMS *pParams
+)
+{
+    // CTGP: fixed sampling/filter; no Qboost
+    pParams->samplingMulti      = CONTROLLER_GRP_DEFAULT_SAMPLING_MULTIPLIER;
+    pParams->filterType         = NVPCF0100_CTRL_CONTROLLER_FILTER_TYPE_EMWA;
+    pParams->filterParam.weight = 0;
+
+    pParams->bIsBoostController = NV_FALSE;
+    pParams->incRatio           = 0;
+    pParams->decRatio           = 0;
+    pParams->bSupportBatt       = NV_FALSE;
 }
 
 /*!
@@ -2660,6 +2860,227 @@ _controllerParseStaticTable_v22_exit:
 }
 
 static NV_STATUS
+_sysDeviceParseStaticTable_1x
+(
+    NvU8 *pData,
+    NvU32 *pDataSize,
+    NvU32 *pControllerTableOffset,
+    NV0000_CTRL_SYSTEM_NVPCF_GET_POWER_MODE_INFO_PARAMS *pParams
+)
+{
+    NV_STATUS status = NV_OK;
+    NvU32 deviceTableOffset = 0;
+    NvU32 loop;
+    SYSDEV_STATIC_TABLE_HEADER_1X sysdevHeader = { 0 };
+    TOPOLOGY_STATIC_TABLE_HEADER_1X topoHeader = { 0 };
+
+    const char *pSzSysDevHeaderFmt = NVPCF_SYSDEV_STATIC_TABLE_HEADER_1X_FMT_SIZE_04;
+    const char *pSzSysDevEntryFmt  = NVPCF_SYSDEV_STATIC_TABLE_ENTRY_1X_FMT_SIZE_09;
+    const char *pSzTopoHeaderFmt   = NVPCF_TOPOLOGY_STATIC_TABLE_HEADER_1X_FMT_SIZE_04;
+
+    // Validate input
+    NV_ASSERT_OR_RETURN(pData != NULL, NV_ERR_INVALID_POINTER);
+    NV_ASSERT_OR_RETURN(pDataSize != NULL, NV_ERR_INVALID_POINTER);
+    NV_ASSERT_OR_RETURN(pControllerTableOffset != NULL, NV_ERR_INVALID_POINTER);
+    NV_ASSERT_OR_RETURN(pParams != NULL, NV_ERR_INVALID_POINTER);
+
+    // Must have at least a sysdev header
+    if (*pDataSize < NVPCF_SYSDEV_STATIC_TABLE_HEADER_1X_SIZE_04)
+    {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+
+    // Read sysdev header
+    configReadStructure(pData, &sysdevHeader, deviceTableOffset, pSzSysDevHeaderFmt);
+
+    // Validate sysdev header
+    if ((sysdevHeader.version != NVPCF_SYSDEV_STATIC_TABLE_VERSION_1X) ||
+        (sysdevHeader.headerSize != NVPCF_SYSDEV_STATIC_TABLE_HEADER_1X_SIZE_04) ||
+        (sysdevHeader.entrySize  != NVPCF_SYSDEV_STATIC_TABLE_ENTRY_1X_SIZE_09))
+    {
+        NV_PRINTF(LEVEL_ERROR, "NVPCF_1X: %s: Invalid sysdev header\n", __FUNCTION__);
+        return NV_ERR_INVALID_DATA;
+    }
+
+    if (sysdevHeader.entryCount == 0)
+    {
+        NV_PRINTF(LEVEL_ERROR, "NVPCF_1X: %s: sysdev entryCount is 0\n", __FUNCTION__);
+        return NV_ERR_INVALID_DATA;
+    }
+
+    // Compute topology table offset
+    {
+        NvU32 topoOffset = deviceTableOffset +
+                           sysdevHeader.headerSize +
+                           (sysdevHeader.entrySize * sysdevHeader.entryCount);
+
+        // Bounds
+        if (*pDataSize < topoOffset + NVPCF_TOPOLOGY_STATIC_TABLE_HEADER_1X_SIZE_04)
+        {
+            return NV_ERR_INVALID_DATA;
+        }
+
+        for (loop = 0; loop < sysdevHeader.entryCount; loop++)
+        {
+            SYSDEV_STATIC_TABLE_ENTRY_1X sysdevEntry = { 0 };
+            NvU32 offset = deviceTableOffset + sysdevHeader.headerSize +
+                           (loop * sysdevHeader.entrySize);
+
+            configReadStructure(pData, &sysdevEntry, offset, pSzSysDevEntryFmt);
+
+            switch (DRF_VAL(PCF_SYSDEV_STATIC_TABLE_ENTRY_1X, _FLAGS0, _CLASS,
+                            sysdevEntry.flags0))
+            {
+                case NVPCF_SYSDEV_STATIC_TABLE_ENTRY_1X_FLAGS0_CLASS_CPU_INTEL:
+                {
+                    pParams->cpuType =
+                        NVPCF_SYSDEV_STATIC_TABLE_COMMON_2X_PARAM0_CPU_TYPE_INTEL;
+                    break;
+                }
+                case NVPCF_SYSDEV_STATIC_TABLE_ENTRY_1X_FLAGS0_CLASS_CPU_AMD:
+                {
+                    pParams->cpuType =
+                        NVPCF_SYSDEV_STATIC_TABLE_COMMON_2X_PARAM0_CPU_TYPE_AMD;
+                    break;
+                }
+                case NVPCF_SYSDEV_STATIC_TABLE_ENTRY_1X_FLAGS0_CLASS_GPU_NV:
+                {
+                    pParams->gpuType =
+                        NVPCF_SYSDEV_STATIC_TABLE_COMMON_2X_PARAM0_GPU_TYPE_NVIDIA;
+                    break;
+                }
+                case NVPCF_SYSDEV_STATIC_TABLE_ENTRY_1X_FLAGS0_CLASS_DISABLED:
+                default:
+                {
+                    break;
+                }
+            }
+        }
+
+        // Read topology header
+        configReadStructure(pData, &topoHeader, topoOffset, pSzTopoHeaderFmt);
+
+        // Validate topology header
+        if ((topoHeader.version != NVPCF_TOPOLOGY_STATIC_TABLE_VERSION_1X) ||
+            (topoHeader.headerSize != NVPCF_TOPOLOGY_STATIC_TABLE_HEADER_1X_SIZE_04) ||
+            (topoHeader.entrySize  != NVPCF_TOPOLOGY_STATIC_TABLE_ENTRY_1X_SIZE_05))
+        {
+            NV_PRINTF(LEVEL_ERROR, "NVPCF_1X: %s: Invalid topology header\n", __FUNCTION__);
+            return NV_ERR_INVALID_DATA;
+        }
+
+        // Controller table starts after topology header + entries
+        *pControllerTableOffset = topoOffset +
+                                  topoHeader.headerSize +
+                                  (topoHeader.entrySize * topoHeader.entryCount);
+
+        // Final bounds
+        if (*pDataSize < *pControllerTableOffset)
+        {
+            return NV_ERR_INVALID_DATA;
+        }
+    }
+
+    return status;
+}
+
+static NV_STATUS
+_controllerParseStaticTable_1x
+(
+    NvU8 *pData,
+    NvU32 dataSize,
+    NV0000_CTRL_SYSTEM_NVPCF_GET_POWER_MODE_INFO_PARAMS *pParams
+)
+{
+    NV_STATUS status = NV_OK;
+    NvU32 controllerTableOffset = 0;
+    CONTROLLER_STATIC_TABLE_HEADER_1X header = {0};
+    NvU32 expectedSize;
+    NvU32 loop;
+
+    // Must be able to read the sysdev header first
+    if (dataSize < NVPCF_SYSDEV_STATIC_TABLE_HEADER_1X_SIZE_04)
+        return NV_ERR_NOT_SUPPORTED;
+
+    // Locate controller table start and fill cpuType/gpuType
+    status = _sysDeviceParseStaticTable_1x(pData, &dataSize, &controllerTableOffset, pParams);
+    if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR, "NVPCF_1X: %s: Failed to parse sysdev table\n", __FUNCTION__);
+        return status;
+    }
+
+    if (dataSize < controllerTableOffset)
+    {
+        NV_PRINTF(LEVEL_ERROR, "NVPCF_1X: %s: Invalid controller table offset\n", __FUNCTION__);
+        return NV_ERR_NOT_SUPPORTED;
+    }
+
+    pData    += controllerTableOffset;
+    dataSize -= controllerTableOffset;
+
+    // Header must fit
+    if (dataSize < NVPCF_CONTROLLER_STATIC_TABLE_HEADER_1X_SIZE_06)
+    {
+        NV_PRINTF(LEVEL_ERROR, "NVPCF_1X: %s: Invalid data size\n", __FUNCTION__);
+        return NV_ERR_NOT_SUPPORTED;
+    }
+
+    // Unpack header (v1.x: "4b1w")
+    configReadStructure(pData, &header, 0, NVPCF_CONTROLLER_STATIC_TABLE_HEADER_1X_FMT_SIZE_06);
+
+    // Validate header
+    if (header.version != NVPCF_CONTROLLER_STATIC_TABLE_VERSION_1X ||
+        header.headerSize != NVPCF_CONTROLLER_STATIC_TABLE_HEADER_1X_SIZE_06 ||
+        header.entrySize  != NVPCF_CONTROLLER_STATIC_TABLE_ENTRY_1X_SIZE_23 ||
+        header.entryCount == 0 ||
+        header.samplingPeriodms == 0)
+    {
+        NV_PRINTF(LEVEL_ERROR, "NVPCF_1X: %s: Invalid header\n", __FUNCTION__);
+        return NV_ERR_INVALID_DATA;
+    }
+
+    expectedSize = header.headerSize + (header.entryCount * header.entrySize);
+    if (expectedSize > dataSize)
+    {
+        NV_PRINTF(LEVEL_ERROR, "NVPCF_1X: %s: Invalid data size\n", __FUNCTION__);
+        return NV_ERR_INVALID_DATA;
+    }
+
+    // Base sampling period
+    pParams->samplingPeriodmS = (NvU16)header.samplingPeriodms;
+
+    // Walk entries
+    for (loop = 0; loop < header.entryCount; loop++)
+    {
+        CONTROLLER_STATIC_TABLE_ENTRY_1X entry = {0};
+        NvU32 offset = header.headerSize + (loop * header.entrySize);
+
+        configReadStructure(pData, &entry, offset, NVPCF_CONTROLLER_STATIC_TABLE_ENTRY_1X_FMT_SIZE_23);
+
+        switch (DRF_VAL(PCF_CONTROLLER_STATIC_TABLE_ENTRY_1X, _FLAGS0, _CLASS, entry.flags0))
+        {
+            case NVPCF_CONTROLLER_STATIC_TABLE_ENTRY_1X_FLAGS0_CLASS_PPAB:
+                _controllerBuildConfig_StaticTable_1x(&entry, pParams);
+                _controllerBuildQboostConfig_StaticTable_1x(&entry, pParams);
+                break;
+
+            case NVPCF_CONTROLLER_STATIC_TABLE_ENTRY_1X_FLAGS0_CLASS_TPP:
+                _controllerBuildCtgpConfig_StaticTable_1x(pParams);
+                break;
+
+            case NVPCF_CONTROLLER_STATIC_TABLE_ENTRY_1X_FLAGS0_CLASS_DISABLED:
+            default:
+                break;
+        }
+    }
+
+    pParams->version = (NvU8)header.version;
+
+    return NV_OK;
+}
+
+static NV_STATUS
 _sysDeviceParseStaticTable_2x
 (
     NvU8 *pData,
@@ -2834,8 +3255,8 @@ cliresCtrlCmdSystemNVPCFGetPowerModeInfo_IMPL
     OBJGPU   *pGpu   = NULL;
     NV_STATUS status = NV_OK;
     NvU16     dsmDataSize;
-    ACPI_DSM_FUNCTION acpiDsmFunction = ACPI_DSM_FUNCTION_NVPCF_2X;
-    NvU32     acpiDsmSubFunction = NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_SUPPORTED;
+    ACPI_DSM_FUNCTION acpiDsmFunction;
+    NvU32     acpiDsmSubFunction;
 
     if (pParams == NULL)
     {
@@ -2846,15 +3267,150 @@ cliresCtrlCmdSystemNVPCFGetPowerModeInfo_IMPL
 
     if (pGpu == NULL)
     {
-        NV_ASSERT(pGpu);
+        NV_CHECK(LEVEL_ERROR, pGpu);
         return NV_ERR_INVALID_REQUEST;
+    }
+
+    acpiDsmFunction = pParams->nvpcfFunc;
+    acpiDsmSubFunction = pParams->subFunc;
+
+    // NVPCF DSM 3.0 handling
+    if (acpiDsmFunction == ACPI_DSM_FUNCTION_NVPCF_3X)
+    {
+        NvU8 *pData = NULL;
+        NvU16 dataSize;
+
+        if (acpiDsmSubFunction == NVPCF0100_CTRL_CONFIG_DSM_3X_FUNC_NVPCF_READ_PLATFORM_WRITE_SUPPORTED_FUNCTIONS)
+        {
+            dsmDataSize = sizeof(pParams->supportedFuncs);
+
+            rc = osCallACPI_DSM(pGpu,
+                                acpiDsmFunction,
+                                acpiDsmSubFunction,
+                                &pParams->supportedFuncs,
+                                &dsmDataSize);
+
+            if ((rc != NV_OK) || (dsmDataSize == 0))
+            {
+                NV_PRINTF(LEVEL_WARNING,
+                    "Unable to retrieve 3x NVPCF supported functions. Possibly not supported by SBIOS "
+                    "rc = %x, dsmDataSize = %u\n", rc, dsmDataSize);
+                status =  NV_ERR_NOT_SUPPORTED;
+            }
+        }
+        else
+        {
+            if (pParams->inOutData == NULL)
+            {
+                NV_PRINTF(LEVEL_WARNING, 
+                    "No buffer provided to NVPCF 3x call, invalid combination\n");
+
+                status = NV_ERR_INVALID_ARGUMENT;
+                goto nvpcf3xGetParams_exit;
+            }
+
+            dataSize = pParams->inOutDataSize;
+
+            if ((dataSize > 0) && (dataSize <= NVPCF0100_CTRL_CONFIG_3X_BUFF_SIZE_MAX))
+            {
+                pData = portMemAllocNonPaged(dataSize);
+                if (pData == NULL)
+                {
+                    status = NV_ERR_NO_MEMORY;
+                    goto nvpcf3xGetParams_exit;
+                }
+
+                if (acpiDsmSubFunction == NVPCF0100_CTRL_CONFIG_DSM_3X_FUNC_NVPCF_WRITE_PLATFORM_READ_DYNAMIC_PRIMITIVES_DATA ||
+                    acpiDsmSubFunction == NVPCF0100_CTRL_CONFIG_DSM_3X_FUNC_NVPCF_WRITE_PLATFORM_READ_CRITICAL_STATUS)
+                {
+                    status = portMemExCopyFromUser(NvP64_VALUE(pParams->inOutData), pData, dataSize);
+
+                    if (status != NV_OK)
+                    {
+                        NV_PRINTF(LEVEL_WARNING, "portMemExCopyFromUser failed with status = 0x%x\n", status);
+                        goto nvpcf3xGetParams_exit;
+                    }
+                }
+                else
+                {
+                    // Divide by 4 for cases of sub-func 1,2,3 that are passing in
+                    // a buffer to receive data via because NvU32 pointer is passed
+                    // below in osCallACPI_DSM call.
+                    dataSize = dataSize / 4;
+                }
+            }
+            else
+            {
+                status = NV_ERR_INVALID_ARGUMENT;
+                goto nvpcf3xGetParams_exit;
+            }
+
+            if ((rc = osCallACPI_DSM(pGpu,
+                                    acpiDsmFunction, /* ACPI_DSM_FUNCTION_NVPCF_3X */
+                                    acpiDsmSubFunction,
+                                    (NvU32 *)pData,
+                                    &dataSize)) != NV_OK)
+            {
+                NV_PRINTF(LEVEL_WARNING,
+                        "Unable to retreive NVPCF 3x sub-function. "
+                        "rc = %x\n", rc);
+                status =  NV_ERR_NOT_SUPPORTED;
+                goto nvpcf3xGetParams_exit;
+            }
+
+            if (dataSize > pParams->inOutDataSize)
+            {
+                NV_PRINTF(LEVEL_WARNING, 
+                          "Insufficient buffer provided in input for NVPCF 3x: "
+                          "dataSize: 0x%x, "
+                          "pParams->inOutDataSize) : 0x%x\n",
+                          dataSize, pParams->inOutDataSize);
+
+                status = NV_ERR_BUFFER_TOO_SMALL;
+                goto nvpcf3xGetParams_exit;
+            }
+
+            pParams->inOutDataSize = dataSize;
+
+            if (dataSize > 0 &&
+                (acpiDsmSubFunction ==  NVPCF0100_CTRL_CONFIG_DSM_3X_FUNC_NVPCF_READ_PLATFORM_WRITE_SUPPORTED_FUNCTIONS ||
+                 acpiDsmSubFunction == NVPCF0100_CTRL_CONFIG_DSM_3X_FUNC_NVPCF_READ_PLATFORM_WRITE_INIT_DATA ||
+                 acpiDsmSubFunction == NVPCF0100_CTRL_CONFIG_DSM_3X_FUNC_NVPCF_READ_PLATFORM_WRITE_SUBSCRIBED_PRIMITIVES_LIST ||
+                 acpiDsmSubFunction == NVPCF0100_CTRL_CONFIG_DSM_3X_FUNC_NVPCF_READ_PLATFORM_WRITE_DYNAMIC_PRIMITIVES_DATA))
+            {
+                status = portMemExCopyToUser(pData, NvP64_VALUE(pParams->inOutData), dataSize);
+                if (status != NV_OK)
+                {
+                    NV_PRINTF(LEVEL_WARNING, "portMemExCopyToUser failed with status = 0x%x\n", status);
+                    goto nvpcf3xGetParams_exit;
+                }
+            }
+        }
+
+nvpcf3xGetParams_exit:
+        if (pData != NULL)
+        {
+            portMemFree(pData);
+        }
+
+        return status;
     }
 
     switch (pParams->subFunc)
     {
+        case NVPCF0100_CTRL_CONFIG_DSM_1X_FUNC_GET_SUPPORTED_CASE:
+            acpiDsmFunction    = ACPI_DSM_FUNCTION_NVPCF;
+            acpiDsmSubFunction = NVPCF0100_CTRL_CONFIG_DSM_1X_FUNC_GET_SUPPORTED;
+            /* fallthrough */
         case NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_SUPPORTED_CASE:
         {
             dsmDataSize = sizeof(pParams->supportedFuncs);
+
+            if (pParams->subFunc == NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_SUPPORTED_CASE)
+            {
+                acpiDsmFunction = ACPI_DSM_FUNCTION_NVPCF_2X;
+                acpiDsmSubFunction = NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_SUPPORTED;
+            }
 
             if ((rc = osCallACPI_DSM(pGpu,
                                      acpiDsmFunction,
@@ -2881,6 +3437,40 @@ cliresCtrlCmdSystemNVPCFGetPowerModeInfo_IMPL
             }
             break;
         }
+        case NVPCF0100_CTRL_CONFIG_DSM_1X_FUNC_GET_DYNAMIC_CASE:
+        {
+            CONTROLLER_DYNAMIC_TABLE_1X_ACPI dynamicTable_1x;
+            portMemSet(&dynamicTable_1x, 0, sizeof(dynamicTable_1x));
+
+            dynamicTable_1x.header.version = NVPCF0100_CTRL_DYNAMIC_TABLE_1X_VERSION;
+            dynamicTable_1x.header.size = sizeof(NVPCF0100_CTRL_DYNAMIC_TABLE_1X_HEADER);
+            dynamicTable_1x.header.entryCnt = 2;
+            dynamicTable_1x.header.reserved = 0;
+
+            dynamicTable_1x.entries[0] = NVPCF0100_CTRL_DYNAMIC_TABLE_1X_INPUT_CMD_GET_TPP;
+            dsmDataSize = sizeof(dynamicTable_1x);
+
+            if ((rc = osCallACPI_DSM(pGpu,
+                                     ACPI_DSM_FUNCTION_NVPCF,
+                                     NVPCF0100_CTRL_CONFIG_DSM_1X_FUNC_GET_DYNAMIC_PARAMS,
+                                     (NvU32*)(&dynamicTable_1x),
+                                     &dsmDataSize)) != NV_OK)
+            {
+                NV_PRINTF(LEVEL_WARNING,
+                    "Unable to retrieve NVPCF dynamic data. Possibly not supported by SBIOS "
+                    "rc = %x\n", rc);
+                status =  NV_ERR_NOT_SUPPORTED;
+            }
+            else
+            {
+                // bit [0:15] is TPP, bit [16:31] is rated TGP
+                pParams->tpp = dynamicTable_1x.entries[1] & 0xFFFF;
+                pParams->ratedTgp = (dynamicTable_1x.entries[1] & 0xFFFF0000) >> 16;
+            }
+
+            break;
+        }
+
         case NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_DYNAMIC_CASE:
         {
             NvU8 *pData = NULL;
@@ -2894,6 +3484,12 @@ cliresCtrlCmdSystemNVPCFGetPowerModeInfo_IMPL
             NvU16 dataSize = sizeof(header) + sizeof(common) + sizeof(entries);
             pData = portMemAllocNonPaged(dataSize);
 
+            if (pData == NULL)
+            {
+                status = NV_ERR_NO_MEMORY;
+                goto nvpcf2xGetDynamicParams_exit;
+            }
+
             portMemSet(&header, 0, sizeof(header));
 
             header.version    = pParams->version;
@@ -2901,6 +3497,8 @@ cliresCtrlCmdSystemNVPCFGetPowerModeInfo_IMPL
             header.commonSize = NVPCF_DYNAMIC_PARAMS_2X_COMMON_SIZE_10;
             header.entrySize  = NVPCF_DYNAMIC_PARAMS_2X_ENTRY_SIZE_1C;
             header.entryCount = 0;
+
+            ct_assert(CONTROLLER_SBIOS_TABLE_MAX_VERSION == NVPCF_CONTROLLER_STATIC_TABLE_MAX_VERSION);
 
             bRequireDcSysPowerLimitsTable =
                 (pParams->version >= NVPCF_CONTROLLER_STATIC_TABLE_VERSION_22);
@@ -3039,9 +3637,9 @@ cliresCtrlCmdSystemNVPCFGetPowerModeInfo_IMPL
 
                 if (bSupportDcTsp)
                 {
-                    pParams->dcTspLongTimescaleLimitmA = (NvU32)DRF_VAL(PCF_DYNAMIC_PARAMS_ENTRY_2X,
+                    pParams->dcTspLongTimescaleLimitOverridemA = (NvU32)DRF_VAL(PCF_DYNAMIC_PARAMS_ENTRY_2X,
                             _OUTPUT_PARAM5, _CMD0_UNSIGNED, entriesOut.param5);
-                    pParams->dcTspShortTimescaleLimitmA = (NvU32)DRF_VAL(PCF_DYNAMIC_PARAMS_ENTRY_2X,
+                    pParams->dcTspShortTimescaleLimitOverridemA = (NvU32)DRF_VAL(PCF_DYNAMIC_PARAMS_ENTRY_2X,
                             _OUTPUT_PARAM6, _CMD0_UNSIGNED, entriesOut.param6);
                 }
             }
@@ -3051,12 +3649,66 @@ nvpcf2xGetDynamicParams_exit:
 
             break;
         }
+
+        case NVPCF0100_CTRL_CONFIG_DSM_1X_FUNC_GET_STATIC_CASE:
+        {
+            NvU8 *pData = NULL;
+            NvU16 dataSize =  NVPCF0100_CTRL_CONFIG_2X_BUFF_SIZE_MAX;
+
+            pData = portMemAllocNonPaged(dataSize);
+
+            if (pData == NULL)
+            {
+                status = NV_ERR_NO_MEMORY;
+                goto nvpcf1xGetStaticParams_exit;
+            }
+
+            if ((rc = osCallACPI_DSM(pGpu,
+                            ACPI_DSM_FUNCTION_NVPCF,
+                            NVPCF0100_CTRL_CONFIG_DSM_1X_FUNC_GET_STATIC_CONFIG_TABLES,
+                            (NvU32 *)pData,
+                            &dataSize)) != NV_OK)
+            {
+                NV_PRINTF(LEVEL_WARNING,
+                "NVPCF0100_CTRL_CONFIG_DSM_1X_FUNC_GET_STATIC_CASE: Unable to retrieve NVPCF Static data. Possibly not supported by SBIOS "
+                "rc = %x\n", rc);
+                status =  NV_ERR_NOT_SUPPORTED;
+                goto nvpcf1xGetStaticParams_exit;
+            }
+
+            status = _validateConfigStaticTable_2x(pData, &dataSize);
+            if (NV_OK != status)
+            {
+                NV_PRINTF(LEVEL_WARNING, "Config Static Data checksum failed\n");
+                status =  NV_ERR_NOT_SUPPORTED;
+                goto nvpcf1xGetStaticParams_exit;
+            }
+
+            // Subtract 1 byte for the checksum
+            dataSize--;
+            status = _controllerParseStaticTable_1x(pData, dataSize, pParams);
+            if (NV_OK != status)
+            {
+                status =  NV_ERR_NOT_SUPPORTED;
+            }
+
+nvpcf1xGetStaticParams_exit:
+            portMemFree(pData);
+            break;
+        }
+
         case NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_STATIC_CASE:
         {
             NvU8 *pData = NULL;
             NvU16 dataSize =  NVPCF0100_CTRL_CONFIG_2X_BUFF_SIZE_MAX;
 
             pData = portMemAllocNonPaged(dataSize);
+
+            if (pData == NULL)
+            {
+                status = NV_ERR_NO_MEMORY;
+                goto nvpcf2xGetStaticParams_exit;
+            }
 
             if ((rc = osCallACPI_DSM(pGpu,
                             ACPI_DSM_FUNCTION_NVPCF_2X,
@@ -3098,7 +3750,7 @@ nvpcf2xGetStaticParams_exit:
             NvU8 *pData = NULL;
             NvU32 i;
             NvU8 prevThreshold = 99;
-            NvU8 version;
+            NvU32 version;
             NvU16 size = NVPCF_DC_SYSTEM_POWER_LIMITS_TABLE_1X_HEADER_SIZE_04 +
                          (NVPCF_DC_SYSTEM_POWER_LIMITS_TABLE_VERSION_10_MAX_ENTRIES *
                          NVPCF_DC_SYSTEM_POWER_LIMITS_TABLE_1X_ENTRY_SIZE_11);
@@ -3388,61 +4040,6 @@ nvpcf2xGetSystemPowerTable_exit:
 
 }
 
-static void
-getHwbcInfo
-(
-    NV0000_CTRL_SYSTEM_HWBC_INFO *pHwbcInfo,
-    OBJHWBC *pHWBC,
-    NvU32 *pIndex
-)
-{
-    if (pHWBC->pFirstChild)
-        getHwbcInfo(pHwbcInfo, pHWBC->pFirstChild, pIndex);
-    if (pHWBC->pSibling)
-        getHwbcInfo(pHwbcInfo, pHWBC->pSibling, pIndex);
-
-    if (HWBC_NVIDIA_BR04 == pHWBC->bcRes)
-    {
-        if (*pIndex >= NV0000_CTRL_SYSTEM_MAX_HWBCS)
-        {
-            //
-            // Should never happen! Return whatever info we've
-            // gathered till now.
-            //
-            NV_ASSERT(*pIndex < NV0000_CTRL_SYSTEM_MAX_HWBCS);
-            return;
-        }
-        pHwbcInfo[*pIndex].hwbcId = pHWBC->hwbcId;
-        pHwbcInfo[*pIndex].firmwareVersion = pHWBC->fwVersion;
-        pHwbcInfo[*pIndex].subordinateBus = pHWBC->maxBus;
-        pHwbcInfo[*pIndex].secondaryBus = pHWBC->minBus;
-        (*pIndex)++;
-    }
-}
-
-NV_STATUS
-cliresCtrlCmdSystemGetHwbcInfo_IMPL
-(
-    RmClientResource *pRmCliRes,
-    NV0000_CTRL_SYSTEM_GET_HWBC_INFO_PARAMS *pParams
-)
-{
-    NV0000_CTRL_SYSTEM_HWBC_INFO *pHwbcInfo = pParams->hwbcInfo;
-    OBJSYS *pSys = SYS_GET_INSTANCE();
-    OBJCL  *pCl  = SYS_GET_CL(pSys);
-    NvU32   index = 0;
-
-    if (pCl->pHWBC)
-        getHwbcInfo(pHwbcInfo, pCl->pHWBC, &index);
-
-    for (; index < NV0000_CTRL_SYSTEM_MAX_HWBCS; index++)
-    {
-        pHwbcInfo[index].hwbcId = NV0000_CTRL_SYSTEM_HWBC_INVALID_ID;
-    }
-
-    return NV_OK;
-}
-
 /*!
  * @brief Get Dump Size. Returns an estimate of the number of bytes in the dump
  * that can be used to allocate a buffer. The size is based on the component
@@ -3469,7 +4066,12 @@ cliresCtrlCmdNvdGetDumpSize_IMPL
                                  NVDUMP_BUFFER_COUNT,
                                  NULL);
 
-    pDumpSizeParams->size = nvDumpBuffer.curNumBytes;
+    // The get-dump path transfers at most NV0000_CTRL_NVD_MAX_DUMP_SIZE and
+    // truncates at record boundaries; report no more than it can deliver.
+    // Journal content can legitimately exceed the cap (it is not bounded by
+    // this ctrl's transfer limit).
+    pDumpSizeParams->size = NV_MIN(nvDumpBuffer.curNumBytes,
+                                   NV0000_CTRL_NVD_MAX_DUMP_SIZE);
 
     return rmStatus;
 }
@@ -3492,9 +4094,11 @@ cliresCtrlCmdNvdGetDump_IMPL
     NVDUMP_BUFFER nvDumpBuffer  = {0};
     NV_STATUS     rmStatus;
 
-    NV_ASSERT_OR_RETURN(pDumpParams->size <= NV0000_CTRL_NVD_MAX_DUMP_SIZE, NV_ERR_INVALID_ARGUMENT);
-
-    nvDumpBuffer.size    = pDumpParams->size;
+    // Clamp instead of rejecting oversized requests: callers echo the size
+    // reported by GET_DUMP_SIZE, and journal content beyond the cap must
+    // not make the whole journal unextractable. The encode truncates at
+    // record boundaries; curNumBytes reports what was actually written.
+    nvDumpBuffer.size    = NV_MIN(pDumpParams->size, NV0000_CTRL_NVD_MAX_DUMP_SIZE);
     nvDumpBuffer.address = pDumpParams->pBuffer;
 
     // Dump the component
@@ -3509,7 +4113,7 @@ cliresCtrlCmdNvdGetDump_IMPL
 }
 
 /*!
- * @brief Get Timestamp. Returns a standard timestamp, osGetCurrentTime.
+ * @brief Get Timestamp. Returns a standard timestamp, osGetSystemTime.
  *
  * @returns NV_OK
  */
@@ -3530,7 +4134,7 @@ cliresCtrlCmdNvdGetTimestamp_IMPL
             NvU32 sec;
             NvU32 uSec;
 
-            osGetCurrentTime(&sec, &uSec);
+            osGetSystemTime(&sec, &uSec);
             pTimestampParams->timestamp = (((NvU64)sec) * 1000000) + uSec;
             break;
         }
@@ -3581,8 +4185,8 @@ cliresCtrlCmdNvdGetNvlogInfo_IMPL
     NV_STATUS status = NV_ERR_NOT_SUPPORTED;
     NvU32 i;
 
-    NV_ASSERT_OR_RETURN(pParams->component >= NV0000_CTRL_NVD_DUMP_COMPONENT_NVLOG,    NV_ERR_INVALID_ARGUMENT);
-    NV_ASSERT_OR_RETURN(pParams->component <  NV0000_CTRL_NVD_DUMP_COMPONENT_RESERVED, NV_ERR_INVALID_ARGUMENT);
+    NV_CHECK_OR_RETURN(LEVEL_ERROR, pParams->component >= NV0000_CTRL_NVD_DUMP_COMPONENT_NVLOG,    NV_ERR_INVALID_ARGUMENT);
+    NV_CHECK_OR_RETURN(LEVEL_ERROR, pParams->component <  NV0000_CTRL_NVD_DUMP_COMPONENT_RESERVED, NV_ERR_INVALID_ARGUMENT);
 
     if ((pParams->component == NVDUMP_COMPONENT_NVLOG_RM) || (pParams->component == NVDUMP_COMPONENT_NVLOG_ALL))
     {
@@ -3656,8 +4260,8 @@ cliresCtrlCmdNvdGetNvlogBufferInfo_IMPL
 {
     NV_STATUS status = NV_ERR_NOT_SUPPORTED;
 
-    NV_ASSERT_OR_RETURN(pParams->component >= NV0000_CTRL_NVD_DUMP_COMPONENT_NVLOG,   NV_ERR_INVALID_ARGUMENT);
-    NV_ASSERT_OR_RETURN(pParams->component < NV0000_CTRL_NVD_DUMP_COMPONENT_RESERVED, NV_ERR_INVALID_ARGUMENT);
+    NV_CHECK_OR_RETURN(LEVEL_ERROR, pParams->component >= NV0000_CTRL_NVD_DUMP_COMPONENT_NVLOG,   NV_ERR_INVALID_ARGUMENT);
+    NV_CHECK_OR_RETURN(LEVEL_ERROR, pParams->component < NV0000_CTRL_NVD_DUMP_COMPONENT_RESERVED, NV_ERR_INVALID_ARGUMENT);
 
     if ((pParams->component == NVDUMP_COMPONENT_NVLOG_RM) || (pParams->component == NVDUMP_COMPONENT_NVLOG_ALL))
     {
@@ -3718,8 +4322,8 @@ cliresCtrlCmdNvdGetNvlog_IMPL
 {
     NV_STATUS status = NV_ERR_NOT_SUPPORTED;
 
-    NV_ASSERT_OR_RETURN(pParams->component >= NV0000_CTRL_NVD_DUMP_COMPONENT_NVLOG,    NV_ERR_INVALID_ARGUMENT);
-    NV_ASSERT_OR_RETURN(pParams->component <  NV0000_CTRL_NVD_DUMP_COMPONENT_RESERVED, NV_ERR_INVALID_ARGUMENT);
+    NV_CHECK_OR_RETURN(LEVEL_ERROR, pParams->component >= NV0000_CTRL_NVD_DUMP_COMPONENT_NVLOG,    NV_ERR_INVALID_ARGUMENT);
+    NV_CHECK_OR_RETURN(LEVEL_ERROR, pParams->component <  NV0000_CTRL_NVD_DUMP_COMPONENT_RESERVED, NV_ERR_INVALID_ARGUMENT);
 
     if ((pParams->component == NVDUMP_COMPONENT_NVLOG_RM) || (pParams->component == NVDUMP_COMPONENT_NVLOG_ALL))
     {
@@ -4747,8 +5351,7 @@ cliresCtrlCmdSetSubProcessID_IMPL
     NV0000_CTRL_SET_SUB_PROCESS_ID_PARAMS *pParams
 )
 {
-    NvHandle  hClient = RES_GET_CLIENT_HANDLE(pRmCliRes);
-    RmClient *pClient = serverutilGetClientUnderLock(hClient);
+    RmClient *pClient = dynamicCast(RES_GET_CLIENT(pRmCliRes), RmClient);
 
     if (pClient == NULL)
         return NV_ERR_INVALID_CLIENT;
@@ -4771,8 +5374,7 @@ cliresCtrlCmdDisableSubProcessUserdIsolation_IMPL
     NV0000_CTRL_DISABLE_SUB_PROCESS_USERD_ISOLATION_PARAMS *pParams
 )
 {
-    NvHandle  hClient = RES_GET_CLIENT_HANDLE(pRmCliRes);
-    RmClient *pClient = serverutilGetClientUnderLock(hClient);
+    RmClient *pClient = dynamicCast(RES_GET_CLIENT(pRmCliRes), RmClient);
 
     if (pClient == NULL)
         return NV_ERR_INVALID_CLIENT;
@@ -4834,7 +5436,7 @@ cliresCtrlCmdSyncGpuBoostGroupCreate_IMPL
 
     // Create the boost group
     status = gpuboostmgrCreateGroup(pBoostMgr, &pParams->boostConfig);
-    NV_ASSERT(NV_OK == status);
+    NV_CHECK(LEVEL_ERROR, NV_OK == status);
     return status;
 }
 
@@ -4859,7 +5461,7 @@ cliresCtrlCmdSyncGpuBoostGroupDestroy_IMPL
 
     // Destroy the boost group
     status = gpuboostmgrDestroyGroup(pBoostMgr, pParams->boostGroupId);
-    NV_ASSERT(NV_OK == status);
+    NV_CHECK(LEVEL_ERROR, NV_OK == status);
     return status;
 }
 
@@ -4882,7 +5484,7 @@ cliresCtrlCmdSyncGpuBoostGroupInfo_IMPL
     NV_ASSERT_OR_RETURN(rmapiLockIsOwner(), NV_ERR_INVALID_LOCK_STATE);
 
     status = gpuboostmgrQueryGroups(pBoostMgr, pParams);
-    NV_ASSERT(NV_OK == status);
+    NV_CHECK(LEVEL_ERROR, NV_OK == status);
     return status;
 }
 
@@ -4943,16 +5545,14 @@ cliresCtrlCmdClientGetAddrSpaceType_IMPL
     NV0000_CTRL_CLIENT_GET_ADDR_SPACE_TYPE_PARAMS *pParams
 )
 {
-    NvHandle         hClient = RES_GET_CLIENT_HANDLE(pRmCliRes);
     CALL_CONTEXT     callContext;
-    RsClient        *pRsClient;
+    RsClient        *pRsClient = RES_GET_CLIENT(pRmCliRes);
     RsResourceRef   *pResourceRef;
     Memory          *pMemory = NULL;
     GpuResource     *pGpuResource = NULL;
     NV_ADDRESS_SPACE memType;
 
-    NV_ASSERT_OK_OR_RETURN(serverGetClientUnderLock(&g_resServ, hClient, &pRsClient));
-    NV_ASSERT_OK_OR_RETURN(clientGetResourceRef(pRsClient, pParams->hObject, &pResourceRef));
+    NV_CHECK_OK_OR_RETURN(LEVEL_ERROR, clientGetResourceRef(pRsClient, pParams->hObject, &pResourceRef));
 
     portMemSet(&callContext, 0, sizeof(callContext));
     callContext.pClient = pRsClient;
@@ -4962,12 +5562,6 @@ cliresCtrlCmdClientGetAddrSpaceType_IMPL
     if (pMemory != NULL)
     {
         NV_ASSERT_OK_OR_RETURN(memGetMapAddrSpace(pMemory, &callContext, pParams->mapFlags, &memType));
-
-        // Soon FlaMemory is deprecated. This is just a hack to keep compatibility.
-        if ((memType == ADDR_FBMEM) && (dynamicCast(pMemory, FlaMemory) != NULL))
-        {
-            memType = ADDR_FABRIC_V2;
-        }
     }
     else
     {
@@ -4985,7 +5579,6 @@ cliresCtrlCmdClientGetAddrSpaceType_IMPL
     switch (memType)
     {
         case ADDR_SYSMEM:
-        case ADDR_EGM:
             pParams->addrSpaceType = NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE_SYSMEM;
             break;
         case ADDR_FBMEM:
@@ -5262,35 +5855,6 @@ cliresCtrlCmdGpuGetMemOpEnable_IMPL
     return status;
 }
 
-NV_STATUS
-cliresCtrlCmdGpuDisableNvlinkInit_IMPL
-(
-    RmClientResource *pRmCliRes,
-    NV0000_CTRL_GPU_DISABLE_NVLINK_INIT_PARAMS *pParams
-)
-{
-    RmClient *pRmClient = dynamicCast(RES_GET_CLIENT(pRmCliRes), RmClient);
-    CALL_CONTEXT *pCallContext = resservGetTlsCallContext();
-
-    NV_ASSERT_OR_RETURN(NULL != pRmClient, NV_ERR_INVALID_CLIENT);
-    NV_ASSERT_OR_RETURN(RMCFG_FEATURE_KERNEL_RM, NV_ERR_NOT_SUPPORTED);
-    NV_ASSERT_OR_RETURN(pCallContext != NULL, NV_ERR_INVALID_STATE);
-
-    if (!rmclientIsCapableOrAdmin(pRmClient,
-                                  NV_RM_CAP_EXT_FABRIC_MGMT,
-                                  pCallContext->secInfo.privLevel))
-    {
-        NV_PRINTF(LEVEL_WARNING, "Non-privileged context issued privileged cmd\n");
-        return NV_ERR_INSUFFICIENT_PERMISSIONS;
-    }
-
-    if (pParams->gpuId == NV0000_CTRL_GPU_INVALID_ID)
-    {
-        return NV_ERR_INVALID_ARGUMENT;
-    }
-
-    return gpumgrSetGpuInitDisabledNvlinks(pParams->gpuId, pParams->mask, pParams->bSkipHwNvlinkDisable);
-}
 
 NV_STATUS
 cliresCtrlCmdGpuSetNvlinkBwMode_IMPL
@@ -5299,7 +5863,7 @@ cliresCtrlCmdGpuSetNvlinkBwMode_IMPL
     NV0000_CTRL_GPU_SET_NVLINK_BW_MODE_PARAMS *pParams
 )
 {
-    return gpumgrSetGpuNvlinkBwMode(pParams->mode);
+    return gpumgrSetGpuNvlinkBwMode(pParams->mode, NV_TRUE);
 }
 
 NV_STATUS
@@ -5354,6 +5918,17 @@ cliresCtrlCmdNvdGetRcerrRpt_IMPL
              pParams)) != NV_OK)
     {
         return status;
+    }
+
+    //
+    // RC diagnostic collection paths skip simulation. vGPU recovery populates
+    // the host journal, not the guest's local journal.
+    //
+    if (IS_SIMULATION(pGpu) || IS_SIM_MODS(GPU_GET_OS(pGpu)) || IS_VIRTUAL(pGpu))
+    {
+        // RMCTRL_FLAGS_COPYOUT_ON_ERROR returns this flag with the error status.
+        pParams->flags |= NV0000_CTRL_CMD_NVD_RCERR_RPT_FLAGS_REPORTS_UNAVAILABLE;
+        return NV_ERR_MISSING_TABLE_ENTRY;
     }
 
     {
@@ -5419,63 +5994,6 @@ cliresCtrlCmdNvdGetRcerrRpt_IMPL
     }
 
     return status;
-}
-
-NV_STATUS
-cliresCtrlCmdLegacyConfig_IMPL
-(
-    RmClientResource *pRmCliRes,
-    NV0000_CTRL_GPU_LEGACY_CONFIG_PARAMS *pParams
-)
-{
-    NvHandle      hClient            = RES_GET_CLIENT_HANDLE(pRmCliRes);
-    RsClient     *pClient            = RES_GET_CLIENT(pRmCliRes);
-    RmClient     *pRmClient          = dynamicCast(pClient, RmClient);
-    NvHandle      hDeviceOrSubdevice = pParams->hContext;
-    NvHandle      hDevice;
-    OBJGPU       *pGpu;
-    GpuResource  *pGpuResource;
-    NV_STATUS     rmStatus           = NV_OK;
-    CALL_CONTEXT *pCallContext       = resservGetTlsCallContext();
-
-    NV_ASSERT_OR_RETURN(RMCFG_FEATURE_KERNEL_RM, NV_ERR_NOT_SUPPORTED);
-    NV_ASSERT_OR_RETURN(pCallContext != NULL, NV_ERR_INVALID_STATE);
-    NV_ASSERT_OR_RETURN(pRmClient != NULL, NV_ERR_INVALID_CLIENT);
-
-    //
-    // Clients pass in device or subdevice as context for NvRmConfigXyz.
-    //
-    rmStatus = gpuresGetByDeviceOrSubdeviceHandle(pClient,
-                                                  hDeviceOrSubdevice,
-                                                  &pGpuResource);
-    if (rmStatus != NV_OK)
-        return rmStatus;
-
-    hDevice = RES_GET_HANDLE(GPU_RES_GET_DEVICE(pGpuResource));
-    pGpu    = GPU_RES_GET_GPU(pGpuResource);
-
-    //
-    // GSP client builds should have these legacy APIs disabled,
-    // but a monolithic build running in offload mode can still reach here,
-    // so log those cases and bail early to keep the same behavior.
-    //
-    NV_ASSERT_OR_RETURN(!IS_GSP_CLIENT(pGpu), NV_ERR_NOT_SUPPORTED);
-
-    GPU_RES_SET_THREAD_BC_STATE(pGpuResource);
-
-    pParams->dataType = pParams->opType;
-
-    switch (pParams->opType)
-    {
-        default:
-            PORT_UNREFERENCED_VARIABLE(pGpu);
-            PORT_UNREFERENCED_VARIABLE(hDevice);
-            PORT_UNREFERENCED_VARIABLE(hClient);
-            rmStatus = NV_ERR_NOT_SUPPORTED;
-            break;
-    }
-
-    return rmStatus;
 }
 
 NV_STATUS
@@ -5657,5 +6175,49 @@ cliresCtrlCmdSystemGetVrrCookiePresent_IMPL
 
     pParams->bIsPresent = ((status == NV_ERR_BUFFER_TOO_SMALL) && (objSize != 0));
 
+    return NV_OK;
+}
+
+NV_STATUS
+cliresCtrlCmdSystemReadCper_IMPL
+(
+    RmClientResource *pRmCliRes,
+    NV0000_CTRL_SYSTEM_READ_CPER_PARAMS *pParams
+)
+{
+    NV_STATUS status;
+    NV_CPER_GUID userFruId = {0};
+    NvU8 emptyUuid[RM_SHA1_GID_SIZE] = {0};
+    NvBool bUseUuid = NV_FALSE;
+    NvU32 recordSize = 0;
+    NvU64 nextCursor = pParams->cperCursor;
+
+    if (pParams->cperTypeMask == 0)
+        return NV_OK;
+
+    if (opEventLog == NULL)
+    {
+        pParams->bufferSize = 0;
+        return NV_OK;
+    }
+
+    if (portMemCmp(pParams->uuid, emptyUuid, RM_SHA1_GID_SIZE) != 0)
+    {
+        cperGuidFromUuidBytes(pParams->uuid, &userFruId);
+        bUseUuid = NV_TRUE;
+    }
+
+    status = opevtlogFindNextCper(opEventLog,
+                                  pParams->cperCursor,
+                                  bUseUuid ? &userFruId : NULL,
+                                  pParams->buffer,
+                                  sizeof(pParams->buffer),
+                                  &recordSize,
+                                  &nextCursor);
+    if (status != NV_OK)
+        return status;
+
+    pParams->bufferSize = recordSize;
+    pParams->cperCursor = nextCursor;
     return NV_OK;
 }

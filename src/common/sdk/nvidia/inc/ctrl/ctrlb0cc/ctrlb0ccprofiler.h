@@ -117,6 +117,7 @@ typedef struct NVB0CC_CTRL_RESERVE_PM_AREA_SMPC_PARAMS {
  */
 #define NVB0CC_PMA_BUFFER_SIZE_MAX           (0xffe00000ULL) /* finn: Evaluated from "(4 * 1024 * 1024 * 1024 - 2 * 1024 * 1024)" */
 #define NVB0CC_PMA_BYTES_AVAILABLE_SIZE      (0x1000) /* finn: Evaluated from "(4 * 1024)" */
+#define NVB0CC_PMA_INSTANCE_BLOCK_SIZE       (0x1000) /* finn: Evaluated from "(4 * 1024)" */
 
 #define NVB0CC_CTRL_ALLOC_PMA_STREAM_PARAMS_MESSAGE_ID (0x5U)
 
@@ -404,6 +405,9 @@ typedef enum NVB0CC_CHIPLET_TYPE {
     NVB0CC_CHIPLET_TYPE_GPC = 2,
     NVB0CC_CHIPLET_TYPE_SYS = 3,
 
+    NVB0CC_CHIPLET_TYPE_IODN = 4,
+    NVB0CC_CHIPLET_TYPE_IODS = 5,
+
 } NVB0CC_CHIPLET_TYPE;
 
 typedef enum NVB0CC_HS_CREDITS_CMD_STATUS {
@@ -490,10 +494,12 @@ typedef NVB0CC_CTRL_HS_CREDITS_PARAMS NVB0CC_CTRL_GET_HS_CREDITS_PARAMS;
 
 
 
-typedef enum NVB0CC_CTRL_HES_TYPE {
-    NVB0CC_CTRL_HES_INVALID = 0,
-    NVB0CC_CTRL_HES_CWD = 1,
-} NVB0CC_CTRL_HES_TYPE;
+#define NVB0CC_CTRL_HES_INVALID (0x00000000)
+#define NVB0CC_CTRL_HES_CWD     (0x00000001)
+
+#define NVB0CC_CTRL_HES_TPC     (0x00000002)
+
+
 
 typedef struct NVB0CC_CTRL_RESERVE_HES_CWD_PARAMS {
     /*!
@@ -501,6 +507,15 @@ typedef struct NVB0CC_CTRL_RESERVE_HES_CWD_PARAMS {
      */
     NvBool ctxsw;
 } NVB0CC_CTRL_RESERVE_HES_CWD_PARAMS;
+
+typedef struct NVB0CC_CTRL_RESERVE_HES_TPC_PARAMS {
+        /*!
+        * [in] Enable ctxsw for HES_TPC.
+        */
+    NvBool ctxsw;
+} NVB0CC_CTRL_RESERVE_HES_TPC_PARAMS;
+
+
 
 /*
  * NVB0CC_CTRL_HES_RESERVATION_UNION
@@ -510,6 +525,9 @@ typedef struct NVB0CC_CTRL_RESERVE_HES_CWD_PARAMS {
  */
 typedef union NVB0CC_CTRL_HES_RESERVATION_UNION {
     NVB0CC_CTRL_RESERVE_HES_CWD_PARAMS cwd;
+
+    NVB0CC_CTRL_RESERVE_HES_TPC_PARAMS tpc;
+
 } NVB0CC_CTRL_HES_RESERVATION_UNION;
 
 /*!
@@ -552,9 +570,9 @@ typedef struct NVB0CC_CTRL_RESERVE_HES_PARAMS {
 
 typedef struct NVB0CC_CTRL_RELEASE_HES_PARAMS {
     /*!
-     * [in] type of @NVB0CC_CTRL_HES_TYPE needs to be released.
+     * [in] type of HES needs to be released.
      */
-    NVB0CC_CTRL_HES_TYPE type;
+    NvU32 type;
 } NVB0CC_CTRL_RELEASE_HES_PARAMS;
 
 /*!
@@ -683,6 +701,7 @@ typedef struct NVB0CC_CTRL_GET_DYNAMIC_MMA_BOOST_STATUS_PARAMS {
 } NVB0CC_CTRL_GET_DYNAMIC_MMA_BOOST_STATUS_PARAMS;
 
 
+
 /*!
  * NVB0CC_CTRL_CMD_RESERVE_CCU_PROF
  *
@@ -706,5 +725,35 @@ typedef struct NVB0CC_CTRL_RESERVE_CCUPROF_PARAMS {
 #define NVB0CC_CTRL_CMD_RELEASE_CCU_PROF (0xb0cc011a) /* finn: Evaluated from "(FINN_MAXWELL_PROFILER_PROFILER_INTERFACE_ID << 8) | 0x1a" */
 
 
+
+/*!
+ * NVB0CC_CTRL_CMD_PERMISSION_QUERY
+ *
+ * Queries the profiling/tracing permissions granted to the calling client for
+ * the profiler object. The permissions are determined at profiler object
+ * allocation time based on the client's privilege level and capabilities.
+ *
+ * This command does not change any state; it only reports the permissions.
+ *
+ */
+#define NVB0CC_CTRL_CMD_PERMISSION_QUERY (0xb0cc011d) /* finn: Evaluated from "(FINN_MAXWELL_PROFILER_PROFILER_INTERFACE_ID << 8) | NVB0CC_CTRL_PERMISSION_QUERY_PARAMS_MESSAGE_ID" */
+#define NVB0CC_CTRL_PERMISSION_QUERY_PARAMS_MESSAGE_ID (0x1dU)
+
+typedef struct NVB0CC_CTRL_PERMISSION_QUERY_PARAMS {
+    /*!
+     * [out] Set to TRUE if device-level profiling is permitted.
+     */
+    NvBool bDevProfilingPermitted;
+
+    /*!
+     * [out] Set to TRUE if context-level profiling is permitted.
+     */
+    NvBool bCtxProfilingPermitted;
+
+    /*!
+     * [out] Set to TRUE if device-level GPU tracing is permitted.
+     */
+    NvBool bDevTracingPermitted;
+} NVB0CC_CTRL_PERMISSION_QUERY_PARAMS;
 
 /* _ctrlb0ccprofiler_h_ */

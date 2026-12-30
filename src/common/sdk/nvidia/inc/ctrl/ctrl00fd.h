@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2022-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -70,8 +70,8 @@
  *
  *  numAttachedGpus [OUT]
  *    Number of GPUs currently attached
- *
  */
+
 #define NV00FD_CTRL_CMD_GET_INFO (0xfd0101) /* finn: Evaluated from "(FINN_NV_MEMORY_MULTICAST_FABRIC_FABRIC_INTERFACE_ID << 8) | NV00FD_CTRL_GET_INFO_PARAMS_MESSAGE_ID" */
 
 #define NV00FD_CTRL_GET_INFO_PARAMS_MESSAGE_ID (0x1U)
@@ -82,6 +82,7 @@ typedef struct NV00FD_CTRL_GET_INFO_PARAMS {
     NvU32 pageSize;
     NvU32 numMaxGpus;
     NvU32 numAttachedGpus;
+
 } NV00FD_CTRL_GET_INFO_PARAMS;
 
 /*
@@ -111,13 +112,26 @@ typedef struct NV00FD_CTRL_GET_INFO_PARAMS {
  *  flags [IN]
  *    For future use only. Must be zero for now.
  *
+ *  subPageOffset [IN]
+ *    For future use only. Must be zero for now.
+ */
+
+/*
+ *  subPageOffset
+ *    Offset within the physical memory pagesize.
+ *    Pre-GR100 must be zero.
+ *    GR100+ must be 256B aligned and any mapping using a non-zero
+ *    value cannot extend into the last 2MB of the FLA allocation.
+ */
+
+
+
+/*
  *  Restrictions:
  *  a. Memory belonging to only NVSwitch P2P supported GPUs
  *     which can do multicast can be attached
  *  b. Physical memory with 2MB or 512MB pagesize is allowed
- *  c. Memory of an already attached GPU should not be attached
- *  d. Only vidmem physical memory handle can be attached
- *
+ *  c. Both vidmem and sysmem (EGM) physical memory handles are supported
  */
 #define NV00FD_CTRL_CMD_ATTACH_MEM (0xfd0102) /* finn: Evaluated from "(FINN_NV_MEMORY_MULTICAST_FABRIC_FABRIC_INTERFACE_ID << 8) | NV00FD_CTRL_ATTACH_MEM_PARAMS_MESSAGE_ID" */
 
@@ -130,6 +144,7 @@ typedef struct NV00FD_CTRL_ATTACH_MEM_PARAMS {
     NV_DECLARE_ALIGNED(NvU64 mapOffset, 8);
     NV_DECLARE_ALIGNED(NvU64 mapLength, 8);
     NvU32    flags;
+    NvU32    subPageOffset;
 } NV00FD_CTRL_ATTACH_MEM_PARAMS;
 
 /*
@@ -215,11 +230,20 @@ typedef struct NV00FD_CTRL_DETACH_MEM_PARAMS {
  *    Key is used by the GFM in the MCFLA team response as an ID to allow the
  *    RM to correlate it with the MCFLA team request.
  *
- *  cliqueId [IN]
- *    Clique ID of the remote GPU being attached.
+ *  bwModeEpoch [IN]
+ *    Currently active bwModeEpoch of the remote GPU being attached.
+ *
+ *  pageSize [IN]
+ *    The page size requested by the remote client. Must match prime configuration.
+ *
+ *  clique [IN]
+ *    Clique of the remote GPU being attached.
  *
  *  nodeId [IN]
  *    nodeID from which the remote GPU is being attached.
+ *
+ *  bwMode [IN]
+ *    Currently active bwMode of the remote GPU being attached.
  */
 #define NV00FD_CTRL_CMD_ATTACH_REMOTE_GPU (0xfd0106) /* finn: Evaluated from "(FINN_NV_MEMORY_MULTICAST_FABRIC_FABRIC_INTERFACE_ID << 8) | NV00FD_CTRL_ATTACH_REMOTE_GPU_PARAMS_MESSAGE_ID" */
 
@@ -228,8 +252,11 @@ typedef struct NV00FD_CTRL_DETACH_MEM_PARAMS {
 typedef struct NV00FD_CTRL_ATTACH_REMOTE_GPU_PARAMS {
     NV_DECLARE_ALIGNED(NvU64 gpuFabricProbeHandle, 8);
     NV_DECLARE_ALIGNED(NvU64 key, 8);
-    NvU32 cliqueId;
+    NV_DECLARE_ALIGNED(NvU64 bwModeEpoch, 8);
+    NV_DECLARE_ALIGNED(NvU64 pageSize, 8);
+    NV_DECLARE_ALIGNED(NvU64 clique, 8);
     NvU16 nodeId;
+    NvU16 bwMode;
 } NV00FD_CTRL_ATTACH_REMOTE_GPU_PARAMS;
 
 /*

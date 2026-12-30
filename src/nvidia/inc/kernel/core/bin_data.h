@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -76,6 +76,7 @@ typedef enum {
     BINDATA_LABEL_UCODE_HS_OVL_SIG_PATCH_METADATA_PROD,
     BINDATA_LABEL_UCODE_HS_OVL_SIG_PROD,
     BINDATA_LABEL_UCODE_IMAGE,
+    BINDATA_LABEL_UCODE_COMPONENT,
     BINDATA_LABEL_UCODE_IMAGE_DBG,
     BINDATA_LABEL_UCODE_IMAGE_DESC,
     BINDATA_LABEL_UCODE_IMAGE_PROD,
@@ -106,27 +107,13 @@ typedef enum {
     BINDATA_LABEL_LC128_PATCH_LOC_PROD,
     BINDATA_LABEL_LC128_PATCH_LOC_DBG,
     BINDATA_LABEL_CERTIFICATE_PEM,
-    BINDATA_LABEL_CERTIFICATE_DER,
 } BINDATA_LABEL;
-
-//
-// Binary data access handler
-//
-typedef struct BINDATA_RUNTIME_INFO BINDATA_RUNTIME_INFO, *PBINDATA_RUNTIME_INFO;
 
 //
 // Public binary storage information
 //
 struct BINDATA_STORAGE;         // currently no public data fields
 typedef struct BINDATA_STORAGE BINDATA_STORAGE, *PBINDATA_STORAGE;
-
-
-//
-// Primitives
-//
-NV_STATUS bindataAcquire(const BINDATA_STORAGE *pBinStorage, PBINDATA_RUNTIME_INFO *ppBinInfo);
-NV_STATUS bindataGetNextChunk(PBINDATA_RUNTIME_INFO pBinInfo, NvU8 *pBuffer, NvU32 nBytes);
-void      bindataRelease(PBINDATA_RUNTIME_INFO pBinInfo);
 
 
 //
@@ -140,6 +127,12 @@ void bindataStorageReleaseData(void *pData);
 void bindataInitialize(void);
 void bindataDestroy(void);
 
+//
+// The ucodes may not be contigously mapped in the VA space, so we have to use
+// an accessor function to copy stuff as needed.
+//
+typedef NV_STATUS (*UcodesFetchFunc)(void *mapping, void *dst, NvLength offset, NvLength size);
+NV_STATUS bindataRegisterExternalUcodesBin(void *, NvLength, UcodesFetchFunc);
 //
 // Bindata Archive support
 //

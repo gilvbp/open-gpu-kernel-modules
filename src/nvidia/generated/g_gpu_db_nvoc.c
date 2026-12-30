@@ -16,7 +16,7 @@
 
 
 #ifdef DEBUG
-char __nvoc_class_id_uniqueness_check__0xcdd250 = 1;
+char __nvoc_class_id_uniqueness_check__cdd250 = 1;
 #endif
 
 extern const struct NVOC_CLASS_DEF __nvoc_class_def_GpuDb;
@@ -28,7 +28,7 @@ void __nvoc_init__GpuDb(GpuDb*);
 void __nvoc_init_funcTable_GpuDb(GpuDb*);
 NV_STATUS __nvoc_ctor_GpuDb(GpuDb*);
 void __nvoc_init_dataField_GpuDb(GpuDb*);
-void __nvoc_dtor_GpuDb(GpuDb*);
+void __nvoc_dtor_GpuDb(Dynamic*);
 
 // Structures used within RTTI (run-time type information)
 extern const struct NVOC_CASTINFO __nvoc_castinfo__GpuDb;
@@ -38,26 +38,26 @@ extern const struct NVOC_EXPORT_INFO __nvoc_export_info__GpuDb;
 
 // Up-thunk(s) to bridge GpuDb methods to ancestors (if any)
 
+// Class-specific details for GpuDb
 const struct NVOC_CLASS_DEF __nvoc_class_def_GpuDb = 
 {
-    /*classInfo=*/ {
-        /*size=*/               sizeof(GpuDb),
-        /*classId=*/            classId(GpuDb),
-        /*providerId=*/         &__nvoc_rtti_provider,
+    .classInfo.size =               sizeof(GpuDb),
+    .classInfo.classId =            classId(GpuDb),
+    .classInfo.visibility =         NVOC_EVENT_VISIBILITY_NONEVENT,
+    .classInfo.providerId =         &__nvoc_rtti_provider,
 #if NV_PRINTF_STRINGS_ALLOWED
-        /*name=*/               "GpuDb",
+    .classInfo.name =               "GpuDb",
 #endif
-    },
-    /*objCreatefn=*/        (NVOC_DYNAMIC_OBJ_CREATE) &__nvoc_objCreateDynamic_GpuDb,
-    /*pCastInfo=*/          &__nvoc_castinfo__GpuDb,
-    /*pExportInfo=*/        &__nvoc_export_info__GpuDb
+    .objCreatefn =        &__nvoc_objCreateDynamic_GpuDb,
+    .pCastInfo =          &__nvoc_castinfo__GpuDb,
+    .pExportInfo =        &__nvoc_export_info__GpuDb
 };
 
 
 // Metadata with per-class RTTI with ancestor(s)
 static const struct NVOC_METADATA__GpuDb __nvoc_metadata__GpuDb = {
     .rtti.pClassDef = &__nvoc_class_def_GpuDb,    // (gpudb) this
-    .rtti.dtor      = (NVOC_DYNAMIC_DTOR) &__nvoc_dtor_GpuDb,
+    .rtti.dtor      = &__nvoc_dtor_GpuDb,
     .rtti.offset    = 0,
     .metadata__Object.rtti.pClassDef = &__nvoc_class_def_Object,    // (obj) super
     .metadata__Object.rtti.dtor      = &__nvoc_destructFromBase,
@@ -76,37 +76,53 @@ const struct NVOC_CASTINFO __nvoc_castinfo__GpuDb = {
 
 const struct NVOC_EXPORT_INFO __nvoc_export_info__GpuDb = 
 {
-    /*numEntries=*/     0,
-    /*pExportEntries=*/  0
+    .numEntries=     0,
+    .pExportEntries= 0
 };
 
-void __nvoc_dtor_Object(Object*);
-void __nvoc_dtor_GpuDb(GpuDb *pThis) {
-    __nvoc_gpudbDestruct(pThis);
-    __nvoc_dtor_Object(&pThis->__nvoc_base_Object);
-    PORT_UNREFERENCED_VARIABLE(pThis);
-}
 
+// Destruct GpuDb object.
+void __nvoc_gpudbDestruct(GpuDb*);
+void __nvoc_dtor_Object(Dynamic*);
+void __nvoc_dtor_GpuDb(Dynamic* pThis) {
+
+    GpuDb *__nvoc_this = (GpuDb *) pThis;
+
+// Call destructor.
+    __nvoc_gpudbDestruct(__nvoc_this);
+
+// Recurse to superclass destructors.
+    __nvoc_dtor_Object((Dynamic *) &__nvoc_this->__nvoc_base_Object);
+
+    PORT_UNREFERENCED_VARIABLE(__nvoc_this);
+}
 void __nvoc_init_dataField_GpuDb(GpuDb *pThis) {
     PORT_UNREFERENCED_VARIABLE(pThis);
 }
 
-NV_STATUS __nvoc_ctor_Object(Object* );
-NV_STATUS __nvoc_ctor_GpuDb(GpuDb *pThis) {
-    NV_STATUS status = NV_OK;
-    status = __nvoc_ctor_Object(&pThis->__nvoc_base_Object);
-    if (status != NV_OK) goto __nvoc_ctor_GpuDb_fail_Object;
-    __nvoc_init_dataField_GpuDb(pThis);
 
-    status = __nvoc_gpudbConstruct(pThis);
+// Construct GpuDb object.
+NV_STATUS __nvoc_ctor_Object(Object *);
+NV_STATUS __nvoc_ctor_GpuDb(GpuDb *pGpuDb) {
+    NV_STATUS status = NV_OK;
+
+    // Recurse to ancestor constructor(s).
+    status = __nvoc_ctor_Object(&pGpuDb->__nvoc_base_Object);
+    if (status != NV_OK) goto __nvoc_ctor_GpuDb_fail_Object;
+
+    // Initialize data fields.
+    __nvoc_init_dataField_GpuDb(pGpuDb);
+
+    // Call the constructor for this class.
+    status = __nvoc_gpudbConstruct(pGpuDb);
     if (status != NV_OK) goto __nvoc_ctor_GpuDb_fail__init;
     goto __nvoc_ctor_GpuDb_exit; // Success
 
+    // Unwind on error.
 __nvoc_ctor_GpuDb_fail__init:
-    __nvoc_dtor_Object(&pThis->__nvoc_base_Object);
+    __nvoc_dtor_Object((Dynamic *)&pGpuDb->__nvoc_base_Object);
 __nvoc_ctor_GpuDb_fail_Object:
 __nvoc_ctor_GpuDb_exit:
-
     return status;
 }
 
@@ -139,66 +155,77 @@ void __nvoc_init__GpuDb(GpuDb *pThis) {
     __nvoc_init_funcTable_GpuDb(pThis);
 }
 
-NV_STATUS __nvoc_objCreate_GpuDb(GpuDb **ppThis, Dynamic *pParent, NvU32 createFlags)
+NV_STATUS __nvoc_objCreate_GpuDb(GpuDb **__nvoc_ppThis, Dynamic *__nvoc_pParent, NvU32 __nvoc_createFlags)
 {
-    NV_STATUS status;
-    Object *pParentObj = NULL;
-    GpuDb *pThis;
+    NV_STATUS __nvoc_status;
+    Object *__nvoc_pParentObj = NULL;
+    GpuDb *__nvoc_pThis;
 
-    // Assign `pThis`, allocating memory unless suppressed by flag.
-    status = __nvoc_handleObjCreateMemAlloc(createFlags, sizeof(GpuDb), (void**)&pThis, (void**)ppThis);
-    if (status != NV_OK)
-        return status;
+    // Don't allocate memory if the caller has already done so.
+    if (__nvoc_createFlags & NVOC_OBJ_CREATE_FLAGS_IN_PLACE_CONSTRUCT)
+    {
+        NV_CHECK_OR_RETURN(LEVEL_ERROR, __nvoc_ppThis != NULL && *__nvoc_ppThis != NULL, NV_ERR_INVALID_PARAMETER);
+        __nvoc_pThis = *__nvoc_ppThis;
+    }
+
+    // Allocate memory
+    else
+    {
+        __nvoc_pThis = portMemAllocNonPaged(sizeof(GpuDb));
+        NV_CHECK_OR_RETURN(LEVEL_ERROR, __nvoc_pThis != NULL, NV_ERR_NO_MEMORY);
+    }
 
     // Zero is the initial value for everything.
-    portMemSet(pThis, 0, sizeof(GpuDb));
+    portMemSet(__nvoc_pThis, 0, sizeof(GpuDb));
 
-    pThis->__nvoc_base_Object.createFlags = createFlags;
+    __nvoc_pThis->__nvoc_base_Object.createFlags = __nvoc_createFlags;
 
     // Link the child into the parent if there is one unless flagged not to do so.
-    if (pParent != NULL && !(createFlags & NVOC_OBJ_CREATE_FLAGS_PARENT_HALSPEC_ONLY))
+    if (__nvoc_pParent != NULL && !(__nvoc_createFlags & NVOC_OBJ_CREATE_FLAGS_PARENT_HALSPEC_ONLY))
     {
-        pParentObj = dynamicCast(pParent, Object);
-        objAddChild(pParentObj, &pThis->__nvoc_base_Object);
+        __nvoc_pParentObj = dynamicCast(__nvoc_pParent, Object);
+        objAddChild(__nvoc_pParentObj, &__nvoc_pThis->__nvoc_base_Object);
     }
     else
     {
-        pThis->__nvoc_base_Object.pParent = NULL;
+        __nvoc_pThis->__nvoc_base_Object.pParent = NULL;
     }
 
-    __nvoc_init__GpuDb(pThis);
-    status = __nvoc_ctor_GpuDb(pThis);
-    if (status != NV_OK) goto __nvoc_objCreate_GpuDb_cleanup;
+    // Initialize vtable, RTTI, etc., then call constructor.
+    __nvoc_init__GpuDb(__nvoc_pThis);
+    __nvoc_status = __nvoc_ctor_GpuDb(__nvoc_pThis);
+    if (__nvoc_status != NV_OK) goto __nvoc_objCreate_GpuDb_cleanup;
 
     // Assignment has no effect if NVOC_OBJ_CREATE_FLAGS_IN_PLACE_CONSTRUCT is set.
-    *ppThis = pThis;
+    *__nvoc_ppThis = __nvoc_pThis;
 
+    // Success
     return NV_OK;
 
+    // Do not call destructors here since the constructor already called them.
 __nvoc_objCreate_GpuDb_cleanup:
 
     // Unlink the child from the parent if it was linked above.
-    if (pParentObj != NULL)
-        objRemoveChild(pParentObj, &pThis->__nvoc_base_Object);
+    if (__nvoc_pParentObj != NULL)
+        objRemoveChild(__nvoc_pParentObj, &__nvoc_pThis->__nvoc_base_Object);
 
-    // Do not call destructors here since the constructor already called them.
-    if (createFlags & NVOC_OBJ_CREATE_FLAGS_IN_PLACE_CONSTRUCT)
-        portMemSet(pThis, 0, sizeof(GpuDb));
+    // Zero out memory that was allocated by caller.
+    if (__nvoc_createFlags & NVOC_OBJ_CREATE_FLAGS_IN_PLACE_CONSTRUCT)
+        portMemSet(__nvoc_pThis, 0, sizeof(GpuDb));
+
+    // Free memory allocated by `__nvoc_handleObjCreateMemAlloc`.
     else
     {
-        portMemFree(pThis);
-        *ppThis = NULL;
+        portMemFree(__nvoc_pThis);
+        *__nvoc_ppThis = NULL;
     }
 
-    // coverity[leaked_storage:FALSE]
-    return status;
+    // Failure
+    return __nvoc_status;
 }
 
-NV_STATUS __nvoc_objCreateDynamic_GpuDb(GpuDb **ppThis, Dynamic *pParent, NvU32 createFlags, va_list args) {
-    NV_STATUS status;
+NV_STATUS __nvoc_objCreateDynamic_GpuDb(Dynamic **__nvoc_ppThis, Dynamic *__nvoc_pParent, NvU32 __nvoc_createFlags, va_list __nvoc_args) {
 
-    status = __nvoc_objCreate_GpuDb(ppThis, pParent, createFlags);
-
-    return status;
+    return __nvoc_objCreate_GpuDb((GpuDb **) __nvoc_ppThis, __nvoc_pParent, __nvoc_createFlags);
 }
 

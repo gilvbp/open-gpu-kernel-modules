@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2014-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2014-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -22,7 +22,8 @@
  */
 
 //
-// This file provides common types for both UVM driver and RM's UVM interface.
+// This file provides common types for both the UVM kernel driver and RM's UVM
+// interface.
 //
 
 #ifndef _NV_UVM_TYPES_H_
@@ -32,20 +33,8 @@
 #include "nvstatus.h"
 #include "nvgputypes.h"
 #include "nvCpuUuid.h"
+#include "nv_uvm_user_types.h" // For UvmGpuCachingType, UvmGpuMappingType, etc
 
-
-//
-// Default Page Size if left "0" because in RM BIG page size is default & there
-// are multiple BIG page sizes in RM. These defines are used as flags to "0"
-// should be OK when user is not sure which pagesize allocation it wants
-//
-#define UVM_PAGE_SIZE_DEFAULT    0x0ULL
-#define UVM_PAGE_SIZE_4K         0x1000ULL
-#define UVM_PAGE_SIZE_64K        0x10000ULL
-#define UVM_PAGE_SIZE_128K       0x20000ULL
-#define UVM_PAGE_SIZE_2M         0x200000ULL
-#define UVM_PAGE_SIZE_512M       0x20000000ULL
-#define UVM_PAGE_SIZE_256G       0x4000000000ULL
 
 //
 // When modifying flags, make sure they are compatible with the mirrored
@@ -81,9 +70,6 @@
 //
 #define UVM_PMA_CALLED_FROM_PMA_EVICTION        16384
 
-#define UVM_UUID_LEN 16
-#define UVM_SW_OBJ_SUBCHANNEL 5
-
 typedef unsigned long long UvmGpuPointer;
 
 //
@@ -108,6 +94,9 @@ typedef struct UvmGpuMemoryInfo_tag
     // Out: Set to TRUE, if this allocation is treated as EGM.
     //      sysmem is also TRUE when egm is TRUE.
     NvBool egm;
+
+    // Out: Set to TRUE, if this allocation is treated as fabricmem.
+    NvBool fabricmem;
 
     // Out: Set to TRUE, if the allocation is a constructed
     //      under a Device or Subdevice.
@@ -185,7 +174,7 @@ typedef enum
     UVM_GPU_CHANNEL_ENGINE_TYPE_SEC2 = 3,
 } UVM_GPU_CHANNEL_ENGINE_TYPE;
 
-#define UVM_GPU_CHANNEL_MAX_RESOURCES   13
+#define UVM_GPU_CHANNEL_MAX_RESOURCES   14
 
 typedef struct UvmGpuChannelInstanceInfo_tag
 {
@@ -235,9 +224,18 @@ typedef struct UvmGpuChannelInstanceInfo_tag
     // Ampere+ GPUs
     volatile NvU32 *pChramChannelRegister;
 
-    // Out: Address of the Runlist PRI Base Register required to ring the
-    // doorbell after clearing the faulted bit.
-    volatile NvU32 *pRunlistPRIBaseRegister;
+    // Out: Address of the doorbell.
+    volatile NvU32 *workSubmissionOffset;
+
+    // Out: channel handle required to ring the doorbell.
+    // Deprecated -- prefer reading from pWorkSubmissionToken below.
+    NvU32 workSubmissionToken;
+
+    // Out: Live-updated location backed by the channel's notifier page.
+    // RM writes the current token here whenever it is regenerated (e.g.
+    // runlist rebind, live migration). Must be read before every
+    // doorbell write.
+    volatile NvU32 *pWorkSubmissionToken;
 
     // Out: SMC engine id to which the GR channel is bound, or zero if the GPU
     // does not support SMC or it is a CE channel
@@ -379,6 +377,9 @@ typedef struct
     // True if the CE supports encryption
     NvBool secure:1;
 
+    // True if the CE can be used for fast scrub
+    NvBool scrub:1;
+
     // Mask of physical CEs assigned to this LCE
     //
     // The value returned by RM for this field may change when a GPU is
@@ -397,11 +398,13 @@ typedef enum
 {
     UVM_LINK_TYPE_NONE,
     UVM_LINK_TYPE_PCIE,
+    UVM_LINK_TYPE_PCIE_BAR1,
     UVM_LINK_TYPE_NVLINK_1,
     UVM_LINK_TYPE_NVLINK_2,
     UVM_LINK_TYPE_NVLINK_3,
     UVM_LINK_TYPE_NVLINK_4,
     UVM_LINK_TYPE_NVLINK_5,
+    UVM_LINK_TYPE_NVLINK_6,
     UVM_LINK_TYPE_C2C,
 } UVM_LINK_TYPE;
 
@@ -447,80 +450,22 @@ typedef struct UvmGpuAllocInfo_tag
                                       // SEV or GPU CC modes are enabled. Ignored otherwise
 } UvmGpuAllocInfo;
 
-typedef enum
-{
-    UVM_VIRT_MODE_NONE = 0,             // Baremetal or passthrough virtualization
-    UVM_VIRT_MODE_LEGACY = 1,           // Virtualization without SRIOV support
-    UVM_VIRT_MODE_SRIOV_HEAVY = 2,      // Virtualization with SRIOV Heavy configured
-    UVM_VIRT_MODE_SRIOV_STANDARD = 3,   // Virtualization with SRIOV Standard configured
-    UVM_VIRT_MODE_COUNT = 4,
-} UVM_VIRT_MODE;
-
-// !!! The following enums (with UvmRm prefix) are defined and documented in
-// mm/uvm/interface/uvm_types.h and must be mirrored. Please refer to that file
-// for more details.
-
-// UVM GPU mapping types
-typedef enum
-{
-    UvmRmGpuMappingTypeDefault = 0,
-    UvmRmGpuMappingTypeReadWriteAtomic = 1,
-    UvmRmGpuMappingTypeReadWrite = 2,
-    UvmRmGpuMappingTypeReadOnly = 3,
-    UvmRmGpuMappingTypeCount = 4
-} UvmRmGpuMappingType;
-
-// UVM GPU caching types
-typedef enum
-{
-    UvmRmGpuCachingTypeDefault = 0,
-    UvmRmGpuCachingTypeForceUncached = 1,
-    UvmRmGpuCachingTypeForceCached = 2,
-    UvmRmGpuCachingTypeCount = 3
-} UvmRmGpuCachingType;
-
-// UVM GPU format types
-typedef enum {
-   UvmRmGpuFormatTypeDefault = 0,
-   UvmRmGpuFormatTypeBlockLinear = 1,
-   UvmRmGpuFormatTypeCount = 2
-} UvmRmGpuFormatType;
-
-// UVM GPU Element bits types
-typedef enum {
-   UvmRmGpuFormatElementBitsDefault = 0,
-   UvmRmGpuFormatElementBits8 = 1,
-   UvmRmGpuFormatElementBits16 = 2,
-   // Cuda does not support 24-bit width
-   UvmRmGpuFormatElementBits32 = 4,
-   UvmRmGpuFormatElementBits64 = 5,
-   UvmRmGpuFormatElementBits128 = 6,
-   UvmRmGpuFormatElementBitsCount = 7
-} UvmRmGpuFormatElementBits;
-
-// UVM GPU Compression types
-typedef enum {
-    UvmRmGpuCompressionTypeDefault = 0,
-    UvmRmGpuCompressionTypeEnabledNoPlc = 1,
-    UvmRmGpuCompressionTypeCount = 2
-} UvmRmGpuCompressionType;
-
 typedef struct UvmGpuExternalMappingInfo_tag
 {
     // In: GPU caching ability.
-    UvmRmGpuCachingType cachingType;
+    UvmGpuCachingType cachingType;
 
     // In: Virtual permissions.
-    UvmRmGpuMappingType mappingType;
+    UvmGpuMappingType mappingType;
 
     // In: RM virtual mapping memory format
-    UvmRmGpuFormatType formatType;
+    UvmGpuFormatType formatType;
 
     // In: RM virtual mapping element bits
-    UvmRmGpuFormatElementBits elementBits;
+    UvmGpuFormatElementBits elementBits;
 
     // In: RM virtual compression type
-    UvmRmGpuCompressionType compressionType;
+    UvmGpuCompressionType compressionType;
 
     // In: Size of the buffer to store PTEs (in bytes).
     NvU64 pteBufferSize;
@@ -546,6 +491,9 @@ typedef struct UvmGpuExternalMappingInfo_tag
 
     // Out: PTE size (in bytes)
     NvU32 pteSize;
+
+    // Out: UVM needs to invalidate L2 at unmap
+    NvBool bNeedL2InvalidateAtUnmap;
 } UvmGpuExternalMappingInfo;
 
 typedef struct UvmGpuExternalPhysAddrInfo_tag
@@ -553,7 +501,7 @@ typedef struct UvmGpuExternalPhysAddrInfo_tag
     // In: Virtual permissions. Returns
     // NV_ERR_INVALID_ACCESS_TYPE if input is
     // inaccurate
-    UvmRmGpuMappingType mappingType;
+    UvmGpuMappingType mappingType;
 
     // In: Size of the buffer to store PhysAddrs (in bytes).
     NvU64 physAddrBufferSize;
@@ -603,6 +551,17 @@ typedef struct UvmGpuP2PCapsParams_tag
     // second, not taking into account the protocols overhead. The reported
     // bandwidth for indirect peers is zero.
     NvU32 totalLinkLineRateMBps;
+
+    // Out: IOMMU/DMA mappings of bar1 of the respective peer vidmem.
+    // Size is 0 if bar1 p2p is not supported.
+    NvU64 bar1DmaAddress[2];
+    NvU64 bar1DmaSize[2];
+
+    // True if GPU i can use PCIe atomics on locations in GPU[i-1]
+    // BAR1. This implies that GPU[i] can issue PCIe atomics,
+    // GPU[i-1] can accept PCIe atomics, and the bus interconnect
+    // between the two GPUs can correctly route PCIe atomics.
+    NvBool bar1PcieAtomics[2];
 } UvmGpuP2PCapsParams;
 
 // Platform-wide information
@@ -611,11 +570,26 @@ typedef struct UvmPlatformInfo_tag
     // Out: ATS (Address Translation Services) is supported
     NvBool atsSupported;
 
+    // Out: Indicates that at least one non-ats device is present in the
+    // system
+    NvBool nonAtsDevicePresent;
+
     // Out: True if HW trusted execution, such as AMD's SEV-SNP or Intel's TDX,
     // is enabled in the VM, indicating that Confidential Computing must be
     // also enabled in the GPU(s); these two security features are either both
     // enabled, or both disabled.
     NvBool confComputingEnabled;
+
+    // Out: True if GPU supports TDISP on a platform with
+    // AMD's SEV-TIO or Intel's TDX-Connect, or ARM's CCA.
+    NvBool tdispEnabled;
+
+    // Out: True if Coherent Driver-based Memory Management (CDMM) is enabled on
+    // the system. This implies that the per-GPU cdmmEnabled property will also
+    // be true for every coherent GPU in the system.
+    // TODO: Remove the per-GPU property and RM control once UVM has cleaned up
+    // and removed it's usage of it.
+    NvBool cdmmEnabled;
 } UvmPlatformInfo;
 
 typedef struct UvmGpuClientInfo_tag
@@ -632,6 +606,9 @@ typedef struct UvmGpuConfComputeCaps_tag
 
     // Out: true if key rotation is enabled (for UVM keys) on the GPU
     NvBool bKeyRotationEnabled;
+
+    // Out: true if Baremetal Secure AI mode is enabled on the GPU
+    NvBool bmsaiEnabled;
 } UvmGpuConfComputeCaps;
 
 #define UVM_GPU_NAME_LENGTH 0x40
@@ -746,6 +723,41 @@ typedef struct UvmGpuInfo_tag
 
     // GPU supports ATS capability
     NvBool atsSupport;
+
+    // GPU supports Non-PASID ATS capability
+    NvBool nonPasidAtsSupport;
+
+    // GPU setup in CDMM mode
+    NvBool cdmmEnabled;
+
+    // If nvlinkDirectConnect is NV_TRUE,
+    // nvlDirectConnectMemoryWindowStart is the GPA base address for the GPU's vidmem over
+    // direct-connect NVLink. It is used when creating PTEs of GPU memory mappings
+    // to direct NVLink peers.
+    NvBool nvlDirectConnect;
+    NvU64 nvlDirectConnectMemoryWindowStart;
+
+    // Compute GPU has no vidmem, used to detect iGPUs.
+    NvBool gpuArchIsZeroFb;
+
+    struct
+    {
+        // Indicates if fabric-based sysmem access is supported on this GPU
+        NvBool   bSupported;
+
+        // Start of the FLA window mapped to local CPU sysmem
+        NvU64    flaStart;
+
+        // Size of the FLA window starting from flaWindowStart
+        NvU64    flaSize;
+
+        // DMA/IOVA address corresponding to the start of local CPU sysmem
+        NvU64    dmaAddrBase;
+
+        // Indicates if DMA addresses are identity-mapped (no IOMMU translation).
+        // If false, physical sysmem ranges need to be linked into the IOVA range.
+        NvBool   bIdentityDmaMap;
+    } flaWindowForCpuMemNode;
 } UvmGpuInfo;
 
 typedef struct UvmGpuFbInfo_tag
@@ -759,6 +771,7 @@ typedef struct UvmGpuFbInfo_tag
     NvBool bZeroFb;            // Zero FB mode enabled.
     NvU64  maxVidmemPageSize;  // Largest GPU page size to access vidmem.
     NvBool bStaticBar1Enabled; // Static BAR1 mode is enabled
+    NvBool bStaticBar1WriteCombined; // Write combined is enabled
     NvU64  staticBar1StartOffset;  // The start offset of the the static mapping
     NvU64  staticBar1Size;     // The size of the static mapping
     NvU32  heapStart;          // The start offset of heap in KB, helpful for MIG
@@ -794,19 +807,6 @@ typedef struct UvmPmaAllocationOptions_tag
 
     NvU32 resultFlags;          // valid if the allocation function returns NV_OK
 } UvmPmaAllocationOptions;
-
-//
-// Mirrored in PMA (PMA_STATS)
-//
-typedef struct UvmPmaStatistics_tag
-{
-    volatile NvU64 numPages2m;                // PMA-wide 2MB pages count across all regions
-    volatile NvU64 numFreePages64k;           // PMA-wide free 64KB page count across all regions
-    volatile NvU64 numFreePages2m;            // PMA-wide free 2MB pages count across all regions
-    volatile NvU64 numPages2mProtected;       // PMA-wide 2MB pages count in protected memory
-    volatile NvU64 numFreePages64kProtected;  // PMA-wide free 64KB page count in protected memory
-    volatile NvU64 numFreePages2mProtected;   // PMA-wide free 2MB pages count in protected memory
-} UvmPmaStatistics;
 
 /*******************************************************************************
     uvmEventSuspend
@@ -893,11 +893,7 @@ typedef NV_STATUS (*uvmEventServiceInterrupt_t) (void *pDeviceObject,
         NV_OK if the UVM driver handled the interrupt
         NV_ERR_NO_INTR_PENDING if the interrupt is not for the UVM driver
 */
-#if defined (__linux__)
 typedef NV_STATUS (*uvmEventIsrTopHalf_t) (const NvProcessorUuid *pGpuUuidStruct);
-#else
-typedef void (*uvmEventIsrTopHalf_t) (void);
-#endif
 
 /*******************************************************************************
     uvmEventDrainP2P
@@ -934,20 +930,24 @@ typedef NV_STATUS (*uvmEventDrainP2P_t) (const NvProcessorUuid *pGpuUuidStruct);
 */
 typedef NV_STATUS (*uvmEventResumeP2P_t) (const NvProcessorUuid *pGpuUuidStruct);
 
-struct UvmOpsUvmEvents
+struct UvmEventsLinux
 {
-    uvmEventSuspend_t     suspend;
-    uvmEventResume_t      resume;
+    uvmEventIsrTopHalf_t isrTopHalf;
+    uvmEventSuspend_t suspend;
+    uvmEventResume_t resume;
+    uvmEventDrainP2P_t drainP2P;
+    uvmEventResumeP2P_t resumeP2P;
+};
+
+struct UvmEventsWindows
+{
     uvmEventStartDevice_t startDevice;
-    uvmEventStopDevice_t  stopDevice;
-    uvmEventIsrTopHalf_t  isrTopHalf;
+    uvmEventStopDevice_t stopDevice;
 #if defined (_WIN32)
     uvmEventWddmResetDuringTimeout_t wddmResetDuringTimeout;
     uvmEventWddmRestartAfterTimeout_t wddmRestartAfterTimeout;
     uvmEventServiceInterrupt_t serviceInterrupt;
 #endif
-    uvmEventDrainP2P_t drainP2P;
-    uvmEventResumeP2P_t resumeP2P;
 };
 
 #define UVM_CSL_SIGN_AUTH_TAG_SIZE_BYTES 32
@@ -1100,19 +1100,20 @@ typedef struct UvmGpuAccessCntrInfo_tag
     NvHandle accessCntrBufferHandle;
 } UvmGpuAccessCntrInfo;
 
-typedef enum
-{
-    UVM_ACCESS_COUNTER_GRANULARITY_64K = 1,
-    UVM_ACCESS_COUNTER_GRANULARITY_2M  = 2,
-    UVM_ACCESS_COUNTER_GRANULARITY_16M = 3,
-    UVM_ACCESS_COUNTER_GRANULARITY_16G = 4,
-} UVM_ACCESS_COUNTER_GRANULARITY;
-
 typedef struct UvmGpuAccessCntrConfig_tag
 {
     NvU32 granularity;
     NvU32 threshold;
 } UvmGpuAccessCntrConfig;
+
+typedef struct UvmGpuAccessBitsBufferAlloc_tag
+{
+    NvHandle accessBitsBufferHandle;
+    NvBool bDirtyBits;
+    NvU32 granularity;
+    NV_DECLARE_ALIGNED(NvU64 enabledMask[64], 8);
+    NV_DECLARE_ALIGNED(NvU64 currentBits[64], 8);
+} UvmGpuAccessBitsBufferAlloc;
 
 //
 // When modifying this enum, make sure they are compatible with the mirrored
@@ -1151,6 +1152,7 @@ typedef UvmGpuPagingChannel *gpuPagingChannelHandle;
 typedef UvmGpuPagingChannelInfo gpuPagingChannelInfo;
 typedef UvmGpuPagingChannelAllocParams gpuPagingChannelAllocParams;
 typedef UvmPmaAllocationOptions gpuPmaAllocationOptions;
+typedef UvmGpuAccessBitsBufferAlloc gpuAccessBitsBufferAlloc;
 
 typedef struct UvmCslIv
 {

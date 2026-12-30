@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2014 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2014-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -172,6 +172,7 @@ void nvClearFlipEvoHwState(
 
     for (i = 0; i < ARRAY_LEN(pFlipState->layer); i++) {
         pFlipState->layer[i].cscMatrix = NVKMS_IDENTITY_CSC_MATRIX;
+        pFlipState->layer[i].tmoSatCorrEnable = FALSE;
     }
 }
 
@@ -230,8 +231,14 @@ void nvInitFlipEvoHwState(
     pFlipState->hdrInfoFrame.staticMetadata =
         pHeadState->hdrInfoFrameOverride.staticMetadata;
 
+    pFlipState->hdmiVsifMetadata = pHeadState->hdmiVsifMetadata;
+
     pFlipState->outputLut = pSdHeadState->outputLut;
     pFlipState->olutFpNormScale = pSdHeadState->olutFpNormScale;
+    pFlipState->postcompColorPassthrough = pHeadState->postcompColorPassthrough;
+
+    pFlipState->vrr.targetVTotal = pHeadState->vrr.targetVTotal;
+    pFlipState->vrr.targetFraction = pHeadState->vrr.targetFraction;
 }
 
 
@@ -250,7 +257,13 @@ NvBool nvIsLayerDirty(const struct NvKmsFlipCommonParams *pParams,
            pParams->layer[layer].csc.specified ||
            pParams->layer[layer].hdr.specified ||
            pParams->layer[layer].colorSpace.specified ||
-           pParams->layer[layer].tf.specified;
+           pParams->layer[layer].tf.specified ||
+           pParams->layer[layer].fmtOverride.specified ||
+           pParams->layer[layer].csc00Override.specified ||
+           pParams->layer[layer].csc01Override.specified ||
+           pParams->layer[layer].csc10Override.specified ||
+           pParams->layer[layer].csc11Override.specified ||
+           pParams->layer[layer].precompColorPassthrough.specified;
 }
 
 /*!
@@ -261,7 +274,6 @@ NvBool nvIsLayerDirty(const struct NvKmsFlipCommonParams *pParams,
  */
 static NvBool FlipRequiresNonTearingMode(
     const NVDevEvoRec *pDevEvo,
-    const NvU32 head,
     const NVFlipChannelEvoHwState *pOld,
     const NVFlipChannelEvoHwState *pNew)
 {
@@ -300,7 +312,8 @@ static NvBool FlipRequiresNonTearingMode(
            pOld->inputLut.pLutSurfaceEvo != pNew->inputLut.pLutSurfaceEvo ||
            pOld->inputLut.offset         != pNew->inputLut.offset         ||
            pOld->tmoLut.pLutSurfaceEvo   != pNew->tmoLut.pLutSurfaceEvo   ||
-           pOld->tmoLut.offset           != pNew->tmoLut.offset;
+           pOld->tmoLut.offset           != pNew->tmoLut.offset           ||
+           pOld->tmoSatCorrEnable        != pNew->tmoSatCorrEnable;
            // NewOutputLut
 }
 
@@ -350,7 +363,7 @@ static NvBool ApplyBaseFlipOverrides(
         pNew->tearing = FALSE;
     } else {
         // Force non-tearing mode if EVO requires it.
-        if (FlipRequiresNonTearingMode(pDevEvo, head, pOld, pNew)) {
+        if (FlipRequiresNonTearingMode(pDevEvo, pOld, pNew)) {
             pNew->tearing = FALSE;
         }
     }
@@ -577,6 +590,7 @@ static NvBool UpdateFlipLutHwState(
     NVFlipLutHwState *pFlipLutHwState,
     const struct NvKmsLUTSurfaceParams *pLUTSurfaceParams,
     const struct NvKmsLUTCaps *pLUTCaps,
+    const NvBool vssRequired,
     const NvBool isUsedByLayerChannel)
 {
     NvU32 requiredSize = 0;
@@ -616,15 +630,9 @@ static NvBool UpdateFlipLutHwState(
             return FALSE;
         }
 
-        if ((pLUTCaps->vssSupport == NVKMS_LUT_VSS_NOT_SUPPORTED) &&
-            (pLUTSurfaceParams->vssSegments != 0)) {
-            /* Can't specify VSS entries if VSS is not supported. */
-            return FALSE;
-        }
-
-        if ((pLUTCaps->vssSupport == NVKMS_LUT_VSS_REQUIRED) &&
-            (pLUTSurfaceParams->vssSegments == 0)) {
-            /* Must specify VSS entries if VSS is required. */
+        if (vssRequired &&
+            (!pLUTCaps->vssSupport || (pLUTSurfaceParams->vssSegments == 0))) {
+            /* VSS is required and entries must be specified */
             return FALSE;
         }
 
@@ -667,6 +675,129 @@ static NvBool UpdateFlipLutHwState(
             break; \
         } \
      }
+
+static NvBool ValidateTargetRefreshRate(const NVDevEvoRec *pDevEvo,
+                                        const NvU32 head,                              
+                                        const struct NvKmsFlipCommonParams *pParams,
+                                        NvU64 *targetVTotal,
+                                        NvU16 *targetFraction)
+{
+    NvU32 apiHead;
+    NVHwModeTimingsEvo *pTimings;
+    NVDispApiHeadStateEvoRec *pApiHeadState = NULL;
+    NVDpyEvoRec *pDpyEvo = NULL;
+
+    WITH_APIHEAD_FOR_HEAD (pDevEvo, 0, head, apiHead) { 
+        NvU64 minRR, pclk;
+        NvU32 minVTotal;
+
+        pApiHeadState = &pDevEvo->pDispEvo[0]->apiHeadState[apiHead];
+        pTimings = &pApiHeadState->timings;
+        pDpyEvo = nvGetOneArbitraryDpyEvo(pApiHeadState->activeDpys, pDevEvo->pDispEvo[0]);
+
+        if (pTimings->vrr.type != NVKMS_VRR_TYPE_MEDIA) {
+            return TRUE;
+        }
+
+        nvAssert((pTimings->rasterSize.x != 0) && (pTimings->rasterSize.y != 0));
+        (*targetVTotal) = pTimings->rasterSize.y;
+        (*targetFraction) = 0;
+
+        minRR = ((NvU64) pTimings->vrr.minRefreshRate);
+
+        minVTotal = pTimings->rasterSize.y;
+        pclk = pTimings->pixelClockHz;  
+
+        /*
+         * For validation purposes, do not include the VBP extension for traditional
+         * G-SYNC displays.
+         */
+        if (nvIsGsyncDpyVrrType(pDpyEvo->vrr.type)) {
+            minVTotal -= 2;
+        }
+
+        if (pParams->targetVTotal) {
+            if (pParams->targetVTotal < minVTotal) {
+                return FALSE;
+            }
+
+            if (minRR) {
+                /*
+                 * Check against ceil'd maxVTotal for DP AdaptiveSync CTS:
+                 * maxVTotal = ceil((1 / minRR) / (hTotal / pclk))
+                 *           = ceil(pclk / (minRR * hTotal))
+                 */
+                NvU64 maxVTotal =
+                    NV_UNSIGNED_DIV_CEIL(pclk, minRR * pTimings->rasterSize.x); 
+
+                if (pParams->targetVTotal > maxVTotal) {
+                    return FALSE;
+                } 
+            } 
+
+            /* Lower bound to pTimings->rasterSize.y to not go below the base VFP on a traditional G-SYNC display */
+            (*targetVTotal) = NV_MAX(pParams->targetVTotal, pTimings->rasterSize.y);
+        } else {
+            #define MILLION 1000000UL
+
+            NvU64 targetRefreshRatex10M, numerator, targetVTotalRemainder;
+
+            NvU16 targetRefreshRate = pParams->targetRefreshRate;
+            NvBool divider = pParams->targetRefreshRateDivider;
+
+            NvU64 maxRefreshRatexDivider =
+                ((divider ? 1001 : 1000) * pTimings->pixelClockHz) /
+                ((NvU64) pTimings->rasterSize.x * minVTotal);
+            NvU64 minRefreshRatexDivider =
+                ((divider ? 1001 : 1000) * minRR);
+
+            if (targetRefreshRate == 0) {
+                return TRUE;
+            }
+
+            if (((1000ULL * targetRefreshRate) > maxRefreshRatexDivider) ||
+                ((1000ULL * targetRefreshRate) < minRefreshRatexDivider)) {
+                return FALSE;
+            }
+
+            /*
+             * Compute targetVTotal, targetFraction.
+             * In order to maintain the accuracy within the requirements for DP-FAVT,
+             * we scale the base refresh rate and target refresh rate.
+             *
+             * new_rr_10M --> new (target) refresh rate in (Hz * 10^7)
+             * base_rr_10M --> refresh rate of base timings in (Hz * 10^7)
+             *
+             * targetVTotal = (base_rr_10M * vtotal) / new_rr_10M
+             *              = (((1e7 * pclk) / (htotal * vtotal)) * vtotal) / new_rr_10M
+             *              = ((1e7 * pclk) / htotal) / new_rr_10M
+             *
+             * Error analysis: The numerator carries a relative error <= 10^-7, given the
+             *                 horizontal lines per second >= 1. The denominator has a relative error
+             *                 <= 10^-7 in all cases. So, we should expect the relative error of the whole
+             *                 expression <= 10^-7.
+             */
+            targetRefreshRatex10M = (10 * MILLION * (1000ULL * targetRefreshRate)) / (divider ? 1001 : 1000);
+
+            nvAssert((pclk != 0) && (NV_U64_MAX / pclk >= (NvU64) 1e7));
+            numerator = (((NvU64) 1e7) * pclk) / pTimings->rasterSize.x;
+
+            nvAssert(targetRefreshRatex10M != 0);
+            (*targetVTotal) = numerator / targetRefreshRatex10M;
+            targetVTotalRemainder = numerator % targetRefreshRatex10M; 
+
+            (*targetFraction) = ((targetVTotalRemainder << 16) / targetRefreshRatex10M) & 0xffff;
+
+            if ((*targetVTotal) < pTimings->rasterSize.y) {
+                /* Lower bound to pTimings->rasterSize.y to not go below the base VFP */
+                (*targetVTotal) = pTimings->rasterSize.y;
+                (*targetFraction) = 0;
+            }
+        }
+    } WITH_APIHEAD_FOR_HEAD_DONE;
+
+    return TRUE;
+}
 
 static NvBool UpdateLayerFlipEvoHwStateCommon(
     const struct NvKmsPerOpenDev *pOpenDev,
@@ -749,7 +880,6 @@ static NvBool UpdateLayerFlipEvoHwStateCommon(
 
             ret = nvAssignSemaphoreEvoHwState(pDevEvo,
                                               pOpenDevSurfaceHandles,
-                                              layer,
                                               sd,
                                               &pParams->layer[layer].syncObjects.val,
                                               &pHwState->syncObject);
@@ -775,59 +905,10 @@ static NvBool UpdateLayerFlipEvoHwStateCommon(
         pHwState->sizeOut = pParams->layer[layer].sizeOut.val;
     }
 
-    /*
-     * If supportsWindowMode = TRUE, the sizeIn/sizeOut dimensions can be
-     * any arbitrary (valid) values.
-     *
-     * If supportsWindowMode = FALSE (legacy EVO main layer), the sizeIn
-     * /sizeOut dimensions must match the size of the surface for that layer.
-     *
-     * Note that if sizeIn/Out dimensions are invalid i.e. with a width or
-     * height of zero, this will be rejected by a call to
-     * ValidateFlipChannelEvoHwState() later in the code path.
-     *
-     * Note that if scaling is unsupported, i.e. that sizeIn cannot differ
-     * from sizeOut, then any unsupported configurations will be caught by the
-     * ComputeWindowScalingTaps() call later on in this function.
-     */
-    if (!pDevEvo->caps.layerCaps[layer].supportsWindowMode &&
-        (pHwState->pSurfaceEvo[NVKMS_LEFT] != NULL)) {
-        const NVSurfaceEvoRec *pSurfaceEvo =
-            pHwState->pSurfaceEvo[NVKMS_LEFT];
-
-        if ((pHwState->sizeIn.width != pSurfaceEvo->widthInPixels) ||
-            (pHwState->sizeIn.height != pSurfaceEvo->heightInPixels)) {
-            return FALSE;
-        }
-
-        if ((pHwState->sizeOut.width != pSurfaceEvo->widthInPixels) ||
-            (pHwState->sizeOut.height != pSurfaceEvo->heightInPixels)) {
-            return FALSE;
-        }
-    }
-
-    /*
-     * Allow the client to specify non-origin outputPosition only if the
-     * layer supports window mode.
-     *
-     * If window mode is unsupported but the client specifies non-origin
-     * outputPosition, return FALSE.
-     */
-    if (pDevEvo->caps.layerCaps[layer].supportsWindowMode) {
-        if (pParams->layer[layer].outputPosition.specified) {
-            const NvS16 x = pParams->layer[layer].outputPosition.val.x;
-            const NvS16 y = pParams->layer[layer].outputPosition.val.y;
-            if ((pHwState->outputPosition.x != x) ||
-                (pHwState->outputPosition.y != y)) {
-                pHwState->outputPosition.x = x;
-                pHwState->outputPosition.y = y;
-                pFlipState->dirty.layerPosition[layer] = TRUE;
-            }
-        }
-    } else if (pParams->layer[layer].outputPosition.specified &&
-               ((pParams->layer[layer].outputPosition.val.x != 0) ||
-                (pParams->layer[layer].outputPosition.val.y != 0))) {
-        return FALSE;
+    if (pParams->layer[layer].outputPosition.specified) {
+        pHwState->outputPosition.x = pParams->layer[layer].outputPosition.val.x;
+        pHwState->outputPosition.y = pParams->layer[layer].outputPosition.val.y;
+        pFlipState->dirty.layerPosition[layer] = TRUE;
     }
 
     if (pParams->layer[layer].compositionParams.specified) {
@@ -855,10 +936,33 @@ static NvBool UpdateLayerFlipEvoHwStateCommon(
             pParams->layer[layer].tf.val;
     }
 
+    if (pParams->layer[layer].fmtOverride.specified) {
+        pHwState->fmtOverride.enabled =
+            pParams->layer[layer].fmtOverride.enabled;
+        pHwState->fmtOverride.matrix =
+            pParams->layer[layer].fmtOverride.matrix;
+    }
+
+    /*
+     * The FMT stage is bypassed for FP16 input, so on an FP16 surface an FMT
+     * matrix other than identity would be ignored. Check the resulting state,
+     * since the matrix and the surface may each come from an earlier flip.
+     */
+    if ((pHwState->pSurfaceEvo[NVKMS_LEFT] != NULL) &&
+        ((pHwState->pSurfaceEvo[NVKMS_LEFT]->format ==
+          NvKmsSurfaceMemoryFormatRF16GF16BF16AF16) ||
+         (pHwState->pSurfaceEvo[NVKMS_LEFT]->format ==
+          NvKmsSurfaceMemoryFormatRF16GF16BF16XF16)) &&
+        pHwState->fmtOverride.enabled &&
+        !nvIsCscMatrixIdentity(&pHwState->fmtOverride.matrix)) {
+        return FALSE;
+    }
+
     if (pParams->layer[layer].csc00Override.specified) {
         // CSC00 is only available on layers that support ICtCp.
         if (!pDevEvo->caps.layerCaps[layer].supportsICtCp &&
-            pHwState->csc00Override.enabled) {
+            pParams->layer[layer].csc00Override.enabled &&
+            !nvIsCscMatrixIdentity(&pParams->layer[layer].csc00Override.matrix)) {
             return FALSE;
         }
         pHwState->csc00Override.enabled =
@@ -870,7 +974,8 @@ static NvBool UpdateLayerFlipEvoHwStateCommon(
     if (pParams->layer[layer].csc01Override.specified) {
         // CSC01 is only available on layers that support ICtCp.
         if (!pDevEvo->caps.layerCaps[layer].supportsICtCp &&
-            pHwState->csc01Override.enabled) {
+            pParams->layer[layer].csc01Override.enabled &&
+            !nvIsCscMatrixIdentity(&pParams->layer[layer].csc01Override.matrix)) {
             return FALSE;
         }
         pHwState->csc01Override.enabled =
@@ -882,7 +987,8 @@ static NvBool UpdateLayerFlipEvoHwStateCommon(
     if (pParams->layer[layer].csc10Override.specified) {
         // CSC10 is only available on layers that support ICtCp.
         if (!pDevEvo->caps.layerCaps[layer].supportsICtCp &&
-            pHwState->csc10Override.enabled) {
+            pParams->layer[layer].csc10Override.enabled &&
+            !nvIsCscMatrixIdentity(&pParams->layer[layer].csc10Override.matrix)) {
             return FALSE;
         }
         pHwState->csc10Override.enabled =
@@ -922,7 +1028,6 @@ static NvBool UpdateLayerFlipEvoHwStateCommon(
                     pDevEvo,
                     pOpenDevSurfaceHandles,
                     &pParams->layer[layer].completionNotifier.val,
-                    layer,
                     &pFlipState->layer[layer].completionNotifier);
         if (!ret) {
             return FALSE;
@@ -937,7 +1042,8 @@ static NvBool UpdateLayerFlipEvoHwStateCommon(
                         &pFlipState->layer[layer].inputLut,
                         &pParams->layer[layer].ilut.lut,
                         &pDevEvo->caps.layerCaps[layer].ilut,
-                        TRUE /*isUsedByLayerChannel*/);
+                        FALSE /*vssRequired*/,
+                        TRUE  /*isUsedByLayerChannel*/);
             if (!ret) {
                 return FALSE;
             }
@@ -956,8 +1062,8 @@ static NvBool UpdateLayerFlipEvoHwStateCommon(
     if (!pFlipState->layer[layer].inputLut.fromOverride) {
         NvU32 apiHead;
         WITH_APIHEAD_FOR_HEAD(pDevEvo, sd, head, apiHead) {
-            NvBool ilutEnabled = pDevEvo->lut.apiHead[apiHead].disp[sd].curBaseLutEnabled;
-            NvU32 curLUTIndex = pDevEvo->lut.apiHead[apiHead].disp[sd].curLUTIndex;
+            NvBool ilutEnabled = pDevEvo->lut.apiHead[apiHead].curBaseLutEnabled;
+            NvU32 curLUTIndex = pDevEvo->lut.apiHead[apiHead].curLUTIndex;
             NvU32 nextLutIndex = (curLUTIndex + 1) % 3;
 
             /* If the legacy params are specified, update from those. */
@@ -991,6 +1097,8 @@ static NvBool UpdateLayerFlipEvoHwStateCommon(
     }
 
     if (pParams->layer[layer].tmo.specified) {
+        pFlipState->layer[layer].tmoSatCorrEnable =
+            pParams->layer[layer].tmo.satCorrEnable;
         if (pParams->layer[layer].tmo.enabled) {
             ret = UpdateFlipLutHwState(
                         pDevEvo,
@@ -998,6 +1106,7 @@ static NvBool UpdateLayerFlipEvoHwStateCommon(
                         &pFlipState->layer[layer].tmoLut,
                         &pParams->layer[layer].tmo.lut,
                         &pDevEvo->caps.layerCaps[layer].tmo,
+                        TRUE /*vssRequired*/,
                         TRUE /*isUsedByLayerChannel*/);
             if (!ret) {
                 return FALSE;
@@ -1022,6 +1131,12 @@ static NvBool UpdateLayerFlipEvoHwStateCommon(
         pFlipState->layer[layer].maxDownscaleFactors.vertical = 0;
         pFlipState->layer[layer].maxDownscaleFactors.horizontal = 0;
         pFlipState->layer[layer].maxDownscaleFactors.specified = FALSE;
+    }
+
+    /* Update the layer's pre-comp color passthrough if specified. */
+    if (pParams->layer[layer].precompColorPassthrough.specified) {
+        pFlipState->layer[layer].precompColorPassthrough =
+            pParams->layer[layer].precompColorPassthrough.enabled;
     }
 
     pFlipState->dirty.layer[layer] = TRUE;
@@ -1106,10 +1221,7 @@ static NvBool UpdateMainLayerFlipEvoHwState(
      * not computed until later, when nvEvoSetLut() and nvEvoSetLUTContextDma()
      * are called. See bug 4054546.
      */
-    if ((pParams->lut.input.specified ||
-        pParams->lut.output.specified) &&
-        !pDevEvo->hal->caps.supportsCoreLut) {
-
+    if (pParams->lut.input.specified || pParams->lut.output.specified) {
         pHwState->tearing = FALSE;
     }
 
@@ -1300,6 +1412,7 @@ NvBool nvUpdateFlipEvoHwState(
             if (!UpdateFlipLutHwState(pDevEvo, pOpenDevSurfaceHandles,
                                       &pFlipState->outputLut, &pParams->olut.lut,
                                       &pDevEvo->caps.olut,
+                                      FALSE /*vssRequired*/,
                                       FALSE /*isUsedByLayerChannel*/)) {
                 return FALSE;
             }
@@ -1312,8 +1425,8 @@ NvBool nvUpdateFlipEvoHwState(
     if (!pFlipState->outputLut.fromOverride) {
         NvU32 apiHead;
         WITH_APIHEAD_FOR_HEAD(pDevEvo, sd, head, apiHead) {
-            NvBool olutEnabled = pDevEvo->lut.apiHead[apiHead].disp[sd].curOutputLutEnabled;
-            NvU32 curLUTIndex = pDevEvo->lut.apiHead[apiHead].disp[sd].curLUTIndex;
+            NvBool olutEnabled = pDevEvo->lut.apiHead[apiHead].curOutputLutEnabled;
+            NvU32 curLUTIndex = pDevEvo->lut.apiHead[apiHead].curLUTIndex;
             NvU32 nextLutIndex = (curLUTIndex + 1) % 3;
 
             if (pParams->lut.output.specified) {
@@ -1359,6 +1472,13 @@ NvBool nvUpdateFlipEvoHwState(
         pFlipState->dirty.olut = TRUE;
     }
 
+    /* Update postcomp color passthrough mode. */
+    if (pParams->postcompColorPassthrough.specified) {
+        pFlipState->dirty.postcompColorPassthrough = TRUE;
+        pFlipState->postcompColorPassthrough =
+            pParams->postcompColorPassthrough.enabled;
+    }
+
     if (!AssignUsageBounds(pDevEvo, head, pFlipState)) {
         return FALSE;
     }
@@ -1392,6 +1512,26 @@ NvBool nvUpdateFlipEvoHwState(
                     break;
                 }
             }
+        }
+    }
+
+    if (pParams->hdmiVsifMetadata.specified) {
+        if ((pParams->hdmiVsifMetadata.vsifMetadata.payloadSize != 0) &&
+            ((pParams->hdmiVsifMetadata.vsifMetadata.payloadSize <
+                NVKMS_HDMI_VSIF_METADATA_MIN_PAYLOAD_SIZE) ||
+             (pParams->hdmiVsifMetadata.vsifMetadata.payloadSize >
+                NVKMS_HDMI_VSIF_METADATA_MAX_PAYLOAD_SIZE))) {
+            return FALSE;
+        }
+        pFlipState->hdmiVsifMetadata = pParams->hdmiVsifMetadata.vsifMetadata;
+        pFlipState->dirty.hdmiVsifMetadata = TRUE;
+    }
+
+    if (allowVrr) {
+        if (!ValidateTargetRefreshRate(pDevEvo, head, pParams,
+                                       &pFlipState->vrr.targetVTotal,
+                                       &pFlipState->vrr.targetFraction)) {
+            return FALSE;
         }
     }
 
@@ -1489,19 +1629,18 @@ ValidateLayerLutHwState(const NVDevEvoRec *pDevEvo,
     }
 
     /* Surface format validation is handled in UpdateFlipLutHwState */
-    if (pDevEvo->hal->caps.needDefaultLutSurface &&
-        pHwState->pSurfaceEvo[NVKMS_LEFT] != NULL) {
+    if (pHwState->pSurfaceEvo[NVKMS_LEFT] != NULL) {
+        const enum NvKmsSurfaceMemoryFormat surfaceFormat =
+            pHwState->pSurfaceEvo[NVKMS_LEFT]->format;
+
         /*
-         * needDefaultLutSurface corresponds to the Turing+ case where the ILUT
-         * must convert to FP16. When it is set, the ILUT must be set if the
-         * surface is not in FP16 and the ILUT must not be set if the surface
-         * is in FP16. However, we only validate the second case because the
-         * first is handled internally be using the default ILUT.
+         * The ILUT must be set if the surface is not in FP16 and the ILUT must
+         * not be set if the surface is in FP16. However, we only validate the
+         * second case because the first is handled internally be using the
+         * default ILUT.
          */
-        if ((pHwState->pSurfaceEvo[NVKMS_LEFT]->format ==
-                NvKmsSurfaceMemoryFormatRF16GF16BF16XF16) ||
-            (pHwState->pSurfaceEvo[NVKMS_LEFT]->format ==
-                NvKmsSurfaceMemoryFormatRF16GF16BF16AF16)) {
+        if (surfaceFormat == NvKmsSurfaceMemoryFormatRF16GF16BF16XF16 ||
+            surfaceFormat == NvKmsSurfaceMemoryFormatRF16GF16BF16AF16) {
             /*
              * If the layer's surface format is FP16, the ILUT must not be
              * enabled.
@@ -1510,15 +1649,11 @@ ValidateLayerLutHwState(const NVDevEvoRec *pDevEvo,
                 (pHwState->tf != NVKMS_INPUT_TF_LINEAR)) {
                 return FALSE;
             }
-        }
-    }
-
-    if (pHwState->pSurfaceEvo[NVKMS_LEFT] &&
-        pHwState->pSurfaceEvo[NVKMS_LEFT]->format == NvKmsSurfaceMemoryFormatI8) {
-
-        /* If the layer's surface format is I8, the ILUT must be enabled. */
-        if (pHwState->inputLut.pLutSurfaceEvo == NULL) {
-            return FALSE;
+        } else if (surfaceFormat == NvKmsSurfaceMemoryFormatI8) {
+            /* If the layer's surface format is I8, the ILUT must be enabled. */
+            if (pHwState->inputLut.pLutSurfaceEvo == NULL) {
+                return FALSE;
+            }
         }
     }
 
@@ -1590,25 +1725,6 @@ ValidateMainFlipChannelEvoHwState(const NVDevEvoRec *pDevEvo,
          * guaranteed that. */
         nvAssert(pDevEvo->caps.maxWidthInPixels <= NV_U16_MAX);
         nvAssert(pDevEvo->caps.maxHeight <= NV_U16_MAX);
-
-        /*
-         * Validate that the requested viewport parameters fit within the
-         * specified surface, unless the main layer is allowed to be smaller
-         * than the viewport.
-         */
-        if (!pDevEvo->caps.layerCaps[NVKMS_MAIN_LAYER].supportsWindowMode) {
-            if (A_plus_B_greater_than_C_U16(viewPortPointIn.x,
-                                            pTimings->viewPort.in.width,
-                                            pSurfaceEvo->widthInPixels)) {
-                return FALSE;
-            }
-
-            if (A_plus_B_greater_than_C_U16(viewPortPointIn.y,
-                                            pTimings->viewPort.in.height,
-                                            pSurfaceEvo->heightInPixels)) {
-                return FALSE;
-            }
-        }
     }
 
     return TRUE;
@@ -1717,14 +1833,16 @@ ValidateColorspace(const NVDevEvoRec *pDevEvo,
                    const NVFlipEvoHwState *pFlipState,
                    NvU32 layer)
 {
+    NVSurfaceEvoPtr pSurfaceEvo =
+        pFlipState->layer[layer].pSurfaceEvo[NVKMS_LEFT];
+    if (pSurfaceEvo == NULL) {
+        return TRUE;
+    }
+
     if ((pFlipState->layer[layer].colorSpace !=
          NVKMS_INPUT_COLOR_SPACE_NONE)) {
-
-        NVSurfaceEvoPtr pSurfaceEvo =
-            pFlipState->layer[layer].pSurfaceEvo[NVKMS_LEFT];
         const NvKmsSurfaceMemoryFormatInfo *pFormatInfo =
-            (pSurfaceEvo != NULL) ?
-                nvKmsGetSurfaceMemoryFormatInfo(pSurfaceEvo->format) : NULL;
+                nvKmsGetSurfaceMemoryFormatInfo(pSurfaceEvo->format);
 
         if (pFormatInfo == NULL) {
             return FALSE;
@@ -1787,6 +1905,178 @@ static NvU32 ValidateCompositionDepth(const NVFlipEvoHwState *pFlipState,
     return TRUE;
 }
 
+static NvBool ValidateColorPassthroughFlipState(const NVDevEvoRec *pDevEvo,
+                                                const NvU32 head,
+                                                const NVHwModeTimingsEvo *pTimings,
+                                                const NVFlipEvoHwState *pFlipState)
+{
+    const NVFlipChannelEvoHwState *pHwState =
+        &pFlipState->layer[NVKMS_MAIN_LAYER];
+    const NVSurfaceEvoRec *pMainSurface = pHwState->pSurfaceEvo[NVKMS_LEFT];
+    NvU32 layer;
+
+    if (!pDevEvo->hal->caps.supportsColorPassthrough) {
+        if (pHwState->precompColorPassthrough ||
+            pFlipState->postcompColorPassthrough) {
+            return FALSE;
+        }
+    }
+
+    /* Validate that overlay layers have passthrough disabled. */
+    for (layer = 1; layer < pDevEvo->head[head].numLayers; layer++) {
+        if (pFlipState->layer[layer].precompColorPassthrough) {
+            return FALSE;
+        }
+    }
+
+    /* Validate precomp color passthrough on the main layer. */
+    if (pHwState->precompColorPassthrough) {
+        /*
+         * In the case where precomp color passthrough is enabled and
+         * postcomp color passthrough is disabled, the surface format
+         * must be FP16.
+         */
+        if (!pFlipState->postcompColorPassthrough) {
+            if (pMainSurface) {
+                if ((pMainSurface->format != NvKmsSurfaceMemoryFormatRF16GF16BF16AF16) &&
+                    (pMainSurface->format != NvKmsSurfaceMemoryFormatRF16GF16BF16XF16)) {
+                    return FALSE;
+                }
+            }
+        }
+
+        /* Only the main layer surface can be enabled since composition is disabled. */
+        for (layer = 1; layer < pDevEvo->head[head].numLayers; layer++) {
+            if ((pFlipState->layer[layer].pSurfaceEvo[NVKMS_LEFT] != NULL) ||
+                (pFlipState->layer[layer].pSurfaceEvo[NVKMS_RIGHT] != NULL)) {
+                return FALSE;
+            }
+        }
+
+        /* ILUT override must not be provided. */
+        if (pHwState->inputLut.fromOverride &&
+            pHwState->inputLut.pLutSurfaceEvo != NULL) {
+            return FALSE;
+        }
+
+        /* FMT and CSC overrides must be identity. */
+        if ((pHwState->fmtOverride.enabled &&
+                !nvIsCscMatrixIdentity(&pHwState->fmtOverride.matrix)) ||
+            (pHwState->csc00Override.enabled &&
+                !nvIsCscMatrixIdentity(&pHwState->csc00Override.matrix)) ||
+            (pHwState->csc01Override.enabled &&
+                !nvIsCscMatrixIdentity(&pHwState->csc01Override.matrix)) ||
+            (pHwState->csc10Override.enabled &&
+                !nvIsCscMatrixIdentity(&pHwState->csc10Override.matrix)) ||
+            (pHwState->csc11Override.enabled &&
+                !nvIsCscMatrixIdentity(&pHwState->csc11Override.matrix))) {
+            return FALSE;
+        }
+
+        /* CSC matrix must be identity. */
+        if (!nvIsCscMatrixIdentity(&pHwState->cscMatrix)) {
+            return FALSE;
+        }
+
+        /* Window scaling must be disabled. */
+        if ((pHwState->sizeIn.width != pHwState->sizeOut.width) ||
+            (pHwState->sizeIn.height != pHwState->sizeOut.height)) {
+            return FALSE;
+        }
+
+        /* TMO LUT override must not be provided. */
+        if (pHwState->tmoLut.fromOverride &&
+            pHwState->tmoLut.pLutSurfaceEvo != NULL) {
+            return FALSE;
+        }
+
+        /* Input TF must be LINEAR. */
+        if (pHwState->tf != NVKMS_INPUT_TF_LINEAR) {
+            return FALSE;
+        }
+    }
+
+    /* Validate postcomp color passthrough (per-head). */
+    if (pFlipState->postcompColorPassthrough) {
+        /*
+         * Precomp color passthrough must be enabled as the ILUT
+         * would convert the input to FP16, which can't be outputted
+         * without the OLUT to convert it back.
+         */
+        if (!pHwState->precompColorPassthrough) {
+            return FALSE;
+        }
+
+        /*
+         * With FP16 input, post comp passthrough is not allowed, as the
+         * OLUT must be enabled.
+         */
+        if (pMainSurface) {
+            if ((pMainSurface->format == NvKmsSurfaceMemoryFormatRF16GF16BF16AF16) ||
+                (pMainSurface->format == NvKmsSurfaceMemoryFormatRF16GF16BF16XF16)) {
+                return FALSE;
+            }
+        }
+
+        /* OLUT override must not be provided. */
+        if (pFlipState->outputLut.fromOverride &&
+            pFlipState->outputLut.pLutSurfaceEvo != NULL) {
+            return FALSE;
+        }
+
+        /* Viewport scaling must be disabled. */
+        if ((pTimings->viewPort.in.width != pTimings->viewPort.out.width) ||
+            (pTimings->viewPort.in.height != pTimings->viewPort.out.height)) {
+            return FALSE;
+        }
+
+        /* Cursor must not be enabled. */
+        if (pFlipState->cursor.pSurfaceEvo != NULL) {
+            return FALSE;
+        }
+
+        /* Output TF must be NONE. */
+        if (pFlipState->tf != NVKMS_OUTPUT_TF_NONE) {
+            return FALSE;
+        }
+    }
+
+    return TRUE;
+}
+
+static NvBool ValidateHdmiVsif(const NVDevEvoRec *pDevEvo,
+                               const NvU32 head,
+                               const NVFlipEvoHwState *pFlipState,
+                               const NVConnectorEvoRec *pConnectorEvo)
+{
+    if (pFlipState->hdmiVsifMetadata.payloadSize != 0) {
+        if ((pConnectorEvo == NULL) ||
+            (pConnectorEvo->type != NVKMS_CONNECTOR_TYPE_HDMI)) {
+            return FALSE;
+        }
+        /* Prevent HDR + VSIF when both infoframes can't be sent simultaneously. */
+        if (!pDevEvo->caps.supportsGenericSharedInfoFrames) {
+            /*
+             * Note: when pHeadState->hdrInfoFrame.state is TRANSITIONING,
+             * (HDR to SDR DR&M transition), VSIF can be enabled and will
+             * be sent instead of the SDR DR&M (when supportsGenericSharedInfoFrames
+             * is FALSE).
+             */
+            NvU32 layer;
+            if (pFlipState->hdrInfoFrame.enabled) {
+                return FALSE;
+            }
+            for (layer = 0; layer < pDevEvo->head[head].numLayers; layer++) {
+                if (pFlipState->layer[layer].hdrStaticMetadata.enabled) {
+                    return FALSE;
+                }
+            }
+        }
+    }
+
+    return TRUE;
+}
+
 /*!
  * Perform validation of the the given NVFlipEvoHwState.
  */
@@ -1794,6 +2084,7 @@ NvBool nvValidateFlipEvoHwState(
     const NVDevEvoRec *pDevEvo,
     const NvU32 head,
     const NVHwModeTimingsEvo *pTimings,
+    const NVConnectorEvoRec *pConnectorEvo,
     const NVFlipEvoHwState *pFlipState)
 {
     NvU32 layer;
@@ -1850,6 +2141,14 @@ NvBool nvValidateFlipEvoHwState(
         return FALSE;
     }
 
+    if (!ValidateColorPassthroughFlipState(pDevEvo, head, pTimings, pFlipState)) {
+        return FALSE;
+    }
+
+    if (!ValidateHdmiVsif(pDevEvo, head, pFlipState, pConnectorEvo)) {
+        return FALSE;
+    }
+
     /* XXX NVKMS TODO: validate cursor x,y against current viewport in? */
 
     return ValidateUsageBounds(pDevEvo,
@@ -1866,15 +2165,8 @@ static void UpdateWinImmInterlockState(NVDevEvoPtr pDevEvo,
                                        NVEvoUpdateState *updateState,
                                        const NVEvoChannel *pChannel)
 {
-    const NvU32 subDevMask = nvPeekEvoSubDevMask(pDevEvo);
-    NvU32 sd;
-
-    for (sd = 0; sd < pDevEvo->numSubDevices; sd++) {
-        if (subDevMask & (1 << sd)) {
-            updateState->subdev[sd].winImmInterlockMask |=
-                pChannel->channelMask;
-        }
-    }
+    updateState->subdev[0].winImmInterlockMask |=
+        pChannel->channelMask;
 }
 
 /*!
@@ -1885,15 +2177,8 @@ static void UpdateUpdateFlipLockState(NVDevEvoPtr pDevEvo,
                                       NVEvoUpdateState *updateState,
                                       const NVEvoChannel *pChannel)
 {
-    const NvU32 subDevMask = nvPeekEvoSubDevMask(pDevEvo);
-    NvU32 sd;
-
-    for (sd = 0; sd < pDevEvo->numSubDevices; sd++) {
-        if (subDevMask & (1 << sd)) {
-            updateState->subdev[sd].flipLockQualifyingMask |=
-                pChannel->channelMask;
-        }
-    }
+    updateState->subdev[0].flipLockQualifyingMask |=
+        pChannel->channelMask;
 }
 
 // Adjust from EDID-encoded maxCLL/maxFALL to actual values in units of 1 cd/m2
@@ -2060,6 +2345,37 @@ static NvBool UpdateHDR(NVDevEvoPtr pDevEvo,
     return dirty;
 }
 
+static NvBool UpdatePassthrough(NVDevEvoPtr pDevEvo,
+                                const NVFlipEvoHwState *pFlipState,
+                                const NvU32 sd,
+                                const NvU32 head)
+{
+    NvBool dirty = FALSE;
+    NVDispEvoPtr pDispEvo = pDevEvo->gpus[sd].pDispEvo;
+    NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
+
+    if (pFlipState->dirty.postcompColorPassthrough) {
+        pHeadState->postcompColorPassthrough =
+            pFlipState->postcompColorPassthrough;
+        dirty = TRUE;
+    }
+
+    return dirty;
+}
+
+static void UpdateHDMIVsifMetadata(NVDevEvoPtr pDevEvo,
+                                   const NVFlipEvoHwState *pFlipState,
+                                   const NvU32 sd,
+                                   const NvU32 head)
+{
+    NVDispEvoPtr pDispEvo = pDevEvo->gpus[sd].pDispEvo;
+    NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
+
+    if (pFlipState->dirty.hdmiVsifMetadata) {
+        pHeadState->hdmiVsifMetadata = pFlipState->hdmiVsifMetadata;
+    }
+}
+
 /*!
  * Program a flip on all requested layers on the specified head.
  *
@@ -2079,14 +2395,13 @@ void nvFlipEvoOneHead(
     NvBool allowFlipLock,
     NVEvoUpdateState *updateState)
 {
-    const NvU32 subDeviceMask = NVBIT(sd);
     const NVDispHeadStateEvoRec *pHeadState =
         &pDevEvo->gpus[sd].pDispEvo->headState[head];
     NvBool bypassComposition = pHeadState->bypassComposition;
     NVEvoSubDevHeadStateRec *pSdHeadState =
         &pDevEvo->gpus[sd].headState[head];
     NvU32 layer;
-    NvBool hdrDirty;
+    NvBool hdrDirty, passthroughDirty;
 
     /*
      * Provide the pre-update hardware state (in pSdHeadState) and the new
@@ -2131,13 +2446,11 @@ void nvFlipEvoOneHead(
     }
 
     if (pFlipState->dirty.cursorSurface) {
-        nvPushEvoSubDevMask(pDevEvo, NVBIT(sd));
         pDevEvo->hal->SetCursorImage(pDevEvo,
                                      head,
                                      pSdHeadState->cursor.pSurfaceEvo,
                                      updateState,
                                      &pSdHeadState->cursor.cursorCompParams);
-        nvPopEvoSubDevMask(pDevEvo);
     }
 
     if (pFlipState->dirty.cursorPosition) {
@@ -2148,28 +2461,24 @@ void nvFlipEvoOneHead(
     }
 
     hdrDirty = UpdateHDR(pDevEvo, pFlipState, sd, head, pHdrInfo, updateState);
+    passthroughDirty = UpdatePassthrough(pDevEvo, pFlipState, sd, head);
 
-    if (pFlipState->dirty.olut || hdrDirty) {
-        nvPushEvoSubDevMask(pDevEvo, NVBIT(sd));
+    if (pFlipState->dirty.olut || hdrDirty || passthroughDirty) {
         pDevEvo->hal->SetOutputLut(pDevEvo, sd, head,
                                    &pFlipState->outputLut,
                                    pFlipState->olutFpNormScale,
                                    updateState,
                                    bypassComposition);
-        nvPopEvoSubDevMask(pDevEvo);
     }
+
+    UpdateHDMIVsifMetadata(pDevEvo, pFlipState, sd, head);
 
     for (layer = 0; layer < pDevEvo->head[head].numLayers; layer++) {
         if (!pFlipState->dirty.layer[layer]) {
             continue;
         }
 
-        nvPushEvoSubDevMask(pDevEvo, subDeviceMask);
-
         if (pFlipState->dirty.layerPosition[layer]) {
-            /* Ensure position updates are supported on this layer. */
-            nvAssert(pDevEvo->caps.layerCaps[layer].supportsWindowMode);
-
             pDevEvo->hal->SetImmPointOut(pDevEvo,
                                          pDevEvo->head[head].layer[layer],
                                          sd,
@@ -2177,10 +2486,8 @@ void nvFlipEvoOneHead(
                                          pFlipState->layer[layer].outputPosition.x,
                                          pFlipState->layer[layer].outputPosition.y);
 
-            if (pDevEvo->hal->caps.supportsSynchronizedOverlayPositionUpdate) {
-                UpdateWinImmInterlockState(pDevEvo, updateState,
-                                           pDevEvo->head[head].layer[layer]);
-            }
+            UpdateWinImmInterlockState(pDevEvo, updateState,
+                                       pDevEvo->head[head].layer[layer]);
         }
 
         /* Inform DIFR about the upcoming flip. */
@@ -2197,7 +2504,6 @@ void nvFlipEvoOneHead(
             UpdateUpdateFlipLockState(pDevEvo, updateState,
                                       pDevEvo->head[head].layer[layer]);
         }
-        nvPopEvoSubDevMask(pDevEvo);
     }
 
     pSdHeadState->targetUsage = pFlipState->usage;
@@ -2301,15 +2607,27 @@ void nvUnionUsageBounds(const struct NvKmsUsageBounds *a,
         nvAssert(b->layer[i].usable ==
                  !!b->layer[i].supportedSurfaceMemoryFormats);
 
-        ret->layer[i].usable = a->layer[i].usable || b->layer[i].usable;
+        if (a->layer[i].usable && b->layer[i].usable) {
+            ret->layer[i].usable = TRUE;
 
-        ret->layer[i].supportedSurfaceMemoryFormats =
-            a->layer[i].supportedSurfaceMemoryFormats |
-            b->layer[i].supportedSurfaceMemoryFormats;
+            ret->layer[i].supportedSurfaceMemoryFormats =
+                a->layer[i].supportedSurfaceMemoryFormats |
+                b->layer[i].supportedSurfaceMemoryFormats;
 
-        UnionScalingUsageBounds(&a->layer[i].scaling,
-                                &b->layer[i].scaling,
-                                &ret->layer[i].scaling);
+            UnionScalingUsageBounds(&a->layer[i].scaling,
+                                    &b->layer[i].scaling,
+                                    &ret->layer[i].scaling);
+        } else if (a->layer[i].usable) {
+            ret->layer[i] = a->layer[i];
+        } else {
+            /*
+             * If B is usable or neither A nor B is, return B.
+             * The usage bounds of an unusable layer are
+             * irrelevant, so we can just return B if both are
+             * unusable.
+             */
+            ret->layer[i] = b->layer[i];
+        }
     }
 }
 
@@ -2475,99 +2793,34 @@ NvBool nvAllocatePreFlipBandwidth(NVDevEvoPtr pDevEvo,
 }
 
 /*!
- * If the satellite channel is active then pre-NVDisplay hardware does not allow
- * to change its usage bounds in non-interlock update. The nvSetUsageBoundsEvo()
- * code path for pre-NVDisplay hardware, interlocks the satellite channels with
- * the usage bounds update. This makes it essential to poll for
- * NO_METHOD_PENDING state of the satellite channels, otherwise blocking
- * pre-flip IMP update will also get stuck.
- *
- * It is not possible to interlock flip-locked satellite channels with the core
- * channel usage bounds update; in that case, reject the flip.  Do not allow
- * client to make any change in surface usage bounds parameters without
- * deactivating channel first, if channel is flip-locked.
+ * Compute the usage bounds union of the current display configuration and the
+ * requested new configuration.
  */
-static NvBool PrepareToDoPreFlipIMP(NVDevEvoPtr pDevEvo,
+static void PrepareToDoPreFlipIMP(NVDevEvoPtr pDevEvo,
                                     struct NvKmsFlipWorkArea *pWorkArea)
 {
-    NvU64 startTime = 0;
-    NvU32 timeout = 2000000; /* 2 seconds */
     NvU32 sd;
 
     for (sd = 0; sd < pDevEvo->numSubDevices; sd++) {
-        NVEvoSubDevPtr pEvoSubDev = &pDevEvo->gpus[sd];
         NvU32 head;
 
         for (head = 0; head < pDevEvo->numHeads; head++) {
-            NVEvoHeadControlPtr pHC =
-                &pEvoSubDev->headControl[head];
             const NVEvoSubDevHeadStateRec *pCurrentFlipState =
                 &pDevEvo->gpus[sd].headState[head];
-            const NVSurfaceEvoRec *pCurrentBaseSurf =
-                pCurrentFlipState->layer[NVKMS_MAIN_LAYER].pSurfaceEvo[NVKMS_LEFT];
             const struct NvKmsUsageBounds *pCurrentUsage =
                 &pCurrentFlipState->usage;
 
             NVFlipEvoHwState *pNewFlipState =
                 &pWorkArea->sd[sd].head[head].newState;
-            const NVSurfaceEvoRec *pNewBaseSurf =
-                pNewFlipState->layer[NVKMS_MAIN_LAYER].pSurfaceEvo[NVKMS_LEFT];
             struct NvKmsUsageBounds *pNewUsage =
                 &pNewFlipState->usage;
 
             struct NvKmsUsageBounds *pPreFlipUsage =
                 &pWorkArea->sd[sd].head[head].preFlipUsage;
 
-            NvU32 layer;
-
             nvUnionUsageBounds(pNewUsage, pCurrentUsage, pPreFlipUsage);
-
-            if (pDevEvo->hal->caps.supportsNonInterlockedUsageBoundsUpdate) {
-                /*
-                 * NVDisplay does not interlock the satellite channel
-                 * with its usage bounds update.
-                 */
-                continue;
-            }
-
-            /*
-             * If head is flip-locked then do not change usage
-             * bounds while base channel is active.
-             */
-            if (pHC->flipLock &&
-                 /* If the base channel is active before and after flip then
-                  * current and new base usage bounds should be same. */
-                ((pNewBaseSurf != NULL &&
-                  pCurrentBaseSurf != NULL &&
-                  !nvEvoLayerUsageBoundsEqual(pCurrentUsage,
-                                              pNewUsage, NVKMS_MAIN_LAYER)) ||
-                  /* If the base channel is active before flip then current and
-                   * preflip base usage bounds should be same. */
-                 (pCurrentBaseSurf != NULL &&
-                  !nvEvoLayerUsageBoundsEqual(pCurrentUsage,
-                                              pPreFlipUsage, NVKMS_MAIN_LAYER)))) {
-                return FALSE;
-            }
-
-            /*
-             * Poll for NO_METHOD_PENDING state if usage
-             * bounds of the channel are changed.
-             */
-            for (layer = 0; layer < pDevEvo->head[head].numLayers; layer++) {
-                if (!nvEvoLayerUsageBoundsEqual(pCurrentUsage,
-                                                pPreFlipUsage, layer) &&
-                    !nvEvoPollForNoMethodPending(pDevEvo,
-                                                 sd,
-                                                 pDevEvo->head[head].layer[layer],
-                                                 &startTime,
-                                                 timeout)) {
-                    return FALSE;
-                }
-            }
         }
     }
-
-    return TRUE;
 }
 
 /*!
@@ -2609,7 +2862,6 @@ static void PreFlipIMP(NVDevEvoPtr pDevEvo,
                 pNewState->disableMidFrameAndDWCFWatermark) {
 
                 nvEnableMidFrameAndDWCFWatermark(pDevEvo,
-                                                 sd,
                                                  head,
                                                  FALSE /* enable */,
                                                  &updateState);
@@ -2796,7 +3048,6 @@ TryEnablingMidFrameAndDWCFWatermarkOneHead(NVDevEvoPtr pDevEvo,
                                         sd,
                                         &isIdle) && isIdle) {
             nvEnableMidFrameAndDWCFWatermark(pDevEvo,
-                                             sd,
                                              head,
                                              TRUE /* enable */,
                                              updateState);
@@ -2976,8 +3227,8 @@ static void SkipLayerPendingFlips(NVDevEvoRec *pDevEvo,
 
 void nvPreFlip(NVDevEvoRec *pDevEvo,
                struct NvKmsFlipWorkArea *pWorkArea,
-               const NvU32 applyAllowVrrApiHeadMasks[NVKMS_MAX_SUBDEVICES],
-               const NvU32 allowVrrApiHeadMasks[NVKMS_MAX_SUBDEVICES],
+               const NvU32 applyAllowVrrApiHeadMask,
+               const NvU32 allowVrrApiHeadMask,
                const NvBool skipUpdate)
 {
     NvU32 sd, head;
@@ -3007,20 +3258,16 @@ void nvPreFlip(NVDevEvoRec *pDevEvo,
                               pWorkArea);
     }
 
-    for (sd = 0; sd < pDevEvo->numSubDevices; sd++) {
-        if (applyAllowVrrApiHeadMasks[sd] > 0){
-            // Applying allowVrrApiHeadMask to at least one apiHead
-            nvSetVrrActive(pDevEvo, applyAllowVrrApiHeadMasks, allowVrrApiHeadMasks);
-            break;
-        }
+    if (applyAllowVrrApiHeadMask != 0){
+        // Applying allowVrrApiHeadMask to at least one apiHead
+        nvSetVrrActive(pDevEvo->pDispEvo[0], pWorkArea, applyAllowVrrApiHeadMask, allowVrrApiHeadMask);
     }
 }
 
 void nvPostFlip(NVDevEvoRec *pDevEvo,
                 struct NvKmsFlipWorkArea *pWorkArea,
                 const NvBool skipUpdate,
-                const NvU32 applyAllowVrrApiHeadMasks[NVKMS_MAX_SUBDEVICES],
-                NvS32 *pVrrSemaphoreIndex)
+                const NvU32 applyAllowVrrApiHeadMask)
 {
     NvU32 sd, head;
 
@@ -3031,12 +3278,13 @@ void nvPostFlip(NVDevEvoRec *pDevEvo,
                               pWorkArea);
     }
 
-    for (sd = 0; sd < pDevEvo->numSubDevices; sd++) {
-        if (applyAllowVrrApiHeadMasks[sd] > 0) {
-            *pVrrSemaphoreIndex = nvIncVrrSemaphoreIndex(pDevEvo, applyAllowVrrApiHeadMasks);
-            break;
-        }
-    }
+    // If there are pending unstall timers (e.g. triggered by cursor motion),
+    // cancel them now. The flip that was just requested will trigger an
+    // unstall.
+    // NOTE: This call will not cancel the frame release timer in
+    // the case where there is a vrr active head that is pending cursor motion
+    // and not currently flipping, since we need to wait for the timer for that head
+    nvCancelVrrFrameReleaseTimers(pDevEvo, applyAllowVrrApiHeadMask);
 
     for (sd = 0; sd < pDevEvo->numSubDevices; sd++) {
         if (!pWorkArea->sd[sd].changed) {
@@ -3162,10 +3410,7 @@ NvBool nvPrepareToDoPreFlip(NVDevEvoRec *pDevEvo,
         return FALSE;
     }
 
-    if (!PrepareToDoPreFlipIMP(pDevEvo, pWorkArea)) {
-        return FALSE;
-    }
-
+    PrepareToDoPreFlipIMP(pDevEvo, pWorkArea);
     return TRUE;
 }
 
@@ -3192,6 +3437,7 @@ NvBool nvAssignNVFlipEvoHwState(NVDevEvoRec *pDevEvo,
     nvOverrideScalingUsageBounds(pDevEvo, head, pFlipHwState, pPossibleUsage);
 
     if (!nvValidateFlipEvoHwState(pDevEvo, head, &pHeadState->timings,
+                                  pHeadState->pConnectorEvo,
                                   pFlipHwState)) {
         return FALSE;
     }
@@ -3202,22 +3448,21 @@ NvBool nvAssignNVFlipEvoHwState(NVDevEvoRec *pDevEvo,
 /*!
  * Wait for idle on a set of the main layer channels.
  *
- * \param[in,out]  pDevEvo               The device.
- * \param[in]      idleChannelMaskPerSd  The channel masks per subdevice that
- *                                       we should wait to be idle.
- * \param[in]      allowForceIdle        Whether we should force idle a channel
- *                                       or just assert if the idle times out.
+ * \param[in,out]  pDevEvo          The device.
+ * \param[in]      idleChannelMask  The set of channels that we should wait to
+ *                                  be idle.
+ * \param[in]      allowForceIdle   Whether we should force idle a channel
+ *                                  or just assert if the idle times out.
  */
 void nvIdleMainLayerChannels(
     NVDevEvoPtr pDevEvo,
-    const NVEvoChannelMask *idleChannelMaskPerSd,
+    const NVEvoChannelMask idleChannelMask,
     NvBool allowStopBase)
 {
     NvU64 startTime = 0;
     NvBool allChannelsIdle = FALSE;
-    NVDispEvoPtr pDispEvo;
-    NvU32 dispIndex, head;
-    NVEvoChannelMask busyChannelMaskPerSd[NVKMS_MAX_SUBDEVICES] = { };
+    NvU32 head;
+    NVEvoChannelMask busyChannelMask = 0;
 
     /*
      * Wait up to 2 seconds for all channels to be idle, and gather a list of
@@ -3228,34 +3473,29 @@ void nvIdleMainLayerChannels(
         const NvU32 timeout = 2000000; /* 2 seconds */
         NvBool anyChannelBusy = FALSE;
 
-        FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
-            for (head = 0; head < pDevEvo->numHeads; head++) {
-                NVEvoChannelPtr pMainLayerChannel =
-                    pDevEvo->head[head].layer[NVKMS_MAIN_LAYER];
-                if (idleChannelMaskPerSd[pDispEvo->displayOwner] &
-                    pMainLayerChannel->channelMask) {
+        for (head = 0; head < pDevEvo->numHeads; head++) {
+            NVEvoChannelPtr pMainLayerChannel =
+                pDevEvo->head[head].layer[NVKMS_MAIN_LAYER];
+            if (idleChannelMask & pMainLayerChannel->channelMask) {
 
-                    NvBool isMethodPending = FALSE;
-                    if (!pDevEvo->hal->IsChannelMethodPending(
-                            pDevEvo,
-                            pMainLayerChannel,
-                            pDispEvo->displayOwner,
-                            &isMethodPending)
-                        || isMethodPending) {
+                NvBool isMethodPending = FALSE;
+                if (!pDevEvo->hal->IsChannelMethodPending(
+                        pDevEvo,
+                        pMainLayerChannel,
+                        0,
+                        &isMethodPending)
+                    || isMethodPending) {
 
-                        /* Mark this channel as busy. */
-                        busyChannelMaskPerSd[pDispEvo->displayOwner] |=
-                            pMainLayerChannel->channelMask;
-                        anyChannelBusy = TRUE;
-                    } else {
-                        /*
-                         * Mark this channel as no longer busy, in case its
-                         * flip completed while we were waiting on another
-                         * channel.
-                         */
-                        busyChannelMaskPerSd[pDispEvo->displayOwner] &=
-                            ~pMainLayerChannel->channelMask;
-                    }
+                    /* Mark this channel as busy. */
+                    busyChannelMask |= pMainLayerChannel->channelMask;
+                    anyChannelBusy = TRUE;
+                } else {
+                    /*
+                     * Mark this channel as no longer busy, in case its
+                     * flip completed while we were waiting on another
+                     * channel.
+                     */
+                    busyChannelMask &= ~pMainLayerChannel->channelMask;
                 }
             }
         }
@@ -3290,12 +3530,9 @@ void nvIdleMainLayerChannels(
              * Idle all base channels that were still busy when the wait above
              * timed out.
              */
-            NVEvoIdleChannelState idleChannelState = { };
-
-            FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
-                idleChannelState.subdev[pDispEvo->displayOwner].channelMask =
-                    busyChannelMaskPerSd[pDispEvo->displayOwner];
-            }
+            NVEvoIdleChannelState idleChannelState = {
+                .channelMask = busyChannelMask,
+            };
 
             pDevEvo->hal->ForceIdleSatelliteChannelIgnoreLock(
                 pDevEvo, &idleChannelState);

@@ -61,11 +61,26 @@ _vgpuRcResetCallback
         {
             THREAD_STATE_NODE                             threadState;
             NV506F_CTRL_CMD_RESET_ISOLATED_CHANNEL_PARAMS params = {0};
+            RsClient      *pClient;
+            KernelChannel *pKernelChannel = NULL;
 
             threadStateInitISRAndDeferredIntHandler(
                 &threadState,
                 pRcErrorContext->pGpu,
                 THREAD_STATE_FLAGS_IS_DEFERRED_INT_HANDLER);
+
+            NV_ASSERT_OK_OR_GOTO(
+                status,
+                serverGetClientUnderLock(&g_resServ, hClient, &pClient),
+                error_cleanup);
+            NV_ASSERT_OK_OR_GOTO(
+                status,
+                CliGetKernelChannel(pClient, hChannel, &pKernelChannel),
+                error_cleanup);
+ 
+            NV_ASSERT_OR_ELSE(pKernelChannel != NULL,
+                              status = NV_ERR_INVALID_STATE;
+                              goto error_cleanup);
 
             params.engineID   = pRcErrorContext->EngineId;
             params.exceptType = pRcErrorContext->exceptType;
@@ -98,6 +113,11 @@ _vgpuRcResetCallback
         status = NV_ERR_STATE_IN_USE;
     }
 
+    return status;
+
+error_cleanup:
+    rmGpuLocksRelease(GPUS_LOCK_FLAGS_NONE, NULL);
+    osReleaseRmSema(pSys->pSema, NULL);
     return status;
 }
 
@@ -236,7 +256,7 @@ krcErrorInvokeCallback_IMPL
     Journal            *pRcDB             = SYS_GET_RCDB(pSys);
     KernelMIGManager   *pKernelMigManager = GPU_GET_KERNEL_MIG_MANAGER(pGpu);
     RmClient           *pClient           = NULL;
-    RC_CALLBACK_STATUS  clientAction;
+    RC_CALLBACK_STATUS  clientAction      = RC_CALLBACK_IGNORE;
     RM_ENGINE_TYPE      localRmEngineType  = rmEngineType;
     NvU32               rcDiagRecOwner = RCDB_RCDIAG_DEFAULT_OWNER;
     NV_STATUS           status;
@@ -341,7 +361,7 @@ krcErrorInvokeCallback_IMPL
             // RM takes no action to the channel and triggers TDR (similar to RC_CALLBACK_IGNORE)
             return NV_FALSE;
         }
-        else
+        else if (pRcErrorContext != NULL)
         {
             if (IS_GSP_CLIENT(pGpu))
             {
@@ -403,29 +423,8 @@ krcErrorInvokeCallback_IMPL
     }
     else
     {
-        // use the new CliNotifyDeviceFifoEvent() notification method
-        NvRcNotification       params;
-        OBJTMR                *pTmr = GPU_GET_TIMER(pGpu);
-        NvU64                  time;
-        CLI_CHANNEL_CLASS_INFO classInfo;
-
-        tmrGetCurrentTime(pTmr, &time);
-
-        params.timeStamp.nanoseconds[0] = NvU64_HI32(time);
-        params.timeStamp.nanoseconds[1] = NvU64_LO32(time);
-        params.exceptLevel              = exceptLevel;
-        params.exceptType               = exceptType;
-
-        // Get rc notifier index from class info
-
-        CliGetChannelClassInfo(RES_GET_EXT_CLASS_ID(pKernelChannel),
-                               &classInfo);
-
         // notify the Fifo channel based event listeners
-        kchannelNotifyEvent(pKernelChannel,
-                            classInfo.rcNotifierIndex,
-                            0, 0, &params,
-                            sizeof(params));
+        krcNotifyChannelEvent(pGpu, pKernelRc, pKernelChannel, exceptType, exceptLevel);
     }
 
     // update RC diagnostic records with process id and owner

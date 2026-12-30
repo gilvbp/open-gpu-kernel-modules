@@ -28,14 +28,16 @@
 #include "nverror.h"
 #include "vgpu/rpc.h"
 #include "gpu/fsp/kern_fsp.h"
-#include "fsp/fsp_nvdm_format.h"
+#include "nvdm_format.h"
+#include "kernel/gpu/bus/kern_bus.h"
+#include "kernel/gpu/mc/kernel_mc.h"
 
 #include "published/hopper/gh100/hwproject.h"
 #include "published/hopper/gh100/dev_gc6_island.h"
 #include "published/hopper/gh100/dev_gc6_island_addendum.h"
 #include "published/hopper/gh100/dev_pmc.h"
 #include "published/hopper/gh100/dev_xtl_ep_pcfg_gpu.h"
-#include "published/hopper/gh100/pri_nv_xal_ep.h"
+#include "published/hopper/gh100/dev_nv_xal_ep_zb.h"
 #include "published/hopper/gh100/dev_vm.h"
 #include "published/hopper/gh100/dev_xtl_ep_pri.h"
 
@@ -133,6 +135,13 @@ gpuGetIdInfo_GH100
         return;
     }
 
+    pGpu->idInfo.PCIProgrammingInterface =
+        GPU_DRF_VAL(_EP_PCFG_GPU, _REVISION_ID_AND_CLASSCODE, _PGM_INTERFACE, data);
+    pGpu->idInfo.PCISubClass =
+        GPU_DRF_VAL(_EP_PCFG_GPU, _REVISION_ID_AND_CLASSCODE, _SUB_CLASSCODE, data);
+    pGpu->idInfo.PCIBaseClass =
+        GPU_DRF_VAL(_EP_PCFG_GPU, _REVISION_ID_AND_CLASSCODE, _BASE_CLASSCODE, data);
+
     // we only need the FIB and MASK values
     pGpu->idInfo.PCIRevisionID = (data & ~GPU_DRF_SHIFTMASK(NV_EP_PCFG_GPU_REVISION_ID_AND_CLASSCODE_PGM_INTERFACE)
                                        & ~GPU_DRF_SHIFTMASK(NV_EP_PCFG_GPU_REVISION_ID_AND_CLASSCODE_SUB_CLASSCODE)
@@ -154,21 +163,6 @@ gpuGetIdInfo_GH100
     // For universal GPU use unlatched value
     pGpu->idInfo.PCIDeviceID = deviceId;
 
-}
-
-/*!
- * @brief Returns the physical address width for the given @ref NV_ADDRESS_SPACE
- */
-NvU32 gpuGetPhysAddrWidth_GH100
-(
-    OBJGPU          *pGpu,
-    NV_ADDRESS_SPACE addrSp
-)
-{
-    // Currently this function supports only sysmem addresses
-    NV_ASSERT_OR_RETURN(ADDR_SYSMEM == addrSp, 0);
-
-    return NV_CHIP_EXTENDED_SYSTEM_PHYSICAL_ADDRESS_BITS;
 }
 
 /**
@@ -197,6 +191,22 @@ NvBool gpuIsAtsSupportedWithSmcMemPartitioning_GH100(OBJGPU *pGpu)
     }
 
     return NV_FALSE;
+}
+
+NvBool
+gpuIsValueSecFault_GH100
+(
+    OBJGPU *pGpu,
+    NvU32   value
+)
+{
+    //
+    // SEC_FAULT possibly detected, confirm by reading NV_PMC_BOOT_0
+    // Read BOOT_0 using the direct OS reg read call so we don't recurse
+    // on an actual sec fault
+    // 
+    return (value == NV_XAL_EP_ZB_SCPM_PRI_DUMMY_DATA_PATTERN_INIT) &&
+            (osGpuReadReg032(pGpu, NV_PMC0_PRI_BASE + NV_PMC_ZB_BOOT_0) == NV_XAL_EP_ZB_SCPM_PRI_DUMMY_DATA_PATTERN_INIT);
 }
 
 /*!
@@ -267,7 +277,7 @@ gpuHandleSecFault_GH100
     // handleGpuLost first to setGpuDisconnectedProperties so that another reg read does not
     // happen when the notifier is sent below.
     //
-    osHandleGpuLost(pGpu);
+    osHandleGpuLost(pGpu, NV_FALSE);
 
     //
     // Send SEC_FAULT notification. This should tells any MODS test testing for this
@@ -296,36 +306,66 @@ gpuHandleSanityCheckRegReadError_GH100
     NvU32 value
 )
 {
-    // SEC_FAULT possibly detected, confirm by reading NV_PMC_BOOT_0
-    if ((value == NV_XAL_EP_SCPM_PRI_DUMMY_DATA_PATTERN_INIT) &&
-        (osGpuReadReg032(pGpu, NV_PMC_BOOT_0) == NV_XAL_EP_SCPM_PRI_DUMMY_DATA_PATTERN_INIT))
+    if (gpuIsValueSecFault_HAL(pGpu, value))
     {
         gpuHandleSecFault_HAL(pGpu);
     }
     else
     {
         NvU32 intr = ~0U;
+        NvU32 xalIntrReg = NV_XAL_BASE_ADDRESS + NV_XAL_EP_ZB_INTR_0;
         {
             //
             // Read the interrupt status using the direct OS reg read call so we don't recurs
             // if we happen to see GPU_READ_PRI_ERROR_CODE there as well (bug 799876)
             //
-            intr = osGpuReadReg032(pGpu, NV_XAL_EP_INTR_0);
+            intr = osGpuReadReg032(pGpu, xalIntrReg);
         }
 
 
         // To be sure, filter this down further by checking the related pri interrupts:
-        if (FLD_TEST_DRF(_XAL_EP, _INTR_0, _PRI_FECSERR, _PENDING, intr) ||
-            FLD_TEST_DRF(_XAL_EP, _INTR_0, _PRI_REQ_TIMEOUT, _PENDING, intr) ||
-            FLD_TEST_DRF(_XAL_EP, _INTR_0, _PRI_RSP_TIMEOUT, _PENDING, intr))
+        if (FLD_TEST_DRF(_XAL_EP_ZB, _INTR_0, _PRI_FECSERR, _PENDING, intr) ||
+            FLD_TEST_DRF(_XAL_EP_ZB, _INTR_0, _PRI_REQ_TIMEOUT, _PENDING, intr) ||
+            FLD_TEST_DRF(_XAL_EP_ZB, _INTR_0, _PRI_RSP_TIMEOUT, _PENDING, intr))
         {
+            //
+            // Rate-limit identical prints: allow first 2 per 1-second window,
+            // suppress the rest, and emit a summary when the message changes
+            // or the window expires (Bug 6265510).
+            //
+            NvU64 nowNs = osGetMonotonicTimeNs();
+            NvBool bSame = (addr == pGpu->priReadErrLastAddr) &&
+                           (value == pGpu->priReadErrLastValue);
+
+            if (!bSame || (nowNs - pGpu->priReadErrTimeNs) >= NSEC_PER_SEC)
+            {
+                if (pGpu->priReadErrCount > 2)
+                {
+                    NV_PRINTF(LEVEL_ERROR,
+                              "Possible bad register read: addr: 0x%x,  regvalue: 0x%x  suppressed %u times\n",
+                              pGpu->priReadErrLastAddr,
+                              pGpu->priReadErrLastValue,
+                              pGpu->priReadErrCount - 2);
+                }
+
+                pGpu->priReadErrTimeNs   = nowNs;
+                pGpu->priReadErrLastAddr  = addr;
+                pGpu->priReadErrLastValue = value;
+                pGpu->priReadErrCount     = 0;
+            }
+
+            if (++pGpu->priReadErrCount > 2)
+                return;
+
 #if NV_PRINTF_STRINGS_ALLOWED
-            const char *errorString = "Unknown SYS_PRI_ERROR_CODE";
-            gpuGetSanityCheckRegReadError_HAL(pGpu, value,
-                                              &errorString);
-            NV_PRINTF(LEVEL_ERROR,
-                      "Possible bad register read: addr: 0x%x,  regvalue: 0x%x,  error code: %s\n",
-                      addr, value, errorString);
+            {
+                const char *errorString = "Unknown SYS_PRI_ERROR_CODE";
+                gpuGetSanityCheckRegReadError_HAL(pGpu, value,
+                                                  &errorString);
+                NV_PRINTF(LEVEL_ERROR,
+                          "Possible bad register read: addr: 0x%x,  regvalue: 0x%x,  error code: %s\n",
+                          addr, value, errorString);
+            }
 #else // NV_PRINTF_STRINGS_ALLOWED
             NV_PRINTF(LEVEL_ERROR,
                       "Possible bad register read: addr: 0x%x,  regvalue: 0x%x\n",
@@ -372,6 +412,7 @@ static const GPUCHILDPRESENT gpuChildrenPresent_GH100[] =
     GPU_CHILD_PRESENT(OBJTMR, 1),
     GPU_CHILD_PRESENT(KernelMIGManager, 1),
     GPU_CHILD_PRESENT(KernelGraphicsManager, 1),
+    GPU_CHILD_PRESENT(KernelVbios, 1),
     GPU_CHILD_PRESENT(KernelRc, 1),
     GPU_CHILD_PRESENT(Intr, 1),
     GPU_CHILD_PRESENT(NvDebugDump, 1),
@@ -396,6 +437,7 @@ static const GPUCHILDPRESENT gpuChildrenPresent_GH100[] =
     GPU_CHILD_PRESENT(Spdm, 1),
     GPU_CHILD_PRESENT(ConfidentialCompute, 1),
     GPU_CHILD_PRESENT(KernelFsp, 1),
+    GPU_CHILD_PRESENT(OBJGRIDDISPLAYLESS, 1),
     GPU_CHILD_PRESENT(KernelGsp, 1),
     GPU_CHILD_PRESENT(KernelSec2, 1),
     GPU_CHILD_PRESENT(KernelCcu, 1),
@@ -575,6 +617,7 @@ typedef struct
 #define NVDM_PRC_PPCIE_NUM_BYTES            0x02
 #define NVDM_PRC_PPCIE_KNOB_ID              0x2D
 
+
 /*!
  * @brief Check if protected pcie is actually supported in firmware
  *
@@ -597,7 +640,7 @@ gpuIsProtectedPcieSupportedInFirmware_GH100
     prcKnobReadPayload.numBytes     = NVDM_PRC_PPCIE_NUM_BYTES;
     prcKnobReadPayload.knobId       = NVDM_PRC_PPCIE_KNOB_ID;
 
-   // This function returns an error code in case we read an invalid knob id
+    // This function returns an error code in case we read an invalid knob id
     status = kfspSendAndReadMessage(pGpu, pKernelFsp,
                                     (NvU8*)&prcKnobReadPayload,
                                     sizeof(NVDM_PAYLOAD_PRC_OBJECT_READ),
@@ -628,4 +671,36 @@ gpuIsGspToBootInInstInSysMode_GH100
 {
 
     return NV_FALSE;
+}
+
+/*!
+ *  @brief Get XTL base address
+ *
+ *  @param[in]  pGpu    GPU object pointer
+ *
+ *  @return NV_XTL_BASE_ADDRESS
+ */
+NvU32
+gpuGetXtlBaseAddr_GH100
+(
+    OBJGPU *pGpu
+)
+{
+    return NV_XTL_BASE_ADDRESS;
+}
+
+/*!
+ *  @brief Get FUSE base address
+ *
+ *  @param[in]  pGpu    GPU object pointer
+ *
+ *  @return NV_FUSE0_PRI_BASE
+ */
+NvU32
+gpuGetPrimaryFuseBaseAddr_GH100
+(
+    OBJGPU *pGpu
+)
+{
+    return NV_FUSE0_PRI_BASE;
 }

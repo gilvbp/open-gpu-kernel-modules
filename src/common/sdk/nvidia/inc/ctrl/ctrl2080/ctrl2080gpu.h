@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2006-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2006-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -43,12 +43,14 @@
 #define NV_GRID_LICENSE_FEATURE_VIRTUAL_WORKSTATION_EDITION "Quadro-Virtual-DWS,5.0;GRID-Virtual-WS,2.0;GRID-Virtual-WS-Ext,2.0"
 #define NV_GRID_LICENSE_FEATURE_GAMING_EDITION              "GRID-vGaming,8.0"
 #define NV_GRID_LICENSE_FEATURE_COMPUTE_EDITION             "NVIDIA-vComputeServer,9.0"
+#define NV_GRID_LICENSE_FEATURE_VGAMEDEV_EDITION            "NVIDIA-vGameDev,21.0"
 
-#define NV_GRID_LICENSED_PRODUCT_VWS     "NVIDIA RTX Virtual Workstation"
-#define NV_GRID_LICENSED_PRODUCT_GAMING  "NVIDIA Cloud Gaming"
-#define NV_GRID_LICENSED_PRODUCT_VPC     "NVIDIA Virtual PC"
-#define NV_GRID_LICENSED_PRODUCT_VAPPS   "NVIDIA Virtual Applications"
-#define NV_GRID_LICENSED_PRODUCT_COMPUTE "NVIDIA Virtual Compute Server"
+#define NV_GRID_LICENSED_PRODUCT_VWS                "NVIDIA RTX Virtual Workstation"
+#define NV_GRID_LICENSED_PRODUCT_GAMING             "NVIDIA Cloud Gaming"
+#define NV_GRID_LICENSED_PRODUCT_VPC                "NVIDIA Virtual PC"
+#define NV_GRID_LICENSED_PRODUCT_VAPPS              "NVIDIA Virtual Applications"
+#define NV_GRID_LICENSED_PRODUCT_VGPU_FOR_COMPUTE   "NVIDIA vGPU for Compute"
+#define NV_GRID_LICENSED_PRODUCT_VGAMEDEV           "NVIDIA RTX Virtual Game Dev"
 
 
 
@@ -64,169 +66,209 @@ typedef NVXXXX_CTRL_XXX_INFO NV2080_CTRL_GPU_INFO;
 
 
 
-#define NV2080_CTRL_GPU_INFO_INDEX_ECID_LO32                           (0x00000001U)
-#define NV2080_CTRL_GPU_INFO_INDEX_ECID_HI32                           (0x00000002U)
-#define NV2080_CTRL_GPU_INFO_INDEX_MINOR_REVISION_EXT                  (0x00000004U)
+#define NV2080_CTRL_GPU_INFO_INDEX_ECID_LO32                                      (0x00000001U)
+#define NV2080_CTRL_GPU_INFO_INDEX_ECID_HI32                                      (0x00000002U)
+#define NV2080_CTRL_GPU_INFO_INDEX_MINOR_REVISION_EXT                             (0x00000004U)
 
 
-#define NV2080_CTRL_GPU_INFO_INDEX_NETLIST_REV0                        (0x00000012U)
-#define NV2080_CTRL_GPU_INFO_INDEX_NETLIST_REV1                        (0x00000013U)
+#define NV2080_CTRL_GPU_INFO_INDEX_NETLIST_REV0                                   (0x00000012U)
+#define NV2080_CTRL_GPU_INFO_INDEX_NETLIST_REV1                                   (0x00000013U)
 
 
-#define NV2080_CTRL_GPU_INFO_INDEX_ECID_EXTENDED                       (0x0000001bU)
-#define NV2080_CTRL_GPU_INFO_INDEX_SYSMEM_ACCESS                       (0x0000001fU)
+#define NV2080_CTRL_GPU_INFO_INDEX_ECID_EXTENDED                                  (0x0000001bU)
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_UPTIME                                     (0x0000001cU)
+#define NV2080_CTRL_GPU_INFO_INDEX_SYSMEM_ACCESS                                  (0x0000001fU)
 
 
-#define NV2080_CTRL_GPU_INFO_INDEX_GEMINI_BOARD                        (0x00000022U)
+#define NV2080_CTRL_GPU_INFO_INDEX_GEMINI_BOARD                                   (0x00000022U)
 
 
-#define NV2080_CTRL_GPU_INFO_INDEX_SURPRISE_REMOVAL_POSSIBLE           (0x00000025U)
-#define NV2080_CTRL_GPU_INFO_INDEX_GLOBAL_POISON_FUSE_ENABLED          (0x00000027U)
-#define NV2080_CTRL_GPU_INFO_INDEX_NVSWITCH_PROXY_DETECTED             (0x00000028U)
-#define NV2080_CTRL_GPU_INFO_INDEX_GPU_SR_SUPPORT                      (0x00000029U)
-#define NV2080_CTRL_GPU_INFO_INDEX_GPU_SMC_MODE                        (0x0000002aU)
-#define NV2080_CTRL_GPU_INFO_INDEX_SPLIT_VAS_MGMT_SERVER_CLIENT_RM     (0x0000002bU)
-#define NV2080_CTRL_GPU_INFO_INDEX_GPU_SM_VERSION                      (0x0000002cU)
-#define NV2080_CTRL_GPU_INFO_INDEX_GPU_FLA_CAPABILITY                  (0x0000002dU)
+#define NV2080_CTRL_GPU_INFO_INDEX_SURPRISE_REMOVAL_POSSIBLE                      (0x00000025U)
+#define NV2080_CTRL_GPU_INFO_INDEX_GLOBAL_POISON_FUSE_ENABLED                     (0x00000027U)
+#define NV2080_CTRL_GPU_INFO_INDEX_NVSWITCH_PROXY_DETECTED                        (0x00000028U)
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_SR_SUPPORT                                 (0x00000029U)
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_SMC_MODE                                   (0x0000002aU)
+#define NV2080_CTRL_GPU_INFO_INDEX_SPLIT_VAS_MGMT_SERVER_CLIENT_RM                (0x0000002bU)
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_SM_VERSION                                 (0x0000002cU)
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_FLA_CAPABILITY                             (0x0000002dU)
 
 
-#define NV2080_CTRL_GPU_INFO_INDEX_PER_RUNLIST_CHANNEL_RAM             (0x0000002fU)
-#define NV2080_CTRL_GPU_INFO_INDEX_GPU_ATS_CAPABILITY                  (0x00000030U)
-#define NV2080_CTRL_GPU_INFO_INDEX_NVENC_STATS_REPORTING_STATE         (0x00000031U)
+#define NV2080_CTRL_GPU_INFO_INDEX_PER_RUNLIST_CHANNEL_RAM                        (0x0000002fU)
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_ATS_CAPABILITY                             (0x00000030U)
+#define NV2080_CTRL_GPU_INFO_INDEX_NVENC_STATS_REPORTING_STATE                    (0x00000031U)
 
 
-#define NV2080_CTRL_GPU_INFO_INDEX_4K_PAGE_ISOLATION_REQUIRED          (0x00000033U)
-#define NV2080_CTRL_GPU_INFO_INDEX_DISPLAY_ENABLED                     (0x00000034U)
-#define NV2080_CTRL_GPU_INFO_INDEX_MOBILE_CONFIG_ENABLED               (0x00000035U)
-#define NV2080_CTRL_GPU_INFO_INDEX_GPU_PROFILING_CAPABILITY            (0x00000036U)
-#define NV2080_CTRL_GPU_INFO_INDEX_GPU_DEBUGGING_CAPABILITY            (0x00000037U)
+#define NV2080_CTRL_GPU_INFO_INDEX_DISPLAY_ENABLED                                (0x00000034U)
+#define NV2080_CTRL_GPU_INFO_INDEX_MOBILE_CONFIG_ENABLED                          (0x00000035U)
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_PROFILING_CAPABILITY                       (0x00000036U)
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_DEBUGGING_CAPABILITY                       (0x00000037U)
 
 
-#define NV2080_CTRL_GPU_INFO_INDEX_GPU_LOCAL_EGM_CAPABILITY            (0x0000003aU)
-#define NV2080_CTRL_GPU_INFO_INDEX_GPU_SELF_HOSTED_CAPABILITY          (0x0000003bU)
-#define NV2080_CTRL_GPU_INFO_INDEX_CMP_SKU                             (0x0000003cU)
-#define NV2080_CTRL_GPU_INFO_INDEX_DMABUF_CAPABILITY                   (0x0000003dU)
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_LOCAL_EGM_CAPABILITY                       (0x0000003aU)
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_SELF_HOSTED_CAPABILITY                     (0x0000003bU)
+#define NV2080_CTRL_GPU_INFO_INDEX_CMP_SKU                                        (0x0000003cU)
+#define NV2080_CTRL_GPU_INFO_INDEX_DMABUF_CAPABILITY                              (0x0000003dU)
 
 
-#define NV2080_CTRL_GPU_INFO_INDEX_IS_RESETLESS_MIG_SUPPORTED          (0x0000003fU)
+#define NV2080_CTRL_GPU_INFO_INDEX_IS_RESETLESS_MIG_SUPPORTED                     (0x0000003fU)
 
 
-#define NV2080_CTRL_GPU_INFO_INDEX_IS_LOCALIZATION_SUPPORTED           (0x00000041U)
+#define NV2080_CTRL_GPU_INFO_INDEX_IS_LOCALIZATION_SUPPORTED                      (0x00000041U)
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_NON_PASID_ATS_CAPABILITY                   (0x00000042U)
 
-#define NV2080_CTRL_GPU_INFO_MAX_LIST_SIZE                             (0x00000042U)
-#define NV2080_CTRL_GPU_INFO_INDEX_GROUP_ID                30:24
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_FLA_SYSMEM_CAPABILITY                      (0x00000043U)
+
+
+#define NV2080_CTRL_GPU_INFO_INDEX_COHERENT_GPU_MEMORY_MODE                       (0x00000044U)
+
+#define NV2080_CTRL_GPU_INFO_INDEX_COMPR_BIT_BACKING_COPY_TYPE                    (0x00000045U)
+
+#define NV2080_CTRL_GPU_INFO_INDEX_CPU_COHERENT_CACHING_GPU_MEMORY_CAPABILITY     (0x00000046U)
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_COHERENT_CACHING_CPU_MEMORY_CAPABILITY     (0x00000047U)
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_CXL_DEVICE                                 (0x00000048U)
+
+#define NV2080_CTRL_GPU_INFO_MAX_LIST_SIZE                                        (0x00000049U)
+
+#define NV2080_CTRL_GPU_INFO_INDEX_TYPE                    30:28
+#define NV2080_CTRL_GPU_INFO_INDEX_TYPE_SPECIFIC_ID        27:24
 #define NV2080_CTRL_GPU_INFO_INDEX_RESERVED                31:31
 
 /* valid minor revision extended values */
-#define NV2080_CTRL_GPU_INFO_MINOR_REVISION_EXT_NONE                   (0x00000000U)
-#define NV2080_CTRL_GPU_INFO_MINOR_REVISION_EXT_P                      (0x00000001U)
-#define NV2080_CTRL_GPU_INFO_MINOR_REVISION_EXT_V                      (0x00000002U)
-#define NV2080_CTRL_GPU_INFO_MINOR_REVISION_EXT_PV                     (0x00000003U)
+#define NV2080_CTRL_GPU_INFO_MINOR_REVISION_EXT_NONE                              (0x00000000U)
+#define NV2080_CTRL_GPU_INFO_MINOR_REVISION_EXT_P                                 (0x00000001U)
+#define NV2080_CTRL_GPU_INFO_MINOR_REVISION_EXT_V                                 (0x00000002U)
+#define NV2080_CTRL_GPU_INFO_MINOR_REVISION_EXT_PV                                (0x00000003U)
 
 
 
 /* valid system memory access capability values */
-#define NV2080_CTRL_GPU_INFO_SYSMEM_ACCESS_NO                          (0x00000000U)
-#define NV2080_CTRL_GPU_INFO_SYSMEM_ACCESS_YES                         (0x00000001U)
+#define NV2080_CTRL_GPU_INFO_SYSMEM_ACCESS_NO                                     (0x00000000U)
+#define NV2080_CTRL_GPU_INFO_SYSMEM_ACCESS_YES                                    (0x00000001U)
 
 
 
 /* valid gemini board values */
-#define NV2080_CTRL_GPU_INFO_INDEX_GEMINI_BOARD_NO                     (0x00000000U)
-#define NV2080_CTRL_GPU_INFO_INDEX_GEMINI_BOARD_YES                    (0x00000001U)
+#define NV2080_CTRL_GPU_INFO_INDEX_GEMINI_BOARD_NO                                (0x00000000U)
+#define NV2080_CTRL_GPU_INFO_INDEX_GEMINI_BOARD_YES                               (0x00000001U)
 
 /* valid surprise removal values */
-#define NV2080_CTRL_GPU_INFO_INDEX_SURPRISE_REMOVAL_POSSIBLE_NO        (0x00000000U)
-#define NV2080_CTRL_GPU_INFO_INDEX_SURPRISE_REMOVAL_POSSIBLE_YES       (0x00000001U)
+#define NV2080_CTRL_GPU_INFO_INDEX_SURPRISE_REMOVAL_POSSIBLE_NO                   (0x00000000U)
+#define NV2080_CTRL_GPU_INFO_INDEX_SURPRISE_REMOVAL_POSSIBLE_YES                  (0x00000001U)
 
 /* valid poison fuse capability values */
-#define NV2080_CTRL_GPU_INFO_INDEX_GLOBAL_POISON_FUSE_ENABLED_NO       (0x00000000U)
-#define NV2080_CTRL_GPU_INFO_INDEX_GLOBAL_POISON_FUSE_ENABLED_YES      (0x00000001U)
+#define NV2080_CTRL_GPU_INFO_INDEX_GLOBAL_POISON_FUSE_ENABLED_NO                  (0x00000000U)
+#define NV2080_CTRL_GPU_INFO_INDEX_GLOBAL_POISON_FUSE_ENABLED_YES                 (0x00000001U)
 
 /* valid nvswitch proxy detected values */
-#define NV2080_CTRL_GPU_INFO_NVSWITCH_PROXY_DETECTED_NO                (0x00000000U)
-#define NV2080_CTRL_GPU_INFO_NVSWITCH_PROXY_DETECTED_YES               (0x00000001U)
+#define NV2080_CTRL_GPU_INFO_NVSWITCH_PROXY_DETECTED_NO                           (0x00000000U)
+#define NV2080_CTRL_GPU_INFO_NVSWITCH_PROXY_DETECTED_YES                          (0x00000001U)
 
 /* valid NVSR GPU support info values */
-#define NV2080_CTRL_GPU_INFO_INDEX_GPU_SR_SUPPORT_NO                   (0x00000000U)
-#define NV2080_CTRL_GPU_INFO_INDEX_GPU_SR_SUPPORT_YES                  (0x00000001U)
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_SR_SUPPORT_NO                              (0x00000000U)
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_SR_SUPPORT_YES                             (0x00000001U)
 
 /* valid SMC mode values */
-#define NV2080_CTRL_GPU_INFO_GPU_SMC_MODE_UNSUPPORTED                  (0x00000000U)
-#define NV2080_CTRL_GPU_INFO_GPU_SMC_MODE_ENABLED                      (0x00000001U)
-#define NV2080_CTRL_GPU_INFO_GPU_SMC_MODE_DISABLED                     (0x00000002U)
-#define NV2080_CTRL_GPU_INFO_GPU_SMC_MODE_ENABLE_PENDING               (0x00000003U)
-#define NV2080_CTRL_GPU_INFO_GPU_SMC_MODE_DISABLE_PENDING              (0x00000004U)
+#define NV2080_CTRL_GPU_INFO_GPU_SMC_MODE_UNSUPPORTED                             (0x00000000U)
+#define NV2080_CTRL_GPU_INFO_GPU_SMC_MODE_ENABLED                                 (0x00000001U)
+#define NV2080_CTRL_GPU_INFO_GPU_SMC_MODE_DISABLED                                (0x00000002U)
+#define NV2080_CTRL_GPU_INFO_GPU_SMC_MODE_ENABLE_PENDING                          (0x00000003U)
+#define NV2080_CTRL_GPU_INFO_GPU_SMC_MODE_DISABLE_PENDING                         (0x00000004U)
 
 /* valid split VAS mode values */
-#define NV2080_CTRL_GPU_INFO_SPLIT_VAS_MGMT_SERVER_CLIENT_RM_NO        (0x00000000U)
-#define NV2080_CTRL_GPU_INFO_SPLIT_VAS_MGMT_SERVER_CLIENT_RM_YES       (0x00000001U)
+#define NV2080_CTRL_GPU_INFO_SPLIT_VAS_MGMT_SERVER_CLIENT_RM_NO                   (0x00000000U)
+#define NV2080_CTRL_GPU_INFO_SPLIT_VAS_MGMT_SERVER_CLIENT_RM_YES                  (0x00000001U)
 
 /* valid grid capability values */
-#define NV2080_CTRL_GPU_INFO_INDEX_GPU_FLA_CAPABILITY_NO               (0x00000000U)
-#define NV2080_CTRL_GPU_INFO_INDEX_GPU_FLA_CAPABILITY_YES              (0x00000001U)
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_FLA_CAPABILITY_NO                          (0x00000000U)
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_FLA_CAPABILITY_YES                         (0x00000001U)
 
 /* valid per runlist channel ram capability values */
-#define NV2080_CTRL_GPU_INFO_INDEX_PER_RUNLIST_CHANNEL_RAM_DISABLED    (0x00000000U)
-#define NV2080_CTRL_GPU_INFO_INDEX_PER_RUNLIST_CHANNEL_RAM_ENABLED     (0x00000001U)
+#define NV2080_CTRL_GPU_INFO_INDEX_PER_RUNLIST_CHANNEL_RAM_DISABLED               (0x00000000U)
+#define NV2080_CTRL_GPU_INFO_INDEX_PER_RUNLIST_CHANNEL_RAM_ENABLED                (0x00000001U)
 
 /* valid ATS capability values */
-#define NV2080_CTRL_GPU_INFO_INDEX_GPU_ATS_CAPABILITY_NO               (0x00000000U)
-#define NV2080_CTRL_GPU_INFO_INDEX_GPU_ATS_CAPABILITY_YES              (0x00000001U)
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_ATS_CAPABILITY_NO                          (0x00000000U)
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_ATS_CAPABILITY_YES                         (0x00000001U)
 
 /* valid Nvenc Session Stats reporting state values */
-#define NV2080_CTRL_GPU_INFO_NVENC_STATS_REPORTING_STATE_DISABLED      (0x00000000U)
-#define NV2080_CTRL_GPU_INFO_NVENC_STATS_REPORTING_STATE_ENABLED       (0x00000001U)
-#define NV2080_CTRL_GPU_INFO_NVENC_STATS_REPORTING_STATE_NOT_SUPPORTED (0x00000002U)
-
-/* valid 4K PAGE isolation requirement values */
-#define NV2080_CTRL_GPU_INFO_INDEX_4K_PAGE_ISOLATION_REQUIRED_NO       (0x00000000U)
-#define NV2080_CTRL_GPU_INFO_INDEX_4K_PAGE_ISOLATION_REQUIRED_YES      (0x00000001U)
+#define NV2080_CTRL_GPU_INFO_NVENC_STATS_REPORTING_STATE_DISABLED                 (0x00000000U)
+#define NV2080_CTRL_GPU_INFO_NVENC_STATS_REPORTING_STATE_ENABLED                  (0x00000001U)
+#define NV2080_CTRL_GPU_INFO_NVENC_STATS_REPORTING_STATE_NOT_SUPPORTED            (0x00000002U)
 
 /* valid display enabled values */
-#define NV2080_CTRL_GPU_INFO_DISPLAY_ENABLED_NO                        (0x00000000U)
-#define NV2080_CTRL_GPU_INFO_DISPLAY_ENABLED_YES                       (0x00000001U)
+#define NV2080_CTRL_GPU_INFO_DISPLAY_ENABLED_NO                                   (0x00000000U)
+#define NV2080_CTRL_GPU_INFO_DISPLAY_ENABLED_YES                                  (0x00000001U)
 
 /* valid mobile config enabled values */
-#define NV2080_CTRL_GPU_INFO_INDEX_MOBILE_CONFIG_ENABLED_NO            (0x00000000U)
-#define NV2080_CTRL_GPU_INFO_INDEX_MOBILE_CONFIG_ENABLED_YES           (0x00000001U)
+#define NV2080_CTRL_GPU_INFO_INDEX_MOBILE_CONFIG_ENABLED_NO                       (0x00000000U)
+#define NV2080_CTRL_GPU_INFO_INDEX_MOBILE_CONFIG_ENABLED_YES                      (0x00000001U)
 
 
 /* valid profiling capability values */
-#define NV2080_CTRL_GPU_INFO_INDEX_GPU_PROFILING_CAPABILITY_DISABLED   (0x00000000U)
-#define NV2080_CTRL_GPU_INFO_INDEX_GPU_PROFILING_CAPABILITY_ENABLED    (0x00000001U)
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_PROFILING_CAPABILITY_DISABLED              (0x00000000U)
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_PROFILING_CAPABILITY_ENABLED               (0x00000001U)
 
 /* valid debugging capability values */
-#define NV2080_CTRL_GPU_INFO_INDEX_GPU_DEBUGGING_CAPABILITY_DISABLED   (0x00000000U)
-#define NV2080_CTRL_GPU_INFO_INDEX_GPU_DEBUGGING_CAPABILITY_ENABLED    (0x00000001U)
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_DEBUGGING_CAPABILITY_DISABLED              (0x00000000U)
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_DEBUGGING_CAPABILITY_ENABLED               (0x00000001U)
 
 
 
 /* valid local EGM supported values */
-#define NV2080_CTRL_GPU_INFO_INDEX_GPU_LOCAL_EGM_CAPABILITY_NO         (0x00000000U)
-#define NV2080_CTRL_GPU_INFO_INDEX_GPU_LOCAL_EGM_CAPABILITY_YES        (0x00000001U)
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_LOCAL_EGM_CAPABILITY_NO                    (0x00000000U)
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_LOCAL_EGM_CAPABILITY_YES                   (0x00000001U)
 #define NV2080_CTRL_GPU_INFO_INDEX_GPU_LOCAL_EGM_PEERID                          31:1
 
 /* valid self hosted values */
-#define NV2080_CTRL_GPU_INFO_INDEX_GPU_SELF_HOSTED_CAPABILITY_NO       (0x00000000U)
-#define NV2080_CTRL_GPU_INFO_INDEX_GPU_SELF_HOSTED_CAPABILITY_YES      (0x00000001U)
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_SELF_HOSTED_CAPABILITY_NO                  (0x00000000U)
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_SELF_HOSTED_CAPABILITY_YES                 (0x00000001U)
 
 /* valid CMP (Crypto Mining Processor) SKU values */
-#define NV2080_CTRL_GPU_INFO_INDEX_CMP_SKU_NO                          (0x00000000U)
-#define NV2080_CTRL_GPU_INFO_INDEX_CMP_SKU_YES                         (0x00000001U)
+#define NV2080_CTRL_GPU_INFO_INDEX_CMP_SKU_NO                                     (0x00000000U)
+#define NV2080_CTRL_GPU_INFO_INDEX_CMP_SKU_YES                                    (0x00000001U)
 
 
 /* valid dma-buf suport values */
-#define NV2080_CTRL_GPU_INFO_INDEX_DMABUF_CAPABILITY_NO                (0x00000000U)
-#define NV2080_CTRL_GPU_INFO_INDEX_DMABUF_CAPABILITY_YES               (0x00000001U)
+#define NV2080_CTRL_GPU_INFO_INDEX_DMABUF_CAPABILITY_NO                           (0x00000000U)
+#define NV2080_CTRL_GPU_INFO_INDEX_DMABUF_CAPABILITY_YES                          (0x00000001U)
 
 /* valid resetless MIG device supported values */
-#define NV2080_CTRL_GPU_INFO_INDEX_IS_RESETLESS_MIG_SUPPORTED_NO       (0x00000000U)
-#define NV2080_CTRL_GPU_INFO_INDEX_IS_RESETLESS_MIG_SUPPORTED_YES      (0x00000001U)
+#define NV2080_CTRL_GPU_INFO_INDEX_IS_RESETLESS_MIG_SUPPORTED_NO                  (0x00000000U)
+#define NV2080_CTRL_GPU_INFO_INDEX_IS_RESETLESS_MIG_SUPPORTED_YES                 (0x00000001U)
 
 /* valid localization supported values */
-#define NV2080_CTRL_GPU_INFO_INDEX_IS_LOCALIZATION_SUPPORTED_NO        (0x00000000U)
-#define NV2080_CTRL_GPU_INFO_INDEX_IS_LOCALIZATION_SUPPORTED_YES       (0x00000001U)
+#define NV2080_CTRL_GPU_INFO_INDEX_IS_LOCALIZATION_SUPPORTED_NO                   (0x00000000U)
+#define NV2080_CTRL_GPU_INFO_INDEX_IS_LOCALIZATION_SUPPORTED_YES                  (0x00000001U)
+
+/* valid Non-PASID ATS capability values */
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_NON_PASID_ATS_CAPABILITY_NO                (0x00000000U)
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_NON_PASID_ATS_CAPABILITY_YES               (0x00000001U)
+
+/* valid fla sysmem capability values */
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_FLA_SYSMEM_CAPABILITY_NO                   (0x00000000U)
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_FLA_SYSMEM_CAPABILITY_YES                  (0x00000001U)
+
+
+
+/* valid coherent GPU memory mode capability values */
+#define NV2080_CTRL_GPU_INFO_INDEX_COHERENT_GPU_MEMORY_MODE_NONE                  (0x00000000U)
+#define NV2080_CTRL_GPU_INFO_INDEX_COHERENT_GPU_MEMORY_MODE_NUMA                  (0x00000001U)
+#define NV2080_CTRL_GPU_INFO_INDEX_COHERENT_GPU_MEMORY_MODE_DRIVER                (0x00000002U)
+
+/* valid compression bit backing copy type values */
+#define NV2080_CTRL_GPU_INFO_INDEX_COMP_BIT_BACKING_COPY_TYPE_PHYSICAL            (0x00000000U)
+#define NV2080_CTRL_GPU_INFO_INDEX_COMP_BIT_BACKING_COPY_TYPE_VIRTUAL             (0x00000001U)
+
+#define NV2080_CTRL_GPU_INFO_INDEX_CPU_COHERENT_CACHING_GPU_MEMORY_CAPABILITY_NO  (0x00000000U)
+#define NV2080_CTRL_GPU_INFO_INDEX_CPU_COHERENT_CACHING_GPU_MEMORY_CAPABILITY_YES (0x00000001U)
+
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_COHERENT_CACHING_CPU_MEMORY_CAPABILITY_NO  (0x00000000U)
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_COHERENT_CACHING_CPU_MEMORY_CAPABILITY_YES (0x00000001U)
+
+/* valid CXL device values */
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_CXL_DEVICE_NO                              (0x00000000U)
+#define NV2080_CTRL_GPU_INFO_INDEX_GPU_CXL_DEVICE_YES                             (0x00000001U)
+
 
 /*
  * NV2080_CTRL_CMD_GPU_GET_INFO
@@ -251,7 +293,7 @@ typedef NVXXXX_CTRL_XXX_INFO NV2080_CTRL_GPU_INFO;
  *   NV_ERR_NOT_SUPPORTED
  *   NV_ERR_OPERATING_SYSTEM
  */
-#define NV2080_CTRL_CMD_GPU_GET_INFO                                   (0x20800101U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_GPU_INTERFACE_ID << 8) | NV2080_CTRL_GPU_GET_INFO_PARAMS_MESSAGE_ID" */
+#define NV2080_CTRL_CMD_GPU_GET_INFO                                              (0x20800101U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_GPU_INTERFACE_ID << 8) | NV2080_CTRL_GPU_GET_INFO_PARAMS_MESSAGE_ID" */
 
 #define NV2080_CTRL_GPU_GET_INFO_PARAMS_MESSAGE_ID (0x1U)
 
@@ -272,16 +314,10 @@ typedef struct NV2080_CTRL_GPU_GET_INFO_V2_PARAMS {
 /*
  * NV2080_CTRL_CMD_GPU_GET_NAME_STRING
  *
- * This command returns the name of the GPU in string form in either ASCII
- * or UNICODE format.
+ * This command returns the name of the GPU in string form in ASCII format.
  *
  *   gpuNameStringFlags
- *     This field specifies flags to use while creating the GPU name string.
- *     Valid flags values:
- *       NV2080_CTRL_GPU_GET_NAME_STRING_FLAGS_TYPE_ASCII
- *         The returned name string should be in standard ASCII format.
- *       NV2080_CTRL_GPU_GET_NAME_STRING_FLAGS_TYPE_UNICODE
- *         The returned name string should be in unicode format.
+ *     Ignored, to be removed. Callers should not be setting it at all.
  *   gpuNameString
  *     This field contains the buffer into which the name string should be
  *     returned.  The length of the returned string will be no more than
@@ -293,25 +329,23 @@ typedef struct NV2080_CTRL_GPU_GET_INFO_V2_PARAMS {
  *   NV_ERR_INVALID_ARGUMENT
  *   NV_ERR_OPERATING_SYSTEM
  */
-#define NV2080_CTRL_CMD_GPU_GET_NAME_STRING                (0x20800110U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_GPU_INTERFACE_ID << 8) | NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS_MESSAGE_ID" */
+#define NV2080_CTRL_CMD_GPU_GET_NAME_STRING              (0x20800110U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_GPU_INTERFACE_ID << 8) | NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS_MESSAGE_ID" */
 
-#define NV2080_GPU_MAX_NAME_STRING_LENGTH                  (0x0000040U)
+#define NV2080_GPU_MAX_NAME_STRING_LENGTH                (0x0000040U)
 
 // This field is deprecated - 'gpuNameStringFlags' is now a simple scalar.
 // Field maintained (and extended from 0:0) for compile-time compatibility.
 #define NV2080_CTRL_GPU_GET_NAME_STRING_FLAGS_TYPE                    31:0
 
-/* valid gpu name string flags */
-#define NV2080_CTRL_GPU_GET_NAME_STRING_FLAGS_TYPE_ASCII   (0x00000000U)
-#define NV2080_CTRL_GPU_GET_NAME_STRING_FLAGS_TYPE_UNICODE (0x00000001U)
+/* valid gpu name string flags - deprecated, should not set anything */
+#define NV2080_CTRL_GPU_GET_NAME_STRING_FLAGS_TYPE_ASCII (0x00000000U)
 
 #define NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS_MESSAGE_ID (0x10U)
 
 typedef struct NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS {
     NvU32 gpuNameStringFlags;
-    union {
-        NvU8  ascii[NV2080_GPU_MAX_NAME_STRING_LENGTH];
-        NvU16 unicode[NV2080_GPU_MAX_NAME_STRING_LENGTH];
+    struct {
+        NvU8 ascii[NV2080_GPU_MAX_NAME_STRING_LENGTH];
     } gpuNameString;
 } NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS;
 
@@ -401,32 +435,6 @@ typedef struct NV2080_CTRL_GPU_SET_POWER_PARAMS {
 typedef struct NV2080_CTRL_GPU_GET_SDM_PARAMS {
     NvU32 subdeviceMask;
 } NV2080_CTRL_GPU_GET_SDM_PARAMS;
-
-/*
- * NV2080_CTRL_CMD_GPU_SET_SDM
- *
- * This command sets the subdevice instance and mask value for the associated subdevice.
- * The subdevice mask value can be used with the SET_SUBDEVICE_MASK instruction
- * provided by the NV36_CHANNEL_DMA and newer channel dma classes.
- * It must be called before the GPU HW is initialized otherwise
- * NV_ERR_INVALID_STATE is being returned.
- *
- *   subdeviceMask [in]
- *     This field configures the subdevice mask value for the GPU/Subdevice
- *
- * Possible status values returned are:
- *   NV_OK
- *   NV_ERR_INVALID_STATE
- *   NV_ERR_INVALID_DATA
- *   NV_ERR_INVALID_PARAM_STRUCT
- */
-#define NV2080_CTRL_CMD_GPU_SET_SDM (0x20800120U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_GPU_INTERFACE_ID << 8) | NV2080_CTRL_GPU_SET_SDM_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_GPU_SET_SDM_PARAMS_MESSAGE_ID (0x20U)
-
-typedef struct NV2080_CTRL_GPU_SET_SDM_PARAMS {
-    NvU32 subdeviceMask;
-} NV2080_CTRL_GPU_SET_SDM_PARAMS;
 
 /*
  * NV2080_CTRL_CMD_GPU_GET_SIMULATION_INFO
@@ -837,40 +845,6 @@ typedef struct NV2080_CTRL_GPU_GET_ENGINE_FAULT_INFO_PARAMS {
 
 
 
-/*
- * NV2080_CTRL_CMD_GPU_QUERY_MODE
- *
- * This command is used to detect the mode of the GPU associated with the
- * subdevice.
- *
- *   mode
- *     This parameter returns the current mode of GPU.  Legal values for
- *     this parameter include:
- *       NV2080_CTRL_GPU_QUERY_MODE_GRAPHICS_MODE
- *         The GPU is currently operating in graphics mode.
- *       NV2080_CTRL_GPU_QUERY_MODE_COMPUTE_MODE
- *         The GPU is currently operating in compute mode.
- *       NV2080_CTRL_GPU_QUERY_MODE_UNKNOWN_MODE
- *         The current mode of the GPU could not be determined.
- *
- * Possible status values returned are:
- *   NV_OK
- */
-#define NV2080_CTRL_CMD_GPU_QUERY_MODE           (0x20800128U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_GPU_INTERFACE_ID << 8) | NV2080_CTRL_GPU_QUERY_MODE_PARAMS_MESSAGE_ID" */
-
-/* valid mode parameter values */
-#define NV2080_CTRL_GPU_QUERY_MODE_UNKNOWN_MODE  (0x00000000U)
-#define NV2080_CTRL_GPU_QUERY_MODE_GRAPHICS_MODE (0x00000001U)
-#define NV2080_CTRL_GPU_QUERY_MODE_COMPUTE_MODE  (0x00000002U)
-
-#define NV2080_CTRL_GPU_QUERY_MODE_PARAMS_MESSAGE_ID (0x28U)
-
-typedef struct NV2080_CTRL_GPU_QUERY_MODE_PARAMS {
-    NvU32 mode;
-} NV2080_CTRL_GPU_QUERY_MODE_PARAMS;
-
-
-
 /*!
  * NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ENTRY
  * Data block describing a virtual context buffer to be promoted
@@ -920,6 +894,7 @@ typedef struct NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ENTRY {
 #define NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ID_PRIV_ACCESS_MAP              10U
 #define NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ID_UNRESTRICTED_PRIV_ACCESS_MAP 11U
 #define NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ID_GLOBAL_PRIV_ACCESS_MAP       12U
+#define NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ID_GTA_WORK_QUEUE               13U
 
 #define NV2080_CTRL_GPU_PROMOTE_CONTEXT_MAX_ENTRIES                        16U
 
@@ -1125,11 +1100,52 @@ typedef struct NV2080_CTRL_GPU_QUERY_ECC_INTR_PARAMS {
 
 #define NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS                   (0x2080012fU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_GPU_INTERFACE_ID << 8) | NV2080_CTRL_GPU_QUERY_ECC_STATUS_PARAMS_MESSAGE_ID" */
 
+/* ECC unit list */
+#define NV2080_CTRL_GPU_ECC_UNIT_FBPA                          (0x00000000U)
+#define NV2080_CTRL_GPU_ECC_UNIT_L2                            (0x00000001U)
+#define NV2080_CTRL_GPU_ECC_UNIT_L1                            (0x00000002U)
+#define NV2080_CTRL_GPU_ECC_UNIT_SM                            (0x00000003U)
+#define NV2080_CTRL_GPU_ECC_UNIT_SM_L1_DATA                    (0x00000004U)
+#define NV2080_CTRL_GPU_ECC_UNIT_SM_L1_TAG                     (0x00000005U)
+#define NV2080_CTRL_GPU_ECC_UNIT_SM_CBU                        (0x00000006U)
+#define NV2080_CTRL_GPU_ECC_UNIT_SHM                           (0x00000007U)
+#define NV2080_CTRL_GPU_ECC_UNIT_TEX                           (0x00000008U)
+#define NV2080_CTRL_GPU_ECC_UNIT_SM_ICACHE                     (0x00000009U)
+#define NV2080_CTRL_GPU_ECC_UNIT_GCC                           (0x0000000AU)
+#define NV2080_CTRL_GPU_ECC_UNIT_GPCMMU                        (0x0000000BU)
+#define NV2080_CTRL_GPU_ECC_UNIT_HUBMMU_L2TLB                  (0x0000000CU)
+#define NV2080_CTRL_GPU_ECC_UNIT_HUBMMU_HUBTLB                 (0x0000000DU)
+#define NV2080_CTRL_GPU_ECC_UNIT_HUBMMU_FILLUNIT               (0x0000000EU)
+#define NV2080_CTRL_GPU_ECC_UNIT_GPCCS                         (0x0000000FU)
+#define NV2080_CTRL_GPU_ECC_UNIT_FECS                          (0x00000010U)
+#define NV2080_CTRL_GPU_ECC_UNIT_PMU                           (0x00000011U)
+#define NV2080_CTRL_GPU_ECC_UNIT_SM_RAMS                       (0x00000012U)
 
+
+#define NV2080_CTRL_GPU_ECC_UNIT_HSHUBMMU                      (0x00000013U)
+#define NV2080_CTRL_GPU_ECC_UNIT_PCIE_REORDER                  (0x00000014U)
+#define NV2080_CTRL_GPU_ECC_UNIT_PCIE_P2PREQ                   (0x00000015U)
+#define NV2080_CTRL_GPU_ECC_UNIT_PCIE_RBUF                     (0x00000016U)
+#define NV2080_CTRL_GPU_ECC_UNIT_PCIE_SEQ_LUT                  (0x00000017U)
+#define NV2080_CTRL_GPU_ECC_UNIT_PCIE_XTL                      (0x00000018U)
+#define NV2080_CTRL_GPU_ECC_UNIT_LRC                           (0x00000019U)
+#define NV2080_CTRL_GPU_ECC_UNIT_SYSL2                         (0x0000001AU)
+#define NV2080_CTRL_GPU_ECC_UNIT_PCIE_CXL                      (0x0000001BU)
+#define NV2080_CTRL_GPU_ECC_UNIT_FE                            (0x0000001CU)
 #define NV2080_CTRL_GPU_ECC_UNIT_GSP                           (0x0000001DU)
+#define NV2080_CTRL_GPU_ECC_UNIT_PCIE_XPL                      (0x0000001EU)
+#define NV2080_CTRL_GPU_ECC_UNIT_SEC2                          (0x0000001FU)
+#define NV2080_CTRL_GPU_ECC_UNIT_MSE                           (0x00000020U)
+#define NV2080_CTRL_GPU_ECC_UNIT_NVLINK_SAW                    (0x00000021U)
+#define NV2080_CTRL_GPU_ECC_UNIT_NVLINK_RLW                    (0x00000022U)
+#define NV2080_CTRL_GPU_ECC_UNIT_NVLINK_TLW                    (0x00000023U)
+#define NV2080_CTRL_GPU_ECC_UNIT_NVLINK_MVB                    (0x00000024U)
+#define NV2080_CTRL_GPU_ECC_UNIT_CE                            (0x00000025U)
+#define NV2080_CTRL_GPU_ECC_UNIT_LPSEC                         (0x00000026U)
+#define NV2080_CTRL_GPU_ECC_UNIT_PCIE_TRS_P                    (0x00000027U)
 
 
-#define NV2080_CTRL_GPU_ECC_UNIT_COUNT                         (0x00000024U)
+#define NV2080_CTRL_GPU_ECC_UNIT_COUNT                         (0x0000002DU)
 
 
 
@@ -1379,8 +1395,6 @@ typedef struct NV2080_CTRL_GPU_QUERY_ECC_CONFIGURATION_PARAMS {
 typedef struct NV2080_CTRL_GPU_SET_ECC_CONFIGURATION_PARAMS {
     NvU32 newConfiguration;
 } NV2080_CTRL_GPU_SET_ECC_CONFIGURATION_PARAMS;
-
-
 
 /*
  * NV2080_CTRL_CMD_GPU_RESET_ECC_ERROR_STATUS
@@ -1730,15 +1744,16 @@ typedef struct NV2080_CTRL_GPU_GET_ENGINE_PARTNERLIST_PARAMS {
  * PMC_BOOT_42 of the GPU as the hash message.
  *
  *   index
- *     (Input) "Select which GID set to get." Or so the original documentation
- *     said. In reality, there is only one GID per GPU, and the implementation
- *     completely ignores this parameter. You can too.
+ *     Index is ignored for GPU UUID. If MODE_UGPU is set in flags, index specifies
+ *     the which uGPU ID should be returned.
  *
  *   flags (Input) The _FORMAT* flags designate ascii or binary format. Binary
  *     format returns the raw bytes of either the 16-byte SHA-1 ID or the
  *     32-byte SHA-256 ID.
  *
  *     The _TYPE* flags needs to specify the _SHA1 type.
+ *
+ *     The _MODE* flags specify what type of GID to produce.
  *
  *   length
  *     (Output) Actual GID length, in bytes.
@@ -1751,6 +1766,8 @@ typedef struct NV2080_CTRL_GPU_GET_ENGINE_PARTNERLIST_PARAMS {
  *   NV_OK
  *   NV_ERR_NOT_SUPPORTED
  *   NV_ERR_INVALID_STATE
+ *   NV_ERR_INVALID_PARAMETER
+ *   NV_ERR_INVALID_INDEX
  */
 #define NV2080_CTRL_CMD_GPU_GET_GID_INFO      (0x2080014aU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_GPU_INTERFACE_ID << 8) | NV2080_CTRL_GPU_GET_GID_INFO_PARAMS_MESSAGE_ID" */
 
@@ -1776,6 +1793,10 @@ typedef struct NV2080_CTRL_GPU_GET_GID_INFO_PARAMS {
 
 #define NV2080_GPU_CMD_GPU_GET_GID_FLAGS_TYPE                    2:2
 #define NV2080_GPU_CMD_GPU_GET_GID_FLAGS_TYPE_SHA1     (0x00000000U)
+
+#define NV2080_GPU_CMD_GPU_GET_GID_FLAGS_MODE                    5:3
+#define NV2080_GPU_CMD_GPU_GET_GID_FLAGS_MODE_GPU      (0x00000000U)
+#define NV2080_GPU_CMD_GPU_GET_GID_FLAGS_MODE_UGPU     (0x00000001U)
 
 /*
  * NV2080_CTRL_CMD_GPU_GET_INFOROM_OBJECT_VERSION
@@ -2210,7 +2231,7 @@ typedef struct NV2080_CTRL_GPU_GET_VPR_CAPS_PARAMS {
  */
 #define NV2080_CTRL_CMD_GPU_GET_PES_INFO                       (0x20800168U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_GPU_INTERFACE_ID << 8) | NV2080_CTRL_GPU_GET_PES_INFO_PARAMS_MESSAGE_ID" */
 
-#define NV2080_CTRL_CMD_GPU_GET_PES_INFO_MAX_TPC_PER_GPC_COUNT 10U
+#define NV2080_CTRL_CMD_GPU_GET_PES_INFO_MAX_TPC_PER_GPC_COUNT 32U
 
 #define NV2080_CTRL_GPU_GET_PES_INFO_PARAMS_MESSAGE_ID (0x68U)
 
@@ -2603,58 +2624,61 @@ typedef struct NV2080_CTRL_GPU_SET_PARTITION_INFO {
     NV_DECLARE_ALIGNED(NV2080_CTRL_GPU_PARTITION_SPAN placement, 8);
 } NV2080_CTRL_GPU_SET_PARTITION_INFO;
 
-#define PARTITIONID_INVALID                                              NV2080_CTRL_GPU_PARTITION_ID_INVALID
-#define NV2080_CTRL_GPU_PARTITION_ID_INVALID                             0xFFFFFFFFU
-#define NV2080_CTRL_GPU_MAX_PARTITIONS                                   0x00000008U
-#define NV2080_CTRL_GPU_MAX_PARTITION_IDS                                0x00000009U
-#define NV2080_CTRL_GPU_MAX_SMC_IDS                                      0x00000008U
-#define NV2080_CTRL_GPU_MAX_GPC_PER_SMC                                  0x0000000cU
-#define NV2080_CTRL_GPU_MAX_CE_PER_SMC                                   0x00000008U
+#define PARTITIONID_INVALID                                                          NV2080_CTRL_GPU_PARTITION_ID_INVALID
+#define NV2080_CTRL_GPU_PARTITION_ID_INVALID                                         0xFFFFFFFFU
+#define NV2080_CTRL_GPU_MAX_PARTITIONS                                               0x00000008U
+#define NV2080_CTRL_GPU_MAX_PARTITION_IDS                                            0x00000009U
+#define NV2080_CTRL_GPU_MAX_SMC_IDS                                                  0x00000008U
+#define NV2080_CTRL_GPU_MAX_GPC_PER_SMC                                              0x00000040U
+#define NV2080_CTRL_GPU_MAX_CE_PER_SMC                                               0x00000008U
 
 #define NV2080_CTRL_GPU_PARTITION_FLAG_MEMORY_SIZE              1:0
-#define NV2080_CTRL_GPU_PARTITION_FLAG_MEMORY_SIZE_FULL                  0x00000000U
-#define NV2080_CTRL_GPU_PARTITION_FLAG_MEMORY_SIZE_HALF                  0x00000001U
-#define NV2080_CTRL_GPU_PARTITION_FLAG_MEMORY_SIZE_QUARTER               0x00000002U
-#define NV2080_CTRL_GPU_PARTITION_FLAG_MEMORY_SIZE_EIGHTH                0x00000003U
-#define NV2080_CTRL_GPU_PARTITION_FLAG_MEMORY_SIZE__SIZE                 4U
+#define NV2080_CTRL_GPU_PARTITION_FLAG_MEMORY_SIZE_FULL                              0x00000000U
+#define NV2080_CTRL_GPU_PARTITION_FLAG_MEMORY_SIZE_HALF                              0x00000001U
+#define NV2080_CTRL_GPU_PARTITION_FLAG_MEMORY_SIZE_QUARTER                           0x00000002U
+#define NV2080_CTRL_GPU_PARTITION_FLAG_MEMORY_SIZE_EIGHTH                            0x00000003U
+#define NV2080_CTRL_GPU_PARTITION_FLAG_MEMORY_SIZE__SIZE                             4U
 #define NV2080_CTRL_GPU_PARTITION_FLAG_COMPUTE_SIZE             4:2
-#define NV2080_CTRL_GPU_PARTITION_FLAG_COMPUTE_SIZE_FULL                 0x00000000U
-#define NV2080_CTRL_GPU_PARTITION_FLAG_COMPUTE_SIZE_HALF                 0x00000001U
-#define NV2080_CTRL_GPU_PARTITION_FLAG_COMPUTE_SIZE_MINI_HALF            0x00000002U
-#define NV2080_CTRL_GPU_PARTITION_FLAG_COMPUTE_SIZE_QUARTER              0x00000003U
-#define NV2080_CTRL_GPU_PARTITION_FLAG_COMPUTE_SIZE_MINI_QUARTER         0x00000004U
-#define NV2080_CTRL_GPU_PARTITION_FLAG_COMPUTE_SIZE_EIGHTH               0x00000005U
-#define NV2080_CTRL_GPU_PARTITION_FLAG_COMPUTE_SIZE_RESERVED_INTERNAL_06 0x00000006U
-#define NV2080_CTRL_GPU_PARTITION_FLAG_COMPUTE_SIZE_RESERVED_INTERNAL_07 0x00000007U
-#define NV2080_CTRL_GPU_PARTITION_FLAG_COMPUTE_SIZE__SIZE                8U
-
-#define NV2080_CTRL_GPU_PARTITION_FLAG_GFX_SIZE                7:5
-#define NV2080_CTRL_GPU_PARTITION_FLAG_GFX_SIZE_FULL                     0x00000001U
-#define NV2080_CTRL_GPU_PARTITION_FLAG_GFX_SIZE_HALF                     0x00000002U
-#define NV2080_CTRL_GPU_PARTITION_FLAG_GFX_SIZE_MINI_HALF                0x00000003U
-#define NV2080_CTRL_GPU_PARTITION_FLAG_GFX_SIZE_QUARTER                  0x00000004U
-#define NV2080_CTRL_GPU_PARTITION_FLAG_GFX_SIZE_EIGHTH                   0x00000005U
-#define NV2080_CTRL_GPU_PARTITION_FLAG_GFX_SIZE_RESERVED_INTERNAL_06     0x00000006U
-#define NV2080_CTRL_GPU_PARTITION_FLAG_GFX_SIZE_RESERVED_INTERNAL_07     0x00000007U
-
-#define NV2080_CTRL_GPU_PARTITION_FLAG_GFX_SIZE_NONE                     0x00000000U
-#define NV2080_CTRL_GPU_PARTITION_FLAG_GFX_SIZE__SIZE                    8U
+#define NV2080_CTRL_GPU_PARTITION_FLAG_COMPUTE_SIZE_FULL                             0x00000000U
+#define NV2080_CTRL_GPU_PARTITION_FLAG_COMPUTE_SIZE_HALF                             0x00000001U
+#define NV2080_CTRL_GPU_PARTITION_FLAG_COMPUTE_SIZE_MINI_HALF                        0x00000002U
+#define NV2080_CTRL_GPU_PARTITION_FLAG_COMPUTE_SIZE_QUARTER                          0x00000003U
+#define NV2080_CTRL_GPU_PARTITION_FLAG_COMPUTE_SIZE_MINI_QUARTER                     0x00000004U
+#define NV2080_CTRL_GPU_PARTITION_FLAG_COMPUTE_SIZE_EIGHTH                           0x00000005U
+#define NV2080_CTRL_GPU_PARTITION_FLAG_COMPUTE_SIZE_RESERVED_INTERNAL_06             0x00000006U
+#define NV2080_CTRL_GPU_PARTITION_FLAG_COMPUTE_SIZE_RESERVED_INTERNAL_07             0x00000007U
+#define NV2080_CTRL_GPU_PARTITION_FLAG_COMPUTE_SIZE__SIZE                            8U
 
 
-#define NV2080_CTRL_GPU_PARTITION_MAX_TYPES                              90U
+
+#define NV2080_CTRL_GPU_PARTITION_FLAG_GFX_SIZE                8:5
+#define NV2080_CTRL_GPU_PARTITION_FLAG_GFX_SIZE_FULL                                 0x00000001U
+#define NV2080_CTRL_GPU_PARTITION_FLAG_GFX_SIZE_HALF                                 0x00000002U
+#define NV2080_CTRL_GPU_PARTITION_FLAG_GFX_SIZE_MINI_HALF                            0x00000003U
+#define NV2080_CTRL_GPU_PARTITION_FLAG_GFX_SIZE_QUARTER                              0x00000004U
+#define NV2080_CTRL_GPU_PARTITION_FLAG_GFX_SIZE_EIGHTH                               0x00000005U
+#define NV2080_CTRL_GPU_PARTITION_FLAG_GFX_SIZE_RESERVED_INTERNAL_06                 0x00000006U
+#define NV2080_CTRL_GPU_PARTITION_FLAG_GFX_SIZE_RESERVED_INTERNAL_07                 0x00000007U
+#define NV2080_CTRL_GPU_PARTITION_FLAG_GFX_SIZE_RESERVED_INTERNAL_08                 0x00000008U
+
+#define NV2080_CTRL_GPU_PARTITION_FLAG_GFX_SIZE_NONE                                 0x00000000U
+#define NV2080_CTRL_GPU_PARTITION_FLAG_GFX_SIZE__SIZE                                9U
+
+
+#define NV2080_CTRL_GPU_PARTITION_MAX_TYPES                                          90U
 
 #define NV2080_CTRL_GPU_PARTITION_FLAG_REQ_ALL_MEDIA          29:28
-#define NV2080_CTRL_GPU_PARTITION_FLAG_REQ_ALL_MEDIA_DEFAULT             0U
-#define NV2080_CTRL_GPU_PARTITION_FLAG_REQ_ALL_MEDIA_DISABLE             1U
-#define NV2080_CTRL_GPU_PARTITION_FLAG_REQ_ALL_MEDIA_ENABLE              2U
+#define NV2080_CTRL_GPU_PARTITION_FLAG_REQ_ALL_MEDIA_DEFAULT                         0U
+#define NV2080_CTRL_GPU_PARTITION_FLAG_REQ_ALL_MEDIA_DISABLE                         1U
+#define NV2080_CTRL_GPU_PARTITION_FLAG_REQ_ALL_MEDIA_ENABLE                          2U
 
 
 #define NV2080_CTRL_GPU_PARTITION_FLAG_REQ_DEC_JPG_OFA          30:30
-#define NV2080_CTRL_GPU_PARTITION_FLAG_REQ_DEC_JPG_OFA_DISABLE           0U
-#define NV2080_CTRL_GPU_PARTITION_FLAG_REQ_DEC_JPG_OFA_ENABLE            1U
+#define NV2080_CTRL_GPU_PARTITION_FLAG_REQ_DEC_JPG_OFA_DISABLE                       0U
+#define NV2080_CTRL_GPU_PARTITION_FLAG_REQ_DEC_JPG_OFA_ENABLE                        1U
 #define NV2080_CTRL_GPU_PARTITION_FLAG_PLACE_AT_SPAN            31:31
-#define NV2080_CTRL_GPU_PARTITION_FLAG_PLACE_AT_SPAN_DISABLE             0U
-#define NV2080_CTRL_GPU_PARTITION_FLAG_PLACE_AT_SPAN_ENABLE              1U
+#define NV2080_CTRL_GPU_PARTITION_FLAG_PLACE_AT_SPAN_DISABLE                         0U
+#define NV2080_CTRL_GPU_PARTITION_FLAG_PLACE_AT_SPAN_ENABLE                          1U
 
 // TODO XXX Bug 2657907 Remove these once clients update
 #define NV2080_CTRL_GPU_PARTITION_FLAG_FULL_GPU                 (DRF_DEF(2080, _CTRL_GPU_PARTITION_FLAG, _MEMORY_SIZE, _FULL)    | DRF_DEF(2080, _CTRL_GPU_PARTITION_FLAG, _COMPUTE_SIZE, _FULL))
@@ -3146,8 +3170,6 @@ typedef struct NV2080_CTRL_GPU_GET_VMMU_SEGMENT_SIZE_PARAMS {
 #define NV2080_CTRL_GPU_VMMU_SEGMENT_SIZE_256MB    0x10000000U
 #define NV2080_CTRL_GPU_VMMU_SEGMENT_SIZE_512MB    0x20000000U
 #define NV2080_CTRL_GPU_VMMU_SEGMENT_SIZE_1024MB   0x40000000U
-
-
 
 /*
  * NV2080_CTRL_GPU_GET_PARTITION_CAPACITY
@@ -3692,9 +3714,20 @@ typedef struct NV2080_CTRL_CMD_GPU_HANDLE_VF_PRI_FAULT_PARAMS {
  *     Set the timeslice config for the requested GPU.
  *     Check @ref NV2080_CTRL_GPU_COMPUTE_POLICY_CONFIG_DATA_TIMESLICE for
  *     permissible timeslice values.
+ *
+ * _SCHEDULING_PRIORITY
+ *     Set the scheduling priority for compute work on the requested GPU.
+ *     Maps to runlist interleave levels.
+ *     Setting the policy is privileged (administrator) for every value.
+ *     While the policy is HIGH, unprivileged clients may set the HIGH
+ *     interleave level on their own TSGs; interleave levels already granted
+ *     are not revoked when the policy changes.
+ *     Check @ref NV2080_CTRL_GPU_COMPUTE_POLICY_CONFIG_DATA_SCHEDULING_PRIORITY
+ *     for permissible scheduling-priority values.
  */
-#define NV2080_CTRL_GPU_COMPUTE_POLICY_TIMESLICE      0U
-#define NV2080_CTRL_GPU_COMPUTE_POLICY_MAX            1U
+#define NV2080_CTRL_GPU_COMPUTE_POLICY_TIMESLICE           0U
+#define NV2080_CTRL_GPU_COMPUTE_POLICY_SCHEDULING_PRIORITY 1U
+#define NV2080_CTRL_GPU_COMPUTE_POLICY_MAX                 2U
 
 /*!
  * Enum consisting of permissible timeslice options that can configured
@@ -3709,6 +3742,22 @@ typedef enum NV2080_CTRL_GPU_COMPUTE_POLICY_CONFIG_DATA_TIMESLICE {
     NV2080_CTRL_CMD_GPU_COMPUTE_TIMESLICE_MAX = 4,
 } NV2080_CTRL_GPU_COMPUTE_POLICY_CONFIG_DATA_TIMESLICE;
 
+/*!
+ * Enum consisting of permissible scheduling-priority options that can be
+ * configured for a GPU. Compute clients map these to runlist interleave
+ * levels (DEFAULT/MEDIUM are equivalent -- both schedule at parity with
+ * graphics; LOW receives less scheduling weight than MEDIUM; HIGH receives
+ * more scheduling weight than MEDIUM/LOW by appearing more frequently in
+ * the runlist; already-running work is not preempted).
+ */
+typedef enum NV2080_CTRL_GPU_COMPUTE_POLICY_CONFIG_DATA_SCHEDULING_PRIORITY {
+    NV2080_CTRL_CMD_GPU_COMPUTE_SCHEDULING_PRIORITY_DEFAULT = 0,
+    NV2080_CTRL_CMD_GPU_COMPUTE_SCHEDULING_PRIORITY_LOW = 1,
+    NV2080_CTRL_CMD_GPU_COMPUTE_SCHEDULING_PRIORITY_MEDIUM = 2,
+    NV2080_CTRL_CMD_GPU_COMPUTE_SCHEDULING_PRIORITY_HIGH = 3,
+    NV2080_CTRL_CMD_GPU_COMPUTE_SCHEDULING_PRIORITY_MAX = 4,
+} NV2080_CTRL_GPU_COMPUTE_POLICY_CONFIG_DATA_SCHEDULING_PRIORITY;
+
 typedef struct NV2080_CTRL_GPU_COMPUTE_POLICY_CONFIG {
     /*!
      * NV2080_CTRL_GPU_COMPUTE_POLICY_<xyz>
@@ -3719,7 +3768,8 @@ typedef struct NV2080_CTRL_GPU_COMPUTE_POLICY_CONFIG {
      * Union of type-specific data
      */
     union {
-        NV2080_CTRL_GPU_COMPUTE_POLICY_CONFIG_DATA_TIMESLICE timeslice;
+        NV2080_CTRL_GPU_COMPUTE_POLICY_CONFIG_DATA_TIMESLICE           timeslice;
+        NV2080_CTRL_GPU_COMPUTE_POLICY_CONFIG_DATA_SCHEDULING_PRIORITY schedulingPriority;
     } data;
 } NV2080_CTRL_GPU_COMPUTE_POLICY_CONFIG;
 
@@ -3833,49 +3883,6 @@ typedef struct NV2080_CTRL_CMD_GPU_UPDATE_GFID_P2P_CAPABILITY_PARAMS {
     NvU32  fabricPartitionId;
 } NV2080_CTRL_CMD_GPU_UPDATE_GFID_P2P_CAPABILITY_PARAMS;
 
-/*!
- * NV2080_CTRL_CMD_GPU_VALIDATE_MEM_MAP_REQUEST
- *
- * @brief Validate the address range for memory map request by comparing the
- *        user supplied address range with GPU BAR0/BAR1 range.
- *
- * @param[in]   addressStart    Start address for memory map request
- * @param[in]   addressLength   Length for for memory map request
- * @param[out]  protection      NV_PROTECT_READ_WRITE, if both read/write is allowed
- *                              NV_PROTECT_READABLE, if only read is allowed
- *
- * Possible status values returned are:
- *     NV_OK
- *     NV_ERR_PROTECTION_FAULT
- *
- */
-#define NV2080_CTRL_CMD_GPU_VALIDATE_MEM_MAP_REQUEST (0x20800198U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_GPU_INTERFACE_ID << 8) | NV2080_CTRL_GPU_VALIDATE_MEM_MAP_REQUEST_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_GPU_VALIDATE_MEM_MAP_REQUEST_PARAMS_MESSAGE_ID (0x98U)
-
-typedef struct NV2080_CTRL_GPU_VALIDATE_MEM_MAP_REQUEST_PARAMS {
-    NV_DECLARE_ALIGNED(NvU64 addressStart, 8);
-    NV_DECLARE_ALIGNED(NvU64 addressLength, 8);
-    NvU32 protection;
-} NV2080_CTRL_GPU_VALIDATE_MEM_MAP_REQUEST_PARAMS;
-
-/*
- * NV2080_CTRL_CMD_GPU_SET_EGM_GPA_FABRIC_BASE_ADDR
- *
- * @brief This command is similar to NV2080_CTRL_CMD_GPU_SET_FABRIC_BASE_ADDR
- * but will be used to set the EGM fabric base addr associated with the gpu.
- * Note: For EGM FLA, we will be making use of the existing control call i.e
- * NV2080_CTRL_CMD_FLA_RANGE
- *
- */
-#define NV2080_CTRL_CMD_GPU_SET_EGM_GPA_FABRIC_BASE_ADDR (0x20800199U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_GPU_INTERFACE_ID << 8) | NV2080_CTRL_GPU_SET_EGM_GPA_FABRIC_BASE_ADDR_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_GPU_SET_EGM_GPA_FABRIC_BASE_ADDR_PARAMS_MESSAGE_ID (0x99U)
-
-typedef struct NV2080_CTRL_GPU_SET_EGM_GPA_FABRIC_BASE_ADDR_PARAMS {
-    NV_DECLARE_ALIGNED(NvU64 egmGpaFabricBaseAddr, 8);
-} NV2080_CTRL_GPU_SET_EGM_GPA_FABRIC_BASE_ADDR_PARAMS;
-
 /*
  * NV2080_CTRL_CMD_GPU_GET_ENGINE_LOAD_TIMES
  *
@@ -3899,7 +3906,7 @@ typedef struct NV2080_CTRL_GPU_SET_EGM_GPA_FABRIC_BASE_ADDR_PARAMS {
  */
 #define NV2080_CTRL_CMD_GPU_GET_ENGINE_LOAD_TIMES (0x2080019bU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_GPU_INTERFACE_ID << 8) | NV2080_CTRL_GPU_GET_ENGINE_LOAD_TIMES_PARAMS_MESSAGE_ID" */
 
-#define NV2080_CTRL_GPU_MAX_ENGINE_OBJECTS        0xC8U
+#define NV2080_CTRL_GPU_MAX_ENGINE_OBJECTS        0xCDU
 
 #define NV2080_CTRL_GPU_GET_ENGINE_LOAD_TIMES_PARAMS_MESSAGE_ID (0x9BU)
 
@@ -3968,8 +3975,50 @@ typedef struct NV2080_CTRL_GPU_EXEC_REG_OPS_NOPTRS_PARAMS {
     NV_DECLARE_ALIGNED(NV2080_CTRL_GR_ROUTE_INFO grRouteInfo, 8);
 } NV2080_CTRL_GPU_EXEC_REG_OPS_NOPTRS_PARAMS;
 
+#define NV2080_CTRL_GPU_SKYLINE_INFO_MAX_SKYLINES            9U
+#define NV2080_CTRL_GPU_SKYLINE_INFO_MAX_NON_SINGLETON_VGPCS 64U
+/*!
+ * NV2080_CTRL_GPU_SKYLINE_INFO
+ * skylineVgpcSize[OUT]
+ *      - TPC count of non-singleton VGPCs
+ * singletonVgpcMask[OUT]
+ *      - Mask of active Singletons
+ * maxInstances[OUT]
+ *      - Max allowed instances of this skyline concurrently on a GPU
+ * computeSizeFlag
+ *      - One of NV2080_CTRL_GPU_PARTITION_FLAG_COMPUTE_SIZE_* flags which is associated with this skyline
+ */
+typedef struct NV2080_CTRL_GPU_SKYLINE_INFO {
+    NvU8  skylineVgpcSize[NV2080_CTRL_GPU_SKYLINE_INFO_MAX_NON_SINGLETON_VGPCS];
+    NvU32 singletonVgpcMask;
+    NvU32 maxInstances;
+    NvU32 computeSizeFlag;
+} NV2080_CTRL_GPU_SKYLINE_INFO;
 
+/*!
+ * NV2080_CTRL_GPU_GET_SKYLINE_INFO_PARAMS
+ * skylineTable[OUT]
+ *      - TPC count of non-singleton VGPCs
+ *      - Mask of singleton vGPC IDs active
+ *      - Max Instances of this skyline possible concurrently
+ *      - Associated compute size with the indexed skyline
+ * validEntries[OUT]
+ *      - Number of entries which contain valid info in skylineInfo
+ */
+#define NV2080_CTRL_GPU_GET_SKYLINE_INFO_PARAMS_MESSAGE_ID (0x9FU)
 
+typedef struct NV2080_CTRL_GPU_GET_SKYLINE_INFO_PARAMS {
+    NV2080_CTRL_GPU_SKYLINE_INFO skylineTable[NV2080_CTRL_GPU_SKYLINE_INFO_MAX_SKYLINES];
+    NvU32                        validEntries;
+} NV2080_CTRL_GPU_GET_SKYLINE_INFO_PARAMS;
+
+/*
+ * NV2080_CTRL_CMD_GPU_GET_SKYLINE_INFO
+ *
+ * Retrieves skyline information about the GPU. Params are sized to currently known max
+ * values, but will need to be modified in the future should that change.
+ */
+#define NV2080_CTRL_CMD_GPU_GET_SKYLINE_INFO (0x2080019fU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_GPU_INTERFACE_ID << 8) | NV2080_CTRL_GPU_GET_SKYLINE_INFO_PARAMS_MESSAGE_ID" */
 
 /*!
  * NV2080_CTRL_GPU_P2P_PEER_CAPS_PEER_INFO
@@ -4065,11 +4114,14 @@ typedef struct NV2080_CTRL_GET_P2P_CAPS_PARAMS {
  *
  * This structure specifies resources in an execution partition
  *
- *  id[OUT]
- *      - Total Number of GPCs in this partition
- *
  *  computeSize[OUT]
  *      - NV2080_CTRL_GPU_PARTITION_FLAG_COMPUTE_SIZE_* associated with this profile
+ *
+ *  flags[OUT]
+ *      - Bitmap of flags describing the profile NV2080_CTRL_GPU_COMPUTE_PROFILE_FLAG*
+ *
+ *  gfxGpcCount[OUT]
+ *      - Total Number of GFX Supporting GPCs in this partition
  *
  *  gpcCount[OUT]
  *      - Total Number of GPCs in this partition (including GFX Supported GPCs)
@@ -4082,11 +4134,17 @@ typedef struct NV2080_CTRL_GET_P2P_CAPS_PARAMS {
  */
 typedef struct NV2080_CTRL_GPU_COMPUTE_PROFILE {
     NvU8  computeSize;
+    NvU16 flags;
     NvU32 gfxGpcCount;
     NvU32 gpcCount;
     NvU32 veidCount;
     NvU32 smCount;
 } NV2080_CTRL_GPU_COMPUTE_PROFILE;
+
+// Indicates that the profile spans over multiple dielets
+#define NV2080_CTRL_GPU_COMPUTE_PROFILE_FLAG_MULTIDIE   0:0
+#define NV2080_CTRL_GPU_COMPUTE_PROFILE_FLAG_MULTIDIE_FALSE 0U
+#define NV2080_CTRL_GPU_COMPUTE_PROFILE_FLAG_MULTIDIE_TRUE  1U
 
 /*!
  * NV2080_CTRL_GPU_GET_COMPUTE_PROFILES_PARAMS
@@ -4126,6 +4184,10 @@ typedef struct NV2080_CTRL_GPU_GET_COMPUTE_PROFILES_PARAMS {
 
 
 
+#define NV2080_CTRL_GPU_FABRIC_PROBE_CAP_UC_LOOPBACK_SUPPORTED  NVBIT64(2)
+
+
+
 #define NV2080_CTRL_GPU_FABRIC_HEALTH_MASK_DEGRADED_BW                    1:0
 #define NV2080_CTRL_GPU_FABRIC_HEALTH_MASK_DEGRADED_BW_NOT_SUPPORTED      0
 #define NV2080_CTRL_GPU_FABRIC_HEALTH_MASK_DEGRADED_BW_TRUE               1
@@ -4145,6 +4207,63 @@ typedef struct NV2080_CTRL_GPU_GET_COMPUTE_PROFILES_PARAMS {
 #define NV2080_CTRL_GPU_FABRIC_HEALTH_MASK_ACCESS_TIMEOUT_RECOVERY_NOT_SUPPORTED 0
 #define NV2080_CTRL_GPU_FABRIC_HEALTH_MASK_ACCESS_TIMEOUT_RECOVERY_TRUE          1
 #define NV2080_CTRL_GPU_FABRIC_HEALTH_MASK_ACCESS_TIMEOUT_RECOVERY_FALSE         2
+
+#define NV2080_CTRL_GPU_FABRIC_HEALTH_MASK_INCORRECT_CONFIGURATION                      11:8
+#define NV2080_CTRL_GPU_FABRIC_HEALTH_MASK_INCORRECT_CONFIGURATION_NOT_SUPPORTED        0
+#define NV2080_CTRL_GPU_FABRIC_HEALTH_MASK_INCORRECT_CONFIGURATION_NONE                 1
+#define NV2080_CTRL_GPU_FABRIC_HEALTH_MASK_INCORRECT_CONFIGURATION_INCORRECT_SYSGUID    2
+#define NV2080_CTRL_GPU_FABRIC_HEALTH_MASK_INCORRECT_CONFIGURATION_INCORRECT_CHASSIS_SN 3
+#define NV2080_CTRL_GPU_FABRIC_HEALTH_MASK_INCORRECT_CONFIGURATION_NO_PARTITION         4
+#define NV2080_CTRL_GPU_FABRIC_HEALTH_MASK_INCORRECT_CONFIGURATION_INSUFFICIENT_NVLINKS 5
+#define NV2080_CTRL_GPU_FABRIC_HEALTH_MASK_INCORRECT_CONFIGURATION_INCOMPATIBLE_GPU_FW  6
+#define NV2080_CTRL_GPU_FABRIC_HEALTH_MASK_INCORRECT_CONFIGURATION_INVALID_LOCATION     7
+#define NV2080_CTRL_GPU_FABRIC_HEALTH_MASK_INCORRECT_CONFIGURATION_GPU_STATE_INVALID    8
+#define NV2080_CTRL_GPU_FABRIC_HEALTH_MASK_INCORRECT_CONFIGURATION_FABRIC_OUT_OF_SYNC   9
+
+#define NV2080_CTRL_GPU_FABRIC_HEALTH_MASK_PARTITION_ASSIGNED 13:12
+#define NV2080_CTRL_GPU_FABRIC_HEALTH_MASK_PARTITION_ASSIGNED_NOT_SUPPORTED 0
+#define NV2080_CTRL_GPU_FABRIC_HEALTH_MASK_PARTITION_ASSIGNED_TRUE          1
+#define NV2080_CTRL_GPU_FABRIC_HEALTH_MASK_PARTITION_ASSIGNED_FALSE         2
+
+#define NV2080_CTRL_GPU_FABRIC_HEALTH_MASK_GFM_STATE                15:14
+#define NV2080_CTRL_GPU_FABRIC_HEALTH_MASK_GFM_STATE_NOT_SUPPORTED  0
+#define NV2080_CTRL_GPU_FABRIC_HEALTH_MASK_GFM_STATE_CONNECTED      1
+#define NV2080_CTRL_GPU_FABRIC_HEALTH_MASK_GFM_STATE_DISCONNECTED   2
+
+#define NV2080_CTRL_GPU_FABRIC_HEALTH_MASK_ACCESS_CAPACITY                              20:18
+#define NV2080_CTRL_GPU_FABRIC_HEALTH_MASK_ACCESS_CAPACITY_NOT_SUPPORTED                 0U
+#define NV2080_CTRL_GPU_FABRIC_HEALTH_MASK_ACCESS_CAPACITY_FULL                          1U
+#define NV2080_CTRL_GPU_FABRIC_HEALTH_MASK_ACCESS_CAPACITY_LIMITED                       2U
+#define NV2080_CTRL_GPU_FABRIC_HEALTH_MASK_ACCESS_CAPACITY_LIMITED_ADMIN_DISABLED_LINKS  3U
+
+#define NV2080_CTRL_GPU_FABRIC_HEALTH_SUMMARY_NOT_SUPPORTED 0
+#define NV2080_CTRL_GPU_FABRIC_HEALTH_SUMMARY_HEALTHY 1
+#define NV2080_CTRL_GPU_FABRIC_HEALTH_SUMMARY_UNHEALTHY 2
+#define NV2080_CTRL_GPU_FABRIC_HEALTH_SUMMARY_LIMITED_CAPACITY 3
+
+#define NV_FABRIC_CLIQUE_TYPE_UNICAST_POINTER   0
+#define NV_FABRIC_CLIQUE_TYPE_MULTICAST_POINTER 1
+#define NV_FABRIC_CLIQUE_TYPE_UNICAST_HANDLE    2
+#define NV_FABRIC_CLIQUE_TYPE_MULTICAST_HANDLE  3
+
+
+
+/*!
+ * NV2080_CTRL_GPU_FABRIC_CLIQUE
+ *
+ * This structure defines a clique.
+ *
+ * type
+ *   - Type of the clique, see NV_FABRIC_CLIQUE_TYPE_*
+ * id
+ *   - Unique ID of the clique assigned by the GFM
+ */
+typedef struct NV2080_CTRL_GPU_FABRIC_CLIQUE {
+    NvU8  type;
+    NvU32 id;
+} NV2080_CTRL_GPU_FABRIC_CLIQUE;
+
+#define NV2080_CTRL_GPU_FABRIC_CLIQUE_MAX_SIZE 32U
 
 /*!
  * NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS
@@ -4175,19 +4294,31 @@ typedef struct NV2080_CTRL_GPU_GET_COMPUTE_PROFILES_PARAMS {
  *            NV2080_CTRL_GPU_FABRIC_PROBE_CAP_*
  *  fabricCliqueId[OUT]
  *      - Unique ID of a set of GPUs within a fabric partition that can perform P2P
+ *      - This is same as Unicast and Multicast Pointer Clique on the pre-existing
+ *        system. This field is now deprecated and will be removed in future.
+ *  fabricCliques[OUT]
+ *      - Unique clique IDs of a set of GPUs within a fabric partition that can perform specific P2P operations
+ *  fabricNumCliques[OUT]
+ *      - Number of unique cliques returned by the call
  *  fabricHealthMask[OUT]
  *      - Mask where bits indicate different status about the health of the fabric
+ *  fabricHealthSummary[OUT]
+ *      - Summary of the Fabric Health
  */
 #define NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS_MESSAGE_ID (0xA3U)
 
 typedef struct NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS {
-    NvU8      state;
-    NV_STATUS status;
-    NvU8      clusterUuid[NV2080_GPU_FABRIC_CLUSTER_UUID_LEN];
-    NvU16     fabricPartitionId;
+    NvU8                          state;
+    NV_STATUS                     status;
+    NvU8                          clusterUuid[NV2080_GPU_FABRIC_CLUSTER_UUID_LEN];
+    NvU16                         fabricPartitionId;
     NV_DECLARE_ALIGNED(NvU64 fabricCaps, 8);
-    NvU32     fabricCliqueId;
-    NvU32     fabricHealthMask;
+    NvU32                         fabricCliqueId;
+    NV2080_CTRL_GPU_FABRIC_CLIQUE fabricCliques[NV2080_CTRL_GPU_FABRIC_CLIQUE_MAX_SIZE];
+    NvU8                          fabricNumCliques;
+    NvU32                         fabricHealthMask;
+    NvU8                          fabricHealthSummary;
+    NV_DECLARE_ALIGNED(NvU64 numProbeReqs, 8);
 } NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS;
 
 #define NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO (0x208001a3) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_GPU_INTERFACE_ID << 8) | NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS_MESSAGE_ID" */
@@ -4457,11 +4588,17 @@ typedef struct NV2080_CTRL_GPU_GET_VF_CAPS_PARAMS {
 
 typedef enum NV2080_CTRL_GPU_RECOVERY_ACTION {
     NV2080_CTRL_GPU_RECOVERY_ACTION_NONE = 0,
-    NV2080_CTRL_GPU_RECOVERY_ACTION_GPU_RESET = 1,
-    NV2080_CTRL_GPU_RECOVERY_ACTION_NODE_REBOOT = 2,
+    NV2080_CTRL_GPU_RECOVERY_ACTION_GPU_PF_FLR = 1,
+    NV2080_CTRL_GPU_RECOVERY_ACTION_OS_REBOOT = 2,
     NV2080_CTRL_GPU_RECOVERY_ACTION_DRAIN_P2P = 3,
     NV2080_CTRL_GPU_RECOVERY_ACTION_DRAIN_AND_RESET = 4,
+    NV2080_CTRL_GPU_RECOVERY_ACTION_RECOVER_IMEX_DOMAIN = 5,
+    NV2080_CTRL_GPU_RECOVERY_ACTION_BUS_RESET = 6,
+    NV2080_CTRL_GPU_RECOVERY_ACTION_SYSTEM_REBOOT = 7,
 } NV2080_CTRL_GPU_RECOVERY_ACTION;
+
+#define NV2080_CTRL_GPU_RECOVERY_ACTION_GPU_RESET   NV2080_CTRL_GPU_RECOVERY_ACTION_GPU_PF_FLR
+#define NV2080_CTRL_GPU_RECOVERY_ACTION_NODE_REBOOT NV2080_CTRL_GPU_RECOVERY_ACTION_OS_REBOOT
 
 #define NV2080_CTRL_GPU_GET_RECOVERY_ACTION_PARAMS_MESSAGE_ID (0xB2U)
 
@@ -4626,6 +4763,8 @@ typedef struct NV2080_CTRL_GPU_RPC_GSP_TEST_PARAMS {
 
 #define NV2080_CTRL_GPU_RPC_GSP_TEST_SERIALIZED_INTEGRITY 0x1
 #define NV2080_CTRL_GPU_RPC_GSP_TEST_UNSERIALIZED 0x2
+#define NV2080_CTRL_GPU_RPC_GSP_TEST_SERIALIZED_NOP 0x3
+#define NV2080_CTRL_GPU_RPC_GSP_TEST_TIMEOUT 0x4
 
 /*
  * NV2080_CTRL_CMD_GPU_RPC_GSP_QUERY_SIZES
@@ -4664,12 +4803,365 @@ typedef struct NV2080_CTRL_GPU_RPC_GSP_QUERY_SIZES_PARAMS {
  *
  * @return NV_OK
  */
-#define NV2080_CTRL_CMD_RUSD_GET_SUPPORTED_FEATURES (0x208081eaU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_GPU_LEGACY_NON_PRIVILEGED_INTERFACE_ID << 8) | NV2080_CTRL_RUSD_GET_SUPPORTED_FEATURES_PARAMS_MESSAGE_ID" */
+#define NV2080_CTRL_CMD_RUSD_GET_SUPPORTED_FEATURES (0x208001eaU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_GPU_INTERFACE_ID << 8) | NV2080_CTRL_RUSD_GET_SUPPORTED_FEATURES_PARAMS_MESSAGE_ID" */
 
 #define NV2080_CTRL_RUSD_GET_SUPPORTED_FEATURES_PARAMS_MESSAGE_ID (0xeaU)
 
 typedef struct NV2080_CTRL_RUSD_GET_SUPPORTED_FEATURES_PARAMS {
     NvU32 supportedFeatures;
 } NV2080_CTRL_RUSD_GET_SUPPORTED_FEATURES_PARAMS;
+
+/*
+ * NV2080_CTRL_CMD_GPU_RUSD_SET_FEATURES
+ *
+ * @brief Set RUSD featuress
+ *
+ * permanentPolledDataMask
+ *     When a permanent polling data mask is set, RUSD will start polling the
+ *     set of specified polling data as long as there's an active userspace
+ *     channel, even if there's no active RUSD clients.
+ *     This field specifies which data to poll in permanent RUSD polling.
+ *
+ * @return NV_OK
+ */
+#define NV2080_CTRL_CMD_GPU_RUSD_SET_FEATURES (0x208001ebU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_GPU_INTERFACE_ID << 8) | NV2080_CTRL_GPU_RUSD_SET_FEATURES_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_GPU_RUSD_SET_FEATURES_PARAMS_MESSAGE_ID (0xebU)
+
+typedef struct NV2080_CTRL_GPU_RUSD_SET_FEATURES_PARAMS {
+    NV_DECLARE_ALIGNED(NvU64 permanentPolledDataMask, 8);
+} NV2080_CTRL_GPU_RUSD_SET_FEATURES_PARAMS;
+
+/*
+ * NV2080_CTRL_CMD_GPU_FORCE_GSP_UNLOAD
+ *
+ * This command is used to trigger GSP Unload
+ *
+ *  flags[IN]
+ *     Flags passed by caller - For future use.
+ *
+ * Possible status values returned are:
+ *   NV_OK
+ *   NV_ERR_INSUFFICIENT_PERMISSIONS
+ *   NV_ERR_NOT_SUPPORTED
+ */
+#define NV2080_CTRL_CMD_GPU_FORCE_GSP_UNLOAD (0x208001ecU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_GPU_INTERFACE_ID << 8) | NV2080_CTRL_GPU_FORCE_GSP_UNLOAD_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_GPU_FORCE_GSP_UNLOAD_PARAMS_MESSAGE_ID (0xecU)
+
+typedef struct NV2080_CTRL_GPU_FORCE_GSP_UNLOAD_PARAMS {
+    NvU32 flags;
+} NV2080_CTRL_GPU_FORCE_GSP_UNLOAD_PARAMS;
+
+/*
+ * NV2080_CTRL_CMD_GPU_VGA_SR_READ_WRITE
+ *
+ * This control is supported only on MODS.
+ *
+ *  bRead[IN]
+ *  head[IN]
+ *  index[IN]
+ *  data[IN/OUT]
+ *
+ * Possible status values returned are:
+ *   NV_OK
+ *   NV_ERR_NOT_SUPPORTED
+ */
+#define NV2080_CTRL_CMD_GPU_VGA_SR_READ_WRITE (0x208001edU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_GPU_INTERFACE_ID << 8) | NV2080_CTRL_GPU_VGA_SR_READ_WRITE_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_GPU_VGA_SR_READ_WRITE_PARAMS_MESSAGE_ID (0xedU)
+
+typedef struct NV2080_CTRL_GPU_VGA_SR_READ_WRITE_PARAMS {
+    NvBool bWrite;
+    NvU32  head;
+    NvU8   index;
+    NvU8   data;
+} NV2080_CTRL_GPU_VGA_SR_READ_WRITE_PARAMS;
+
+
+
+/*
+ * NV2080_CTRL_CMD_GPU_ERROR_INJECTION_CONTROL
+ *
+ * @brief Injects an error for testing purposes
+ *
+ * Possible status values returned are:
+ *  NV_OK
+ *  NV_ERR_NOT_SUPPORTED
+ */
+
+typedef enum NV2080_CTRL_GPU_INJECT_ERROR_TYPE {
+    NV2080_CTRL_GPU_INJECT_ERROR_MESSAGE_QUEUE = 0,
+    NV2080_CTRL_GPU_INJECT_ERROR_MEMORY_SUBSYSTEM_TIMEOUT = 1,
+    NV2080_CTRL_GPU_INJECT_ERROR__COUNT = 2,
+} NV2080_CTRL_GPU_INJECT_ERROR_TYPE;
+
+#define NV2080_CTRL_CMD_GPU_ERROR_INJECTION_CONTROL (0x208001efU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_GPU_INTERFACE_ID << 8) | NV2080_CTRL_GPU_ERROR_INJECTION_CONTROL_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_GPU_ERROR_INJECTION_CONTROL_PARAMS_MESSAGE_ID (0xefU)
+
+typedef struct NV2080_CTRL_GPU_ERROR_INJECTION_CONTROL_PARAMS {
+    NvU32 errorType;
+} NV2080_CTRL_GPU_ERROR_INJECTION_CONTROL_PARAMS;
+
+/*
+ * NV2080_CTRL_CMD_GPU_CHECK_MEM_SUBSYS_ERROR
+ *
+ * @brief Detect if there is a memory subsystem HW error
+ *
+ *  flags[IN]
+ *     Flags passed by caller - For future use.
+ *
+ * Possible status values returned are:
+ *   NV_OK
+ *   NV_ERR_MEMORY_ERROR
+ */
+#define NV2080_CTRL_CMD_GPU_CHECK_MEM_SUBSYS_ERROR (0x208001f0U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_GPU_INTERFACE_ID << 8) | NV2080_CTRL_GPU_CHECK_MEM_SUBSYS_ERROR_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_GPU_CHECK_MEM_SUBSYS_ERROR_PARAMS_MESSAGE_ID (0xf0U)
+
+typedef struct NV2080_CTRL_GPU_CHECK_MEM_SUBSYS_ERROR_PARAMS {
+    NvU32 flags;
+} NV2080_CTRL_GPU_CHECK_MEM_SUBSYS_ERROR_PARAMS;
+
+/*
+ * NV2080_CTRL_CMD_GPU_GET_DEFAULT_TIMEOUT
+ *
+ * @brief Returns the RM default timeout in ms
+ *
+ * Possible status values returned are:
+ *  NV_OK
+ *  NV_ERR_GENERIC
+ */
+
+#define NV2080_CTRL_CMD_GPU_GET_DEFAULT_TIMEOUT (0x208001f1U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_GPU_INTERFACE_ID << 8) | NV2080_CTRL_GPU_GET_DEFAULT_TIMEOUT_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_GPU_GET_DEFAULT_TIMEOUT_PARAMS_MESSAGE_ID (0xf1U)
+
+typedef struct NV2080_CTRL_GPU_GET_DEFAULT_TIMEOUT_PARAMS {
+    NvU32 defaultTimeout;
+} NV2080_CTRL_GPU_GET_DEFAULT_TIMEOUT_PARAMS;
+
+/*
+ * NV2080_CTRL_CMD_GSP_CRYPTO_CONTROL
+ *
+ * This control is used to set up and perform various GSP crypto operations
+ *
+ */
+#define NV2080_CTRL_CMD_GSP_CRYPTO_CONTROL (0x208001f2) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_GPU_INTERFACE_ID << 8) | NV2080_CTRL_GSP_CRYPTO_CONTROL_PARAMS_MESSAGE_ID" */
+
+typedef enum NV2080_CTRL_CMD_GSP_CRYPTO_CONTROL_TYPE {
+    NV2080_CTRL_CMD_GSP_CRYPTO_CONTROL_RSA_DECRYPTION = 0,
+    NV2080_CTRL_CMD_GSP_CRYPTO_CONTROL_ECDSA = 1,
+    NV2080_CTRL_CMD_GSP_CRYPTO_CONTROL_RNG = 2,
+    NV2080_CTRL_CMD_GSP_CRYPTO_CONTROL_SHA = 3,
+} NV2080_CTRL_CMD_GSP_CRYPTO_CONTROL_TYPE;
+
+#define NV2080_CTRL_CMD_GSP_CRYPTO_CONTROL_RSA_EXPONENT_SIZE 4
+#define NV2080_CTRL_CMD_GSP_CRYPTO_CONTROL_NONCE_SIZE        48
+
+#define NV2080_CTRL_GSP_CRYPTO_CONTROL_PARAMS_MESSAGE_ID (0xf2U)
+
+typedef struct NV2080_CTRL_GSP_CRYPTO_CONTROL_PARAMS {
+    NV2080_CTRL_CMD_GSP_CRYPTO_CONTROL_TYPE opcode;
+    NvU32                                   inputMessageSize;
+    NV_DECLARE_ALIGNED(NvP64 inputMessage, 8);
+    NvU32                                   outputMessageSize;
+    NV_DECLARE_ALIGNED(NvP64 outputMessage, 8);
+    NvU32                                   modulusSize;
+    NV_DECLARE_ALIGNED(NvP64 modulus, 8);
+    NvU8                                    exponent[NV2080_CTRL_CMD_GSP_CRYPTO_CONTROL_RSA_EXPONENT_SIZE];
+    NvBool                                  usePresetKey;
+    NvU32                                   keySize;
+    NV_DECLARE_ALIGNED(NvP64 key, 8);
+    NvU8                                    nonce[NV2080_CTRL_CMD_GSP_CRYPTO_CONTROL_NONCE_SIZE];
+} NV2080_CTRL_GSP_CRYPTO_CONTROL_PARAMS;
+
+/*
+ * NV2080_CTRL_CMD_GPU_IS_RESET_COUPLED
+ *
+ * Identifies whether the GPU reset is coupled.
+ *
+ *   isResetCoupled[OUT]
+ *     This field is written with the value TRUE if the reset is coupled.
+ *
+ * Possible status values returned are:
+ *   NV_OK
+ */
+#define NV2080_CTRL_CMD_GPU_IS_RESET_COUPLED (0x208081f3U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_GPU_LEGACY_NON_PRIVILEGED_INTERFACE_ID << 8) | NV2080_CTRL_CMD_GPU_IS_RESET_COUPLED_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_CMD_GPU_IS_RESET_COUPLED_PARAMS_MESSAGE_ID (0xf3U)
+
+typedef struct NV2080_CTRL_CMD_GPU_IS_RESET_COUPLED_PARAMS {
+    NvBool isResetCoupled;
+} NV2080_CTRL_CMD_GPU_IS_RESET_COUPLED_PARAMS;
+
+/*
+ * NV2080_CTRL_CMD_GPU_GET_DIELET_INFO
+ *
+ * Returns a list of dielet type/physical mask pairs.
+ *
+ * If a given dielet type may be present on a given arch but all instances are floorswept, a mask of 0x0 will be returned.
+ * If a given dielet type cannot exist on a given arch, no record for the dielet should be returned.
+ *
+ *   dieletPairs[OUT]
+ *     This field returns a series of key-value pairs of the format <dielet type, dielet mask>
+ *
+ * Possible status values returned are:
+ *   NV_OK
+ */
+
+
+typedef enum NV2080_CTRL_GPU_DIELET_TYPE {
+    NV2080_CTRL_GPU_DIELET_TYPE_UGD = 0,
+    NV2080_CTRL_GPU_DIELET_TYPE_IODN = 1,
+    NV2080_CTRL_GPU_DIELET_TYPE_IODS = 2,
+    NV2080_CTRL_GPU_DIELET_TYPE_LAST = 3,
+} NV2080_CTRL_GPU_DIELET_TYPE;
+
+typedef struct NV2080_CTRL_GPU_GET_DIELET_INFO {
+    NV2080_CTRL_GPU_DIELET_TYPE dieletType;
+    NvU32                       typeSpecificId;
+} NV2080_CTRL_GPU_GET_DIELET_INFO;
+
+#define NV2080_CTRL_GPU_GET_DIELET_INFO_MAX_SIZE (256U)
+
+#define NV2080_CTRL_CMD_GPU_GET_DIELET_INFO      (0x208081f4U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_GPU_LEGACY_NON_PRIVILEGED_INTERFACE_ID << 8) | NV2080_CTRL_GPU_GET_DIELET_INFO_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_GPU_GET_DIELET_INFO_PARAMS_MESSAGE_ID (0xf4U)
+
+typedef struct NV2080_CTRL_GPU_GET_DIELET_INFO_PARAMS {
+    NvU32                           dieletListSize;
+    NV2080_CTRL_GPU_GET_DIELET_INFO dielets[NV2080_CTRL_GPU_GET_DIELET_INFO_MAX_SIZE];
+} NV2080_CTRL_GPU_GET_DIELET_INFO_PARAMS;
+
+/*
+ * NV2080_CTRL_CMD_GPU_GET_UNIT_INFO_FROM_DIELET
+ *
+ * Returns a floorswept mask of a HW unit given a dielet type, dielet index, and HW unit.
+ *
+ *   dieletType [IN]
+ *     One of the types defined in NV2080_CTRL_GPU_DIELET_TYPE.
+ *   dieletIndex [IN]
+ *     Index of dielet used to query FS info.
+ *   unitType [IN]
+ *     One of the types defined in NV2080_CTRL_GPU_UNIT_TYPE.
+ *   unitMask[OUT]
+ *     This field returns a floorswept mask for a given HW unit type.
+ *
+ * Possible status values returned are:
+ *   NV_OK
+ *   NV_ERR_NOT_SUPPORTED
+ */
+
+#define NV2080_CTRL_CMD_GPU_GET_UNIT_FS_INFO_FROM_DIELET (0x208081f5U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_GPU_LEGACY_NON_PRIVILEGED_INTERFACE_ID << 8) | NV2080_CTRL_GPU_GET_UNIT_FS_INFO_FROM_DIELET_PARAMS_MESSAGE_ID" */
+
+typedef enum NV2080_CTRL_GPU_UNIT_TYPE {
+    NV2080_CTRL_GPU_UNIT_TYPE_SYSLTC = 0,
+    NV2080_CTRL_GPU_UNIT_TYPE_SYSLTS = 1,
+    NV2080_CTRL_GPU_UNIT_TYPE_HSHUBCHI = 2,
+    NV2080_CTRL_GPU_UNIT_TYPE_HSHUBNVL = 3,
+    NV2080_CTRL_GPU_UNIT_TYPE_LAST = 4,
+} NV2080_CTRL_GPU_UNIT_TYPE;
+
+#define NV2080_CTRL_GPU_GET_UNIT_FS_INFO_FROM_DIELET_PARAMS_MESSAGE_ID (0xf5U)
+
+typedef struct NV2080_CTRL_GPU_GET_UNIT_FS_INFO_FROM_DIELET_PARAMS {
+    NV2080_CTRL_GPU_DIELET_TYPE dieletType;
+    NvU32                       dieletTypeSpecificId;
+    NV2080_CTRL_GPU_UNIT_TYPE   unitType;
+    NvU32                       unitMask;
+} NV2080_CTRL_GPU_GET_UNIT_FS_INFO_FROM_DIELET_PARAMS;
+
+
+
+/*
+ * NV2080_CTRL_CMD_GPU_SET_MIGRATION_BLOCK
+ *
+ * This command allows devtools processes to notify the Resource Manager when
+ * they enter or exit critical sections that cannot survive vGPU live migration.
+ * This enables selective migration blocking only during devtools critical
+ * operations, rather than blanket disabling migration when devtools are active.
+ *
+ *   bIsDevtoolInUse
+ *     This boolean parameter indicates whether the devtools is entering or
+ *     exiting a critical section:
+ *       NV_TRUE  - Devtools is entering a critical section (block migration)
+ *       NV_FALSE - Devtools is exiting a critical section (may allow migration)
+ */
+#define NV2080_CTRL_CMD_GPU_SET_MIGRATION_BLOCK (0x208001faU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_GPU_INTERFACE_ID << 8) | NV2080_CTRL_GPU_SET_MIGRATION_BLOCK_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_GPU_SET_MIGRATION_BLOCK_PARAMS_MESSAGE_ID (0xfaU)
+
+typedef struct NV2080_CTRL_GPU_SET_MIGRATION_BLOCK_PARAMS {
+    NvBool bIsDevtoolInUse;
+} NV2080_CTRL_GPU_SET_MIGRATION_BLOCK_PARAMS;
+
+/*!
+ * NV2080_CTRL_CMD_GPU_GET_EGM_INFO
+ *
+ * This command returns EGM (Extended GPU Memory) information for this GPU,
+ * read from the ACPI _DSD Device-Specific Data properties.
+ *
+ * EGM is coherent system memory (Sysmem) accessible via the C2C coherent
+ * link, used in Grace based self hosted platforms. Kernel-mode clients
+ * (KMD/MCDM) use this command to discover EGM placement without direct
+ * access to OS-layer internals.
+ *
+ *   egmPhysAddr
+ *     Base physical address of the EGM region (nvidia,egm-base-pa).
+ *   egmSize
+ *     Size in bytes of the EGM region (nvidia,egm-size).
+ *   egmNodeId
+ *     NUMA node identifier derived from the ACPI proximity domain
+ *     (nvidia,egm-pxm). On Windows the proximity domain value is used
+ *     directly as the node ID.
+ *
+ * Possible status values returned are:
+ *   NV_OK
+ *   NV_ERR_INVALID_ARGUMENT
+ *   NV_ERR_NOT_SUPPORTED
+ */
+#define NV2080_CTRL_CMD_GPU_GET_EGM_INFO (0x208001fb) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_GPU_INTERFACE_ID << 8) | NV2080_CTRL_GPU_GET_EGM_INFO_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_GPU_GET_EGM_INFO_PARAMS_MESSAGE_ID (0xfbU)
+
+typedef struct NV2080_CTRL_GPU_GET_EGM_INFO_PARAMS {
+    NV_DECLARE_ALIGNED(NvU64 egmPhysAddr, 8);
+    NV_DECLARE_ALIGNED(NvU64 egmSize, 8);
+    NvS32 egmNodeId;
+} NV2080_CTRL_GPU_GET_EGM_INFO_PARAMS;
+
+
+
+/*!
+ * NV2080_CTRL_CMD_GPU_GET_ROP_INFO
+ *
+ * This command returns ROP throttle information for a given gpcId.
+ *
+ * If this API is supported, ropThrottleLimit and ropEntries will be populated and the call will return NV_OK.
+ * Else, return NV_ERR_NOT_SUPPORTED or NV_ERR_INVALID_ARGUMENT
+ */
+typedef struct NV2080_CTRL_GPU_ROP_THROTTLE_ENTRY {
+    NvU32 zropPerf;
+    NvU32 cropPerf;
+} NV2080_CTRL_GPU_ROP_THROTTLE_ENTRY;
+
+typedef enum NV2080_CTRL_GPU_ROP_TYPE {
+    NV2080_CTRL_GPU_ROP_TYPE_ZROP = 0,
+    NV2080_CTRL_GPU_ROP_TYPE_CROP = 1,
+} NV2080_CTRL_GPU_ROP_TYPE;
+
+#define NV2080_CTRL_GPU_NUM_ROP_ENTRIES           (2U)
+
+#define NV2080_CTRL_CMD_GPU_GET_ROP_THROTTLE_INFO (0x208001fd) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_GPU_INTERFACE_ID << 8) | NV2080_CTRL_GR_GET_ROP_THROTTLE_INFO_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_GR_GET_ROP_THROTTLE_INFO_PARAMS_MESSAGE_ID (0xfdU)
+
+typedef struct NV2080_CTRL_GR_GET_ROP_THROTTLE_INFO_PARAMS {
+    NvU32                              gpcId;
+    NvU32                              ropThrottleLimit;
+    NV2080_CTRL_GPU_ROP_THROTTLE_ENTRY ropEntries[NV2080_CTRL_GPU_NUM_ROP_ENTRIES];
+} NV2080_CTRL_GR_GET_ROP_THROTTLE_INFO_PARAMS;
 
 /* _ctrl2080gpu_h_ */

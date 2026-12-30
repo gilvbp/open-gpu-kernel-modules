@@ -47,22 +47,18 @@ static void CpuUnmapSurface(
     NVSurfaceEvoPtr pSurfaceEvo)
 {
     const NvU32 planeIndex = 0;
-    NvU32 sd;
 
     if (pSurfaceEvo->planes[planeIndex].rmHandle == 0) {
         return;
     }
 
-    for (sd = 0; sd < pDevEvo->numSubDevices; sd++) {
-
-        if (pSurfaceEvo->cpuAddress[sd] != NULL) {
-            nvRmApiUnmapMemory(nvEvoGlobal.clientHandle,
-                               pDevEvo->pSubDevices[sd]->handle,
-                               pSurfaceEvo->planes[planeIndex].rmHandle,
-                               pSurfaceEvo->cpuAddress[sd],
-                               0);
-            pSurfaceEvo->cpuAddress[sd] = NULL;
-        }
+    if (pSurfaceEvo->cpuAddress[0] != NULL) {
+        nvRmApiUnmapMemory(nvEvoGlobal.clientHandle,
+                           pDevEvo->pSubDevices[0]->handle,
+                           pSurfaceEvo->planes[planeIndex].rmHandle,
+                           pSurfaceEvo->cpuAddress[0],
+                           0);
+        pSurfaceEvo->cpuAddress[0] = NULL;
     }
 }
 
@@ -71,28 +67,24 @@ NvBool nvEvoCpuMapSurface(
     NVSurfaceEvoPtr pSurfaceEvo)
 {
     const NvU32 planeIndex = 0;
-    NvU32 sd;
 
     /*
      * We should only be called here with surfaces that contain a single plane.
      */
     nvAssert(nvKmsGetSurfaceMemoryFormatInfo(pSurfaceEvo->format)->numPlanes == 1);
 
-    for (sd = 0; sd < pDevEvo->numSubDevices; sd++) {
+    NvU32 result = nvRmApiMapMemory(
+                    nvEvoGlobal.clientHandle,
+                    pDevEvo->pSubDevices[0]->handle,
+                    pSurfaceEvo->planes[planeIndex].rmHandle,
+                    0,
+                    pSurfaceEvo->planes[planeIndex].rmObjectSizeInBytes,
+                    (void **) &pSurfaceEvo->cpuAddress[0],
+                    0);
 
-        NvU32 result = nvRmApiMapMemory(
-                        nvEvoGlobal.clientHandle,
-                        pDevEvo->pSubDevices[sd]->handle,
-                        pSurfaceEvo->planes[planeIndex].rmHandle,
-                        0,
-                        pSurfaceEvo->planes[planeIndex].rmObjectSizeInBytes,
-                        (void **) &pSurfaceEvo->cpuAddress[sd],
-                        0);
-
-        if (result != NVOS_STATUS_SUCCESS) {
-            CpuUnmapSurface(pDevEvo, pSurfaceEvo);
-            return FALSE;
-        }
+    if (result != NVOS_STATUS_SUCCESS) {
+        CpuUnmapSurface(pDevEvo, pSurfaceEvo);
+        return FALSE;
     }
 
     return TRUE;
@@ -374,39 +366,41 @@ static NvBool ValidateRegisterSurfaceRequest(
     return TRUE;
 }
 
-static NvBool ValidateSurfaceAddressSpace(
+static NvBool ValidateSurfaceAllocation(
     NVDevEvoPtr pDevEvo,
+    NvU64 rmObjectSizeInBytes,
     const struct NvKmsRegisterSurfaceRequest *pRequest,
     NvU32 rmHandle)
 {
     NV0041_CTRL_GET_SURFACE_INFO_PARAMS surfaceInfoParams = {};
-    NV0041_CTRL_SURFACE_INFO surfaceInfo = {};
+    NV0041_CTRL_SURFACE_INFO surfaceInfo[3];
+    enum {
+        PHYS_SIZE_LO = 0,
+        PHYS_SIZE_HI,
+        ADDR_SPACE_TYPE,
+    };
     NV_STATUS status;
-
+    NvU64 memSize;
     /*
-     * Don't do these checks on tegra. Tegra has different capabilities.
-     * Here we always say display is possible so we never fail framebuffer
-     * creation.
-     */
-    if (pDevEvo->isSOCDisplay) {
-        return TRUE;
-    }
-
-    /*
-     * Don't do these checks for surfaces that do not need access to display
+     * Do not require vidmem on tegra. Tegra has different capabilities. Here we
+     * always say display is possible so we never fail framebuffer creation.
+     *
+     * Do not require vidmem for surfaces that do not need access to display
      * hardware.
-     */
-    if (pRequest->noDisplayHardwareAccess) {
-        return TRUE;
-    }
-
-    /*
+     *
      * If the memory is not isochronous, the memory will not be scanned out to a
      * display. The checks are not needed for such memory types.
      */
-    if (pRequest->isoType != NVKMS_MEMORY_ISO) {
-        return TRUE;
-    }
+    NvBool requireVidmem = (pRequest->isoType == NVKMS_MEMORY_ISO) &&
+                           !pDevEvo->isSOCDisplay &&
+                           !pRequest->noDisplayHardwareAccess;
+
+    /*
+     * Check if the surface's actual size matches the request's sizeInBytes
+     * specification after duplicating the RM object under the NVKMS RM client.
+     */
+    surfaceInfo[PHYS_SIZE_LO].index = NV0041_CTRL_SURFACE_INFO_INDEX_PHYS_SIZE_LO;
+    surfaceInfo[PHYS_SIZE_HI].index = NV0041_CTRL_SURFACE_INFO_INDEX_PHYS_SIZE_HI;
 
     /*
      * Check if the memory we are registering this surface with is valid. We
@@ -415,9 +409,9 @@ static NvBool ValidateSurfaceAddressSpace(
      * If we cannot use this memory for display it may be resident in sysmem
      * or may belong to another GPU.
      */
-    surfaceInfo.index = NV0041_CTRL_SURFACE_INFO_INDEX_ADDR_SPACE_TYPE;
+    surfaceInfo[ADDR_SPACE_TYPE].index = NV0041_CTRL_SURFACE_INFO_INDEX_ADDR_SPACE_TYPE;
 
-    surfaceInfoParams.surfaceInfoListSize = 1;
+    surfaceInfoParams.surfaceInfoListSize = requireVidmem ? 3 : 2;
     surfaceInfoParams.surfaceInfoList = (NvP64)&surfaceInfo;
 
     status = nvRmApiControl(nvEvoGlobal.clientHandle,
@@ -427,12 +421,21 @@ static NvBool ValidateSurfaceAddressSpace(
                             sizeof(surfaceInfoParams));
     if (status != NV_OK) {
         nvEvoLogDevDebug(pDevEvo, EVO_LOG_ERROR,
-                          "Failed to get memory location of RM memory object 0x%x",
-                          rmHandle);
+                         "Failed to get surface information of RM memory object 0x%x",
+                         rmHandle);
         return FALSE;
     }
 
-    if (surfaceInfo.data != NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE_VIDMEM) {
+    memSize = NvU64_BUILD(surfaceInfo[PHYS_SIZE_HI].data,
+                          surfaceInfo[PHYS_SIZE_LO].data);
+    if (memSize < rmObjectSizeInBytes) {
+        nvEvoLogDevDebug(pDevEvo, EVO_LOG_ERROR,
+                         "Memory allocated is not large enough for the surface");
+        return FALSE;
+    }
+
+    if (requireVidmem &&
+        surfaceInfo[ADDR_SPACE_TYPE].data != NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE_VIDMEM) {
         nvEvoLogDevDebug(pDevEvo, EVO_LOG_ERROR,
                          "Memory used for surface not appropriate for scanout");
         return FALSE;
@@ -601,20 +604,37 @@ void nvEvoRegisterSurface(NVDevEvoPtr pDevEvo,
             goto fail;
         }
 
-        if (!ValidateSurfaceAddressSpace(pDevEvo, pRequest, planeRmHandle)) {
+        if (!ValidateSurfaceAllocation(pDevEvo,
+                                       pRequest->planes[planeIndex].rmObjectSizeInBytes,
+                                       pRequest,
+                                       planeRmHandle)) {
             goto fail;
         }
 
-        /* XXX Validate sizeInBytes: can we query the surface size from RM? */
-
         if (!pRequest->noDisplayHardwareAccess) {
-            NvU32 ret =
+            NvU32 ret;
+
+            /*
+             * For the surfaces that need display HW access, if the the 'fd' or the
+             * (rmClient, rmObject) tuple from the request is allocated from sysmem,
+             * irrespective of whether it is allocated by the same or a different GPU
+             * than the one nvkms is using for display or is allocated by an external
+             * allocator (like nvmap), map it for access by the GPU device that nvkms
+             * is using for display, using NV0041_CTRL_CMD_MAP_MEMORY_FOR_GPU_ACCESS.
+             * If the mapping is already created, the ctrl call will just refcount it.
+             */
+            if (pDevEvo->isSOCDisplay) {
+                pSurfaceEvo->mapToDisplayRm = TRUE;
+            }
+
+            ret =
                 nvRmAllocAndBindSurfaceDescriptor(
                         pDevEvo,
                         planeRmHandle,
                         pRequest->layout,
                         pRequest->planes[planeIndex].rmObjectSizeInBytes - 1,
-                        &pSurfaceEvo->planes[planeIndex].surfaceDesc);
+                        &pSurfaceEvo->planes[planeIndex].surfaceDesc,
+                        pSurfaceEvo->mapToDisplayRm);
             if (ret != NVOS_STATUS_SUCCESS) {
                 goto fail;
             }
@@ -702,7 +722,7 @@ struct ClearSurfaceUsageCache {
         } layer[NVKMS_MAX_LAYERS_PER_HEAD];
 
         NvBool flipCursorToNull         : 1;
-    } apiHead[NVKMS_MAX_SUBDEVICES][NVKMS_MAX_HEADS_PER_DISP];
+    } apiHead[NVKMS_MAX_HEADS_PER_DISP];
 };
 
 /*
@@ -714,69 +734,66 @@ ClearSurfaceUsageCollect(NVDevEvoPtr pDevEvo,
                          NVSurfaceEvoPtr pSurfaceEvo,
                          struct ClearSurfaceUsageCache *pCache)
 {
-    NVDispEvoPtr pDispEvo;
-    NvU32 apiHead, sd;
+    const NVDispEvoRec *pDispEvo = pDevEvo->pDispEvo[0];
+    NvU32 apiHead;
 
-    FOR_ALL_EVO_DISPLAYS(pDispEvo, sd, pDevEvo) {
+    for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
+        NvU32 usageMaskOneHead = nvCollectSurfaceUsageMaskOneApiHead(pDispEvo,
+            apiHead, pSurfaceEvo);
+        NvU32 usageMaskMainLayer = DRF_IDX_VAL(_SURFACE,
+            _USAGE_MASK, _LAYER, NVKMS_MAIN_LAYER, usageMaskOneHead);
+        NvU32 layer;
 
-        for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
-            NvU32 usageMaskOneHead = nvCollectSurfaceUsageMaskOneApiHead(pDispEvo,
-                apiHead, pSurfaceEvo);
-            NvU32 usageMaskMainLayer = DRF_IDX_VAL(_SURFACE,
-                _USAGE_MASK, _LAYER, NVKMS_MAIN_LAYER, usageMaskOneHead);
-            NvU32 layer;
+        /*
+         * XXX NVKMS TODO: flip across heads/devices for all scenarios
+         * that are flip locked.
+         */
 
-            /*
-             * XXX NVKMS TODO: flip across heads/subdevices for all scenarios
-             * that are flip locked.
-             */
+        if (FLD_TEST_DRF(_SURFACE, _USAGE_MASK_LAYER, _SEMAPHORE,
+                _ENABLE, usageMaskMainLayer)) {
+            pCache->apiHead[apiHead].layer[NVKMS_MAIN_LAYER].
+                flipSemaphoreToNull = TRUE;
+        }
 
-            if (FLD_TEST_DRF(_SURFACE, _USAGE_MASK_LAYER, _SEMAPHORE,
+        if (FLD_TEST_DRF(_SURFACE, _USAGE_MASK_LAYER, _NOTIFIER,
+                _ENABLE, usageMaskMainLayer) ||
+                FLD_TEST_DRF(_SURFACE, _USAGE_MASK_LAYER, _SCANOUT,
                     _ENABLE, usageMaskMainLayer)) {
-                pCache->apiHead[sd][apiHead].layer[NVKMS_MAIN_LAYER].
-                    flipSemaphoreToNull = TRUE;
+            pCache->apiHead[apiHead].layer[NVKMS_MAIN_LAYER].
+                flipToNull = TRUE;
+        }
+
+        for (layer = 0;
+             layer < pDevEvo->apiHead[apiHead].numLayers; layer++) {
+            NvU32 usageMaskOneLayer = DRF_IDX_VAL(_SURFACE,
+                _USAGE_MASK, _LAYER, layer, usageMaskOneHead);
+
+            if (layer == NVKMS_MAIN_LAYER) {
+                continue;
             }
 
-            if (FLD_TEST_DRF(_SURFACE, _USAGE_MASK_LAYER, _NOTIFIER,
-                    _ENABLE, usageMaskMainLayer) ||
-                    FLD_TEST_DRF(_SURFACE, _USAGE_MASK_LAYER, _SCANOUT,
-                        _ENABLE, usageMaskMainLayer)) {
-                pCache->apiHead[sd][apiHead].layer[NVKMS_MAIN_LAYER].
+            if (usageMaskOneLayer != 0x0) {
+                pCache->apiHead[apiHead].layer[layer].
                     flipToNull = TRUE;
-            }
-
-            for (layer = 0;
-                 layer < pDevEvo->apiHead[apiHead].numLayers; layer++) {
-                NvU32 usageMaskOneLayer = DRF_IDX_VAL(_SURFACE,
-                    _USAGE_MASK, _LAYER, layer, usageMaskOneHead);
-
-                if (layer == NVKMS_MAIN_LAYER) {
-                    continue;
-                }
-
-                if (usageMaskOneLayer != 0x0) {
-                    pCache->apiHead[sd][apiHead].layer[layer].
+            } if (pCache->apiHead[apiHead].layer[NVKMS_MAIN_LAYER].
+                    flipToNull) {
+                NVSurfaceEvoPtr pSurfaceEvos[NVKMS_MAX_EYES] = { };
+                /*
+                 * EVO requires that, when flipping the base channel
+                 * (aka main layer) to NULL, overlay channel is also
+                 * flipped to NULL.
+                 */
+                if ((pSurfaceEvos[NVKMS_LEFT] != NULL) ||
+                        (pSurfaceEvos[NVKMS_RIGHT] != NULL)) {
+                    pCache->apiHead[apiHead].layer[layer].
                         flipToNull = TRUE;
-                } if (pCache->apiHead[sd][apiHead].layer[NVKMS_MAIN_LAYER].
-                        flipToNull) {
-                    NVSurfaceEvoPtr pSurfaceEvos[NVKMS_MAX_EYES] = { };
-                    /*
-                     * EVO requires that, when flipping the base channel
-                     * (aka main layer) to NULL, overlay channel is also
-                     * flipped to NULL.
-                     */
-                    if ((pSurfaceEvos[NVKMS_LEFT] != NULL) ||
-                            (pSurfaceEvos[NVKMS_RIGHT] != NULL)) {
-                        pCache->apiHead[sd][apiHead].layer[layer].
-                            flipToNull = TRUE;
-                     }
-                }
+                 }
             }
+        }
 
-            if (FLD_TEST_DRF(_SURFACE, _USAGE_MASK, _CURSOR,
-                    _ENABLE, usageMaskOneHead) != 0x0) {
-                pCache->apiHead[sd][apiHead].flipCursorToNull = TRUE;
-            }
+        if (FLD_TEST_DRF(_SURFACE, _USAGE_MASK, _CURSOR,
+                _ENABLE, usageMaskOneHead) != 0x0) {
+            pCache->apiHead[apiHead].flipCursorToNull = TRUE;
         }
     }
 }
@@ -805,8 +822,8 @@ ClearSurfaceUsageApply(NVDevEvoPtr pDevEvo,
                        struct ClearSurfaceUsageCache *pCache,
                        NvBool skipUpdate)
 {
-    NVDispEvoPtr pDispEvo;
-    NvU32 apiHead, sd;
+    const NVDispEvoRec *pDispEvo = pDevEvo->pDispEvo[0];
+    NvU32 apiHead;
     const NvU32 maxApiHeads = pDevEvo->numApiHeads * pDevEvo->numSubDevices;
     struct NvKmsFlipRequestOneHead *pFlipApiHead =
         nvCalloc(1, sizeof(*pFlipApiHead) * maxApiHeads);
@@ -818,45 +835,41 @@ ClearSurfaceUsageApply(NVDevEvoPtr pDevEvo,
     }
 
     /* 1. Issue a flip of any overlay layer to NULL */
-    FOR_ALL_EVO_DISPLAYS(pDispEvo, sd, pDevEvo) {
+    for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
 
-        for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
+        struct NvKmsFlipCommonParams *pRequestOneApiHead =
+            &pFlipApiHead[numFlipApiHeads].flip;
+        NvU32 layer;
+        NvBool found = FALSE;
 
-            struct NvKmsFlipCommonParams *pRequestOneApiHead =
-                &pFlipApiHead[numFlipApiHeads].flip;
-            NvU32 layer;
-            NvBool found = FALSE;
+        if (!nvApiHeadIsActive(pDispEvo, apiHead)) {
+            continue;
+        }
 
-            if (!nvApiHeadIsActive(pDispEvo, apiHead)) {
+        for (layer = 0;
+             layer < pDevEvo->apiHead[apiHead].numLayers; layer++) {
+
+            if (layer == NVKMS_MAIN_LAYER) {
                 continue;
             }
 
-            for (layer = 0;
-                 layer < pDevEvo->apiHead[apiHead].numLayers; layer++) {
+            if (pCache->apiHead[apiHead].layer[layer].flipToNull) {
+                pRequestOneApiHead->layer[layer].surface.specified = TRUE;
+                // No need to specify sizeIn/sizeOut as we are flipping NULL surface.
+                pRequestOneApiHead->layer[layer].compositionParams.specified = TRUE;
+                pRequestOneApiHead->layer[layer].syncObjects.specified = TRUE;
+                pRequestOneApiHead->layer[layer].completionNotifier.specified = TRUE;
 
-                if (layer == NVKMS_MAIN_LAYER) {
-                    continue;
-                }
+                found = TRUE;
 
-                if (pCache->apiHead[sd][apiHead].layer[layer].flipToNull) {
-                    pRequestOneApiHead->layer[layer].surface.specified = TRUE;
-                    // No need to specify sizeIn/sizeOut as we are flipping NULL surface.
-                    pRequestOneApiHead->layer[layer].compositionParams.specified = TRUE;
-                    pRequestOneApiHead->layer[layer].syncObjects.specified = TRUE;
-                    pRequestOneApiHead->layer[layer].completionNotifier.specified = TRUE;
-
-                    found = TRUE;
-
-                    pCache->apiHead[sd][apiHead].layer[layer].needToIdle = TRUE;
-                }
+                pCache->apiHead[apiHead].layer[layer].needToIdle = TRUE;
             }
+        }
 
-            if (found) {
-                pFlipApiHead[numFlipApiHeads].sd = sd;
-                pFlipApiHead[numFlipApiHeads].head = apiHead;
-                numFlipApiHeads++;
-                nvAssert(numFlipApiHeads <= maxApiHeads);
-            }
+        if (found) {
+            pFlipApiHead[numFlipApiHeads].head = apiHead;
+            numFlipApiHeads++;
+            nvAssert(numFlipApiHeads <= maxApiHeads);
         }
     }
 
@@ -884,44 +897,40 @@ ClearSurfaceUsageApply(NVDevEvoPtr pDevEvo,
      */
 
     /* 2. Issue a flip of any main layer to NULL */
-    FOR_ALL_EVO_DISPLAYS(pDispEvo, sd, pDevEvo) {
+    for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
 
-        for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
+        struct NvKmsFlipCommonParams *pRequestOneApiHead =
+            &pFlipApiHead[numFlipApiHeads].flip;
+        NvBool found = FALSE;
 
-            struct NvKmsFlipCommonParams *pRequestOneApiHead =
-                &pFlipApiHead[numFlipApiHeads].flip;
-            NvBool found = FALSE;
+        if (!nvApiHeadIsActive(pDispEvo, apiHead)) {
+            continue;
+        }
 
-            if (!nvApiHeadIsActive(pDispEvo, apiHead)) {
-                continue;
+        if (pCache->apiHead[apiHead].layer[NVKMS_MAIN_LAYER].flipToNull ||
+            pCache->apiHead[apiHead].layer[NVKMS_MAIN_LAYER].flipSemaphoreToNull) {
+
+            if (pCache->apiHead[apiHead].layer[NVKMS_MAIN_LAYER].flipToNull) {
+                pRequestOneApiHead->layer[NVKMS_MAIN_LAYER].surface.specified = TRUE;
+                // No need to specify sizeIn/sizeOut as we are flipping NULL surface.
+                pRequestOneApiHead->layer[NVKMS_MAIN_LAYER].completionNotifier.specified = TRUE;
+
+                pCache->apiHead[apiHead].layer[NVKMS_MAIN_LAYER].needToIdle = TRUE;
             }
 
-            if (pCache->apiHead[sd][apiHead].layer[NVKMS_MAIN_LAYER].flipToNull ||
-                pCache->apiHead[sd][apiHead].layer[NVKMS_MAIN_LAYER].flipSemaphoreToNull) {
+            /* XXX arguably we should also idle for this case, but we
+             * don't currently have a way to do so without also
+             * clearing the ISO surface */
+            pRequestOneApiHead->layer[NVKMS_MAIN_LAYER].syncObjects.val.useSyncpt = FALSE;
+            pRequestOneApiHead->layer[NVKMS_MAIN_LAYER].syncObjects.specified = TRUE;
 
-                if (pCache->apiHead[sd][apiHead].layer[NVKMS_MAIN_LAYER].flipToNull) {
-                    pRequestOneApiHead->layer[NVKMS_MAIN_LAYER].surface.specified = TRUE;
-                    // No need to specify sizeIn/sizeOut as we are flipping NULL surface.
-                    pRequestOneApiHead->layer[NVKMS_MAIN_LAYER].completionNotifier.specified = TRUE;
+            found = TRUE;
+        }
 
-                    pCache->apiHead[sd][apiHead].layer[NVKMS_MAIN_LAYER].needToIdle = TRUE;
-                }
-
-                /* XXX arguably we should also idle for this case, but we
-                 * don't currently have a way to do so without also
-                 * clearing the ISO surface */
-                pRequestOneApiHead->layer[NVKMS_MAIN_LAYER].syncObjects.val.useSyncpt = FALSE;
-                pRequestOneApiHead->layer[NVKMS_MAIN_LAYER].syncObjects.specified = TRUE;
-
-                found = TRUE;
-            }
-
-            if (found) {
-                pFlipApiHead[numFlipApiHeads].sd = sd;
-                pFlipApiHead[numFlipApiHeads].head = apiHead;
-                numFlipApiHeads++;
-                nvAssert(numFlipApiHeads <= maxApiHeads);
-            }
+        if (found) {
+            pFlipApiHead[numFlipApiHeads].head = apiHead;
+            numFlipApiHeads++;
+            nvAssert(numFlipApiHeads <= maxApiHeads);
         }
     }
 
@@ -945,37 +954,30 @@ ClearSurfaceUsageApply(NVDevEvoPtr pDevEvo,
      *    forcibly idle any problematic channels.
      */
     if (!skipUpdate) {
-        NvU32 layerMaskPerSdApiHead[NVKMS_MAX_SUBDEVICES]
-            [NVKMS_MAX_HEADS_PER_DISP] = { };
-        FOR_ALL_EVO_DISPLAYS(pDispEvo, sd, pDevEvo) {
-            for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
-                for (NvU32 layer = 0;
-                     layer < pDevEvo->apiHead[apiHead].numLayers; layer++) {
-                    if (pCache->apiHead[sd][apiHead].layer[layer].needToIdle) {
-                        layerMaskPerSdApiHead[sd][apiHead] |= NVBIT(layer);
-                    }
+        NvU32 layerMaskPerApiHead[NVKMS_MAX_HEADS_PER_DISP] = { };
+        for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
+            for (NvU32 layer = 0;
+                 layer < pDevEvo->apiHead[apiHead].numLayers; layer++) {
+                if (pCache->apiHead[apiHead].layer[layer].needToIdle) {
+                    layerMaskPerApiHead[apiHead] |= NVBIT(layer);
                 }
             }
         }
-        nvIdleLayerChannels(pDevEvo, layerMaskPerSdApiHead);
+        nvIdleLayerChannels(pDevEvo, layerMaskPerApiHead);
     }
 
     /* 4. Issue a flip of any core channels to NULL */
-    FOR_ALL_EVO_DISPLAYS(pDispEvo, sd, pDevEvo) {
+    for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
 
-        for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
+        if (!nvApiHeadIsActive(pDispEvo, apiHead)) {
+            continue;
+        }
 
-            if (!nvApiHeadIsActive(pDispEvo, apiHead)) {
-                continue;
-            }
-
-            if (pCache->apiHead[sd][apiHead].flipCursorToNull) {
-                pFlipApiHead[numFlipApiHeads].flip.cursor.imageSpecified = TRUE;
-                pFlipApiHead[numFlipApiHeads].sd = sd;
-                pFlipApiHead[numFlipApiHeads].head = apiHead;
-                numFlipApiHeads++;
-                nvAssert(numFlipApiHeads <= maxApiHeads);
-            }
+        if (pCache->apiHead[apiHead].flipCursorToNull) {
+            pFlipApiHead[numFlipApiHeads].flip.cursor.imageSpecified = TRUE;
+            pFlipApiHead[numFlipApiHeads].head = apiHead;
+            numFlipApiHeads++;
+            nvAssert(numFlipApiHeads <= maxApiHeads);
         }
     }
 

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2008-2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2008-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -99,7 +99,7 @@ typedef NvU8 FLCN_STATUS;
 #define FLCN_ERR_AUX_ERROR                                                 (0x3AU)
 #define FLCN_ERR_AUX_SEMA_ACQUIRED                                         (0x3BU)
 #define FLCN_ERR_AUX_SEMA_INVALID_RELEASE                                  (0x3CU)
-
+#define FLCN_ERR_AUX_DEFER_TIMEOUT                                         (0x3DU)
 #define FLCN_ERR_MORE_PROCESSING_REQUIRED                                  (0x3EU)
 #define FLCN_ERR_DMA_ALIGN                                                 (0x3FU)
 
@@ -153,6 +153,31 @@ typedef NvU8 FLCN_STATUS;
 #define FLCN_ERR_VPR_APP_VPR_IS_ALREADY_ENABLED                            (0x62U)
 #define FLCN_ERR_VPR_APP_UNEXPECTEDLY_RUNNING_ON_RISCV                     (0x63U)
 #define FLCN_ERR_INVALID_SR_CONFIGURATION                                  (0x64U)
+#define FLCN_ERR_VPR_CMD_NOT_SUPPORTED                                     (0x65U)
+
+// T25x VPR secure-region validation errors.
+#define FLCN_ERR_VPR_SR_FRM_RANGE_INVALID                                  (0x6AU)
+#define FLCN_ERR_VPR_SR_ADDR_UNLOCKED                                      (0x6BU)
+#define FLCN_ERR_VPR_SR_VPR_ENABLE_SET                                     (0x6CU)
+#define FLCN_ERR_VPR_SR_OVERLAPS_FRM                                       (0x6DU)
+#define FLCN_ERR_VPR_SR_VPR_ADDR_LOCKED_PREINIT                            (0x6EU)
+#define FLCN_ERR_VPR_SR_GAP_ADDR_LOCKED_PREINIT                            (0x6FU)
+#define FLCN_ERR_VPR_SR_FRM_ADDR_UNLOCKED                                  (0x77U)
+#define FLCN_ERR_VPR_SR_VPR_ENABLE_CLEAR_PREINIT                           (0x78U)
+#define FLCN_ERR_VPR_SR_GAP_ENABLE_SET                                     (0x79U)
+#define FLCN_ERR_VPR_SR_FRM_ENABLE_SET                                     (0x7AU)
+#define FLCN_ERR_VPR_SR_VPR_PERM_UNLOCKED                                  (0x7BU)
+#define FLCN_ERR_VPR_SR_GAP_PERM_UNLOCKED                                  (0x7CU)
+#define FLCN_ERR_VPR_SR_FRM_PERM_UNLOCKED                                  (0x7DU)
+#define FLCN_ERR_VPR_SR_VPR_WRITE_PERM_MISMATCH                            (0x7EU)
+#define FLCN_ERR_VPR_SR_GAP_WRITE_PERM_MISMATCH                            (0x7FU)
+#define FLCN_ERR_VPR_SR_VPR_READ_PERM_MISMATCH                             (0x8AU)
+#define FLCN_ERR_VPR_SR_GAP_READ_PERM_MISMATCH                             (0x8BU)
+#define FLCN_ERR_VPR_SR_FRM_WRITE_PERM_MISMATCH                            (0x8CU)
+#define FLCN_ERR_VPR_SR_FRM_READ_PERM_MISMATCH                             (0x8DU)
+#define FLCN_ERR_VPR_SR_VPR_ADDR_LOCKED_RESIZE                             (0x9BU)
+#define FLCN_ERR_VPR_SR_GAP_ADDR_LOCKED_RESIZE                             (0x9CU)
+#define FLCN_ERR_VPR_SR_VPR_ENABLE_CLEAR_RESIZE                            (0x9DU)
 
 // Clocks Errors
 #define FLCN_ERR_CYCLE_DETECTED                                            (0x70U)
@@ -242,6 +267,20 @@ typedef NvU8 FLCN_STATUS;
 #define FLCN_ERR_HS_SWKG_INVALID_SIGNATURE                                 (0xD2U)
 #define FLCN_ERR_HS_SCP_LIB_DMHASH_FAILED                                  (0xD3U)
 #define FLCN_ERR_HS_SCP_LIB_AESKDF_FAILED                                  (0xD4U)
+#define FLCN_ERR_INSUFFICIENT_NOPS                                         (0xD5U)
+// PRI error / CIOPMP Write err /DeviceMap violation
+#define FLCN_ERR_MEMERR_ERROR_VIOLATION                                    (0xD6U)
+#define FLCN_ERR_HUB_ERROR_VIOLATION                                       (0xD7U)
+#define FLCN_ERR_DIOPMP_ERROR_VIOLATION                                    (0xD8U)
+#define FLCN_ERR_RISCV_EXCEPTION_ERROR                                     (0xD9U)
+#define FLCN_ERR_RISCV_BOOTLOADER_ERROR                                    (0xDAU)
+#define FLCN_ERR_FMC_BOOT_CHECK_FAIL                                       (0xDBU)
+#define FLCN_ERR_SE_HW_INIT_FAIL                                           (0xDCU)
+#define FLCN_ERR_FMC_INVALID_DMA_TARGET                                    (0xDDU)
+#define FLCN_ERR_TEGRA_CRYPTO_INIT_FAIL                                    (0xDEU)
+#define FLCN_ERR_FMC_BOOT_FROM_INVALID_WPR                                 (0xDFU)
+#define FLCN_ERR_PRESYNC_TIMEOUT_ERR                                       (0xE0U)
+
 
 //
 // BAR0/CSB Priv Read/Write Error Handling Defines

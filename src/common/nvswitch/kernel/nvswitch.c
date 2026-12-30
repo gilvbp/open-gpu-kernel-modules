@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2017-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2017-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -65,6 +65,7 @@ static NvlStatus _nvswitch_ctrl_inband_flush_data(nvswitch_device *device, NVSWI
         retval = -NVL_ERR_NOT_SUPPORTED;                                         \
         break;                                                                   \
     }                                                                            \
+
 
 const static NvU32 nvswitch_lr10_device_ids[] =
 {
@@ -729,7 +730,7 @@ nvswitch_lib_check_api_version
     }
 
     nvswitch_os_memset(kernel_version, 0x0, length);
-    nvswitch_os_strncpy(kernel_version, NV_VERSION_STRING, VERSION_LENGTH);
+    nvswitch_os_memcpy(kernel_version, NV_VERSION_STRING, VERSION_LENGTH);
 
     kernel_version[length - 1] = '\0';
 
@@ -1476,7 +1477,8 @@ _nvswitch_ctrl_register_events(
     }
 
     if ((!many_events && (p->numEvents > 1)) ||
-        (p->numEvents == 0))
+        (p->numEvents == 0) ||
+        (p->numEvents > NVSWITCH_REGISTER_EVENTS_MAX_EVENT_IDS))
     {
         return -NVL_BAD_ARGS;
     }
@@ -1594,34 +1596,41 @@ _nvswitch_inband_clear_lists
     nvswitch_inband_data_list *curr = NULL;
     nvswitch_inband_data_list *next = NULL;
     nvlink_inband_msg_header_t *msghdr = NULL;
+    NvU64 enabledLinkMask;
 
-    nvListForEachEntry_safe(curr, next,
-                    &device->link[linkId].inbandData.nonpersistent_list, entry)
+    enabledLinkMask = nvswitch_get_enabled_link_mask(device);
+
+    if (nvswitch_is_link_valid(device, linkId) &&
+        (enabledLinkMask & NVBIT64(linkId)))
     {
-        if (bSendNack)
+        nvListForEachEntry_safe(curr, next,
+                        &device->link[linkId].inbandData.nonpersistent_list, entry)
         {
-            msghdr = (nvlink_inband_msg_header_t *)curr->data;
-            nvswitch_send_nack_or_drop(device, linkId, msghdr);
+            if (bSendNack)
+            {
+                msghdr = (nvlink_inband_msg_header_t *)curr->data;
+                nvswitch_send_nack_or_drop(device, linkId, msghdr);
+            }
+
+            nvListDel(&curr->entry);
+            nvswitch_os_free(curr);
         }
 
-        nvListDel(&curr->entry);
-        nvswitch_os_free(curr);
-    }
+        if (bNonPersistentOnly)
+            return;
 
-    if (bNonPersistentOnly)
-        return;
-
-    nvListForEachEntry_safe(curr, next,
-                    &device->link[linkId].inbandData.persistent_list, entry)
-    {
-        if (bSendNack)
+        nvListForEachEntry_safe(curr, next,
+                        &device->link[linkId].inbandData.persistent_list, entry)
         {
-            msghdr = (nvlink_inband_msg_header_t *)curr->data;
-            nvswitch_send_nack_or_drop(device, linkId, msghdr);
-        }
+            if (bSendNack)
+            {
+                msghdr = (nvlink_inband_msg_header_t *)curr->data;
+                nvswitch_send_nack_or_drop(device, linkId, msghdr);
+            }
 
-        nvListDel(&curr->entry);
-        nvswitch_os_free(curr);
+            nvListDel(&curr->entry);
+            nvswitch_os_free(curr);
+        }
     }
 }
 
@@ -1650,9 +1659,14 @@ nvswitch_fabric_state_heartbeat(
     if (device->driver_fabric_state != NVSWITCH_DRIVER_FABRIC_STATE_CONFIGURED)
     {
         for (linkId = 0; linkId < nvswitch_get_num_links(device); linkId++)
-            _nvswitch_inband_clear_lists(device, linkId,
+        {
+            if (nvswitch_is_link_valid(device, linkId))
+            {
+                    _nvswitch_inband_clear_lists(device, linkId,
                                          NV_TRUE /* Nack */,
                                          NV_TRUE /* Non-persistent only */);
+            }
+        }
     }
 
     (void)device->hal.nvswitch_write_fabric_state(device);
@@ -4548,7 +4562,7 @@ nvswitch_filter_messages
     nvswitch_inband_data_list *msg = device->link[linkId].inbandData.message;
     NvU8   *buffer = device->link[linkId].inbandData.message->data;
     NVSWITCH_DRIVER_FABRIC_STATE driver_fabric_state = 0;
-    NvBool bSendNackOrDrop = NV_FALSE;
+    NvBool bNotify = NV_TRUE;
 
     NVSWITCH_ASSERT(nvswitch_lib_read_fabric_state(device, NULL, NULL,
                                         &driver_fabric_state) == NVL_SUCCESS);
@@ -4564,28 +4578,18 @@ nvswitch_filter_messages
         }
         else
         {
-            bSendNackOrDrop = NV_TRUE;
+            NVSWITCH_PRINT(device, ERROR, "Dropping message (type 0x%x)\n", msghdr->type);
+            nvswitch_os_free(msg);
+            bNotify = NV_FALSE;
         }
     }
     else
     {
-         if (driver_fabric_state == NVSWITCH_DRIVER_FABRIC_STATE_CONFIGURED)
-         {
-              nvListAdd(&msg->entry,
-                        &device->link[linkId].inbandData.nonpersistent_list);
-         }
-         else
-         {
-              bSendNackOrDrop = NV_TRUE;
-         }
+        // Might be nacked... if GFM is not alive. Let the background thread handle that...
+        nvListAdd(&msg->entry, &device->link[linkId].inbandData.nonpersistent_list);
     }
 
-    if (bSendNackOrDrop)
-    {
-        nvswitch_send_nack_or_drop(device, linkId, msghdr);
-        nvswitch_os_free(msg);
-    }
-    else
+    if (bNotify)
     {
         status = nvswitch_lib_notify_client_events(device,
                                                    NVSWITCH_DEVICE_EVENT_INBAND_DATA);
@@ -4946,8 +4950,8 @@ nvswitch_reg_read_32
 
         if ((boot_0 & 0xFFFF0000) == 0xBADF0000)
         {
-            NVSWITCH_PRINT_SXID(device, NVSWITCH_ERR_HW_HOST_IO_FAILURE,
-                "IO failure\n");
+            NVSWITCH_PRINT_SXID_NO_BBX(device, NVSWITCH_ERR_HW_HOST_IO_FAILURE,
+                "IO failure (0x%08x, 0x%08x, 0x%08x)\n", offset, val, boot_0);
             NVSWITCH_PRINT(device, ERROR,
                 "IO failure reading 0x%x (0x%x)\n", offset, val);
         }
@@ -4995,17 +4999,26 @@ nvswitch_read_64bit_counter
     NvU32 hi_offset
 )
 {
-    NvU32   hi0;
+    NvU32   hi0 = 0xDEADBEEF;
     NvU32   hi1;
-    NvU32   lo;
+    NvU32   lo = 0xDEADBEEF;
 
-    hi0 = nvswitch_reg_read_32(device, hi_offset);
-    do
+    if ((lo_offset == NVSWITCH_ENGINE_INSTANCE_INVALID) ||
+        (hi_offset == NVSWITCH_ENGINE_INSTANCE_INVALID))
     {
-        hi1 = hi0;
-        lo  = nvswitch_reg_read_32(device, lo_offset);
+        NVSWITCH_PRINT_SXID(device, NVSWITCH_ERR_HW_HOST_IO_FAILURE,
+            "IO error reading invalid address 0x%08x/0x%08x\n", lo_offset, hi_offset);
+    }
+    else
+    {
         hi0 = nvswitch_reg_read_32(device, hi_offset);
-    } while (hi0 != hi1);
+        do
+        {
+            hi1 = hi0;
+            lo  = nvswitch_reg_read_32(device, lo_offset);
+            hi0 = nvswitch_reg_read_32(device, hi_offset);
+        } while (hi0 != hi1);
+    }
 
     return (lo | ((NvU64)hi0 << 32));
 }

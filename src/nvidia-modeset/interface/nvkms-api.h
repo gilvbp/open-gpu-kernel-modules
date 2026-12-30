@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2014-2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2014-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -38,10 +38,7 @@
  *
  * The NVKMS API is organized into several objects:
  *
- * - A device, which corresponds to an RM device.  This can either be
- *   a single GPU, or multiple GPUs linked into SLI.  Each GPU is
- *   called a "subdevice".  The subdevices used by an NVKMS device are
- *   reported in NvKmsAllocDeviceReply::subDeviceMask.
+ * - A device, which corresponds to an RM device.  This is always a single GPU.
  *
  *   A device is specified by a deviceHandle, returned by
  *   NVKMS_IOCTL_ALLOC_DEVICE.
@@ -221,7 +218,6 @@ enum NvKmsIoctlCommand {
     NVKMS_IOCTL_SET_CURSOR_IMAGE,
     NVKMS_IOCTL_MOVE_CURSOR,
     NVKMS_IOCTL_SET_LUT,
-    NVKMS_IOCTL_CHECK_LUT_NOTIFIER,
     NVKMS_IOCTL_IDLE_BASE_CHANNEL,
     NVKMS_IOCTL_FLIP,
     NVKMS_IOCTL_DECLARE_DYNAMIC_DPY_INTEREST,
@@ -264,7 +260,6 @@ enum NvKmsIoctlCommand {
     NVKMS_IOCTL_RELEASE_SWAP_GROUP,
     NVKMS_IOCTL_SWITCH_MUX,
     NVKMS_IOCTL_GET_MUX_STATE,
-    NVKMS_IOCTL_EXPORT_VRR_SEMAPHORE_SURFACE,
     NVKMS_IOCTL_ENABLE_VBLANK_SYNC_OBJECT,
     NVKMS_IOCTL_DISABLE_VBLANK_SYNC_OBJECT,
     NVKMS_IOCTL_NOTIFY_VBLANK,
@@ -272,8 +267,9 @@ enum NvKmsIoctlCommand {
     NVKMS_IOCTL_ENABLE_VBLANK_SEM_CONTROL,
     NVKMS_IOCTL_DISABLE_VBLANK_SEM_CONTROL,
     NVKMS_IOCTL_ACCEL_VBLANK_SEM_CONTROLS,
-    NVKMS_IOCTL_VRR_SIGNAL_SEMAPHORE,
     NVKMS_IOCTL_FRAMEBUFFER_CONSOLE_DISABLED,
+    NVKMS_IOCTL_REGISTER_VBLANK_INTR_CALLBACK,
+    NVKMS_IOCTL_UNREGISTER_VBLANK_INTR_CALLBACK,
 };
 
 
@@ -282,8 +278,7 @@ enum NvKmsIoctlCommand {
 #define NVKMS_MAX_GPUS_PER_FRAMELOCK                                  4
 #define NVKMS_MAX_DEVICE_REGISTRY_KEYS                                16
 #define NVKMS_MAX_DEVICE_REGISTRY_KEYNAME_LEN                         32
-#define NVKMS_MAX_VBLANK_SYNC_OBJECTS_PER_HEAD                        6
-
+#define NVKMS_MAX_VBLANK_SYNC_OBJECTS_PER_HEAD                        5
 
 /*
  * There can be at most one SwapGroup per-head, per-disp (and,
@@ -297,9 +292,6 @@ enum NvKmsIoctlCommand {
 #define NVKMS_GUID_SIZE                                               16
 #define NVKMS_3DVISION_DONGLE_PARAM_BYTES                             20
 #define NVKMS_GPU_STRING_SIZE                                         80
-
-#define NVKMS_VRR_SEMAPHORE_SURFACE_COUNT                             256
-#define NVKMS_VRR_SEMAPHORE_SURFACE_SIZE                              (sizeof(NvU32) * NVKMS_VRR_SEMAPHORE_SURFACE_COUNT)
 
 /*
  * The GUID string has the form:
@@ -321,7 +313,10 @@ enum NvKmsIoctlCommand {
  * Description of modetimings.
  *
  * YUV420 modes require special care since some GPUs do not support YUV420
- * scanout in hardware.  When timings::yuv420Mode is NV_YUV420_SW, NVKMS will
+ * scanout in hardware.  The decided YUV 4:2:0 disposition for a head is
+ * communicated through the NvKmsValidate{Mode,ModeIndex}Reply::yuv420Mode
+ * out parameter and the NvKmsSetModeOneHeadRequest::yuv420Mode{val,specified}
+ * sideband.  When the decided value is NV_YUV420_MODE_SW, NVKMS will
  * set a mode with horizontal values that are half of what are described in
  * NvKmsMode, and not enable any color space conversion.  When clients allocate
  * a surface and populate it with content, the region of interest within the
@@ -359,9 +354,8 @@ enum NvKmsModeValidationOverrides {
     NVKMS_MODE_VALIDATION_NO_HDMI2_CHECK                     = (1 << 14),
     NVKMS_MODE_VALIDATION_NO_RRX1K_CHECK                     = (1 << 15),
     NVKMS_MODE_VALIDATION_REQUIRE_BOOT_CLOCKS                = (1 << 16),
-    NVKMS_MODE_VALIDATION_ALLOW_DP_INTERLACED                = (1 << 17),
-    NVKMS_MODE_VALIDATION_NO_INTERLACED_MODES                = (1 << 18),
-    NVKMS_MODE_VALIDATION_MAX_ONE_HARDWARE_HEAD              = (1 << 19),
+    NVKMS_MODE_VALIDATION_MAX_ONE_HARDWARE_HEAD              = (1 << 17),
+    NVKMS_MODE_VALIDATION_PREFER_HDMI_FRL_MODE               = (1 << 18),
 };
 
 /*!
@@ -478,6 +472,19 @@ struct NvKmsModeValidationParams {
      * When dscOverrideBitsPerPixelX16 is 0, NVKMS compute the rate itself.
      */
     NvU32 dscOverrideBitsPerPixelX16;
+
+    /*!
+     * Maximum pixel depth (in bits) for each layer's usage bounds.
+     * When non-zero, NVKMS filters out surface memory formats with
+     * bpp > this value before performing the gpu extended capability check.
+     *
+     * This allows clients to constrain usage bounds based on the maximum
+     * pixel depth they will actually use, preventing bandwidth allocation
+     * for deeper formats that will never be validated or displayed.
+     *
+     * Value 0 means no constraint (backward compatible).
+     */
+    NvU8 maxUsageBoundPixelDepth[NVKMS_MAX_LAYERS_PER_HEAD];
 };
 
 /*!
@@ -715,8 +722,21 @@ struct NvKmsChannelSyncObjects {
  * hardware value is used.
  */
 struct NvKmsFlipCommonParams {
-    
+
     NvBool allowVrr;
+
+    /*
+     * Target refresh rate (Hz) + divider, target raster height to use when
+     * current VRR mode is VRR_TYPE_MEDIA; ignored otherwise. If targetVTotal
+     * is non-zero, it takes precedence over the target refresh rate/divider.
+     * The main use case for this option is for DP AdaptiveSync CTS.
+     * 
+     * Otherwise, the target refresh rate/divider is used. If targetRefreshRateDivider
+     * is set, then the TRR is divided by 1.001.
+     */
+    NvU16 targetVTotal;
+    NvU16 targetRefreshRate;
+    NvBool targetRefreshRateDivider;
 
     struct {
         NvBool specified;
@@ -784,8 +804,51 @@ struct NvKmsFlipCommonParams {
 
     struct {
         NvBool specified;
+        /*!
+         * Note that “specified” serves to mark the field as being changed in
+         * this flip request, rather than as specified for this frame. So to
+         * disable VSIF metadata, set hdmiVsifMetadata.specified = TRUE
+         * and hdmiVsifMetadata.vsifMetadata.payloadSize = 0;
+         * To enable VSIF metadata, set hdmiVsifMetadata.specified = TRUE
+         * and hdmiVsifMetadata.vsifMetadata.payloadSize in the range of
+         * [NVKMS_HDMI_VSIF_METADATA_MIN_PAYLOAD_SIZE,
+         *  NVKMS_HDMI_VSIF_METADATA_MAX_PAYLOAD_SIZE] or [3, 27].
+         */
+        struct NvKmsHdmiVsifMetadata vsifMetadata;
+    } hdmiVsifMetadata;
+
+    /*
+     * ALLM (Auto Low Latency Mode) enable mode for HDMI 2.1 displays.
+     * When specified, controls the ALLM bit in the HF-VSIF infoframe.
+     *   OFF     : ALLM bit = 0 always
+     *   DYNAMIC : ALLM bit follows VRR active state (driver managed)
+     *   ON      : ALLM bit = 1 always (requires EDID ALLM capability)
+     */
+    struct {
+        NvBool specified;
+        enum NvKmsAllmMode mode;
+    } allmMode;
+
+    struct {
+        NvBool specified;
         enum NvKmsOutputColorimetry val;
     } colorimetry;
+
+    /*
+     * When enabled, configures all post-comp color pipeline blocks to
+     * "passthrough" the input pixels untouched. Passes through the OCSC0,
+     * OLUT, OCSC1, and the post-comp scaler.
+     */
+    struct {
+        NvBool specified;
+        NvBool enabled;
+    } postcompColorPassthrough;
+
+    struct {
+        NvBool specified;
+        enum NvKmsDpyAttributeRequestedDitheringValue state;
+        enum NvKmsDpyAttributeRequestedDitheringModeValue mode;
+    } dithering;
 
     struct {
         struct {
@@ -794,10 +857,6 @@ struct NvKmsFlipCommonParams {
             NvBool specified;
         } surface;
 
-        /*
-         * sizeIn/sizeOut can be used when
-         * NvKmsAllocDeviceReply::layerCaps[layer].supportsWindowMode is TRUE.
-         */
         struct {
             struct NvKmsSize val;
             NvBool specified;
@@ -812,9 +871,6 @@ struct NvKmsFlipCommonParams {
          * Set the position of the layer, relative to the upper left
          * corner of the surface. This controls the same state as
          * NVKMS_IOCTL_SET_LAYER_POSITION.
-         *
-         * This field can be used when
-         * NvKmsAllocDeviceReply::layerCaps[layer].supportsWindowMode is TRUE.
          */
         struct {
             struct NvKmsSignedPoint val;
@@ -911,6 +967,7 @@ struct NvKmsFlipCommonParams {
             NvBool specified;
             NvBool enabled;
             struct NvKmsLUTSurfaceParams lut;
+            NvBool satCorrEnable;
         } tmo;
 
         /*
@@ -980,6 +1037,13 @@ struct NvKmsFlipCommonParams {
             NvBool specified;
         } tf;
 
+        /* When enabled, explicitly set FMT with provided matrix */
+        struct {
+            struct NvKmsCscMatrix matrix;
+            NvBool enabled;
+            NvBool specified;
+        } fmtOverride;
+
         /* When enabled, explicitly set CSC00 with provided matrix */
         struct {
             struct NvKmsCscMatrix matrix;
@@ -1007,6 +1071,18 @@ struct NvKmsFlipCommonParams {
             NvBool enabled;
             NvBool specified;
         } csc11Override;
+
+        /*
+         * When enabled, configures all pre-comp color pipeline blocks to
+         * "passthrough" the input pixels untouched. Passes through the FMT,
+         * ILUT, CSC00, CSC0, CSC0LUT, CSC10, pre-comp scaler, tone mapper,
+         * CSC10, CSC1LUT, and CSC11 color pipeline blocks. Also disables the
+         * compositor, and requires overlay layers to be disabled.
+         */
+        struct {
+            NvBool specified;
+            NvBool enabled;
+        } precompColorPassthrough;
     } layer[NVKMS_MAX_LAYERS_PER_HEAD];
 };
 
@@ -1019,15 +1095,10 @@ struct NvKmsFlipCommonReplyOneHead {
 /*!
  * NVKMS_IOCTL_ALLOC_DEVICE: Allocate an NVKMS device object.
  *
- * This has the scope of a resman SLI device.
+ * This has the scope of a resman device.
  *
  * Multiple clients can allocate devices (DRM-KMS, multiple X
- * servers).  Clients should configure SLI before initializing NVKMS.
- * NVKMS will query resman for the current SLI topology.
- *
- * The SLI configuration (both the linked SLI device, and the sliMosaic
- * boolean below) will be latched when the specified GPU transitions
- * from zero NVKMS devices allocated to one NVKMS device allocated.
+ * servers).
  *
  * The returned information will remain static until the NVKMS device
  * object is freed.
@@ -1061,22 +1132,6 @@ struct NvKmsAllocDeviceRequest {
      * or a graphics capable MIG partition (= an SMG device).
      */
     struct NvKmsDeviceId deviceId;
-
-    /*!
-     * Whether SLI Mosaic is requested: i.e., multiple disps, one
-     * per physical GPU, for the SLI device.
-     */
-    NvBool sliMosaic;
-
-    /*!
-     * When tryInferSliMosaicFromExistingDevice=TRUE, then the above
-     * 'sliMosaic' field is ignored and the ALLOC_DEVICE request will
-     * inherit the current sliMosaic state of the existing device
-     * identified by deviceId.  If there is not an existing device for
-     * deviceId, then the ALLOC_DEVICE request will proceed normally, honoring
-     * the requested sliMosaic state.
-     */
-    NvBool tryInferSliMosaicFromExistingDevice;
 
     /*!
      * NVKMS will use the 3D engine for headSurface.  If clients want to avoid
@@ -1134,12 +1189,6 @@ struct NvKmsAllocDeviceReply {
      */
     NvKmsDeviceHandle deviceHandle;
 
-    /*!
-     * A bitmask, indicating the GPUs, one per bit, contained by this
-     * device.
-     */
-    NvU32 subDeviceMask;
-
     /*! The number of heads on each disp. */
     NvU32 numHeads;
 
@@ -1155,8 +1204,6 @@ struct NvKmsAllocDeviceReply {
      * IMPLEMENTATION NOTE: this is the portion of DispHalRec::caps
      * that can vary between EVO classes.
      */
-    NvBool requiresVrrSemaphores;
-    NvBool inputLutAppliesToBase;
 
     /*!
      * Whether the client can allocate and manipulate SwapGroup objects via
@@ -1170,11 +1217,13 @@ struct NvKmsAllocDeviceReply {
     NvBool supportsWarpAndBlend;
 
     /*!
-     * When nIsoSurfacesInVidmemOnly=TRUE, then only video memory
-     * surfaces can be used for the surface in
-     * NvKmsCompletionNotifierDescription or NvKmsSemaphore.
+     * Whether this device is an SoC product whose display is driven by the
+     * dGPU-style display class and needs the resume connector re-probe
+     * workaround (bug 6422321).  Do not use this for anything else: it
+     * exists only for that workaround and is tracked for removal by bug
+     * 6556017.
      */
-    NvBool nIsoSurfacesInVidmemOnly;
+    NvBool isSocDgpuDisplayNeedingWar;
 
     /*
      * When requiresAllAllocationsInSysmem=TRUE, then all memory allocations
@@ -1268,32 +1317,39 @@ struct NvKmsAllocDeviceReply {
     NvBool supportsVblankSyncObjects;
 
     /*!
-     * 'supportsVblankSemControl' indicates whether the VBlank Semaphore Control
-     * interface:
-     *
-     *   NVKMS_IOCTL_ENABLE_VBLANK_SEM_CONTROL,
-     *   NVKMS_IOCTL_DISABLE_VBLANK_SEM_CONTROL,
-     *   NVKMS_IOCTL_ACCEL_VBLANK_SEM_CONTROLS,
-     *
-     * is supported.
+     * 'supportsColorPassthrough' indicates whether HW supports
+     * color pipeline passthrough, where pre-comp and or post-comp color pipeline
+     * blocks can be configured to pass through the input pixels untouched, bypassing
+     * the FP16 pipeline, LUTs, CSCs, composition, and scalers. Note that DSC,
+     * dithering, and the YUV420 packer can still be enabled and affect the pixels.
      */
-    NvBool supportsVblankSemControl;
+    NvBool supportsColorPassthrough;
 
     /*!
-     * 'supportsInputColorSpace' indicates whether the HW supports setting the
-     * input color space.
+     * 'supportsFlipSynchronizedInfoframes' indicates whether the HW supports advanced
+     * infoframes.
      */
-    NvBool supportsInputColorSpace;
+    NvBool supportsFlipSynchronizedInfoframes;
 
     /*!
-     * 'supportsInputColorRange' indicates whether the HW supports setting the
-     * input color range.
+     * 'supportsGenericSharedInfoFrames' indicates whether the display HW
+     * supports generic shared infoframe slots (e.g. separate VSIF and HDR).
+     * When FALSE, HDR and VSIF share a single vendor-specific slot, and
+     * flips will be rejected if both HDR and VSIF are enabled. When HDR is
+     * disabled but DR&M infoframes are still being sent, those infoframes
+     * will be skipped in favor of the VSIF infoframe.
      */
-    NvBool supportsInputColorRange;
+    NvBool supportsGenericSharedInfoFrames;
+
+    /*!
+     * 'supportsVirtualRefreshRate' indicates whether the HW supports programming
+     * an exact, possibly fractional refresh rate at flip-time when using VRR.
+     */
+    NvBool supportsVirtualRefreshRate;
 
     /*! framebuffer console base address and size. */
-    NvU64 vtFbBaseAddress;
-    NvU64 vtFbSize;
+    NvU64 vtFbBaseAddress NV_ALIGN_BYTES(8);
+    NvU64 vtFbSize NV_ALIGN_BYTES(8);
 };
 
 struct NvKmsAllocDeviceParams {
@@ -1477,13 +1533,13 @@ struct NvKmsQueryDpyStaticDataReply {
     NvBool isDpMST;
     /* Bitmask of valid heads to drive this dpy. */
     NvU32 headMask;
+    NvBool isHDRCapable;
 };
 
 struct NvKmsQueryDpyStaticDataParams {
     struct NvKmsQueryDpyStaticDataRequest request; /*! in */
     struct NvKmsQueryDpyStaticDataReply reply;     /*! out */
 };
-
 
 /*!
  * NVKMS_IOCTL_QUERY_DPY_DYNAMIC_DATA: Query dynamic information about
@@ -1501,31 +1557,21 @@ struct NvKmsQueryDpyDynamicDataRequest {
 
     NvBool forceConnected;
     NvBool forceDisconnected;
-    NvBool overrideEdid;
-    NvBool ignoreEdid;
+    NvBool overrideMetadata;
+    NvBool ignoreMetadata;
     NvBool ignoreEdidChecksum;
     NvBool allowDVISpecPClkOverride;
     NvBool dpInbandStereoSignaling;
     NvBool disableACPIBrightnessHotkeys;
 
     /*
-     * If overrideEdid is TRUE, then edid::buffer[] contains an EDID
-     * to override anything detected.
+     * If overrideMetadata is TRUE, then edid::buffer[]
+     * contains display metadata to override anything detected.
      */
     struct {
         NvU16 bufferSize;
         NvU8 buffer[NVKMS_EDID_BUFFER_SIZE];
     } edid;
-};
-
-/*! Values for the NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC attributes. */
-enum NvKmsDpyAttributeColorBpcValue {
-    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN =  0,
-    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_6       =  6,
-    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8       =  8,
-    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10      = 10,
-    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_MAX     =
-        NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10,
 };
 
 typedef struct _NvKmsDpyOutputColorFormatInfo {
@@ -1540,6 +1586,7 @@ enum NvKmsDpyVRRType {
     NVKMS_DPY_VRR_TYPE_GSYNC,
     NVKMS_DPY_VRR_TYPE_ADAPTIVE_SYNC_DEFAULTLISTED,
     NVKMS_DPY_VRR_TYPE_ADAPTIVE_SYNC_NON_DEFAULTLISTED,
+    NVKMS_DPY_VRR_TYPE_GSYNC_V2,
 };
 
 struct NvKmsQueryDpyDynamicDataReply {
@@ -1554,11 +1601,17 @@ struct NvKmsQueryDpyDynamicDataReply {
         NvU8 widthInCM; /* horizontal screen size */
     } physicalDimensions;
 
+    NvU32 maxWidthInPixels;
+    NvU32 maxHeightInPixels;
+
     /*!
      * Which VRR type has been selected for this display, either true
      * G-SYNC, Adaptive-Sync defaultlisted, or Adaptive-Sync non-defaultlisted.
      */
     enum NvKmsDpyVRRType vrrType;
+
+    /*! Whether the display advertises ALLM support in its EDID HF-VSDB. */
+    NvBool allmCapable;
 
     NvBool supportsHDR;
 
@@ -1579,26 +1632,31 @@ struct NvKmsQueryDpyDynamicDataReply {
 
     struct {
         /*!
-         * The size of the EDID in buffer[], or 0 if there is no EDID
-         * available in buffer[].
+         * The size of the display metadata in buffer[], or 0 if there is no
+         * display metadata available in buffer[].
          */
         NvU16 bufferSize;
 
         /*!
-         * Whether NVKMS determined that the EDID is valid.  If the
-         * EDID is not valid, there may still be information available
-         * in infoString: the infoString will describe why the EDID
-         * was deemed invalid.
+         * Whether NVKMS determined that the raw bytes in the buffer are valid.
+         * If the buffer is not valid, there may still be information available
+         * in infoString: the infoString will describe why the buffer was deemed
+         * invalid.
          */
         NvBool valid;
 
         /*!
-         * The raw EDID bytes.
+         * Whether the buffer contains EDID or native DisplayID bytes
+         */
+        NvBool isNativeDID;
+
+        /*!
+         * The raw bytes.
          */
         NvU8 buffer[NVKMS_EDID_BUFFER_SIZE];
 
         /*!
-         * Parsed information from the EDID.  For the raw EDID bytes,
+         * Parsed information from the buffer. For the raw bytes,
          * see NvKmsQueryDpyDynamicDataParams::edid::buffer[].
          */
         char infoString[NVKMS_EDID_INFO_STRING_LENGTH];
@@ -1614,6 +1672,15 @@ struct NvKmsQueryDpyDynamicDataParams {
     struct NvKmsQueryDpyDynamicDataReply reply;     /*! out */
 };
 
+struct NvKmsDpyOutputColorParams {
+    /*! Output color format. Valid only when formatSpecified is true. */
+    enum NvKmsDpyAttributeRequestedColorFormatValue format;
+    NvBool formatSpecified;
+
+    /*! Output color bpc. Valid only when bpcSpecified is true. */
+    enum NvKmsDpyAttributeColorBpcValue bpc;
+    NvBool bpcSpecified;
+};
 
 /*!
  * NVKMS_IOCTL_VALIDATE_MODE_INDEX: Validate a particular mode from a
@@ -1681,6 +1748,7 @@ struct NvKmsValidateModeIndexRequest {
     NvKmsDispHandle dispHandle;
     NVDpyId dpyId;
     struct NvKmsModeValidationParams modeValidation;
+    struct NvKmsDpyOutputColorParams dpyOutputColor;
     NvU32 modeIndex;
 
     /*
@@ -1731,6 +1799,12 @@ struct NvKmsValidateModeIndexReply {
      * requested.
      */
     NvBool hdmi3DAvailable;
+
+    /*!
+     * The YUV 4:2:0 disposition NVKMS decided for this mode (NONE / SW /
+     * HW).
+     */
+    enum NvYuv420Mode yuv420Mode;
 };
 
 struct NvKmsValidateModeIndexParams {
@@ -1756,6 +1830,7 @@ struct NvKmsValidateModeRequest {
     NvKmsDispHandle dispHandle;
     NVDpyId dpyId;
     struct NvKmsModeValidationParams modeValidation;
+    struct NvKmsDpyOutputColorParams dpyOutputColor;
     struct NvKmsMode mode;
 
     /*
@@ -1784,6 +1859,12 @@ struct NvKmsValidateModeReply {
      * NvKmsSetModeOneHeadReply.
      */
     struct NvKmsUsageBounds modeUsage;
+
+    /*!
+     * The YUV 4:2:0 disposition NVKMS decided for this mode (NONE / SW /
+     * HW).
+     */
+    enum NvYuv420Mode yuv420Mode;
 };
 
 struct NvKmsValidateModeParams {
@@ -1896,13 +1977,6 @@ enum NvKmsAllowAdaptiveSync {
     NVKMS_ALLOW_ADAPTIVE_SYNC_ALL,
 };
 
-/*! Values for the NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_SPACE attribute. */
-enum NvKmsDpyAttributeRequestedColorSpaceValue {
-    NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_SPACE_RGB = 0,
-    NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_SPACE_YCbCr422 = 1,
-    NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_SPACE_YCbCr444 = 2,
-};
-
 /*!
  * Values for the NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_RANGE and
  * NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_RANGE attributes.
@@ -1910,6 +1984,11 @@ enum NvKmsDpyAttributeRequestedColorSpaceValue {
 enum NvKmsDpyAttributeColorRangeValue {
     NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_FULL = 0,
     NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_LIMITED = 1,
+};
+
+enum NvKmsRequestedVrrType {
+    NVKMS_REQUESTED_VRR_TYPE_GAMING = 0,
+    NVKMS_REQUESTED_VRR_TYPE_MEDIA,
 };
 
 struct NvKmsSetModeOneHeadRequest {
@@ -1978,6 +2057,16 @@ struct NvKmsSetModeOneHeadRequest {
      *     VRR is forced to be disabled if this is an Adaptive-Sync monitor.
      */
     enum NvKmsAllowAdaptiveSync allowAdaptiveSync;
+    
+    /*!
+     * Which HW VRR mode to drive on any VRR-enabled heads: 
+     *
+     * NVKMS_VRR_TYPE_GAMING:
+     *     Regular stall-lock based VRR.
+     * NVKMS_VRR_TYPE_MEDIA
+     *     Virtual refresh rate based VRR, requires device support.
+     */
+    enum NvKmsRequestedVrrType vrrType;
 
     /*!
      * Override the minimum refresh rate for VRR monitors specified by the
@@ -1995,10 +2084,10 @@ struct NvKmsSetModeOneHeadRequest {
     NvU32 vrrOverrideMinRefreshRate;
 
     /*!
-     * Output colorspace. Valid only when colorSpaceSpecified is true.
+     * Output color format. Valid only when colorFormatSpecified is true.
      */
-    enum NvKmsDpyAttributeRequestedColorSpaceValue colorSpace;
-    NvBool colorSpaceSpecified;
+    enum NvKmsDpyAttributeRequestedColorFormatValue colorFormat;
+    NvBool colorFormatSpecified;
 
     /*!
      * Output color bpc. Valid only when colorBpcSpecified is true.
@@ -2011,6 +2100,41 @@ struct NvKmsSetModeOneHeadRequest {
      */
     enum NvKmsDpyAttributeColorRangeValue colorRange;
     NvBool colorRangeSpecified;
+
+    /*!
+     * YUV 4:2:0 disposition sideband for this head.
+     *
+     * specified=FALSE  -> NVKMS decides.  val is ignored.  NVKMS
+     *                     HeadSurface may pre-pack half-width YCbCr
+     *                     4:2:0 when SW is required and the effective
+     *                     allowHeadSurfaceInNvKms policy is TRUE.
+     *
+     * specified=TRUE   -> Client commits to a particular YUV 4:2:0
+     *                     disposition.  NVKMS cross-checks val against
+     *                     EDID and HW capability and rejects the
+     *                     modeset on mismatch.
+     *
+     *    val=NV_YUV420_MODE_SW   -> Client is providing a pre-packed
+     *                               half-width YCbCr 4:2:0 framebuffer.
+     *                               Valid only when the effective
+     *                               allowHeadSurfaceInNvKms policy is
+     *                               FALSE; otherwise NVKMS rejects the
+     *                               modeset.
+     *    val=NV_YUV420_MODE_HW   -> Client requests HW YUV 4:2:0
+     *                               scanout; NVKMS validates against
+     *                               EDID and HW capability.
+     *    val=NV_YUV420_MODE_NONE -> Client requests RGB output; NVKMS
+     *                               rejects if YUV 4:2:0 is the only
+     *                               viable disposition for this mode
+     *                               on this dpy.
+     *
+     * See the comment above NvKmsMode for the wire-level full-width vs.
+     * half-width semantics that follow from the decided value.
+     */
+    struct {
+        enum NvYuv420Mode val;
+        NvBool            specified;
+    } yuv420Mode;
 };
 
 struct NvKmsSetModeOneDispRequest {
@@ -2055,6 +2179,8 @@ struct NvKmsSetModeRequest {
 
     /*!
      * Whether to use NVKMS's builtin headSurface support when necessary.
+     * Client-specified NV_YUV420_MODE_SW modesets require the effective
+     * value of this policy to be FALSE.
      *
      * XXX NVKMS HEADSURFACE TODO: Make this the default and remove this field.
      */
@@ -2235,28 +2361,6 @@ struct NvKmsSetLutParams {
 };
 
 /*!
- * NVKMS_IOCTL_CHECK_LUT_NOTIFIER: Check or wait on the LUT notifier for the
- * specified apiHead.
- */
-
-struct NvKmsCheckLutNotifierRequest {
-    NvKmsDeviceHandle deviceHandle;
-    NvKmsDispHandle dispHandle;
-    NvU32 head;
-
-    NvBool waitForCompletion;
-};
-
-struct NvKmsCheckLutNotifierReply {
-    NvBool complete;
-};
-
-struct NvKmsCheckLutNotifierParams {
-    struct NvKmsCheckLutNotifierRequest request; /*! in */
-    struct NvKmsCheckLutNotifierReply reply;     /*! out */
-};
-
-/*!
  * NVKMS_IOCTL_IDLE_BASE_CHANNEL: Wait for the base channel to be idle on
  * the requested heads on the requested subdevices of a device.
  *
@@ -2290,14 +2394,13 @@ struct NvKmsIdleBaseChannelParams {
 
 
 /*!
- * NVKMS_IOCTL_FLIP: Flip one or more heads on the subdevices of a device.
+ * NVKMS_IOCTL_FLIP: Flip one or more heads on a device.
  *
  * At least one head must be specified in a flip request, and at most
  * NV_MAX_FLIP_REQUEST_HEADS may be specified.
  */
 
 struct NvKmsFlipRequestOneHead {
-    NvU32 sd;
     NvU32 head;
     struct NvKmsFlipCommonParams flip;
 };
@@ -2327,29 +2430,8 @@ struct NvKmsFlipRequest {
 
 };
 
-enum NvKmsVrrFlipType {
-    NV_KMS_VRR_FLIP_NON_VRR = 0,
-    NV_KMS_VRR_FLIP_GSYNC,
-    NV_KMS_VRR_FLIP_ADAPTIVE_SYNC,
-};
-
 struct NvKmsFlipReply {
-    /*!
-     * If vrrFlipType != NV_KMS_VRR_FLIP_NON_VRR, then VRR was used for the
-     * requested flip. In this case, vrrSemaphoreIndex indicates the index
-     * into the VRR semaphore surface that the client should release to
-     * trigger the flip.
-     *
-     * A value of -1 indicates that no VRR semaphore release is needed.
-     */
-    NvS32 vrrSemaphoreIndex;
-
-    /*!
-     * Indicates whether the flip was non-VRR, was a VRR flip on one or more
-     * G-SYNC displays, or was a VRR flip exclusively on Adaptive-Sync
-     * displays.
-     */
-    enum NvKmsVrrFlipType vrrFlipType;
+    NvBool vrrFlip;
 
     /*!
      * Indicates either success or the reason the flip request failed.
@@ -2708,11 +2790,8 @@ enum NvKmsDpyAttribute {
     NV_KMS_DPY_ATTRIBUTE_CURRENT_DITHERING_MODE,
     NV_KMS_DPY_ATTRIBUTE_CURRENT_DITHERING_DEPTH,
     NV_KMS_DPY_ATTRIBUTE_DIGITAL_VIBRANCE,
-    NV_KMS_DPY_ATTRIBUTE_IMAGE_SHARPENING,
-    NV_KMS_DPY_ATTRIBUTE_IMAGE_SHARPENING_AVAILABLE,
-    NV_KMS_DPY_ATTRIBUTE_IMAGE_SHARPENING_DEFAULT,
-    NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_SPACE,
-    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE,
+    NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT,
+    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT,
     NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_RANGE,
     NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_RANGE,
     NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC,
@@ -2720,6 +2799,7 @@ enum NvKmsDpyAttribute {
     NV_KMS_DPY_ATTRIBUTE_DIGITAL_LINK_TYPE,
     NV_KMS_DPY_ATTRIBUTE_DISPLAYPORT_LINK_RATE,
     NV_KMS_DPY_ATTRIBUTE_DISPLAYPORT_LINK_RATE_10MHZ,
+    NV_KMS_DPY_ATTRIBUTE_DISPLAYPORT_FORCE_ENABLE_FEC,
     NV_KMS_DPY_ATTRIBUTE_FRAMELOCK_DISPLAY_CONFIG,
     /*
      * XXX NVKMS TODO: Delete UPDATE_GLS_FRAMELOCK; this event-only
@@ -2744,20 +2824,11 @@ enum NvKmsDpyAttribute {
     NV_KMS_DPY_ATTRIBUTE_NUMBER_OF_HARDWARE_HEADS_USED,
 };
 
-/*! Values for the NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING attribute. */
-enum NvKmsDpyAttributeRequestedDitheringValue {
-    NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_AUTO = 0,
-    NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_ENABLED = 1,
-    NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_DISABLED = 2,
-};
-
-/*! Values for the NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_MODE attribute. */
-enum NvKmsDpyAttributeRequestedDitheringModeValue {
-    NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_MODE_AUTO = 0,
-    NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_MODE_DYNAMIC_2X2 = 1,
-    NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_MODE_STATIC_2X2 = 2,
-    NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_MODE_TEMPORAL = 3,
-};
+/*
+ * Values for NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING and
+ * NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_MODE attributes are defined in
+ * nvkms-api-types.h to avoid duplication with KAPI.
+ */
 
 /*! Values for the NV_KMS_DPY_ATTRIBUTE_CURRENT_DITHERING_MODE attribute. */
 enum NvKmsDpyAttributeCurrentDitheringModeValue {
@@ -2772,6 +2843,7 @@ enum NvKmsDpyAttributeRequestedDitheringDepthValue {
     NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_DEPTH_AUTO = 0,
     NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_DEPTH_6_BITS = 1,
     NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_DEPTH_8_BITS = 2,
+    NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_DEPTH_10_BITS = 3,
 };
 
 /*! Values for the NV_KMS_DPY_ATTRIBUTE_CURRENT_DITHERING_DEPTH attribute. */
@@ -2779,14 +2851,15 @@ enum NvKmsDpyAttributeCurrentDitheringDepthValue {
     NV_KMS_DPY_ATTRIBUTE_CURRENT_DITHERING_DEPTH_NONE = 0,
     NV_KMS_DPY_ATTRIBUTE_CURRENT_DITHERING_DEPTH_6_BITS = 1,
     NV_KMS_DPY_ATTRIBUTE_CURRENT_DITHERING_DEPTH_8_BITS = 2,
+    NV_KMS_DPY_ATTRIBUTE_CURRENT_DITHERING_DEPTH_10_BITS = 3,
 };
 
-/*! Values for the NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE attribute. */
-enum NvKmsDpyAttributeCurrentColorSpaceValue {
-    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_RGB = 0,
-    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr422 = 1,
-    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr444 = 2,
-    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_SPACE_YCbCr420 = 3,
+/*! Values for the NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT attribute. */
+enum NvKmsDpyAttributeCurrentColorFormatValue {
+    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB = 0,
+    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr422 = 1,
+    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr444 = 2,
+    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr420 = 3,
 };
 
 /*! Values for the NV_KMS_DPY_ATTRIBUTE_DIGITAL_SIGNAL attribute. */
@@ -2815,8 +2888,6 @@ enum NvKmsDpyAttributeFrameLockDisplayConfigValue {
 /*! Values for the NV_KMS_DPY_ATTRIBUTE_DPMS attribute. */
 enum NvKmsDpyAttributeDpmsValue {
     NV_KMS_DPY_ATTRIBUTE_DPMS_ON,
-    NV_KMS_DPY_ATTRIBUTE_DPMS_STANDBY,
-    NV_KMS_DPY_ATTRIBUTE_DPMS_SUSPEND,
     NV_KMS_DPY_ATTRIBUTE_DPMS_OFF,
 };
 
@@ -3137,7 +3208,6 @@ struct NvKmsGetFrameLockAttributeValidValuesParams {
 
 struct NvKmsEventDpyChanged {
     NvKmsDeviceHandle deviceHandle;
-    NvKmsDispHandle dispHandle;
     NVDpyId dpyId;
 };
 
@@ -3150,7 +3220,6 @@ struct NvKmsEventDpyChanged {
 
 struct NvKmsEventDynamicDpyConnected {
     NvKmsDeviceHandle deviceHandle;
-    NvKmsDispHandle dispHandle;
     NVDpyId dpyId;
 };
 
@@ -3163,7 +3232,6 @@ struct NvKmsEventDynamicDpyConnected {
 
 struct NvKmsEventDynamicDpyDisconnected {
     NvKmsDeviceHandle deviceHandle;
-    NvKmsDispHandle dispHandle;
     NVDpyId dpyId;
 };
 
@@ -3176,7 +3244,6 @@ struct NvKmsEventDynamicDpyDisconnected {
 
 struct NvKmsEventDpyAttributeChanged {
     NvKmsDeviceHandle deviceHandle;
-    NvKmsDispHandle dispHandle;
     NVDpyId dpyId;
     enum NvKmsDpyAttribute attribute;
     NvS64 value NV_ALIGN_BYTES(8);
@@ -3207,12 +3274,34 @@ struct NvKmsEventFrameLockAttributeChanged {
 
 struct NvKmsEventFlipOccurred {
     NvKmsDeviceHandle deviceHandle;
-    /* XXX NVKMS TODO: the dispHandle is currently hard-coded to 0. */
-    NvKmsDispHandle dispHandle;
     NvU32 head;
     NvU32 layer;
 };
 
+
+/*!
+ * NVKMS_EVENT_TYPE_DPY_CONTENT_PROTECTION_CHANGED
+ *
+ * When a dpy content protection status changes, this event will be generated.
+ */
+
+struct NvKmsEventDpyCpChanged {
+    NvKmsDeviceHandle deviceHandle;
+    NVDpyId dpyId;
+    enum NvKmsContentProtection cp;
+};
+
+/*!
+ * NVKMS_EVENT_TYPE_DPY_CP_TOPOLOGY_CHANGED
+ *
+ * When a dpy content protection topology changes, this event will be generated.
+ */
+
+struct NvKmsEventDpyCpTopologyChanged  {
+    NvKmsDeviceHandle deviceHandle;
+    NVDpyId dpyId;
+    const void *topology;
+};
 
 struct NvKmsEvent {
     enum NvKmsEventType eventType;
@@ -3223,6 +3312,8 @@ struct NvKmsEvent {
         struct NvKmsEventDpyAttributeChanged dpyAttributeChanged;
         struct NvKmsEventFrameLockAttributeChanged frameLockAttributeChanged;
         struct NvKmsEventFlipOccurred flipOccurred;
+        struct NvKmsEventDpyCpChanged dpyCpChanged;
+        struct NvKmsEventDpyCpTopologyChanged dpyCpTopologyChanged;
     } u;
 };
 
@@ -3311,9 +3402,6 @@ struct NvKmsClearUnicastEventParams {
  * for the specified heads on the specified disps.  The layer
  * position is in "desktop coordinate space", i.e., relative to the
  * upper left corner of the input viewport.
- *
- * Note that this is only valid if
- * NvKmsAllocDeviceReply::layerCaps[layer].supportsWindowMode is TRUE.
  */
 struct NvKmsSetLayerPositionRequest {
     NvKmsDeviceHandle deviceHandle;
@@ -3469,37 +3557,33 @@ enum NvKmsPermissionsType {
 
 struct NvKmsFlipPermissions {
     struct {
-        struct {
-            /*
-             * Bitmask of flippable layers, where each layer is
-             * indicated by '1 << layer'.  It is an error for bits
-             * above NVKMS_MAX_LAYERS_PER_HEAD to be set.
-             *
-             * Only applicable when type==FLIPPING.
-             */
-            NvU8 layerMask;
-        } head[NVKMS_MAX_HEADS_PER_DISP];
-    } disp[NVKMS_MAX_SUBDEVICES];
+        /*
+         * Bitmask of flippable layers, where each layer is
+         * indicated by '1 << layer'.  It is an error for bits
+         * above NVKMS_MAX_LAYERS_PER_HEAD to be set.
+         *
+         * Only applicable when type==FLIPPING.
+         */
+        NvU8 layerMask;
+    } head[NVKMS_MAX_HEADS_PER_DISP];
 };
 
 struct NvKmsModesetPermissions {
     struct {
-        struct {
-            /*
-             * A list of dpys which a particular NVKMS client is
-             * allowed to use when performing a modeset on this head.
-             *
-             * If the NVKMS client is not allowed to set a mode on
-             * this head, this list will be empty.
-             *
-             * If an NVKMS client can drive the head without
-             * restrictions, this will be nvAllDpyIdList().
-             *
-             * Only applicable when type==MODESET.
-             */
-            NVDpyIdList dpyIdList;
-        } head[NVKMS_MAX_HEADS_PER_DISP];
-    } disp[NVKMS_MAX_SUBDEVICES];
+        /*
+         * A list of dpys which a particular NVKMS client is
+         * allowed to use when performing a modeset on this head.
+         *
+         * If the NVKMS client is not allowed to set a mode on
+         * this head, this list will be empty.
+         *
+         * If an NVKMS client can drive the head without
+         * restrictions, this will be nvAllDpyIdList().
+         *
+         * Only applicable when type==MODESET.
+         */
+        NVDpyIdList dpyIdList;
+    } head[NVKMS_MAX_HEADS_PER_DISP];
 };
 
 struct NvKmsPermissions {
@@ -3781,7 +3865,7 @@ struct NvKmsUnregisterDeferredRequestFifoParams {
  *
  * An NVKMS client creates a SwapGroup by calling NVKMS_IOCTL_ALLOC_SWAP_GROUP
  * and specifying the heads in the SwapGroup with
- * NvKmsAllocSwapGroupRequest::disp[]::headMask.
+ * NvKmsAllocSwapGroupRequest::headMask.
  *
  * The SwapGroup can be shared with clients through
  * NVKMS_IOCTL_GRANT_SWAP_GROUP, and it is destroyed once all clients that have
@@ -3811,9 +3895,7 @@ struct NvKmsUnregisterDeferredRequestFifoParams {
  */
 
 struct NvKmsSwapGroupConfig {
-    struct {
-        NvU32 headMask;
-    } disp[NVKMS_MAX_SUBDEVICES];
+    NvU32 headMask;
 };
 
 struct NvKmsAllocSwapGroupRequest {
@@ -4102,28 +4184,6 @@ struct NvKmsGetMuxStateParams {
 };
 
 /*!
- * NVKMS_IOCTL_EXPORT_VRR_SEMAPHORE_SURFACE:
- *
- * Export the VRR semaphore surface onto the provided RM 'memFd'.
- * The RM memory FD should be "empty".  An empty FD can be allocated by calling
- * NV0000_CTRL_OS_UNIX_EXPORT_OBJECT_TO_FD with 'EMPTY_FD' set.
- */
-
-struct NvKmsExportVrrSemaphoreSurfaceRequest {
-    NvKmsDeviceHandle deviceHandle;
-    int memFd;
-};
-
-struct NvKmsExportVrrSemaphoreSurfaceReply {
-    NvU32 padding;
-};
-
-struct NvKmsExportVrrSemaphoreSurfaceParams {
-    struct NvKmsExportVrrSemaphoreSurfaceRequest request;
-    struct NvKmsExportVrrSemaphoreSurfaceReply reply;
-};
-
-/*!
  * NVKMS_IOCTL_ENABLE_VBLANK_SYNC_OBJECT:
  * NVKMS_IOCTL_DISABLE_VBLANK_SYNC_OBJECT:
  *
@@ -4231,11 +4291,7 @@ struct NvKmsNotifyVblankParams {
 
 struct NvKmsSetFlipLockGroupOneDev {
     NvKmsDeviceHandle deviceHandle;
-
-    NvU32 requestedDispsBitMask;
-    struct {
-        NvU32 requestedHeadsBitMask;
-    } disp[NVKMS_MAX_SUBDEVICES];
+    NvU32 requestedHeadsBitMask;
 };
 
 struct NvKmsSetFlipLockGroupRequest {
@@ -4337,9 +4393,6 @@ struct NvKmsSetFlipLockGroupParams {
  * set of heads, to set all vblank sem controls on those heads to have their
  * semaphore set to the value in their respective
  * NvKmsVblankSemControlDataOneHead::requestCounterAccel fields.
- *
- * These ioctls are only available when
- * NvKmsAllocDeviceReply::supportsVblankSemControl is true.
  */
 
 struct NvKmsEnableVblankSemControlRequest {
@@ -4388,27 +4441,6 @@ struct NvKmsAccelVblankSemControlsParams {
     struct NvKmsAccelVblankSemControlsReply reply;
 };
 
-/*!
- * NVKMS_IOCTL_VRR_SIGNAL_SEMAPHORE
- *
- * This IOCTL is used to signal a semaphore from VRR semaphore surface.
- * It should be invoked after flip if needed. If device does not supports
- * VRR semaphores, then this is a no-op action for compatibility.
- */
-struct NvKmsVrrSignalSemaphoreRequest {
-    NvKmsDeviceHandle deviceHandle;
-    NvS32 vrrSemaphoreIndex;
-};
-
-struct NvKmsVrrSignalSemaphoreReply {
-    NvU32 padding;
-};
-
-struct NvKmsVrrSignalSemaphoreParams {
-    struct NvKmsVrrSignalSemaphoreRequest request; /*! in */
-    struct NvKmsVrrSignalSemaphoreReply reply;     /*! out */
-};
-
 /*
  * NVKMS_IOCTL_FRAMEBUFFER_CONSOLE_DISABLED
  *
@@ -4431,5 +4463,67 @@ struct NvKmsFramebufferConsoleDisabledParams {
     struct NvKmsFramebufferConsoleDisabledRequest request;
     struct NvKmsFramebufferConsoleDisabledReply reply;
 };
+
+/*!
+ * NVKMS_IOCTL_REGISTER_VBLANK_INTR_CALLBACK:
+ *
+ * Register a callback to be invoked on every vblank interrupt for the
+ * specified head.
+ *
+ * The callback receives two parameters:
+ * - clientData: The 'param' value provided during registration
+ * - timestamp: Hardware timestamp in CPU time domain (nanoseconds), adjusted
+ *              to point to the first active/visible scan line
+ *
+ * If the timestamp cannot be determined, a value of 0 is passed to the callback.
+ *
+ * This IOCTL can only be used by kernel-mode clients.
+ */
+
+struct NvKmsRegisterVblankIntrCallbackRequest {
+    NvKmsDeviceHandle deviceHandle;
+    NvKmsDispHandle dispHandle;
+    NvU32 head;
+
+    NVRgInterruptCallbackProc pCallback NV_ALIGN_BYTES(8);
+    NvU64 param NV_ALIGN_BYTES(8);
+};
+
+struct NvKmsRegisterVblankIntrCallbackReply {
+    NvKmsVblankIntrCallbackHandle callbackHandle;
+};
+
+struct NvKmsRegisterVblankIntrCallbackParams {
+    struct NvKmsRegisterVblankIntrCallbackRequest request; /*! in */
+    struct NvKmsRegisterVblankIntrCallbackReply reply;     /*! out */
+};
+
+/*!
+ * NVKMS_IOCTL_UNREGISTER_VBLANK_INTR_CALLBACK:
+ *
+ * Unregister a previously registered vblank interrupt callback. The callback
+ * handle must have been obtained from a prior call to
+ * NVKMS_IOCTL_REGISTER_VBLANK_INTR_CALLBACK.
+ *
+ * This IOCTL can only be used by kernel-mode clients.
+ */
+
+struct NvKmsUnregisterVblankIntrCallbackRequest {
+    NvKmsDeviceHandle deviceHandle;
+    NvKmsDispHandle dispHandle;
+    NvU32 head;
+
+    NvKmsVblankIntrCallbackHandle callbackHandle;
+};
+
+struct NvKmsUnregisterVblankIntrCallbackReply {
+    NvU32 padding;
+};
+
+struct NvKmsUnregisterVblankIntrCallbackParams {
+    struct NvKmsUnregisterVblankIntrCallbackRequest request; /*! in */
+    struct NvKmsUnregisterVblankIntrCallbackReply reply;     /*! out */
+};
+
 
 #endif /* NVKMS_API_H */

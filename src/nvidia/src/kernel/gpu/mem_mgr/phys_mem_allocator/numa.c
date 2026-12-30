@@ -29,6 +29,8 @@
  * Linux kernel.
  */
 
+#include "gpu/mem_mgr/phys_mem_allocator/phys_mem_allocator.h"
+#include "gpu/mem_mgr/phys_mem_allocator/phys_mem_allocator_private.h"
 #include "gpu/mem_mgr/phys_mem_allocator/numa.h"
 #include "gpu/mem_mgr/phys_mem_allocator/phys_mem_allocator_util.h"
 #include "gpu/mem_mgr/mem_scrub.h"
@@ -50,10 +52,10 @@ static NV_STATUS _pmaNumaAvailableEvictablePage(PMA *pPma, NvS32 *validRegionLis
 static NV_STATUS _pmaNumaAvailableEvictableRange(PMA *pPma, NvS32 *validRegionList,
     NvLength actualSize, NvU64 pageSize, NvU64 *evictStart, NvU64 *evictEnd);
 static NV_STATUS _pmaNumaAllocateRange(PMA *pPma, NvU32 numaNodeId, NvLength actualSize,
-    NvU64 pageSize, NvU64 *pPages, NvBool bScrubOnAlloc, NvBool allowEvict, NvS32 *validRegionList,
+    NvU64 pageSize, NvU64 *pPages, NvBool bScrubOnAlloc, NvBool allowEvict, NvBool bAccount, NvS32 *validRegionList,
     NvU64 *allocatedCount);
 static NV_STATUS _pmaNumaAllocatePages (PMA *pPma, NvU32 numaNodeId, NvU64 pageSize,
-    NvLength allocationCount, NvU64 *pPages, NvBool bScrubOnAlloc, NvBool allowEvict, NvS32 *validRegionList,
+    NvLength allocationCount, NvU64 *pPages, NvBool bScrubOnAlloc, NvBool allowEvict, NvBool bAccount, NvS32 *validRegionList,
     NvU64 *allocatedPages);
 
 /*!
@@ -214,6 +216,7 @@ NV_STATUS _pmaNumaAllocateRange
     NvU64   *pPages,
     NvBool   bScrubOnAlloc,
     NvBool   allowEvict,
+    NvBool   bAccount,
     NvS32   *validRegionList,
     NvU64   *allocatedCount
 )
@@ -225,10 +228,15 @@ NV_STATUS _pmaNumaAllocateRange
 
     NV_ASSERT_OR_RETURN(actualSize >= osGetPageSize(), NV_ERR_INVALID_ARGUMENT);
 
+    if (bAccount)
+    {
+        flags |= OS_ALLOC_PAGES_NODE_DO_ACCOUNT;
+    }
+
     // check if numFreeFrames(64KB) are below a certain % of PMA managed memory(indicated by num2mbPages).
     if (_pmaCheckFreeFramesToSkipReclaim(pPma))
     {
-        flags = OS_ALLOC_PAGES_NODE_SKIP_RECLAIM;
+        flags |= OS_ALLOC_PAGES_NODE_SKIP_RECLAIM;
     }
 
     portSyncSpinlockRelease(pPma->pPmaLock);
@@ -367,6 +375,7 @@ static NV_STATUS _pmaNumaAllocatePages
     NvU64   *pPages,
     NvBool   bScrubOnAlloc,
     NvBool   allowEvict,
+    NvBool   bAccount,
     NvS32   *validRegionList,
     NvU64   *allocatedPages
 )
@@ -380,10 +389,15 @@ static NV_STATUS _pmaNumaAllocatePages
     NV_ASSERT(allocationCount);
     NV_ASSERT_OR_RETURN(pageSize >= osGetPageSize(), NV_ERR_INVALID_ARGUMENT);
 
+    if (bAccount)
+    {
+        flags |= OS_ALLOC_PAGES_NODE_DO_ACCOUNT;
+    }
+
     // check if numFreeFrames are below certain % of PMA managed memory.
     if (_pmaCheckFreeFramesToSkipReclaim(pPma))
     {
-        flags = OS_ALLOC_PAGES_NODE_SKIP_RECLAIM;
+        flags |= OS_ALLOC_PAGES_NODE_SKIP_RECLAIM;
     }
 
     portSyncSpinlockRelease(pPma->pPmaLock);
@@ -393,7 +407,7 @@ static NV_STATUS _pmaNumaAllocatePages
         status = osAllocPagesNode((int)numaNodeId, (NvLength) pageSize, flags, &sysPhysAddr);
         if (status != NV_OK)
         {
-            NV_PRINTF(LEVEL_ERROR, "Alloc from OS failed for i= %lld allocationCount = %lld pageSize = %lld!\n",
+            NV_PRINTF(LEVEL_INFO, "Alloc from OS failed for i= %lld allocationCount = %lld pageSize = %lld!\n",
                                    i, (NvU64) allocationCount, (NvU64) pageSize);
             break;
         }
@@ -524,17 +538,25 @@ NV_STATUS pmaNumaAllocate
     NvS32    regionList[PMA_REGION_SIZE];
     NvU32    flags        = allocationOptions->flags;
     NvLength allocSize    = 0;
-    NvLength allocCount   = 0;
     NvU32    contigFlag   = !!(flags & PMA_ALLOCATE_CONTIGUOUS);
     // As per bug #2444368, kernel scrubbing is too slow. Use the GPU scrubber instead
     NvBool bScrubOnAlloc  = !(flags & PMA_ALLOCATE_NO_ZERO);
     NvBool    allowEvict  = !(flags & PMA_ALLOCATE_DONT_EVICT);
     NvBool   partialFlag  = !!(flags & PMA_ALLOCATE_ALLOW_PARTIAL);
     NvBool bSkipScrubFlag = !!(flags & PMA_ALLOCATE_NO_ZERO);
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#endif
     NvU32 localizedFlag    = !!(flags & PMA_ALLOCATE_LOCALIZED_UGPU0) || !!(flags & PMA_ALLOCATE_LOCALIZED_UGPU1);
     NvU32 localizedUgpuNum = !!(flags & PMA_ALLOCATE_LOCALIZED_UGPU0) ? 0 : 1;
+    NvU64 pagesPerLocalizedStride = 0;
+    NvU64 pageSizeOrig = pageSize;
+    // Account for memory for non-UVM allocations
+    NvBool bAccount = !allowEvict;
 
-    NvU64    finalAllocatedCount = 0;
+    NvLength allocCountOrig = allocationCount;
+
+    NvU64 finalAllocatedCount = 0;
 
     if (!pPma->bNuma)
     {
@@ -558,9 +580,10 @@ NV_STATUS pmaNumaAllocate
 
     if (localizedFlag)
     {
-        if (allocationCount * pageSize > PMA_LOCALIZED_MEMORY_ALLOC_STRIDE)
+        if (contigFlag && ((allocationCount * pageSize) > PMA_LOCALIZED_MEMORY_ALLOC_STRIDE))
         {
-            NV_PRINTF(LEVEL_ERROR, "Localized allocation size is too large\n");
+            // Allocating contiguous localized >PMA_LOCALIZED_MEMORY_ALLOC_STRIDE is not possible
+            NV_PRINTF(LEVEL_ERROR, "Localized contig allocation size is too large\n");
             return NV_ERR_INVALID_ARGUMENT;
         }
 
@@ -571,18 +594,41 @@ NV_STATUS pmaNumaAllocate
         }
 
         //
-        // range and alignemtn are silently ignored for NUMA
+        // range and alignment are silently ignored for NUMA
         // TODO: check for all other unsupported flags like PMA_ALLOCATE_SPECIFY_ADDRESS_RANGE
         //
         // alignment = PMA_LOCALIZED_MEMORY_RESERVE_SIZE;
 
-        //
-        // override allocation options
-        // For now, we will force allocate an entire 64MB chunk
-        //
-        pageSize = _PMA_2MB;
-        allocationCount = PMA_LOCALIZED_MEMORY_RESERVE_SIZE / _PMA_2MB;
+        partialFlag = NV_FALSE;
 
+        if (contigFlag)
+        {
+            //
+            // override allocation options
+            // For now, we will force allocate an entire 64MB chunk
+            //
+            pageSize = PMA_LOCALIZED_MEMORY_RESERVE_SIZE;
+            // we just reserve one chunk here
+            pagesPerLocalizedStride = 1;
+        }
+        else
+        {
+            //
+            // If discontig in NUMA mode, split the allocation into the number of discontig
+            // localized allocations that would be needed to support it.
+            // Not supporting reuse of localized chunks for now.
+            //
+
+            //
+            // This page size is only used in the lower level functions for the 'size'
+            // to allocate/scrub and not programmed as a page size.
+            // However, UVM SW cannot handle a >2MB page size on evict pages calls
+            //
+            allowEvict = NV_FALSE;
+            allocationCount = NV_CEIL((allocationCount * pageSize), PMA_LOCALIZED_MEMORY_ALLOC_STRIDE);
+            pagesPerLocalizedStride = PMA_LOCALIZED_MEMORY_ALLOC_STRIDE / pageSize;
+            pageSize = PMA_LOCALIZED_MEMORY_RESERVE_SIZE;
+        }
     }
 
     if (contigFlag)
@@ -609,7 +655,7 @@ NV_STATUS pmaNumaAllocate
         portSyncMutexAcquire(pPma->pAllocLock);
         portSyncRwLockAcquireRead(pPma->pScrubberValidLock);
 
-        if (pmaPortAtomicGet(&pPma->scrubberValid) != PMA_SCRUBBER_VALID)
+        if (portAtomicGetSize(&pPma->scrubberValid) != PMA_SCRUBBER_VALID)
         {
             NV_PRINTF(LEVEL_WARNING, "PMA object is not valid\n");
             portSyncRwLockReleaseRead(pPma->pScrubberValidLock);
@@ -638,15 +684,14 @@ NV_STATUS pmaNumaAllocate
 
     if (contigFlag)
     {
-        allocCount = 1;
         allocSize  = allocationCount * pageSize;
-        status     = _pmaNumaAllocateRange(pPma, numaNodeId, allocSize, pageSize, pPages, bScrubOnAlloc, allowEvict, regionList, &finalAllocatedCount);
+        status     = _pmaNumaAllocateRange(pPma, numaNodeId, allocSize, pageSize, pPages, bScrubOnAlloc, allowEvict, bAccount, regionList, &finalAllocatedCount);
     }
     else
     {
-        allocCount = allocationCount;
         allocSize  = pageSize;
-        status     = _pmaNumaAllocatePages(pPma, numaNodeId, (NvU32) allocSize, allocCount, pPages, bScrubOnAlloc, allowEvict, regionList, &finalAllocatedCount);
+        // Fill in the page array at later indexes so we can deflate them later
+        status     = _pmaNumaAllocatePages(pPma, numaNodeId, (NvU32) pageSize, allocationCount, pPages + allocCountOrig - allocationCount, bScrubOnAlloc, allowEvict, bAccount, regionList, &finalAllocatedCount);
     }
 
     if ((status == NV_ERR_NO_MEMORY) && partialFlag && (finalAllocatedCount > 0))
@@ -659,35 +704,37 @@ NV_STATUS pmaNumaAllocate
         NvU32  regId;
         void  *pMap = NULL;
         NvU64  regAddrBase;
+        NvU64  regFrameBase;
         NvU64  frameOffset;
         NvU64  frameCount = 0;
         PMA_PAGESTATUS curStatus = STATE_FREE;
         PMA_PAGESTATUS pinOption = !!(flags & PMA_ALLOCATE_PINNED) ?
                                         STATE_PIN : STATE_UNPIN;
 
-        pinOption |= localizedFlag ? ATTRIB_LOCALIZED : 0;
-
-        NV_PRINTF(LEVEL_INFO, "SUCCESS allocCount %lld, allocsize %lld eviction? %s pinned ? %s contig? %s\n",
-                              (NvU64) allocCount,(NvU64) allocSize, (flags & PMA_ALLOCATE_DONT_EVICT) ?  "NOTALLOWED" : "ALLOWED",
+        NV_PRINTF(LEVEL_INFO, "SUCCESS allocCount %lld, allocsize %llx eviction? %s pinned ? %s contig? %s\n",
+                              (NvU64) allocationCount, (NvU64) allocSize, (flags & PMA_ALLOCATE_DONT_EVICT) ?  "NOTALLOWED" : "ALLOWED",
                                !!(flags & PMA_ALLOCATE_PINNED) ? "PINNED" : "UNPINNED", contigFlag ? "CONTIG":"DISCONTIG");
 
         for (i = 0; i < finalAllocatedCount; i++)
         {
             NvU32 j;
 
-            if (localizedFlag)
-            {
-                pPages[i] = pPages[i] + (localizedUgpuNum * PMA_LOCALIZED_MEMORY_ALLOC_STRIDE);
-            }
-
             regId = findRegionID(pPma, pPages[i]);
             pMap  = pPma->pRegions[regId];
             regAddrBase = pPma->pRegDescriptors[regId]->base;
+            regFrameBase = PMA_ADDR2FRAME(pPages[i], regAddrBase);
             frameCount  = allocSize >> PMA_PAGE_SHIFT;
+
+            if (localizedFlag)
+            {
+                pPma->pMapInfo->pmaMapChangeLocalizationState(pMap, regFrameBase, LOCALIZATION_STATE_IS_LOCALIZED, LOCALIZATION_STATE_IS_LOCALIZED);
+            }
 
             for (j = 0; j < frameCount; j++)
             {
-                frameOffset = PMA_ADDR2FRAME(pPages[i], regAddrBase) + j;
+                // This localizes them all for localized
+                // for non-localized, still need to do this for each page
+                frameOffset = regFrameBase + j;
 
                 curStatus = pPma->pMapInfo->pmaMapRead(pMap, frameOffset, NV_TRUE);
 
@@ -702,6 +749,37 @@ NV_STATUS pmaNumaAllocate
                 break;
         }
 
+        // NUMA-specific: deflate the large page to the requested page size
+        if (localizedFlag)
+        {
+            if (contigFlag)
+            {
+                // Only one allocation
+                pPages[0] = pPages[0] + (localizedUgpuNum * PMA_LOCALIZED_MEMORY_ALLOC_STRIDE);
+            }
+            else
+            {
+                NvU32 p = 0;
+                for (i = 0; i < finalAllocatedCount; i++)
+                {
+                    //
+                    // We consume these from start to end, save off the value
+                    // since the last one will get overwritten.
+                    // also stop once we fill in all requested allocations
+                    //
+                    NvU64 curPage = pPages[allocCountOrig - allocationCount + i];
+
+                    // deflate each PMA_LOCALIZED_MEMORY_ALLOC_STRIDE allocation to the requested page size
+                    for (NvU32 k = 0; (k < pagesPerLocalizedStride) && (p < allocCountOrig); k++, p++)
+                    {
+                        pPages[p] = curPage + (localizedUgpuNum * PMA_LOCALIZED_MEMORY_ALLOC_STRIDE) + (k * pageSizeOrig);
+                    }
+                }
+
+                finalAllocatedCount = allocCountOrig;
+            }
+        }
+
         pPma->pStatsUpdateCb(pPma->pStatsUpdateCtx, pPma->pmaStats.numFreeFrames);
 
         if (status == NV_OK)
@@ -710,11 +788,10 @@ NV_STATUS pmaNumaAllocate
         }
     }
 
-
     if (status != NV_OK)
     {
         NV_PRINTF(LEVEL_INFO, "FAILED allocCount %lld, allocsize %lld eviction? %s pinned ? %s contig? %s\n",
-                              (NvU64) allocCount, (NvU64) allocSize, (flags & PMA_ALLOCATE_DONT_EVICT) ?  "NOTALLOWED" : "ALLOWED",
+                              (NvU64) allocationCount, (NvU64) allocSize, (flags & PMA_ALLOCATE_DONT_EVICT) ?  "NOTALLOWED" : "ALLOWED",
                               !!(flags & PMA_ALLOCATE_PINNED) ? "PINNED" : "UNPINNED", contigFlag ? "CONTIG":"DISCONTIG");
         //
         // Free the entire allocation if scrubbing failed or if we had allocated evicting allocations.
@@ -753,20 +830,22 @@ void pmaNumaFreeInternal
 
     NV_PRINTF(LEVEL_INFO, "Freeing pPage[0] = %llx pageCount %lld\n", pPages[0], pageCount);
 
+    NvBool bLocalized = NV_FALSE;
+    NvU64 nextPage = 0;
+
     // If localized, it must be the entire 64MB range
     {
         NvU32 regId = findRegionID(pPma, pPages[0]);
         NvU64 addrBase = pPma->pRegDescriptors[regId]->base;
         NvU64 frameNum = PMA_ADDR2FRAME(pPages[0], addrBase);
-        if (pPma->pMapInfo->pmaMapRead(pPma->pRegions[regId], frameNum, NV_TRUE) & ATTRIB_LOCALIZED)
+        if (pPma->pMapInfo->pmaMapReadLocalizationStatus(pPma->pRegions[regId], frameNum) & LOCALIZATION_STATE_IS_LOCALIZED)
         {
-            if (pageCount != 1)
-            {
-                NV_PRINTF(LEVEL_ERROR, "invalid numer of localized allocations\n");
-                return;
-            }
+            bLocalized = NV_TRUE;
             // This returns the 64MB aligned value to the caller, but that's not concerning..
-            pPages[0] = NV_ALIGN_DOWN64(pPages[0], PMA_LOCALIZED_MEMORY_RESERVE_SIZE);
+            for (i = 0; i < pageCount; i++)
+            {
+                pPages[i] = NV_ALIGN_DOWN64(pPages[i], PMA_LOCALIZED_MEMORY_RESERVE_SIZE);
+            }
             size = PMA_LOCALIZED_MEMORY_RESERVE_SIZE;
         }
     }
@@ -778,15 +857,33 @@ void pmaNumaFreeInternal
         NvU64 sysPhysAddr = 0;
         NvU64 frameNum;
         NvU64 framesPerPage;
+        void  *pMap = NULL;
 
         // Shift the GPA to acquire the bus address (SPA)
         NV_ASSERT(pPages[i] < pPma->coherentCpuFbSize);
 
+        // skip past localized memory already cleared
+        if (bLocalized)
+        {
+            if (pPages[i] < nextPage)
+            {
+                continue;   
+            }
+            nextPage = NV_ALIGN_UP64(pPages[i] + 1, PMA_LOCALIZED_MEMORY_RESERVE_SIZE);
+        }
+
         regId    = findRegionID(pPma, pPages[i]);
+        pMap     = pPma->pRegions[regId];
         addrBase = pPma->pRegDescriptors[regId]->base;
         frameNum = PMA_ADDR2FRAME(pPages[i], addrBase);
         framesPerPage = size >> PMA_PAGE_SHIFT;
         sysPhysAddr   = pPages[i] + pPma->coherentCpuFbBase;
+
+        if (bLocalized)
+        {
+            // Localized NUMA allocations may not share the same region, so no need to check allocation count before clearing state.
+            pPma->pMapInfo->pmaMapChangeLocalizationState(pMap, frameNum, 0, LOCALIZATION_STATE_IS_LOCALIZED);
+        }
 
         for (j = 0; j < framesPerPage; j++)
         {
@@ -808,14 +905,14 @@ void pmaNumaFreeInternal
                 //
                 if (currentStatus & STATE_UNPIN)
                 {
-                    pPma->pMapInfo->pmaMapChangeStateAttrib(pPma->pRegions[regId], (frameNum + j),
+                    pPma->pMapInfo->pmaMapChangeStateAttrib(pMap, (frameNum + j),
                                                             ATTRIB_NUMA_REUSE, ATTRIB_NUMA_REUSE);
                 }
                 continue;
             }
             sysPagePhysAddr = sysPhysAddr + (j << PMA_PAGE_SHIFT);
             osAllocReleasePage(sysPagePhysAddr, 1 << (PMA_PAGE_SHIFT - osPageShift));
-            pPma->pMapInfo->pmaMapChangeStateAttrib(pPma->pRegions[regId], (frameNum + j), newStatus, ~ATTRIB_EVICTING);
+            pPma->pMapInfo->pmaMapChangeStateAttrib(pMap, (frameNum + j), newStatus, ~ATTRIB_EVICTING);
         }
     }
 

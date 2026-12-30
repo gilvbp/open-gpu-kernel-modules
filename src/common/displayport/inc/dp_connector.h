@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -43,6 +43,7 @@
 #include "dp_vrr.h"
 #include "../../modeset/timing/nvt_dsc_pps.h"
 #include "ctrl/ctrl0073/ctrl0073dp.h"
+#include "nvlimits.h" // NV_MAX_HEADS
 #include "nvcfg_sdk.h"
 
 namespace DisplayPort
@@ -105,6 +106,14 @@ namespace DisplayPort
         connectorVGA
     };
 
+    typedef enum
+    {
+        // Read DID2x first, then read EDID regardless of DID2x availability.
+        DISPLAYID2_MST_POLICY_DID2X_THEN_EDID = 0,
+        // Read DID2x first, then read EDID only if DID2x is not available.
+        DISPLAYID2_MST_POLICY_DID2X_ONLY = 1,
+    } DISPLAYID2_MST_POLICY;
+
     typedef struct portMap
     {
         NvU16   validMap;       // port i is valid = bit i is high
@@ -158,10 +167,11 @@ namespace DisplayPort
         DSC_INFO::FORCED_DSC_PARAMS* forcedParams; // [IN]     - Client telling DP Library to force certain DSC params.
         bool bEnableDsc;                           // [OUT]    - DP Library telling client that DSC is needed for this mode.
         NvU32 sliceCountMask;                      // [OUT]    - DP Library telling client what all slice counts can be used for the mode.
-        unsigned bitsPerPixelX16;                  // [IN/OUT] - Bits per pixel value multiplied by 16
+        unsigned bitsPerPixelX16;                  // [IN/OUT] - Bits per pixel value multiplied by 16. Effective bpp on Blackwell DP, normal bpp otherwise.
         DscOutParams *pDscOutParams;               // [OUT]    - DSC parameters
+        unsigned normalBitsPerPixelX16;            // [OUT]    - Normal bits per pixel multiplied by 16
 
-        DscParams() : bCheckWithDsc(false), forceDsc(DSC_DEFAULT), forcedParams(NULL), bEnableDsc(false), sliceCountMask(0), bitsPerPixelX16(0), pDscOutParams(NULL) {}
+        DscParams() : bCheckWithDsc(false), forceDsc(DSC_DEFAULT), forcedParams(NULL), bEnableDsc(false), sliceCountMask(0), bitsPerPixelX16(0), pDscOutParams(NULL), normalBitsPerPixelX16(0) {}
     };
 
     class Group;
@@ -230,6 +240,8 @@ namespace DisplayPort
         // Copies RawEDID into client buffer. Fails if the buffer is too small
         virtual bool            getRawEDID(char * buffer, unsigned size) const = 0;
 
+        virtual unsigned        getDisplayId2xSize() const = 0;
+        virtual bool            getDisplayId2x(char * buffer, unsigned size) const = 0;
         virtual bool            getPCONCaps(PCONCaps *pPCONCaps) = 0;
 
         virtual bool            isFallbackEdid() = 0;           // is the device edid a fallback one?
@@ -240,6 +252,8 @@ namespace DisplayPort
                                                                 // regardless of whether the path leading to it supports HDCP.
         virtual TriState        hdcpAvailable() = 0;            // Whether HDCP can be enabled.
                                                                 // Note this checks that the entire path to the node support HDCP.
+        virtual bool            isHdcp1XCapable() = 0;          // Returns true if device is 1X capable
+        virtual bool            isHdcp2XCapable() = 0;          // Returns true if device is 2X capable
 
         virtual                 PortMap getPortMap() const = 0;
 
@@ -288,6 +302,9 @@ namespace DisplayPort
 
         virtual bool getRawDscCaps(NvU8 *buffer, NvU32 bufferSize) = 0;
         virtual bool setRawDscCaps(const NvU8 *buffer, NvU32 bufferSize) = 0;
+        virtual bool setValidatedRawDscCaps(NvU8 *buffer, NvU32 bufferSize) = 0;
+        virtual bool validatePPSData(DSCPPSDATA *pPps) = 0;
+        virtual bool readAndParseDSCCaps() = 0;
 
         // This interface is still nascent. Please don't use it. Read size limit is 16 bytes.
         virtual AuxBus::status getDpcdData(unsigned offset, NvU8 * buffer,
@@ -381,6 +398,7 @@ namespace DisplayPort
         virtual void destroy() = 0;                 // Destroy the group object
 
         // Toggles the encryption status for the stream.
+        virtual bool hdcpSetEncrypted(bool encrypted, NvU8 streamType = NV0073_CTRL_SPECIFIC_HDCP_CTRL_HDCP22_TYPE_0, NvBool bForceClear = NV_FALSE, NvBool bAddStreamBack = NV_FALSE) = 0;
         // Returns whether encryption is currently enabled.
         virtual bool hdcpGetEncrypted() = 0;
 
@@ -416,6 +434,7 @@ namespace DisplayPort
             virtual void notifyZombieStateChange(Device * dev, bool zombied)  = 0;  // Notification that zombie device was attached or dettached
             virtual void notifyCableOkStateChange(Device * dev, bool cableOk) = 0;  // Notification that device got cable state chagne (true - cable is good, false - cables is bad)
             virtual void notifyHDCPCapDone(Device * dev, bool hdcpCap) = 0;         // Notification that device's HDCP cap detection is done and get state change.
+            virtual void notifyHDCPEnabled(Device * dev, bool hdcpEnabled) { };     // Notification that HDCP ECF is enabled
             virtual void notifyMCCSEvent(Device * dev) = 0;                         // Notification that an MCCS event is coming
         };
 
@@ -439,6 +458,9 @@ namespace DisplayPort
 
         // Get the clock calculation supported by the GPU
         virtual unsigned getGpuDataClockMultiplier() = 0;
+
+        // Power Down the link
+        virtual void powerdownLink(bool bPowerdownPanel = false) = 0;
 
         // Resume from standby/initial boot notification
         //   The library is considered to start up in the suspended state.  You must make this
@@ -605,7 +627,7 @@ namespace DisplayPort
 
         // Notify library before/after shutdown (update)
         virtual void notifyDetachBegin(Group * target) = 0;
-        virtual void notifyDetachEnd(bool bKeepOdAlive = false) = 0;
+        virtual void notifyDetachEnd(bool bKeepOdAlive = false, bool bKeepLinkOn = false) = 0;
 
         // Notify library to assess PCON link capability
         virtual bool assessPCONLinkCapability(PCONLinkControl *params) = 0;
@@ -613,6 +635,9 @@ namespace DisplayPort
         // Notify library of hotplug/IRQ
         virtual void notifyLongPulse(bool statusConnected) = 0;
         virtual void notifyShortPulse() = 0;
+
+        // Client-forced connection without physical HPD (fake EDID / forceConnected).
+        virtual void setClientForcedConnected(bool enabled) = 0;
 
         // Notify Library when ACPI initialization is done
         virtual void notifyAcpiInitDone() = 0;
@@ -663,6 +688,15 @@ namespace DisplayPort
         //
         virtual void setPolicyForceLTAtNAB(bool enabled) = 0;
 
+        //
+        //  Set the policy of reading DID2x on MST devices.
+        //  Valid values are 0-1.
+        //  0 - DID2x then EDID.    - DPLib will read DID2x then EDID before reporting device to client.
+        //  1 - DID2x only.         - DPLib will only read DID2x and ignore EDID.
+        //  Default value is 0.
+        //  All other values are reserved.
+        //
+        virtual void setDisplayId2MSTPolicy(DISPLAYID2_MST_POLICY policy) = 0;
         //
         //  There are cases where OS does not detach heads from connector immediately after hot-unplug,
         //  on next hot-plug there is no guarantee that newly connected sink is capable to drive existing
@@ -716,6 +750,8 @@ namespace DisplayPort
         virtual void resetDp11ProtocolForced() = 0;
         virtual bool isDp11ProtocolForced() = 0;
 
+        // Operates at the Link Level. Causes reauthentication of the entire link.
+        virtual void hdcpRenegotiate(NvU64 cN, NvU64 cKsv) = 0;
         virtual bool getHDCPAbortCodesDP12(NvU32 &hdcpAbortCodesDP12) = 0;
 
         virtual bool getOuiSink(unsigned &ouiId, unsigned char * modelName,
@@ -774,6 +810,10 @@ namespace DisplayPort
     virtual bool willLinkSupportModeSST(const LinkConfiguration &linkConfig,
                                         const ModesetInfo &modesetInfo,
                                         const DscParams *pDscParams = NULL) = 0;
+    virtual bool isDpInTunnelingSupported() = 0;
+    virtual bool isDpInTunnelingPanelReplayOptimizationSupported() = 0;
+    virtual bool isDpInTunnelingBwAllocationSupported() = 0;
+    virtual bool getUSBDpInAdapterInfo(NvU32 displayId, NV0073_CTRL_DP_USB4_INFO *pInfo) = 0;
 
     protected:
            virtual ~Connector() {}

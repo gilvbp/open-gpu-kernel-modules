@@ -63,7 +63,7 @@ void nvDPDeviceSetPowerState(NVDpyEvoPtr pDpyEvo, NvBool on)
             if (nvDpyIdIsInDpyIdList(pDpyEvo->id,
                                      pDpLibConnector->dpyIdList[head]) &&
                 (pDispEvo->headState[head].timings.vrr.type !=
-                 NVKMS_DPY_VRR_TYPE_NONE)) {
+                 NVKMS_VRR_TYPE_NONE)) {
                 nvDPLibSetAdaptiveSync(pDispEvo, head, TRUE);
                 break;
             }
@@ -97,6 +97,34 @@ NvBool nvDPGetEDID(const NVDpyEvoRec *pDpyEvo, void *buffer, unsigned int size)
     return pDpLibDevice->device->getEDID((char *)buffer, size);
 }
 
+unsigned int nvDPGetDisplayId2xSize(const NVDpyEvoRec *pDpyEvo)
+{
+    NVDPLibDevicePtr pDpLibDevice = pDpyEvo->dp.pDpLibDevice;
+
+    nvAssert(nvDpyUsesDPLib(pDpyEvo));
+
+    if (!pDpLibDevice) {
+        return 0;
+    }
+
+    return pDpLibDevice->device->getDisplayId2xSize();
+}
+
+NvBool nvDPGetDisplayId2x(const NVDpyEvoRec *pDpyEvo, void *buffer,
+                          unsigned int size)
+{
+    NVDPLibDevicePtr pDpLibDevice = pDpyEvo->dp.pDpLibDevice;
+
+    nvAssert(nvDpyUsesDPLib(pDpyEvo));
+
+    if (!pDpLibDevice) {
+        return FALSE;
+    }
+
+    return pDpLibDevice->device->getDisplayId2x((char *)buffer, size);
+
+}
+
 void nvDPGetDpyGUID(NVDpyEvoPtr pDpyEvo)
 {
     NVDPLibDevicePtr pDpLibDevice;
@@ -124,7 +152,10 @@ void nvDPGetDpyGUID(NVDpyEvoPtr pDpyEvo)
 
     str = nvkmsDisplayPort::nvDPGetDeviceGUIDStr(pDpLibDevice->device);
     if (str != NULL) {
-        nvkms_strncpy(pDpyEvo->dp.guid.str, str, sizeof(pDpyEvo->dp.guid.str));
+        nvkms_snprintf(pDpyEvo->dp.guid.str,
+                       sizeof(pDpyEvo->dp.guid.str),
+                       "%s",
+                       str);
     } else {
         pDpyEvo->dp.guid.valid = FALSE;
     }
@@ -166,4 +197,18 @@ NvBool nvDPDpyGetDpcdRevision(const NVDpyEvoRec *pDpyEvo,
     }
 
     return pDpyEvo->dp.pDpLibDevice->device->getDpcdRevision(major, minor);
+}
+
+NvBool nvDPDpyIsHdcp1XCap(const NVDpyEvoRec *pDpyEvo)
+{
+    nvAssert(nvDpyUsesDPLib(pDpyEvo));
+    nvAssert(pDpyEvo->dp.pDpLibDevice);
+    return pDpyEvo->dp.pDpLibDevice->device->isHdcp1XCapable() ? TRUE : FALSE;
+}
+
+NvBool nvDPDpyIsHdcp2XCap(const NVDpyEvoRec *pDpyEvo)
+{
+    nvAssert(nvDpyUsesDPLib(pDpyEvo));
+    nvAssert(pDpyEvo->dp.pDpLibDevice);
+    return pDpyEvo->dp.pDpLibDevice->device->isHdcp2XCapable() ? TRUE : FALSE;
 }

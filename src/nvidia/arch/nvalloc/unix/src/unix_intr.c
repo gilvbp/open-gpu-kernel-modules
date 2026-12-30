@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -37,44 +37,73 @@
 
 #include "platform/sli/sli.h"
 
+static void _disableUnlocked(OBJGPU *pGpu, THREAD_STATE_NODE *pThreadState);
+
 //
 // Service Interrupts that are not Masked when using
 // INTR_USE_INTR_MASK_FOR_LOCKING
 // Note that everything done here is without holding the GPUs Lock.
 // Returning NV_OK means an interrupt has been serviced
 //
-static NV_STATUS _osIsrIntrMask_GpusUnlocked(OBJGPU *pGpu, THREAD_STATE_NODE *pThreadState)
+static NV_STATUS _osIsrIntrMask_GpusUnlocked(OBJGPU *pGpu, MC_ENGINE_BITVECTOR *pIntrPending, NvBool *pFailedUnlockedServ, THREAD_STATE_NODE *pThreadState)
 {
     NV_STATUS rmStatus = NV_ERR_NO_INTR_PENDING;
     Intr *pIntr = GPU_GET_INTR(pGpu);
-    MC_ENGINE_BITVECTOR intrPending, intrEngMask;
+    MC_ENGINE_BITVECTOR localIntrPending;
     NvU32 vblankIntrServicedHeadMask = 0;
     KernelDisplay *pKernelDisplay = GPU_GET_KERNEL_DISPLAY(pGpu);
-
-    if (gpuIsGpuFullPower(pGpu) == NV_FALSE)
-    {
-        return rmStatus;
-    }
-
-    intrGetPendingLowLatencyHwDisplayIntr_HAL(pGpu, pIntr, &intrPending, pThreadState);
+    NvBool bFailedLockAcquire = NV_FALSE;
+    *pFailedUnlockedServ = NV_FALSE;
 
     // Only disp interrupt remains in INTR_MASK
     if ((pKernelDisplay != NULL) &&
-        (( pKernelDisplay->getProperty(pKernelDisplay, PDB_PROP_KDISP_HAS_SEPARATE_LOW_LATENCY_LINE) && bitVectorTest(&intrPending, MC_ENGINE_IDX_DISP_LOW)) ||
-         (!pKernelDisplay->getProperty(pKernelDisplay, PDB_PROP_KDISP_HAS_SEPARATE_LOW_LATENCY_LINE) && bitVectorTest(&intrPending, MC_ENGINE_IDX_DISP))))
+        (( pKernelDisplay->getProperty(pKernelDisplay, PDB_PROP_KDISP_HAS_SEPARATE_LOW_LATENCY_LINE) && bitVectorTest(pIntrPending, MC_ENGINE_IDX_DISP_LOW)) ||
+         (!pKernelDisplay->getProperty(pKernelDisplay, PDB_PROP_KDISP_HAS_SEPARATE_LOW_LATENCY_LINE) && bitVectorTest(pIntrPending, MC_ENGINE_IDX_DISP))))
     {
-        NV_ASSERT_OR_RETURN(pKernelDisplay->pLowLatencySpinLock != NULL, NV_ERR_INVALID_STATE);
+        if (kdispAcquireLowLatencyLockConditional(&pKernelDisplay->lowLatencyLock))
+        {
 
-        portSyncSpinlockAcquire(pKernelDisplay->pLowLatencySpinLock);
+            if (pKernelDisplay->getProperty(pKernelDisplay, PDB_PROP_KDISP_AGGRESSIVE_VBLANK_HANDLING))
+            {
+                NV_ASSERT_OK(
+                    kdispOptimizePerFrameOsCallbacks(pGpu, pKernelDisplay, NV_TRUE,
+                                                 pThreadState,
+                                                 &vblankIntrServicedHeadMask,
+                                                 pIntrPending));
 
-        kdispServiceLowLatencyIntrs_HAL(pGpu, pKernelDisplay, 0,
-                                        (VBLANK_STATE_PROCESS_LOW_LATENCY |
-                                        VBLANK_STATE_PROCESS_CALLED_FROM_ISR),
-                                        pThreadState,
-                                        &vblankIntrServicedHeadMask,
-                                        &intrPending);
+                //
+                // Need to setup deferred vblank handling for once the
+                // GPUs Lock is released since we cleared vblank intrs.
+                //
+                if (vblankIntrServicedHeadMask)
+                {
+                    vblankIntrServicedHeadMask |= kdispGetDeferredVblankHeadMask(pKernelDisplay);
+                    kdispSetDeferredVblankHeadMask(pKernelDisplay, vblankIntrServicedHeadMask);
+                }
+            }
+            else
+            {
+                kdispServiceLowLatencyIntrs_HAL(pGpu, pKernelDisplay, 0,
+                                                (VBLANK_STATE_PROCESS_LOW_LATENCY |
+                                                VBLANK_STATE_PROCESS_CALLED_FROM_ISR),
+                                                pThreadState,
+                                                &vblankIntrServicedHeadMask,
+                                                pIntrPending);
+            }
 
-        portSyncSpinlockRelease(pKernelDisplay->pLowLatencySpinLock);
+            kdispReleaseLowLatencyLock(&pKernelDisplay->lowLatencyLock);
+        }
+        else
+        {
+            //
+            // If we lose this, then another thread is already servicing the low latency interrupts.
+            // Claim the interrupt, but go through the below disable code so that we don't immediately
+            // cause another interrupt indefinitely which could starve the other thread that already 
+            // has the lock
+            //
+            rmStatus = NV_OK;
+            bFailedLockAcquire = NV_TRUE;
+        }
 
         //
         // Bug 4512542: The check for INTR_MASK is currently redundant since it's
@@ -88,52 +117,74 @@ static NV_STATUS _osIsrIntrMask_GpusUnlocked(OBJGPU *pGpu, THREAD_STATE_NODE *pT
             // intr other than the vblank, so we'll MSK this off
             // for now and handle once the GPUs Lock is released.
             //
-            intrGetPendingLowLatencyHwDisplayIntr_HAL(pGpu, pIntr, &intrPending, pThreadState);
+            intrGetPendingLowLatencyHwDisplayIntr_HAL(pGpu, pIntr, &localIntrPending, pThreadState);
+
+            if (pKernelDisplay->getProperty(pKernelDisplay, PDB_PROP_KDISP_HAS_SEPARATE_LOW_LATENCY_LINE))
+            {
+                bitVectorClr(pIntrPending, MC_ENGINE_IDX_DISP_LOW);
+            }
+            else
+            {
+                bitVectorClr(pIntrPending, MC_ENGINE_IDX_DISP);
+            }
+
+            // Return new value to caller
+            bitVectorOr(pIntrPending, pIntrPending, &localIntrPending);
 
             //
             // Only disp interrupt remains in INTR_MASK
-            // Don't re-mask it if we have an entirely separate interrupt line
+            // Don't re-mask it if we have an entirely separate interrupt line, unless we have lost the race above.
             //
-            if (!pKernelDisplay->getProperty(pKernelDisplay, PDB_PROP_KDISP_HAS_SEPARATE_LOW_LATENCY_LINE) && bitVectorTest(&intrPending, MC_ENGINE_IDX_DISP))
+            if (( pKernelDisplay->getProperty(pKernelDisplay, PDB_PROP_KDISP_HAS_SEPARATE_LOW_LATENCY_LINE) && bitVectorTest(pIntrPending, MC_ENGINE_IDX_DISP_LOW) && bFailedLockAcquire) ||
+                (!pKernelDisplay->getProperty(pKernelDisplay, PDB_PROP_KDISP_HAS_SEPARATE_LOW_LATENCY_LINE) && bitVectorTest(pIntrPending, MC_ENGINE_IDX_DISP)))
             {
-                NvU32 intrMaskFlags;
-                NvU64 oldIrql;
-
-                oldIrql = rmIntrMaskLockAcquire(pGpu);
-
-                // Skip the IntrMask update if told to by another thread.
-                intrMaskFlags = intrGetIntrMaskFlags(pIntr);
-                if ((intrMaskFlags & INTR_MASK_FLAGS_ISR_SKIP_MASK_UPDATE) == 0)
-                {
-                    if (pIntr->getProperty(pIntr, PDB_PROP_INTR_USE_INTR_MASK_FOR_LOCKING))
-                    {
-                        intrGetIntrMask_HAL(pGpu, pIntr, &intrEngMask, pThreadState);
-
-                        // Only disp interrupt remains in INTR_MASK
-                        bitVectorClr(&intrEngMask, MC_ENGINE_IDX_DISP);
-
-                        if (pIntr->getProperty(pIntr, PDB_PROP_INTR_USE_TOP_EN_FOR_VBLANK_HANDLING))
-                        {
-                            intrSetDisplayInterruptEnable_HAL(pGpu, pIntr, NV_FALSE, pThreadState);
-                        }
-                        else
-                        {
-                            intrSetIntrMask_HAL(pGpu, pIntr, &intrEngMask, pThreadState);
-                        }
-                    }
-                }
-
-                rmIntrMaskLockRelease(pGpu, oldIrql);
+                // Only disable these in _disableUnlocked if we later fail to acquire the GPU lock
+                *pFailedUnlockedServ = NV_TRUE;
             }
         }
 
-        if (vblankIntrServicedHeadMask)
-        {
-            rmStatus = NV_OK;
-        }
+        // At this point, we know our display interrupt was pending, so claim it
+        rmStatus = NV_OK;
     }
 
     return rmStatus;
+}
+
+//
+// We failed to service in _osIsrIntrMask_GpusUnlocked, and we failed to acquire the GPU lock, so we
+// need to disable the unlocked interrupts
+//
+static void _disableUnlocked(OBJGPU *pGpu, THREAD_STATE_NODE *pThreadState)
+{
+    Intr *pIntr = GPU_GET_INTR(pGpu);
+    NvU32 intrMaskFlags;
+    NvU64 oldIrql;
+    MC_ENGINE_BITVECTOR intrEngMask;
+    oldIrql = rmIntrMaskLockAcquire(pGpu);
+
+    // Skip the IntrMask update if told to by another thread.
+    intrMaskFlags = intrGetIntrMaskFlags(pIntr);
+    if ((intrMaskFlags & INTR_MASK_FLAGS_ISR_SKIP_MASK_UPDATE) == 0)
+    {
+        if (pIntr->getProperty(pIntr, PDB_PROP_INTR_USE_INTR_MASK_FOR_LOCKING))
+        {
+            intrGetIntrMask_HAL(pGpu, pIntr, &intrEngMask, pThreadState);
+
+            // Only disp interrupt remains in INTR_MASK
+            bitVectorClr(&intrEngMask, MC_ENGINE_IDX_DISP);
+
+            if (pIntr->getProperty(pIntr, PDB_PROP_INTR_USE_TOP_EN_FOR_VBLANK_HANDLING))
+            {
+                intrSetDisplayInterruptEnable_HAL(pGpu, pIntr, NV_FALSE, pThreadState);
+            }
+            else
+            {
+                intrSetIntrMask_HAL(pGpu, pIntr, &intrEngMask, pThreadState);
+            }
+        }
+    }
+
+    rmIntrMaskLockRelease(pGpu, oldIrql);
 }
 
 static NvBool osInterruptPending(
@@ -142,11 +193,9 @@ static NvBool osInterruptPending(
     THREAD_STATE_NODE *pThreadState
 )
 {
-    OBJDISP *pDisp;
     KernelDisplay   *pKernelDisplay;
     NvBool pending, sema_release;
     THREAD_STATE_NODE threadState;
-    NvU32 gpuMask, gpuInstance;
     Intr *pIntr = NULL;
     MC_ENGINE_BITVECTOR intr0Pending;
     MC_ENGINE_BITVECTOR intr1Pending;
@@ -154,7 +203,14 @@ static NvBool osInterruptPending(
     *serviced = NV_FALSE;
     pending = NV_FALSE;
     sema_release = NV_TRUE;
-    OBJGPU *pDeviceLockGpu = pGpu;
+    NvU32 intrStaticReg;
+    NvBool bFailedUnlockedServ = NV_FALSE;
+
+    // GPU lock optimizations
+    NvBool bIsAnyStallIntrPending = NV_TRUE;
+    NvBool bIsAnyBottomHalfStallPending = NV_FALSE;
+    NvU32  isTmrPendingPerGpu  = 0;
+
     NvU8 stackAllocator[TLS_ISR_ALLOCATOR_SIZE]; // ISR allocations come from this buffer
     PORT_MEM_ALLOCATOR *pIsrAllocator;
 
@@ -208,39 +264,48 @@ static NvBool osInterruptPending(
     pIsrAllocator = portMemAllocatorCreateOnExistingBlock(stackAllocator, sizeof(stackAllocator));
     tlsIsrInit(pIsrAllocator);
 
-    //
-    // Service nonstall interrupts before possibly acquiring GPUs lock
-    // so that we don't unnecesarily hold the lock while servicing them.
+    pIntr = GPU_GET_INTR(pGpu);
+
+    if (!pGpu->getProperty(pGpu, PDB_PROP_GPU_TEGRA_SOC_NVDISPLAY) &&
+         gpuIsGpuFullPower(pGpu) &&
+        (intrGetIntrEn(pIntr) != INTERRUPT_TYPE_DISABLED))
+    {
+        threadStateInitISRLockless(&threadState, pGpu, THREAD_STATE_FLAGS_IS_ISR_LOCKLESS);
+
+        intrGetPendingDispLowLatencyAndStaticReg_HAL(pGpu, pIntr, &intrStaticReg, &intr0Pending, &threadState);
+
+        // Service vblanks first and locklessly
+        if (_osIsrIntrMask_GpusUnlocked(pGpu, &intr0Pending, &bFailedUnlockedServ, &threadState) == NV_OK)
+        {
+            *serviced = NV_TRUE;
+        }
+
+        threadStateFreeISRLockless(&threadState, pGpu, THREAD_STATE_FLAGS_IS_ISR_LOCKLESS);
+    }
+
     //
     // Also check if we need to acquire the GPU lock at all and get critical interrupts
     // This should not violate (1) from above since we are not servicing the GPUs in SLI,
     // only checking their state.
     //
     // To do so, two steps are required:
-    // Step 1: Check if we can service nonstall interrupts outside the GPUs lock. This is true
-    // if the two PDBs are true. Otherwise we have to acquire the GPUs lock to service the nonstall
-    // interrupts anyway, and we can't get around acquiring the GPUs lock.
+    // Step 1: Check if we can service nonstall interrupts outside the GPUs lock. Otherwise
+    // we have to acquire the GPUs lock to service the nonstall interrupts anyway, and we
+    // can't get around acquiring the GPUs lock.
     //
     // Step 2 is inline below
     //
-    NvBool bIsAnyStallIntrPending = NV_TRUE;
-    NvBool bIsAnyBottomHalfStallPending = NV_FALSE;
-    NvU32  isDispPendingPerGpu = 0, isDispLowLatencyPendingPerGpu = 0;
-    NvU32  isTmrPendingPerGpu     = 0;
 
-    if (pDeviceLockGpu->getProperty(pDeviceLockGpu, PDB_PROP_GPU_ALTERNATE_TREE_ENABLED) &&
-        pDeviceLockGpu->getProperty(pDeviceLockGpu, PDB_PROP_GPU_ALTERNATE_TREE_HANDLE_LOCKLESS))
     {
-        threadStateInitISRLockless(&threadState, pDeviceLockGpu, THREAD_STATE_FLAGS_IS_ISR_LOCKLESS);
+        threadStateInitISRLockless(&threadState, pGpu, THREAD_STATE_FLAGS_IS_ISR_LOCKLESS);
         bIsAnyStallIntrPending = NV_FALSE;
 
-        gpuMask = gpumgrGetGpuMask(pDeviceLockGpu);
-        gpuInstance = 0;
-        while ((pGpu = gpumgrGetNextGpu(gpuMask, &gpuInstance)) != NULL)
         {
-            pIntr = GPU_GET_INTR(pGpu);
-            KernelDisplay *pKernelDisplay = GPU_GET_KERNEL_DISPLAY(pGpu);
-
+            if (pGpu->getProperty(pGpu, PDB_PROP_GPU_TEGRA_SOC_NVDISPLAY))
+            {
+                bIsAnyStallIntrPending = NV_TRUE;
+            }
+            else
             if ((pIntr != NULL) && (INTERRUPT_TYPE_HARDWARE == intrGetIntrEn(pIntr)))
             {
                 NvBool bCtxswLog = NV_FALSE;
@@ -259,30 +324,10 @@ static NvBool osInterruptPending(
                 // Bug 4223192: calling intrGetPendingStall_HAL is rather expensive,
                 // so save off the critical interrupts to be handled in the top half.
                 //
-                intrGetPendingStall_HAL(pGpu, pIntr, &intr0Pending, &threadState);
+                intrGetRemainingPendingStall_HAL(pGpu, pIntr, intrStaticReg, &intr0Pending, &threadState);
+
                 if (!bitVectorTestAllCleared(&intr0Pending))
                 {
-                    if ((pKernelDisplay != NULL) && pKernelDisplay->getProperty(pKernelDisplay, PDB_PROP_KDISP_HAS_SEPARATE_LOW_LATENCY_LINE))
-                    {
-                        if (bitVectorTest(&intr0Pending, MC_ENGINE_IDX_DISP_LOW))
-                        {
-                            isDispLowLatencyPendingPerGpu |= NVBIT32(gpuGetInstance(pGpu));
-
-                            // We will attempt to handle this separately from the other stall interrupts
-                            bitVectorClr(&intr0Pending, MC_ENGINE_IDX_DISP_LOW);
-                        }
-                    }
-                    else
-                    {
-                        if (bitVectorTest(&intr0Pending, MC_ENGINE_IDX_DISP))
-                        {
-                            isDispPendingPerGpu |= NVBIT32(gpuGetInstance(pGpu));
-
-                            // We will attempt to handle this separately from the other stall interrupts
-                            bitVectorClr(&intr0Pending, MC_ENGINE_IDX_DISP);
-                        }
-                    }
-
                     if (IS_VGPU_GSP_PLUGIN_OFFLOAD_ENABLED(pGpu) &&
                         !IS_VIRTUAL(pGpu) && bitVectorTest(&intr0Pending, MC_ENGINE_IDX_TMR))
                     {
@@ -305,114 +350,79 @@ static NvBool osInterruptPending(
                 }
             }
         }
-        threadStateFreeISRLockless(&threadState, pDeviceLockGpu, THREAD_STATE_FLAGS_IS_ISR_LOCKLESS);
+        threadStateFreeISRLockless(&threadState, pGpu, THREAD_STATE_FLAGS_IS_ISR_LOCKLESS);
     }
 
     // LOCK: try to acquire GPUs lock
     if (bIsAnyStallIntrPending &&
-        (rmDeviceGpuLocksAcquire(pDeviceLockGpu, GPU_LOCK_FLAGS_COND_ACQUIRE, RM_LOCK_MODULES_ISR) == NV_OK))
+        (rmDeviceGpuLocksAcquire(pGpu, GPU_LOCK_FLAGS_COND_ACQUIRE, RM_LOCK_MODULES_ISR) == NV_OK))
     {
         threadStateInitISRAndDeferredIntHandler(&threadState,
-            pDeviceLockGpu, THREAD_STATE_FLAGS_IS_ISR);
+            pGpu, THREAD_STATE_FLAGS_IS_ISR);
 
-        gpuMask = gpumgrGetGpuMask(pDeviceLockGpu);
-
-        gpuInstance = 0;
-        while ((pGpu = gpumgrGetNextGpu(gpuMask, &gpuInstance)) != NULL)
         {
             pIntr = GPU_GET_INTR(pGpu);
-            pDisp = GPU_GET_DISP(pGpu);
             pKernelDisplay = GPU_GET_KERNEL_DISPLAY(pGpu);
 
-            if ((pDisp != NULL) && pGpu->getProperty(pGpu, PDB_PROP_GPU_TEGRA_SOC_NVDISPLAY))
+            if (pGpu->getProperty(pGpu, PDB_PROP_GPU_TEGRA_SOC_NVDISPLAY))
             {
+                nv_state_t *nv = NV_GET_NV_STATE(pGpu);
+                nv_soc_irq_type_t irq_type;
+
+                irq_type = nv_get_current_irq_type(nv);
+
+                if (irq_type == NV_SOC_IRQ_DISPLAY_TYPE)
+                {
+                    NvU32 dispIntr0Pending = 0;
+
+                    if (kdispAcquireLowLatencyLockConditional(&pKernelDisplay->lowLatencyLock))
+                    {
+                        kdispServiceLowLatencyIntrs_HAL(pGpu, pKernelDisplay, 0,
+                                                        (VBLANK_STATE_PROCESS_LOW_LATENCY |
+                                                        VBLANK_STATE_PROCESS_CALLED_FROM_ISR),
+                                                        &threadState,
+                                                        NULL,
+                                                        NULL);
+
+                        kdispReleaseLowLatencyLock(&pKernelDisplay->lowLatencyLock);
+
+                        *serviced = NV_TRUE;
+                    }
+
+                    kdispGetPendingInterrupts_HAL(pGpu, pKernelDisplay, &dispIntr0Pending);
+
+                    if (dispIntr0Pending != 0)
+                    {
+                        pending = NV_TRUE;
+                        sema_release = NV_FALSE;
+                    }
+                }
             }
             else if ((pIntr != NULL) && INTERRUPT_TYPE_HARDWARE == intrGetIntrEn(pIntr))
             {
                 // If interrupt enable is garbage the GPU is probably in a bad state
-                if (intrGetIntrEnFromHw_HAL(pGpu, pIntr, &threadState) > INTERRUPT_TYPE_MAX)
-                   continue;
-
-                //
-                // If lockless interrupt handling was enabled, we have already cached which critical
-                // interrupts are pending. We only set the appropriate bits in the intr0Pending bitvector
-                // for the subsequent code to service them in the same manner as the lockless nonstall
-                // interrupt handling disabled case. But we also clear them from intr0Pending and
-                // for disp, check if they're still pending afterwards. We already checked whether any
-                // other bottom half stall interrupts are pending in bIsAnyBottomHalfStallPending above.
-                //
-                // After all this, the combination of bIsAnyBottomHalfStallPending and intr0Pending
-                // contains whether any stall interrupts are still pending, so check both to determine if
-                // we need a bottom half.
-                //
-                if (pDeviceLockGpu->getProperty(pDeviceLockGpu, PDB_PROP_GPU_ALTERNATE_TREE_ENABLED) &&
-                    pDeviceLockGpu->getProperty(pDeviceLockGpu, PDB_PROP_GPU_ALTERNATE_TREE_HANDLE_LOCKLESS))
+                if (!(intrGetIntrEnFromHw_HAL(pGpu, pIntr, &threadState) > INTERRUPT_TYPE_MAX))
                 {
                     bitVectorClrAll(&intr0Pending);
 
-                    if ((pKernelDisplay != NULL) && pKernelDisplay->getProperty(pKernelDisplay, PDB_PROP_KDISP_HAS_SEPARATE_LOW_LATENCY_LINE))
-                    {
-                        if ((isDispLowLatencyPendingPerGpu & NVBIT32(gpuGetInstance(pGpu))) != 0)
-                        {
-                            bitVectorSet(&intr0Pending, MC_ENGINE_IDX_DISP_LOW);
-                        }
-                    }
-                    else
-                    {
-                        if ((isDispPendingPerGpu & NVBIT32(gpuGetInstance(pGpu))) != 0)
-                        {
-                            bitVectorSet(&intr0Pending, MC_ENGINE_IDX_DISP);
-                        }
-
-                    }
+                    //
+                    // If lockless interrupt handling was enabled, we have already cached which critical
+                    // interrupts are pending. We only set the appropriate bits in the intr0Pending bitvector
+                    // for the subsequent code to service them in the same manner as the lockless nonstall
+                    // interrupt handling disabled case. But we also clear them from intr0Pending and
+                    // for disp, check if they're still pending afterwards. We already checked whether any
+                    // other bottom half stall interrupts are pending in bIsAnyBottomHalfStallPending above.
+                    //
+                    // After all this, the combination of bIsAnyBottomHalfStallPending and intr0Pending
+                    // contains whether any stall interrupts are still pending, so check both to determine if
+                    // we need a bottom half.
+                    //
+                    bitVectorClrAll(&intr0Pending);
 
                     if ((isTmrPendingPerGpu & NVBIT32(gpuGetInstance(pGpu))) != 0)
                     {
                         bitVectorSet(&intr0Pending, MC_ENGINE_IDX_TMR);
                     }
-                }
-                else
-                {
-                    intrGetPendingStall_HAL(pGpu, pIntr, &intr0Pending, &threadState);
-                }
-
-                if ((pKernelDisplay != NULL) &&
-                    (( pKernelDisplay->getProperty(pKernelDisplay, PDB_PROP_KDISP_HAS_SEPARATE_LOW_LATENCY_LINE) && bitVectorTest(&intr0Pending, MC_ENGINE_IDX_DISP_LOW)) ||
-                     (!pKernelDisplay->getProperty(pKernelDisplay, PDB_PROP_KDISP_HAS_SEPARATE_LOW_LATENCY_LINE) && bitVectorTest(&intr0Pending, MC_ENGINE_IDX_DISP))))
-                {
-                    MC_ENGINE_BITVECTOR intrDispPending;
-                    NvBool bIsLowLatencyIntrPending;
-
-                    NV_ASSERT_OR_RETURN(pKernelDisplay->pLowLatencySpinLock != NULL,
-                                        NV_ERR_INVALID_STATE);
-
-                    portSyncSpinlockAcquire(pKernelDisplay->pLowLatencySpinLock);
-
-                    // If this is true, then we're here because it is true
-                    bIsLowLatencyIntrPending = pKernelDisplay->getProperty(pKernelDisplay, PDB_PROP_KDISP_HAS_SEPARATE_LOW_LATENCY_LINE);
-
-                    kdispServiceLowLatencyIntrs_HAL(pGpu, pKernelDisplay, 0,
-                                                    (VBLANK_STATE_PROCESS_LOW_LATENCY |
-                                                    VBLANK_STATE_PROCESS_CALLED_FROM_ISR),
-                                                    &threadState,
-                                                    NULL,
-                                                    &intr0Pending);
-
-                    portSyncSpinlockRelease(pKernelDisplay->pLowLatencySpinLock);
-
-                    *serviced = NV_TRUE;
-
-                    if (bIsLowLatencyIntrPending)
-                    {
-                        bitVectorClr(&intr0Pending, MC_ENGINE_IDX_DISP_LOW);
-                    }
-                    else
-                    {
-                        bitVectorClr(&intr0Pending, MC_ENGINE_IDX_DISP);
-                    }
-
-                    intrGetPendingLowLatencyHwDisplayIntr_HAL(pGpu, pIntr, &intrDispPending, &threadState);
-                    bitVectorOr(&intr0Pending, &intr0Pending, &intrDispPending);
                 }
 
                 if (IS_VGPU_GSP_PLUGIN_OFFLOAD_ENABLED(pGpu) &&
@@ -427,18 +437,6 @@ static NvBool osInterruptPending(
                     NV_ASSERT_OK(intrTriggerPrivDoorbell_HAL(pGpu, pIntr, NV_DOORBELL_NOTIFY_LEAF_SERVICE_TMR_HANDLE));
                 }
 
-                if (pGpu->getProperty(pGpu, PDB_PROP_GPU_ALTERNATE_TREE_ENABLED) &&
-                    !pGpu->getProperty(pGpu, PDB_PROP_GPU_ALTERNATE_TREE_HANDLE_LOCKLESS))
-                {
-                    pIntr = GPU_GET_INTR(pGpu);
-                    if (pIntr != NULL)
-                    {
-                        NvBool bCtxswLog = NV_FALSE;
-                        intrGetPendingNonStall_HAL(pGpu, pIntr, &intr1Pending, &threadState);
-                        intrCheckFecsEventbufferPending(pGpu, pIntr, &intr1Pending, &bCtxswLog);
-                    }
-                }
-                else
                 {
                     bitVectorClrAll(&intr1Pending);
                 }
@@ -458,29 +456,23 @@ static NvBool osInterruptPending(
             NV_ASSERT(!pending);
 
             // UNLOCK: release GPUs lock
-            rmDeviceGpuLocksRelease(pDeviceLockGpu, GPUS_LOCK_FLAGS_NONE, NULL);
+            rmDeviceGpuLocksRelease(pGpu, GPUS_LOCK_FLAGS_NONE, NULL);
         }
         else
         {
-            rmDeviceGpuLockSetOwner(pDeviceLockGpu, GPUS_LOCK_OWNER_PENDING_DPC_REFRESH);
+            rmDeviceGpuLockSetOwner(pGpu, GPUS_LOCK_OWNER_PENDING_DPC_REFRESH);
         }
 
         threadStateFreeISRAndDeferredIntHandler(&threadState,
-                pDeviceLockGpu, THREAD_STATE_FLAGS_IS_ISR);
+                pGpu, THREAD_STATE_FLAGS_IS_ISR);
     }
     else if (bIsAnyStallIntrPending)
     {
-        pIntr = GPU_GET_INTR(pDeviceLockGpu);
-
-        if ((pIntr != NULL) && (pIntr->getProperty(pIntr, PDB_PROP_INTR_USE_INTR_MASK_FOR_LOCKING)))
+        if (bFailedUnlockedServ)
         {
-            threadStateInitISRLockless(&threadState, pDeviceLockGpu, THREAD_STATE_FLAGS_IS_ISR_LOCKLESS);
-            if (_osIsrIntrMask_GpusUnlocked(pDeviceLockGpu, &threadState) == NV_OK)
-            {
-                *serviced = NV_TRUE;
-            }
-
-            threadStateFreeISRLockless(&threadState, pDeviceLockGpu, THREAD_STATE_FLAGS_IS_ISR_LOCKLESS);
+            threadStateInitISRLockless(&threadState, pGpu, THREAD_STATE_FLAGS_IS_ISR_LOCKLESS);
+            _disableUnlocked(pGpu, &threadState);
+            threadStateFreeISRLockless(&threadState, pGpu, THREAD_STATE_FLAGS_IS_ISR_LOCKLESS);
         }
     }
 
@@ -538,13 +530,6 @@ NV_STATUS osIsr(
  *     on the bus, while passive-level threads need to grab the GPUs
  *     lock, or other GPUs are being resumed and triggering interrupts.
  *
- *   - SLI state transitions: interrupts are disabled manually prior to
- *     removing GPUs from the lock mask leading up to SLI link/unlink
- *     operations on UNIX, but since the GPUs lock is not held by design in
- *     these paths, it needs to be ensured that GPUs lock acquisitions
- *     occurring aynchronously do not re-enable interrupts on any of the
- *     GPUs undergoing the SLI state transition.
- *
  * @param[in] pGpu  OBJGPU pointer
  *
  * @return NV_TRUE if the RM SEMA/GPUS LOCK should toggle interrupts, NV_FALSE
@@ -552,9 +537,13 @@ NV_STATUS osIsr(
  */
 NvBool osLockShouldToggleInterrupts(OBJGPU *pGpu)
 {
+    if (IS_DCE_CLIENT(pGpu))
+    {
+        return NV_TRUE;
+    }
+
     return (!pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_PM_CODEPATH) &&
-             gpuIsStateLoaded(pGpu) &&
-            !pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_SLI_LINK_CODEPATH));
+             gpuIsStateLoaded(pGpu));
 }
 
 void osEnableInterrupts(OBJGPU *pGpu)
@@ -577,11 +566,7 @@ void osEnableInterrupts(OBJGPU *pGpu)
         intrSetIntrEnInHw_HAL(pGpu, pIntr, intrEn, NULL);
         intrSetStall_HAL(pGpu, pIntr, intrEn, NULL);
 
-        if (pGpu->getProperty(pGpu, PDB_PROP_GPU_ALTERNATE_TREE_ENABLED))
-        {
-            intrRestoreNonStall_HAL(pGpu, pIntr, intrGetIntrEn(pIntr), NULL);
-        }
-
+        intrRestoreNonStall_HAL(pGpu, pIntr, intrGetIntrEn(pIntr), NULL);
     }
 }
 
@@ -602,20 +587,9 @@ void osDisableInterrupts(
         NvU32 new_intr_en_0 = INTERRUPT_TYPE_DISABLED;
 
         intrSetIntrEnInHw_HAL(pGpu, pIntr, new_intr_en_0, NULL);
-
         intrSetStall_HAL(pGpu, pIntr, new_intr_en_0, NULL);
 
-        if (pGpu->getProperty(pGpu, PDB_PROP_GPU_ALTERNATE_TREE_ENABLED))
-        {
-            if (pGpu->getProperty(pGpu, PDB_PROP_GPU_ALTERNATE_TREE_HANDLE_LOCKLESS))
-            {
-                intrRestoreNonStall_HAL(pGpu, pIntr, intrGetIntrEn(pIntr), NULL);
-            }
-            else
-            {
-                intrRestoreNonStall_HAL(pGpu, pIntr, new_intr_en_0, NULL);
-            }
-        }
+        intrRestoreNonStall_HAL(pGpu, pIntr, intrGetIntrEn(pIntr), NULL);
     }
 }
 
@@ -625,10 +599,7 @@ static void RmIsrBottomHalf(
 {
     OBJGPU    *pGpu = NV_GET_NV_PRIV_PGPU(pNv);
     OS_THREAD_HANDLE threadId;
-    NvU32 gpuMask, gpuInstance;
-    OBJGPU *pDeviceLockGpu = pGpu;
     Intr *pIntr = NULL;
-    OBJDISP *pDisp = NULL;
     NvU8 stackAllocator[TLS_ISR_ALLOCATOR_SIZE]; // ISR allocations come from this buffer
     PORT_MEM_ALLOCATOR *pIsrAllocator;
 
@@ -641,49 +612,54 @@ static void RmIsrBottomHalf(
     // correct here for the bottom half context.
     //
     osGetCurrentThread(&threadId);
-    rmDeviceGpuLockSetOwner(pDeviceLockGpu, threadId);
+    rmDeviceGpuLockSetOwner(pGpu, threadId);
 
-    gpuMask = gpumgrGetGpuMask(pGpu);
-    gpuInstance = 0;
-
-    while ((pGpu = gpumgrGetNextGpu(gpuMask, &gpuInstance)) != NULL)
     {
         threadStateInitISRAndDeferredIntHandler(pGpu->pDpcThreadState, pGpu,
                                                 THREAD_STATE_FLAGS_IS_ISR_DEFERRED_INT_HANDLER);
     }
 
-    gpuInstance = 0;
-
-    while ((pGpu = gpumgrGetNextGpu(gpuMask, &gpuInstance)) != NULL)
     {
+        nv_state_t *nv = NV_GET_NV_STATE(pGpu);
+
+        KernelDisplay *pKernelDisplay = GPU_GET_KERNEL_DISPLAY(pGpu);
+        gpumgrSetCurrentGpuInstance(pGpu->gpuInstance);
 
         pIntr = GPU_GET_INTR(pGpu);
-        pDisp = GPU_GET_DISP(pGpu);
 
         //
         // Call disp service incase of SOC Display,
         // TODO : with multi interrupt handling based on irq aux interrupts are serviced by dpAuxService
         // See JIRA task TDS-4253.
         //
-        if ((pDisp != NULL) && pGpu->getProperty(pGpu, PDB_PROP_GPU_TEGRA_SOC_NVDISPLAY))
+        if (pGpu->getProperty(pGpu, PDB_PROP_GPU_TEGRA_SOC_NVDISPLAY))
         {
+            if (nv_get_current_irq_type(nv) == NV_SOC_IRQ_DISPLAY_TYPE)
+            {
+                if (IS_DCE_CLIENT(pGpu))
+                {
+                    kdispAcquireLowLatencyLock(&pKernelDisplay->lowLatencyLock);
+
+                    kdispServiceLowLatencyIntrs_HAL(pGpu, pKernelDisplay, 0,
+                                                    VBLANK_STATE_PROCESS_LOW_LATENCY,
+                                                    pGpu->pDpcThreadState,
+                                                    NULL,
+                                                    NULL);
+
+                    kdispReleaseLowLatencyLock(&pKernelDisplay->lowLatencyLock);
+                }
+                else
+                {
+                }
+            }
         }
         else if ((pIntr != NULL) && (INTERRUPT_TYPE_HARDWARE == intrGetIntrEn(pIntr)))
         {
             intrServiceStall_HAL(pGpu, pIntr);
-
-            if (pGpu->getProperty(pGpu, PDB_PROP_GPU_ALTERNATE_TREE_ENABLED) &&
-                !pGpu->getProperty(pGpu, PDB_PROP_GPU_ALTERNATE_TREE_HANDLE_LOCKLESS))
-            {
-                MC_ENGINE_BITVECTOR intrPending;
-                intrServiceNonStall_HAL(pGpu, pIntr, &intrPending, pGpu->pDpcThreadState);
-            }
         }
 
+        gpumgrSetCurrentGpuInstance(NV_U32_MAX);
     }
-
-    gpuInstance = 0;
-    pGpu = gpumgrGetNextGpu(gpuMask, &gpuInstance);
 
     // UNLOCK: release GPUs lock
     rmDeviceGpuLocksReleaseAndThreadStateFreeDeferredIntHandlerOptimized(pGpu, GPUS_LOCK_FLAGS_NONE, NULL);

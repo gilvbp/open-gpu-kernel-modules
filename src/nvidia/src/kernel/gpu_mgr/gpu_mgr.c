@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -32,6 +32,7 @@
 #include "platform/sli/sli.h"
 #include "gpu_mgr/gpu_mgr.h"
 #include "gpu/device/device.h"
+#include "gpu/gpu_arch.h"
 #include "gpu/gpu.h"
 #include "tls/tls.h"
 #include "nvrm_registry.h"
@@ -50,6 +51,7 @@
 #include "gpu/gpu_fabric_probe.h"
 #include "gpu/mig_mgr/gpu_instance_subscription.h"
 #include "ctrl/ctrlc56f.h"
+#include "gpu/tdisp/tdisp_mgr.h"
 
 // local static funcs
 static void   gpumgrSetAttachInfo(OBJGPU *, GPUATTACHARG *);
@@ -141,16 +143,24 @@ _gpumgrDetermineConfComputeCapabilities
     ConfidentialCompute *pCC = GPU_GET_CONF_COMPUTE(pGpu);
     bCCFeatureEnabled = (pCC != NULL) &&
                          pCC->getProperty(pCC, PDB_PROP_CONFCOMPUTE_ENABLED);
+    TdispMgr *pTdispMgr = GPU_GET_TDISP_MGR(pGpu);
+    NvBool bTdispFeatureCapable = (pTdispMgr != NULL) &&
+                                  pTdispMgr->getProperty(pTdispMgr, PDB_PROP_TDISPMGR_TDISP_SUPPORTED);
+    NvBool bTdispFeatureEnabled = (pTdispMgr != NULL) &&
+                                  pTdispMgr->getProperty(pTdispMgr, PDB_PROP_TDISPMGR_TDISP_ENABLED);
 
     // First GPU
     if (ONEBITSET(pGpuMgr->gpuAttachMask))
     {
-        pGpuMgr->ccCaps.bApmFeatureCapable = NV_FALSE;
         pGpuMgr->ccCaps.bHccFeatureCapable = pGpu->getProperty(pGpu, PDB_PROP_GPU_CC_FEATURE_CAPABLE);
         pGpuMgr->ccCaps.bCCFeatureEnabled = bCCFeatureEnabled;
+        pGpuMgr->ccCaps.bBmsaiCapable = pGpu->getProperty(pGpu, PDB_PROP_GPU_BMSAI_CAPABLE);
+        pGpuMgr->ccCaps.bBmsaiFeatureEnabled = gpuIsBaremetalSecureAiEnabled(pGpu);
         pGpuMgr->ccCaps.bDevToolsModeEnabled = gpuIsCCDevToolsModeEnabled(pGpu);
         pGpuMgr->ccCaps.bMultiGpuProtectedPcieModeEnabled = gpuIsCCMultiGpuProtectedPcieModeEnabled(pGpu);
         pGpuMgr->ccCaps.bMultiGpuNvleModeEnabled = gpuIsCCMultiGpuNvleModeEnabled(pGpu);
+        pGpuMgr->ccCaps.bTdispFeatureCapable = bTdispFeatureCapable;
+        pGpuMgr->ccCaps.bTdispFeatureEnabled = bTdispFeatureEnabled;
 
         if (pGpuMgr->ccCaps.bDevToolsModeEnabled)
         {
@@ -178,6 +188,22 @@ _gpumgrDetermineConfComputeCapabilities
         pGpuMgr->ccCaps.bHccFeatureCapable &=
             pGpu->getProperty(pGpu, PDB_PROP_GPU_CC_FEATURE_CAPABLE);
 
+        NV_ASSERT_OR_RETURN(pGpuMgr->ccCaps.bTdispFeatureCapable ==
+            bTdispFeatureCapable, NV_ERR_INVALID_STATE);
+        NV_ASSERT_OR_RETURN(pGpuMgr->ccCaps.bTdispFeatureEnabled ==
+            bTdispFeatureEnabled, NV_ERR_INVALID_STATE);
+
+        //
+        // All GPUs must either support or not support BMSAI, and their
+        // BMSAI enablement state must also be consistent across the system.
+        //
+        NV_ASSERT_OR_RETURN(pGpuMgr->ccCaps.bBmsaiCapable ==
+            pGpu->getProperty(pGpu, PDB_PROP_GPU_BMSAI_CAPABLE),
+            NV_ERR_INVALID_STATE);
+        NV_ASSERT_OR_RETURN(pGpuMgr->ccCaps.bBmsaiFeatureEnabled ==
+            gpuIsBaremetalSecureAiEnabled(pGpu),
+            NV_ERR_INVALID_STATE);
+
         NV_ASSERT_OR_RETURN(pGpuMgr->ccCaps.bDevToolsModeEnabled ==
             gpuIsCCDevToolsModeEnabled(pGpu),
             NV_ERR_INVALID_STATE);
@@ -186,6 +212,15 @@ _gpumgrDetermineConfComputeCapabilities
             gpuIsCCMultiGpuProtectedPcieModeEnabled(pGpu) || pGpuMgr->ccCaps.bMultiGpuNvleModeEnabled ==
             gpuIsCCMultiGpuNvleModeEnabled(pGpu)),
             NV_ERR_INVALID_STATE);
+
+        /*
+         * MPT NVLE + devtools mode requires additional setup before running worloads.
+         * Since it is not truly ready, not setting GPU ready state until then.
+         */
+        if (pGpuMgr->ccCaps.bDevToolsModeEnabled && pGpuMgr->ccCaps.bMultiGpuNvleModeEnabled)
+        {
+            pGpuMgr->ccCaps.bAcceptClientRequest = NV_FALSE;
+        }
     }
 
     return NV_OK;
@@ -242,12 +277,28 @@ _gpumgrCacheClearMIGGpuIdInfo(NvU32 gpuId)
     portSyncRwLockReleaseWrite(pGpuMgr->cachedMIGInfoLock);
 }
 
+// Iterates through OBJGPUMGR children and deletes any GpuArch objects.
+static void
+_gpumgrDeleteCachedGpuArch(OBJGPUMGR *pGpuMgr)
+{
+    Object *pIter = objGetChild(staticCast(pGpuMgr, Object));
+    while (pIter != NULL)
+    {
+        Object *pNext = objGetSibling(pIter);
+        GpuArch *pGpuArch = dynamicCast(pIter, GpuArch);
+        if (pGpuArch != NULL)
+            objDelete(pGpuArch);
+        pIter = pNext;
+    }
+}
+
 //
 // ODB functions
 //
 NV_STATUS
 gpumgrConstruct_IMPL(OBJGPUMGR *pGpuMgr)
 {
+    NV_STATUS status;
     NvU32 i;
 
     NV_PRINTF(LEVEL_INFO, "gpumgrConstruct\n");
@@ -257,10 +308,15 @@ gpumgrConstruct_IMPL(OBJGPUMGR *pGpuMgr)
     for (i = 0; i < NV_MAX_DEVICES; i++)
         pGpuMgr->gpuHandleIDList[i].gpuInstance  = NV_MAX_DEVICES;
 
-    pGpuMgr->probedGpusLock = portSyncMutexCreate(portMemAllocatorGetGlobalNonPaged());
+    pGpuMgr->pChildListMutex = portSyncMutexCreate(portMemAllocatorGetGlobalNonPaged());
+    NV_ASSERT_OR_RETURN(pGpuMgr->pChildListMutex != NULL, NV_ERR_INSUFFICIENT_RESOURCES);
 
+    pGpuMgr->probedGpusLock = portSyncMutexCreate(portMemAllocatorGetGlobalNonPaged());
     if (pGpuMgr->probedGpusLock == NULL)
-        return NV_ERR_INSUFFICIENT_RESOURCES;
+    {
+        status = NV_ERR_INSUFFICIENT_RESOURCES;
+        NV_ASSERT_OR_GOTO(pGpuMgr->probedGpusLock != NULL, cleanup);
+    }
 
     for (i = 0; i < NV_ARRAY_ELEMENTS(pGpuMgr->probedGpus); i++)
     {
@@ -279,18 +335,27 @@ gpumgrConstruct_IMPL(OBJGPUMGR *pGpuMgr)
 
     pGpuMgr->powerDisconnectedGpuCount = 0;
 
-    NV_ASSERT_OK_OR_RETURN(gpumgrInitPcieP2PCapsCache(pGpuMgr));
+    NV_ASSERT_OK_OR_GOTO(status, gpumgrInitPcieP2PCapsCache(pGpuMgr), cleanup);
 
     pGpuMgr->cachedMIGInfoLock =
         portSyncRwLockCreate(portMemAllocatorGetGlobalNonPaged());
-    NV_ASSERT_OR_RETURN(pGpuMgr->cachedMIGInfoLock != NULL,
-                        NV_ERR_INSUFFICIENT_RESOURCES);
+    if (pGpuMgr->cachedMIGInfoLock == NULL)
+    {
+        status = NV_ERR_INSUFFICIENT_RESOURCES;
+        NV_ASSERT_OR_GOTO(pGpuMgr->cachedMIGInfoLock != NULL, cleanup);
+    }
 
     portMemSet(pGpuMgr->cachedMIGInfo, 0, sizeof(pGpuMgr->cachedMIGInfo));
 
     pGpuMgr->ccAttackerAdvantage = SECURITY_POLICY_ATTACKER_ADVANTAGE_DEFAULT;
 
+    portMemSet(pGpuMgr->currentGpuInstances, 0xff, sizeof(pGpuMgr->currentGpuInstances));
+
     return NV_OK;
+
+cleanup:
+    gpumgrDestruct_IMPL(pGpuMgr);
+    return status;
 }
 
 
@@ -299,9 +364,16 @@ gpumgrDestruct_IMPL(OBJGPUMGR *pGpuMgr)
 {
     NV_PRINTF(LEVEL_INFO, "gpumgrDestruct\n");
 
-    portSyncMutexDestroy(pGpuMgr->probedGpusLock);
+    _gpumgrDeleteCachedGpuArch(pGpuMgr);
 
-    portSyncRwLockDestroy(pGpuMgr->cachedMIGInfoLock);
+    if (pGpuMgr->pChildListMutex != NULL)
+        portSyncMutexDestroy(pGpuMgr->pChildListMutex);
+
+    if (pGpuMgr->probedGpusLock != NULL)
+        portSyncMutexDestroy(pGpuMgr->probedGpusLock);
+
+    if (pGpuMgr->cachedMIGInfoLock != NULL)
+        portSyncRwLockDestroy(pGpuMgr->cachedMIGInfoLock);
 
     gpumgrDestroyPcieP2PCapsCache(pGpuMgr);
 }
@@ -449,7 +521,7 @@ _gpumgrDestroyGpu(NvU32 gpuInstance)
     osSyncWithGpuDestroy(NV_FALSE);
 }
 
-POBJGPU
+OBJGPU *
 gpumgrGetGpu(NvU32 gpuInstance)
 {
     OBJSYS *pSys = SYS_GET_INSTANCE();
@@ -475,7 +547,7 @@ gpumgrGetGpu(NvU32 gpuInstance)
     return NULL;
 }
 
-POBJGPU
+OBJGPU *
 gpumgrGetSomeGpu(void)
 {
     OBJGPU *pGpu        = NULL;
@@ -752,6 +824,7 @@ gpumgrUnregisterGpuId(NvU32 gpuId)
             gpumgrRemovePcieP2PCapsFromCache(pProbedGpu->gpuId);
             _gpumgrUnregisterRmCapsForGpuUnderLock(pProbedGpu->gpuDomainBusDevice);
             pProbedGpu->gpuId = NV0000_CTRL_GPU_INVALID_ID;
+            pProbedGpu->flags = 0;
             pProbedGpu->bDrainState = NV_FALSE;
             pProbedGpu->bRemoveIdle = NV_FALSE;
             pProbedGpu->bExcluded = NV_FALSE;
@@ -1099,12 +1172,16 @@ static NvBool gpumgrCheckRmFirmwarePolicy
 (
     NvU64  nvDomainBusDeviceFunc,
     NvBool bRequestFwClientRm,
-    NvU32  pmcBoot42
+    NvU32  pmcBoot42,
+    NvBool bIsSocDisp
 )
 {
 
     if (!bRequestFwClientRm)
         return NV_FALSE;
+
+    if (bIsSocDisp)
+        return NV_TRUE;
 
     if (!_gpumgrIsRmFirmwareCapableChip(pmcBoot42))
     {
@@ -1114,6 +1191,41 @@ static NvBool gpumgrCheckRmFirmwarePolicy
 
     return NV_TRUE;
 }
+
+//
+// gpumgrGetGpuArchHalFactor
+//
+// Decode GPU architecture HAL factors from the given register values.
+//
+static void
+_gpumgrGetGpuArchHalFactor
+(
+    NvU32 pmcBoot42,
+    NvU32 socChipId0,
+    NvU32 *pChipArch,
+    NvU32 *pChipImpl,
+    NvU32 *pHidrev
+)
+{
+    NvU32 hidrev, majorRev;
+
+    // dGPU architecture identification
+    *pChipArch = decodePmcBoot42Architecture(pmcBoot42);
+    *pChipImpl = DRF_VAL(_PMC, _BOOT_42, _IMPLEMENTATION, pmcBoot42);
+
+    // SOC/iGPU architecture identification
+    hidrev = DRF_VAL(_PAPB_MISC, _GP_HIDREV, _CHIPID, socChipId0);
+    majorRev = DRF_VAL(_PAPB_MISC, _GP_HIDREV, _MAJORREV, socChipId0);
+
+    // WAR: The majorrev of t234 shows 0xa on fmodel instead of 0x4
+    if ((hidrev == 0x23) && (majorRev == 0xa))
+    {
+        majorRev = 0x4;
+    }
+
+    *pHidrev = (hidrev << 4) | majorRev;
+}
+
 
 //
 // gpumgrGetGpuHalFactor
@@ -1133,6 +1245,7 @@ gpumgrGetGpuHalFactor
 {
     NvBool isVirtual;
     NvBool isFwClient;
+    NvBool bIsSocDisp = NV_FALSE;
 
     *pTegraType = TEGRA_CHIP_TYPE_DEFAULT;
 
@@ -1147,6 +1260,10 @@ gpumgrGetGpuHalFactor
             DEVICE_MAPPING *pGpuDevMapping = NULL;
             pGpuDevMapping = &pAttachArg->socDeviceArgs.deviceMapping[DEVICE_INDEX_GPU];
             *pChipId0 = osDevReadReg032(/*pGpu=*/ NULL, pGpuDevMapping, NV_PMC_BOOT_0);
+        }
+        else
+        {
+            bIsSocDisp = NV_TRUE;
         }
 
         *pChipId1 = 0;
@@ -1195,7 +1312,8 @@ gpumgrGetGpuHalFactor
 
     isFwClient = gpumgrCheckRmFirmwarePolicy(pAttachArg->nvDomainBusDeviceFunc,
                                              pAttachArg->bRequestFwClientRm,
-                                             *pChipId1);
+                                             *pChipId1,
+                                             bIsSocDisp);
 
     if (RMCFG_FEATURE_PLATFORM_GSP || RMCFG_FEATURE_PLATFORM_DCE)
         *pRmVariant = RM_RUNTIME_VARIANT_UCODE;
@@ -1231,23 +1349,16 @@ _gpumgrCreateGpu(NvU32 gpuInstance, GPUATTACHARG *pAttachArg)
     NvU32      chipId0;     // 32-bit chipId (pmcBoot0 on GPU)
     NvU32      chipId1;     // 32-bit chipId (pmcBoot42 on GPU)
     NvU32      socChipId0;  // 32-bit SOC chipId
-    NvU32      hidrev, majorRev;
     NvU32      gpuId;
     NvUuid     gpuUuid;
     NvBool     bGpuUuidValid = NV_FALSE;
 
     gpumgrGetGpuHalFactor(&chipId0, &chipId1, &socChipId0, &rmVariant, &tegraType, pAttachArg);
 
-    hidrev = DRF_VAL(_PAPB_MISC, _GP_HIDREV, _CHIPID, socChipId0);
-    majorRev = DRF_VAL(_PAPB_MISC, _GP_HIDREV, _MAJORREV, socChipId0);
-
-    // WAR: The majorrev of t234 shows 0xa on fmodel instead of 0x4
-    if ((hidrev == 0x23) && (majorRev == 0xa))
-    {
-        majorRev = 0x4;
-    }
-
-    hidrev = (hidrev << 4) | majorRev;
+    // Get the GpuArch instance for this GPU
+    // TODO: make `const` after bug 4292180 is fixed
+    /* const */ GpuArch *pGpuArch = gpumgrGetGpuArch(chipId1, socChipId0, tegraType);
+    NV_ASSERT_OR_RETURN(pGpuArch != NULL, NV_ERR_INVALID_DEVICE);
 
     //
     // The OS layer must have previously registered the GPU ID, and may have already registered
@@ -1257,17 +1368,22 @@ _gpumgrCreateGpu(NvU32 gpuInstance, GPUATTACHARG *pAttachArg)
     NV_CHECK_OK_OR_RETURN(LEVEL_ERROR, gpumgrGetRegisteredIds(pAttachArg->nvDomainBusDeviceFunc,
                                                               &gpuId, &gpuUuid, &bGpuUuidValid));
 
-    // create OBJGPU with halspec factor initialization value
+    //
+    // Create OBJGPU with halspec factor initialization value.
+    // Both GpuArch and OBJGPU inherit from GpuHalspecOwner so that the chip-architecture halspecs
+    // can be shared, so we pass on the derived architecture IDs from GpuArch to OBJGPU here.
+    //
     status = objCreate(&pGpu, pSys, OBJGPU,
-                    /* ChipHal_arch = */ decodePmcBoot42Architecture(chipId1),
-                    /* ChipHal_impl = */ DRF_VAL(_PMC, _BOOT_42, _IMPLEMENTATION, chipId1),
-                  /* ChipHal_hidrev = */ hidrev,
+                    /* ChipHal_arch = */ pGpuArch->chipArch,
+                    /* ChipHal_impl = */ pGpuArch->chipImpl,
+                  /* ChipHal_hidrev = */ pGpuArch->hidrev,
+          /* TegraChipHal_tegraType = */ pGpuArch->tegraType,
           /* RmVariantHal_rmVariant = */ rmVariant,
-          /* TegraChipHal_tegraType = */ tegraType,
                  /* DispIpHal_ipver = */ 0,  // initialized later
                 /* ctor.gpuInstance = */ gpuInstance,
                       /* ctor.gpuId = */ gpuId,
-                      /* ctor.pUuid = */ bGpuUuidValid ? &gpuUuid : NULL);
+                      /* ctor.pUuid = */ bGpuUuidValid ? &gpuUuid : NULL,
+                   /* ctor.pGpuArch = */ pGpuArch);
     if (status != NV_OK)
     {
         return status;
@@ -1353,6 +1469,72 @@ _gpumgrGetEncSessionStatsReportingState(OBJGPU *pGpu)
 }
 
 //
+// gpumgrGetGpuArch
+//
+// Gets the static GPU architecture information for the given PMC_BOOT_42 or
+// PAPB_MISC_GP_HIDREV value.
+//
+// TODO: make return value `const` after bug 4292180 is fixed.
+//
+/* const */ GpuArch *
+gpumgrGetGpuArch_IMPL(NvU32 pmcBoot42, NvU32 socChipId0, TEGRA_CHIP_TYPE tegraType)
+{
+    NvU32 chipArch;
+    NvU32 chipImpl;
+    NvU32 hidrev;
+    Object *pIter;
+    GpuArch *pGpuArch;
+    OBJSYS *pSys = SYS_GET_INSTANCE();
+    OBJGPUMGR *pGpuMgr = SYS_GET_GPUMGR(pSys);
+
+    portSyncMutexAcquire(pGpuMgr->pChildListMutex);
+
+    _gpumgrGetGpuArchHalFactor(pmcBoot42, socChipId0, &chipArch, &chipImpl, &hidrev);
+
+    // Do we already have a GpuArch that matches these parameters?
+    for (pGpuArch = NULL, pIter = objGetChild(staticCast(pGpuMgr, Object)); pIter != NULL;
+         pGpuArch = NULL, pIter = objGetSibling(pIter))
+    {
+        pGpuArch = dynamicCast(pIter, GpuArch);
+        if (pGpuArch == NULL)
+            continue;
+
+        NV_PRINTF(LEVEL_INFO, "checking GpuArch(chipArch:%x chipImpl:%x hidrev:%x tegraType:%x)\n",
+                  pGpuArch->chipArch, pGpuArch->chipImpl, pGpuArch->hidrev, pGpuArch->tegraType);
+
+        if (pGpuArch->chipArch == chipArch &&
+            pGpuArch->chipImpl == chipImpl &&
+            pGpuArch->hidrev == hidrev &&
+            pGpuArch->tegraType == tegraType)
+            break;
+    }
+
+    if (pGpuArch == NULL)
+    {
+        NV_PRINTF(LEVEL_INFO, "creating GpuArch(chipArch:%x chipImpl:%x hidrev:%x tegraType:%x)\n",
+                  chipArch, chipImpl, hidrev, tegraType);
+
+        //
+        // Create GpuArch with halspec factor initialization values. We also pass the values to the
+        // constructor so that they can be cached and reapplied when creating OBJGPU later.
+        //
+        NV_ASSERT_OK(objCreate(&pGpuArch, pGpuMgr, GpuArch,
+                        /* ChipHal_arch = */ chipArch,
+                        /* ChipHal_impl = */ chipImpl,
+                      /* ChipHal_hidrev = */ hidrev,
+              /* TegraChipHal_tegraType = */ tegraType,
+                       /* ctor.chipArch = */ chipArch,
+                       /* ctor.chipImpl = */ chipImpl,
+                         /* ctor.hidrev = */ hidrev,
+                      /* ctor.tegraType = */ tegraType));
+    }
+
+    portSyncMutexRelease(pGpuMgr->pChildListMutex);
+
+    return pGpuArch;
+}
+
+//
 // gpumgrAttachGpu
 //
 // This interface is used by os-dependent code to attach a new gpu
@@ -1367,6 +1549,7 @@ gpumgrAttachGpu(NvU32 gpuInstance, GPUATTACHARG *pAttachArg)
     OBJGPUMGR *pGpuMgr = SYS_GET_GPUMGR(pSys);
     OBJGPU    *pGpu = NULL;
     NV_STATUS  status;
+    NvU32 prevGpuInst = NV_U32_MAX;
 
     NV_ASSERT_OR_RETURN(rmapiLockIsOwner(), NV_ERR_INVALID_LOCK_STATE);
 
@@ -1378,6 +1561,8 @@ gpumgrAttachGpu(NvU32 gpuInstance, GPUATTACHARG *pAttachArg)
 
     // get a pointer to the new OBJGPU
     pGpu = gpumgrGetGpu(gpuInstance);
+
+    prevGpuInst = gpumgrSetCurrentGpuInstance(pGpu->gpuInstance);
 
     // load up attach parameters
     gpumgrSetAttachInfo(pGpu, pAttachArg);
@@ -1391,6 +1576,8 @@ gpumgrAttachGpu(NvU32 gpuInstance, GPUATTACHARG *pAttachArg)
     pGpu->busInfo.oorArch = OOR_ARCH_ARM;
 #elif defined(NVCPU_AARCH64)
     pGpu->busInfo.oorArch = OOR_ARCH_AARCH64;
+#elif defined(NVCPU_RISCV64)
+    pGpu->busInfo.oorArch = OOR_ARCH_RISCV64;
 #else
     pGpu->busInfo.oorArch = OOR_ARCH_NONE;
 #endif
@@ -1448,8 +1635,10 @@ gpumgrAttachGpu(NvU32 gpuInstance, GPUATTACHARG *pAttachArg)
     // Determine conf compute params
     NV_ASSERT_OK_OR_RETURN(_gpumgrDetermineConfComputeCapabilities(pGpuMgr, pGpu));
 
-    if (!IS_GSP_CLIENT(pGpu))
+    if (!IS_FW_CLIENT(pGpu))
         pGpuMgr->gpuMonolithicRmMask |= NVBIT(gpuInstance);
+
+    gpumgrSetCurrentGpuInstance(prevGpuInst);
 
     return status;
 
@@ -1467,6 +1656,9 @@ gpumgrAttach_error_and_exit:
 
     osDpcDetachGpu(pGpu);
     _gpumgrDestroyGpu(gpuInstance);
+
+    gpumgrSetCurrentGpuInstance(prevGpuInst);
+
     return status;
 }
 
@@ -1710,6 +1902,34 @@ gpumgrGetSubDeviceMaxValuePlus1(OBJGPU *pGpu)
 }
 
 static void
+gpumgrUpdateAttachInfo(OBJGPU *pGpu, GPUATTACHARG *pAttachArg)
+{
+    NvU32 idx;
+    NvU32 i;
+    NvU32 numDeviceIDs;
+    DEVICE_ID_MAPPING *deviceIdMapping;
+
+    numDeviceIDs = gpuGetDeviceIDList_HAL(pGpu, &deviceIdMapping);
+
+    for (idx = 0; idx < DEVICE_INDEX_MAX; idx++)
+    {
+        if (pAttachArg->socDeviceArgs.deviceMapping[idx].gpuNvLength == 0)
+        {
+            continue;
+        }
+
+        for (i = 0; i < numDeviceIDs; i++)
+        {
+            if (deviceIdMapping[i].deviceIndex == idx)
+            {
+                pAttachArg->socDeviceArgs.deviceMapping[idx].gpuDeviceEnum = deviceIdMapping[i].devId;
+                break;
+            }
+        }
+    }
+}
+
+static void
 gpumgrSetAttachInfo(OBJGPU *pGpu, GPUATTACHARG *pAttachArg)
 {
     if (pAttachArg->socDeviceArgs.specified)
@@ -1728,23 +1948,27 @@ gpumgrSetAttachInfo(OBJGPU *pGpu, GPUATTACHARG *pAttachArg)
         pGpu->bIsSOC = NV_TRUE;
         maxIdx = SOC_DEV_MAPPING_MAX;
 
+        if (pAttachArg->socDeviceArgs.bIsIGPU)
+        {
+            gpumgrUpdateAttachInfo(pGpu, pAttachArg);
+            maxIdx = DEVICE_INDEX_MAX;
+        }
         for (idx = 0; idx < maxIdx; idx++)
         {
             pGpu->deviceMappings[idx] = pAttachArg->socDeviceArgs.deviceMapping[idx];
         }
 
         pGpu->busInfo.iovaspaceId = pAttachArg->socDeviceArgs.iovaspaceId;
+        if (pAttachArg->socDeviceArgs.bIsIGPU)
+        {
+            pGpu->busInfo.gpuPhysAddr = pGpu->deviceMappings[DEVICE_INDEX_GPU].gpuNvPAddr;
+            pGpu->gpuDeviceMapCount = DEVICE_INDEX_MAX;
+        }
+        else
         {
             pGpu->busInfo.gpuPhysAddr = pGpu->deviceMappings[SOC_DEV_MAPPING_DISP].gpuNvPAddr;
             pGpu->gpuDeviceMapCount = 1;
         }
-
-        //
-        // TODO bug 2100708: a fake DBDF is used on SOC to opt out of some
-        // RM paths that cause issues otherwise, see the bug for details.
-        //
-        pGpu->busInfo.nvDomainBusDeviceFunc = pAttachArg->nvDomainBusDeviceFunc;
-        pGpu->busInfo.bNvDomainBusDeviceFuncValid = NV_TRUE;
     }
     else if (pAttachArg->bIsSOC)
     {
@@ -1760,13 +1984,6 @@ gpumgrSetAttachInfo(OBJGPU *pGpu, GPUATTACHARG *pAttachArg)
             NV_ASSERT(sizeof(pGpu->deviceMappings) == sizeof(pAttachArg->socDeviceMappings));
             portMemCopy(pGpu->deviceMappings, sizeof(pGpu->deviceMappings), pAttachArg->socDeviceMappings, sizeof(pGpu->deviceMappings));
             pGpu->gpuDeviceMapCount = pAttachArg->socDeviceCount;
-
-            //
-            // TODO bug 2100708: a fake DBDF is used on SOC to opt out of some
-            // RM paths that cause issues otherwise, see the bug for details.
-            //
-            pGpu->busInfo.nvDomainBusDeviceFunc = pAttachArg->nvDomainBusDeviceFunc;
-            pGpu->busInfo.bNvDomainBusDeviceFuncValid = NV_TRUE;
         }
     }
     else
@@ -1914,7 +2131,7 @@ gpumgrStateLoadGpu_exit:
 // found, the start index value is bumped to the next bit position
 // in the mask.
 //
-POBJGPU
+OBJGPU *
 gpumgrGetNextGpu(NvU32 subDeviceMask, NvU32 *pStartIndex)
 {
     NvU32 i;
@@ -2045,6 +2262,31 @@ OBJGPU *gpumgrGetDisplayParent(OBJGPU *pGpu)
     return pGpu;
 }
 
+static void
+_gpumgrSortGpuIds(NvU32 *pGpuIds, NvU32 *pGpuFlags, NvU32 gpuCount)
+{
+    NvU32 i;
+
+    for (i = 1; i < gpuCount; i++)
+    {
+        NvU32 gpuId = pGpuIds[i];
+        NvU32 gpuFlags = (pGpuFlags != NULL) ? pGpuFlags[i] : 0;
+        NvU32 insert = i;
+
+        while ((insert > 0) && (pGpuIds[insert - 1] > gpuId))
+        {
+            pGpuIds[insert] = pGpuIds[insert - 1];
+            if (pGpuFlags != NULL)
+                pGpuFlags[insert] = pGpuFlags[insert - 1];
+            insert--;
+        }
+
+        pGpuIds[insert] = gpuId;
+        if (pGpuFlags != NULL)
+            pGpuFlags[insert] = gpuFlags;
+    }
+}
+
 //
 // gpumgrGetProbedGpuIds
 //
@@ -2069,13 +2311,21 @@ gpumgrGetProbedGpuIds(NV0000_CTRL_GPU_GET_PROBED_IDS_PARAMS *pGpuIdsParams)
         if (pGpuMgr->probedGpus[i].gpuId != NV0000_CTRL_GPU_INVALID_ID)
         {
             if (pGpuMgr->probedGpus[i].bExcluded)
+            {
                 pGpuIdsParams->excludedGpuIds[k++] = pGpuMgr->probedGpus[i].gpuId;
+            }
             else
-                pGpuIdsParams->gpuIds[j++] = pGpuMgr->probedGpus[i].gpuId;
+            {
+                pGpuIdsParams->gpuIds[j] = pGpuMgr->probedGpus[i].gpuId;
+                pGpuIdsParams->gpuFlags[j++] = pGpuMgr->probedGpus[i].flags;
+            }
         }
     }
 
     portSyncMutexRelease(pGpuMgr->probedGpusLock);
+
+    _gpumgrSortGpuIds(pGpuIdsParams->gpuIds, pGpuIdsParams->gpuFlags, j);
+    _gpumgrSortGpuIds(pGpuIdsParams->excludedGpuIds, NULL, k);
 
     for (i = j; i < NV_ARRAY_ELEMENTS(pGpuIdsParams->gpuIds); i++)
         pGpuIdsParams->gpuIds[i] = NV0000_CTRL_GPU_INVALID_ID;
@@ -2084,6 +2334,37 @@ gpumgrGetProbedGpuIds(NV0000_CTRL_GPU_GET_PROBED_IDS_PARAMS *pGpuIdsParams)
         pGpuIdsParams->excludedGpuIds[i] = NV0000_CTRL_GPU_INVALID_ID;
 
     return NV_OK;
+}
+
+//
+// gpumgrSetProbedFlags
+//
+// This routine is used by os-dependent code to set probed-related flags for
+// the specified gpu.  See ctrl0000gpu.h for a description of valid flags
+// values.
+//
+void
+gpumgrSetProbedFlags(NvU32 gpuId, NvU32 flags)
+{
+    OBJSYS *pSys = SYS_GET_INSTANCE();
+    OBJGPUMGR *pGpuMgr = SYS_GET_GPUMGR(pSys);
+    NvU32 i;
+
+    portSyncMutexAcquire(pGpuMgr->probedGpusLock);
+
+    for (i = 0; i < NV_ARRAY_ELEMENTS(pGpuMgr->probedGpus); i++)
+    {
+        PROBEDGPU *pProbedGpu = &pGpuMgr->probedGpus[i];
+
+        if (pProbedGpu->gpuId == gpuId)
+        {
+            pProbedGpu->flags = flags;
+            goto done;
+        }
+    }
+
+done:
+    portSyncMutexRelease(pGpuMgr->probedGpusLock);
 }
 
 //
@@ -2133,7 +2414,7 @@ gpumgrGetSubDeviceInstanceFromGpu(OBJGPU *pGpu)
 //
 // gpumgrGetParentGPU
 //
-POBJGPU
+OBJGPU *
 gpumgrGetParentGPU(OBJGPU *pGpu)
 {
     OBJGPUGRP *pGpuGrp = gpumgrGetGpuGrpFromGpu(pGpu);
@@ -2169,7 +2450,7 @@ gpumgrSetParentGPU(OBJGPU *pGpu, OBJGPU *pParentGpu)
 //
 // Find the specified gpu from it's gpuId.
 //
-POBJGPU
+OBJGPU *
 gpumgrGetGpuFromId(NvU32 gpuId)
 {
     OBJGPU *pGpu;
@@ -2199,7 +2480,7 @@ gpumgrGetGpuFromId(NvU32 gpuId)
 // Get GPUOBJECT from UUID. Returns NULL if it cannot find a GPU with the
 // requested UUID.
 //
-POBJGPU
+OBJGPU *
 gpumgrGetGpuFromUuid(const NvU8 *pGpuUuid, NvU32 flags)
 {
      OBJGPU *pGpu;
@@ -2250,7 +2531,7 @@ gpumgrGetGpuFromUuid(const NvU8 *pGpuUuid, NvU32 flags)
 //
 // Find the specified GPU using its PCI bus info.
 //
-POBJGPU
+OBJGPU *
 gpumgrGetGpuFromBusInfo(NvU32 domain, NvU8 bus, NvU8 device)
 {
     NV_STATUS status;
@@ -2332,9 +2613,7 @@ gpumgrGetGpuIdInfoV2(NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS *pGpuInfo)
         return NV_ERR_INVALID_ARGUMENT;
     }
 
-    {
-        subDeviceInstance = gpumgrGetSubDeviceInstanceFromGpu(pGpu);
-    }
+    subDeviceInstance = gpumgrGetSubDeviceInstanceFromGpu(pGpu);
 
     pGpuInfo->gpuInstance = pGpu->gpuInstance;
     pGpuInfo->deviceInstance = deviceInstance;
@@ -2412,9 +2691,34 @@ gpumgrGetGpuIdInfoV2(NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS *pGpuInfo)
     }
 
     // is this GPU part of an SOC
-    if (pGpu->bIsSOC || pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_SOC_SDM))
+    if (pGpu->bIsSOC || pGpu->pGpuArch->bGpuArchIsZeroFb)
     {
         pGpuInfo->gpuFlags |= DRF_DEF(0000, _CTRL_GPU_ID_INFO, _SOC, _TRUE);
+    }
+
+    // set GPU SOC type if applicable
+    if (pGpu->getProperty(pGpu, PDB_PROP_GPU_TEGRA_SOC_NVDISPLAY))
+    {
+        pGpuInfo->gpuFlags = FLD_SET_DRF(0000, _CTRL_GPU_ID_INFO,
+                                         _SOC_TYPE, _DISPLAY,
+                                         pGpuInfo->gpuFlags);
+    }
+    //
+    // To handle the MDM use case for SDM device model supported chips.
+    // If KERNEL_DISPLAY is not present for SOC_SDM, then it is treated as MDM device.
+    //
+    else if ((pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_SOC_SDM)) &&
+             (GPU_GET_KERNEL_DISPLAY(pGpu) != NULL))
+    {
+        pGpuInfo->gpuFlags = FLD_SET_DRF(0000, _CTRL_GPU_ID_INFO,
+                                         _SOC_TYPE, _DISPLAY_AND_IGPU,
+                                         pGpuInfo->gpuFlags);
+    }
+    else if (pGpu->pGpuArch->bGpuArchIsZeroFb)
+    {
+        pGpuInfo->gpuFlags = FLD_SET_DRF(0000, _CTRL_GPU_ID_INFO,
+                                         _SOC_TYPE, _IGPU,
+                                         pGpuInfo->gpuFlags);
     }
 
     // GPU specific SLI status
@@ -2605,9 +2909,8 @@ gpumgrUpdateBoardId_IMPL(OBJGPU *pGpu)
 //
 // This routine looks at the set of GPUs and picks a the primary (parent)
 // with the following rules, in this order:
-// 1- If a primary GPU has been passed in an SLI config by a client
-// 2- If there is a boot primary in the GPU mask
-// 3- The first VGA device attached (not 3d controller)
+// 1- If there is a boot primary in the GPU mask
+// 2- The first VGA device attached (not 3d controller)
 //
 NvU32
 gpumgrGetDefaultPrimaryGpu
@@ -2624,27 +2927,13 @@ gpumgrGetDefaultPrimaryGpu
         return 0;
     }
 
-    // Find  masterFromSLIConfig, set when a RM client passes a primary GPU
-    // index from a SLI config
+    // default to boot primary
     gpuInstance = 0;
     while ((pGpu = gpumgrGetNextGpu(gpuMask, &gpuInstance)) != NULL)
     {
-        if (pGpu->masterFromSLIConfig)
+        if (pGpu->getProperty(pGpu, PDB_PROP_GPU_PRIMARY_DEVICE))
         {
             break;
-        }
-    }
-
-    // default to boot primary
-    if (pGpu == NULL)
-    {
-        gpuInstance = 0;
-        while ((pGpu = gpumgrGetNextGpu(gpuMask, &gpuInstance)) != NULL)
-        {
-            if (pGpu->getProperty(pGpu, PDB_PROP_GPU_PRIMARY_DEVICE))
-            {
-                break;
-            }
         }
     }
 
@@ -2857,7 +3146,7 @@ RmPhysAddr gpumgrGetGpuPhysFbAddr(OBJGPU *pGpu)
 
     physFbAddr = pGpu->busInfo.gpuPhysFbAddr;
 
-    NV_ASSERT(pGpu->getProperty(pGpu, PDB_PROP_GPU_ZERO_FB) || physFbAddr);
+    NV_ASSERT(pGpu->pGpuArch->bGpuArchIsZeroFb || physFbAddr);
     return physFbAddr;
 }
 
@@ -2865,7 +3154,7 @@ RmPhysAddr gpumgrGetGpuPhysFbAddr(OBJGPU *pGpu)
 //
 // Get GPU object from subdevice instance
 //
-POBJGPU
+OBJGPU *
 gpumgrGetGpuFromSubDeviceInst(NvU32 deviceInst, NvU32 subDeviceInst)
 {
     OBJGPU    *pGpu     = NULL;
@@ -3382,8 +3671,8 @@ gpumgrUpdateSystemNvlinkTopo_IMPL
     }
 }
 
-NVLINK_UNCONTAINED_ERROR_RECOVERY_INFO *
-gpumgrGetNvlinkRecoveryInfo_IMPL
+NVLINK_RESILIENCY_INFO *
+gpumgrGetNvlinkResiliencyInfo_IMPL
 (
     NvU64 DomainBusDevice
 )
@@ -3398,10 +3687,10 @@ gpumgrGetNvlinkRecoveryInfo_IMPL
         // Choose the correct GPU by comparing PCI BusDomainDevice
         // If no matching entry is found, pick the first invalid one.
         //
-        if (!pGpuMgr->nvlinkUncontainedErrorRecoveryInfo[i].bValid ||
-            (pGpuMgr->nvlinkUncontainedErrorRecoveryInfo[i].DomainBusDevice == DomainBusDevice))
+        if (!pGpuMgr->nvlinkResiliencyInfo[i].bValid ||
+            (pGpuMgr->nvlinkResiliencyInfo[i].DomainBusDevice == DomainBusDevice))
         {
-            return &pGpuMgr->nvlinkUncontainedErrorRecoveryInfo[i];
+            return &pGpuMgr->nvlinkResiliencyInfo[i];
         }
     }
 
@@ -3453,95 +3742,11 @@ gpumgrCheckIndirectPeer_IMPL
 }
 
 /*!
- * @brief Set NVLinks (mask) for which initialization is disabled.
- *
- * @param[in]  gpuId        Platform specific GPU Id.
- * @param[in]  mask         Mask representing the links to be disabled.
- *
- * @return NV_OK on success, appropriate error on failure.
- */
-NV_STATUS
-gpumgrSetGpuInitDisabledNvlinks_IMPL
-(
-    NvU32   gpuId,
-    NvU32   mask,
-    NvBool  bSkipHwNvlinkDisable
-)
-{
-    OBJSYS     *pSys = SYS_GET_INSTANCE();
-    OBJGPUMGR  *pGpuMgr = SYS_GET_GPUMGR(pSys);
-    NV_STATUS   status = NV_ERR_INVALID_DEVICE;
-    NvU32 i;
-
-    if (gpumgrGetGpuFromId(gpuId) != NULL)
-    {
-        return NV_ERR_IN_USE;
-    }
-
-    portSyncMutexAcquire(pGpuMgr->probedGpusLock);
-
-    for (i = 0; i < NV_ARRAY_ELEMENTS(pGpuMgr->probedGpus); ++i)
-    {
-        if (pGpuMgr->probedGpus[i].gpuId == gpuId)
-        {
-            // Mask will be validated during Nvlink construct.
-            pGpuMgr->probedGpus[i].initDisabledNvlinksMask = mask;
-            pGpuMgr->probedGpus[i].bSkipHwNvlinkDisable = bSkipHwNvlinkDisable;
-            status = NV_OK;
-            break;
-        }
-    }
-
-    portSyncMutexRelease(pGpuMgr->probedGpusLock);
-
-    return status;
-}
-
-/*!
- * @brief Get NVLinks (mask) for which initialization is disabled.
- *
- * @param[in]  gpuId        Platform specific GPU Id.
- * @param[out]  mask        Mask representing the links to be disabled.
- *
- * @return NV_OK on success, appropriate error on failure.
- */
-NV_STATUS
-gpumgrGetGpuInitDisabledNvlinks_IMPL
-(
-    NvU32   gpuId,
-    NvU32   *pMask,
-    NvBool  *pbSkipHwNvlinkDisable
-)
-{
-    OBJSYS     *pSys = SYS_GET_INSTANCE();
-    OBJGPUMGR  *pGpuMgr = SYS_GET_GPUMGR(pSys);
-    NV_STATUS   status = NV_ERR_INVALID_DEVICE;
-    NvU32 i;
-
-    portSyncMutexAcquire(pGpuMgr->probedGpusLock);
-
-    for (i = 0; i < NV_ARRAY_ELEMENTS(pGpuMgr->probedGpus); ++i)
-    {
-        if (pGpuMgr->probedGpus[i].gpuId == gpuId)
-        {
-            *pMask = pGpuMgr->probedGpus[i].initDisabledNvlinksMask;
-            *pbSkipHwNvlinkDisable = pGpuMgr->probedGpus[i].bSkipHwNvlinkDisable;
-            status = NV_OK;
-            break;
-        }
-    }
-
-    portSyncMutexRelease(pGpuMgr->probedGpusLock);
-
-    return status;
-}
-
-/*!
  * @brief Get nvlink bandwidth mode
  *
  * @return mode     reduced bandwidth mode.
  */
-NvU8
+NvU16
 gpumgrGetGpuNvlinkBwMode_IMPL(void)
 {
     OBJSYS     *pSys = SYS_GET_INSTANCE();
@@ -3591,7 +3796,7 @@ gpumgrSetGpuNvlinkBwModeFromRegistry_IMPL
     // PER_GPU setting has been made via NV2080_CTRL_CMD_GPU_SET_NVLINK_BW_MODE.
     // Skip if it is not.
     //
-    if (pGpuMgr->nvlinkBwMode != GPU_NVLINK_BW_MODE_FULL ||
+    if (DRF_VAL(_GPU, _NVLINK, _BW_MODE, pGpuMgr->nvlinkBwMode) != GPU_NVLINK_BW_MODE_FULL ||
         pGpuMgr->bwModeScope != GPU_NVLINK_BW_MODE_SCOPE_UNSET)
     {
 
@@ -3671,7 +3876,12 @@ _gpumgrIsP2PObjectPresent(void)
         pGpu != NULL;
         pGpu = gpumgrGetNextGpu(attachedGpuMask, &gpuIndex))
     {
-        pKernelBus  = GPU_GET_KERNEL_BUS(pGpu);
+        pKernelBus = GPU_GET_KERNEL_BUS(pGpu);
+        if (pKernelBus == NULL)
+        {
+            continue;
+        }
+
         if (pKernelBus->totalP2pObjectsAliveRefCount > 0)
         {
             return NV_TRUE;
@@ -3693,7 +3903,8 @@ NV_STATUS
 gpumgrSetGpuNvlinkBwModePerGpu_IMPL
 (
     OBJGPU *pGpu,
-    NvU8 mode
+    NvU16 mode,
+    NvBool bSync
 )
 {
     OBJSYS     *pSys = SYS_GET_INSTANCE();
@@ -3707,20 +3918,15 @@ gpumgrSetGpuNvlinkBwModePerGpu_IMPL
         return NV_ERR_IN_USE;
     }
 
-    if (mode == pKernelNvlink->nvlinkBwMode)
+    if (mode == knvlinkGetBWMode(pGpu, pKernelNvlink))
     {
         // Current link count matches requested link count
         NV_PRINTF(LEVEL_ERROR, "Requested RBM link count is already set.\n");
         return NV_OK;
     }
 
-    if (_gpumgrIsP2PObjectPresent())
-    {
-        return NV_ERR_IN_USE;
-    }
-
     // Set requested rbm link count for gpu
-    NV_ASSERT_OK_OR_RETURN(gpuFabricProbeSetBwModePerGpu(pGpu, mode));
+    NV_CHECK_OK_OR_RETURN(LEVEL_ERROR, gpuFabricProbeSetBwModePerGpu(pGpu, mode, bSync));
 
     //
     // TODO: Need to check if all GPU BW modes are _FULL when requested mode
@@ -3741,7 +3947,8 @@ gpumgrSetGpuNvlinkBwModePerGpu_IMPL
 NV_STATUS
 gpumgrSetGpuNvlinkBwMode_IMPL
 (
-    NvU8 mode
+    NvU16 mode,
+    NvBool bSync
 )
 {
     OBJSYS     *pSys = SYS_GET_INSTANCE();
@@ -3771,7 +3978,7 @@ gpumgrSetGpuNvlinkBwMode_IMPL
         return NV_ERR_INVALID_ARGUMENT;
     }
 
-    status = gpuFabricProbeSetBwMode(mode);
+    status = gpuFabricProbeSetBwMode(mode, bSync);
     if (status != NV_OK)
     {
         return status;
@@ -3998,6 +4205,9 @@ gpumgrUnregisterRmCapsForMIGGI_IMPL(NvU64 gpuDomainBusDevice)
             pGPUInstanceSave->bValid = NV_FALSE;
         }
     }
+
+    // Reset during teardown as static info not restored since boot
+    pTopologySave->bVgpuRestoredFromStaticInfo = NV_FALSE;
 }
 
 void
@@ -4095,6 +4305,8 @@ gpumgrCacheCreateComputeInstance_IMPL(OBJGPU *pGpu, NvU32 swizzId, NvU32 ciId)
 
     NV_ASSERT_OR_GOTO(pGpuInstances != NULL, done);
 
+    NV_ASSERT_OR_GOTO(ciId < GPUMGR_MAX_COMPUTE_INSTANCES, done);
+
     for (i = 0; i < GPUMGR_MAX_GPU_INSTANCES; i++)
     {
         if (pGpuInstances[i].bValid &&
@@ -4131,6 +4343,8 @@ gpumgrCacheDestroyComputeInstance_IMPL(OBJGPU *pGpu, NvU32 swizzId, NvU32 ciId)
     }
 
     NV_ASSERT_OR_GOTO(pGpuInstances != NULL, done);
+
+    NV_ASSERT_OR_GOTO(ciId < GPUMGR_MAX_COMPUTE_INSTANCES, done);
 
     for (i = 0; i < GPUMGR_MAX_GPU_INSTANCES; i++)
     {
@@ -4292,33 +4506,91 @@ done:
 }
 
 /**
- * @brief Saves a pointer to the current GPU instance in thread local storage,
- *        to be logged by NVLOG, until gpumgrSetGpuRelease is called.
- *        Returns a pointer to tls entry (to be passed to gpumgrSetGpuRelease)
+ * @brief set current GPU instance in TLS for debugging.
  *
- * @param[in] pGpu
+ * Call this in the beginning of a GPU-specific operation.
+ * @return previous GPU instance in TLS
  */
-NvBool
-gpumgrSetGpuAcquire(OBJGPU *pGpu)
+NvU32 gpumgrSetCurrentGpuInstance(NvU32 gpuInstance)
 {
-    NvU32 **ppGpuInstance;
-    ppGpuInstance = (NvU32 **)tlsEntryAcquire
-                    (TLS_ENTRY_ID_CURRENT_GPU_INSTANCE);
-    if (ppGpuInstance)
+    if (portUtilIsInterruptContext())
+        return NV_U32_MAX;
+
+    OBJSYS *pSys = SYS_GET_INSTANCE();
+    NV_ASSERT_OR_RETURN(pSys != NULL, NV_U32_MAX);
+
+    OBJGPUMGR *pGpuMgr = SYS_GET_GPUMGR(pSys);
+    NV_ASSERT_OR_RETURN(pGpuMgr != NULL, NV_U32_MAX);
+
+    NvU64 tid = portThreadGetCurrentThreadId();
+    GPUMGR_CURRENT_GPU_INSTANCE *pGpuInstanceSlot = NULL;
+
+    // Is there an existing entry for this thread?
+    for (NvU32 i = 0; i < NV_ARRAY_ELEMENTS(pGpuMgr->currentGpuInstances); i++)
     {
-        *ppGpuInstance = &(pGpu->gpuInstance);
-        return NV_TRUE;
+        if (pGpuMgr->currentGpuInstances[i].tid == tid)
+        {
+            pGpuInstanceSlot = &pGpuMgr->currentGpuInstances[i];
+            break;
+        }
     }
-    return NV_FALSE;
+
+    if (pGpuInstanceSlot == NULL)
+    {
+        // Allocate a new entry
+        for (NvU32 i = 0; i < NV_ARRAY_ELEMENTS(pGpuMgr->currentGpuInstances); i++)
+        {
+            if (portAtomicExCompareAndSwapU64(&pGpuMgr->currentGpuInstances[i].tid, tid, NV_U64_MAX))
+            {
+                pGpuInstanceSlot = &pGpuMgr->currentGpuInstances[i];
+                break;
+            }
+        }
+    }
+
+    // Failed to obtain any slot, abort
+    if (pGpuInstanceSlot == NULL)
+        return NV_U32_MAX;
+
+    NvU32 prev = pGpuInstanceSlot->gpuInstance;
+    pGpuInstanceSlot->gpuInstance = gpuInstance;
+
+    // Free tid slot if possible
+    if (gpuInstance == NV_U32_MAX)
+    {
+        portAtomicExSetU64(&pGpuInstanceSlot->tid, NV_U64_MAX);
+    }
+
+    return prev;
 }
 
 /**
- * @brief Releases the thread local storage for GPU ID.
+ * @return current GPU instance in TLS or NV_U32_MAX if unknown
  */
-void
-gpumgrSetGpuRelease(void)
+NvU32 gpumgrGetCurrentGpuInstance(void)
 {
-    tlsEntryRelease(TLS_ENTRY_ID_CURRENT_GPU_INSTANCE);
+    if (portUtilIsInterruptContext())
+        return NV_U32_MAX;
+
+    OBJSYS *pSys = SYS_GET_INSTANCE();
+    if (pSys == NULL)
+        return NV_U32_MAX;
+
+    OBJGPUMGR *pGpuMgr = SYS_GET_GPUMGR(pSys);
+    if (pGpuMgr == NULL)
+        return NV_U32_MAX;
+
+    NvU64 tid = portThreadGetCurrentThreadId();
+
+    for (NvU32 i = 0; i < NV_ARRAY_ELEMENTS(pGpuMgr->currentGpuInstances); i++)
+    {
+        if (pGpuMgr->currentGpuInstances[i].tid == tid)
+        {
+            return pGpuMgr->currentGpuInstances[i].gpuInstance;
+        }
+    }
+
+    return NV_U32_MAX;
 }
 
 /**
@@ -4355,6 +4627,9 @@ void
 gpumgrDestroyPcieP2PCapsCache_IMPL(OBJGPUMGR* pGpuMgr)
 {
     PCIEP2PCAPSINFO *pPcieCapsInfo, *pPcieCapsInfoNext;
+
+    if (pGpuMgr->pcieP2PCapsInfoLock == NULL)
+        return;
 
     portSyncMutexAcquire(pGpuMgr->pcieP2PCapsInfoLock);
 
@@ -4648,6 +4923,7 @@ NvBool gpumgrIsDeviceMsixAllowed
 // There is a BAR firewall that will prevent any reads/writes to the BAR
 // register space while a reset is still pending. We must wait for this
 // to drop. Return true if the wait is successful, false otherwise
+// This is currently only enabled for Linux/FreeBSD
 //
 NvBool gpumgrWaitForBarFirewall
 (
@@ -4655,7 +4931,8 @@ NvBool gpumgrWaitForBarFirewall
     NvU8  bus,
     NvU8  device,
     NvU8  function,
-    NvU16 devId
+    NvU16 devId,
+    NvU16 subsystemId
 )
 {
 
@@ -4664,14 +4941,183 @@ NvBool gpumgrWaitForBarFirewall
         || (devId >= 0x3180 && devId <= 0x327F)
         )
     {
-        return gpuWaitForBarFirewall_GB100(domain, bus, device, function);
-    }
+        //
+        // Skip BAR firewall check for vGPU devices.
+        // GPU: Umbriel-B200, DevId 0x2901
+        // SSIDs: Timesliced vGPU - 0x21EA
+        //        MIG mode vGPU   - 0x21D7 to 0x21DD
+        //
+        if ((devId == 0x2901) && ((subsystemId == 0x21EA) || (subsystemId >= 0x21D7 && subsystemId <= 0x21DD)))
+            return NV_TRUE;
 
-    if (devId >= 0x2B80 && devId <= 0x2F7F)
-    {
-        return gpuWaitForBarFirewall_GB202(domain, bus, device, function);
+        return gpuWaitForBarFirewall_GB100(domain, bus, device, function);
     }
 
     return NV_TRUE;
 }
 
+/**
+ * @brief Checks if the given ALID is present in the ALID-CLID map
+ *
+ * @param[in]   pGpuMgr  OBJGPUMGR pointer
+ * @param[in]   alid     NVLE ALID
+ * @param[out]  clid     NVLE CLID pointer
+ *
+ * return NV_TRUE if mapping exists, else return NV_FALSE
+ */
+NvBool
+gpuMgrIsNvleAlidPresent
+(
+    OBJGPUMGR *pGpuMgr,
+    NvU32      alid,
+    NvU32     *pClid
+)
+{
+    NV_ASSERT(pClid != NULL);
+
+    NvU32 idx;
+
+    if (pGpuMgr->alidClidTable.numEntries == 0)
+    {
+        return NV_FALSE;
+    }
+
+    for (idx = 0; idx < pGpuMgr->alidClidTable.numEntries; idx++)
+    {
+        if (pGpuMgr->alidClidTable.alidClidMap[idx].alid == alid)
+        {
+            *pClid = pGpuMgr->alidClidTable.alidClidMap[idx].clid;
+            return NV_TRUE;
+        }
+    }
+
+    return NV_FALSE;
+}
+
+/**
+ * @brief Adds the given ALID, CLID in the ALID-CLID map
+ *
+ * @param[in]   pGpuMgr  OBJGPUMGR pointer
+ * @param[in]   alid     NVLE ALID to be added
+ * @param[in]   clid     NVLE CLID to be added
+ *
+ * return NV_TRUE if alid was successfully added
+ */
+NvBool
+gpuMgrCacheNvleAlidClid
+(
+    OBJGPUMGR *pGpuMgr,
+    NvU32      alid,
+    NvU32      clid
+)
+{
+    NvU32 idx;
+
+    if (pGpuMgr->alidClidTable.numEntries == 0)
+    {
+        pGpuMgr->alidClidTable.alidClidMap[0].alid = alid;
+        pGpuMgr->alidClidTable.alidClidMap[0].clid = clid;
+        pGpuMgr->alidClidTable.numEntries++;
+
+        return NV_TRUE;
+    }
+
+    for (idx = 0; idx < pGpuMgr->alidClidTable.numEntries; idx++)
+    {
+        // Mapping already present, no need to add
+        if (pGpuMgr->alidClidTable.alidClidMap[idx].alid == alid)
+        {
+             return NV_FALSE;
+        }
+    }
+
+    if (idx != NVLINK_NVLE_MAX_ALID_CLID_TABLE_ENTRIES)
+    {
+        // ALID-CLID mapping does not exist, add a new entry
+        pGpuMgr->alidClidTable.alidClidMap[idx].alid = alid;
+        pGpuMgr->alidClidTable.alidClidMap[idx].clid = clid;
+        pGpuMgr->alidClidTable.numEntries++;
+
+        return NV_TRUE;
+    }
+
+    return NV_FALSE;
+}
+
+/**
+ * @brief Returns whether the primary query GPU PTC is initialized
+ *
+ * @param[in] pGpuMgr  OBJGPUMGR pointer
+ *
+ * return NV_TRUE if primary query GPU PTC is initialized
+ */
+NvBool
+gpumgrGetNvlinkPrimaryQueryGpuPtcInitialized
+(
+    OBJGPUMGR *pGpuMgr
+)
+{
+    return pGpuMgr->nvlinkGlobalPtcState.bPrimaryQueryGpuPtcInitialized;
+}
+
+/**
+ * @brief Set the primary query GPU PTC init status
+ *
+ * @param[in] pGpuMgr   OBJGPUMGR pointer
+ * @param[in] bPtcInit  Set primary query GPU PTC to this value
+ */
+void
+gpumgrSetNvlinkPrimaryQueryGpuPtcInitialized
+(
+    OBJGPUMGR *pGpuMgr,
+    NvBool     bPtcInit
+)
+{
+    pGpuMgr->nvlinkGlobalPtcState.bPrimaryQueryGpuPtcInitialized = bPtcInit;
+}
+
+/**
+ * @brief Returns the primary query GPU ID
+ *
+ * @param[in]  pGpuMgr  OBJGPUMGR pointer
+ * @param[out] pGpuId   Pointer to primary query GPU ID
+ *
+ * return NV_OK on success
+ */
+NV_STATUS
+gpumgrGetNvlinkPrimaryQueryGpuId
+(
+    OBJGPUMGR *pGpuMgr,
+    NvU32     *pGpuId
+)
+{
+    NV_ASSERT_OR_RETURN(pGpuId != NULL, NV_ERR_INVALID_ARGUMENT);
+
+    if (pGpuMgr->nvlinkGlobalPtcState.bPrimaryQueryGpuPtcInitialized)
+    {
+        *pGpuId = pGpuMgr->nvlinkGlobalPtcState.primaryQueryGpuId;
+        return NV_OK;
+    }
+
+    return NV_ERR_OBJECT_NOT_FOUND;
+}
+
+/**
+ * @brief Set the primary query GPU ID
+ *
+ * @param[in] pGpuMgr  OBJGPUMGR pointer
+ * !param[in] gpuId    Primary query GPU ID
+ *
+ * return NV_OK on success
+ */
+NV_STATUS
+gpumgrSetNvlinkPrimaryQueryGpuId
+(
+    OBJGPUMGR *pGpuMgr,
+    NvU32      gpuId
+)
+{
+    pGpuMgr->nvlinkGlobalPtcState.primaryQueryGpuId = gpuId;
+
+    return NV_OK;
+}

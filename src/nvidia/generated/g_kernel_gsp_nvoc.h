@@ -16,7 +16,7 @@ extern "C" {
 #endif
 
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2017-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2017-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -65,26 +65,31 @@ extern "C" {
 #include "rmRiscvUcode.h"
 #include "lib/protobuf/prb.h"
 
+#include "events/gpu/gsp/gsp_events.h"
+
 #include "libos_init_args.h"
 #include "gsp_fw_wpr_meta.h"
+#include "gsp_fw_wpr_meta_v1.h"
 #include "gsp_fw_sr_meta.h"
 #include "liblogdecode.h"
+#include "gpu/gsp/gsp_trace_rats_macro.h"
+#include "rm_state_monitor.h"
+
+#include "diagnostics/gsp_oom_report.h"
 
 /*!
  * Forward declarations
  */
 typedef struct SimAccessBuffer SimAccessBuffer;
 typedef struct GSP_FMC_BOOT_PARAMS GSP_FMC_BOOT_PARAMS;
+struct CrashCatReport;
 
-/*!
- * Structure for VBIOS image for early FRTS.
- */
-typedef struct KernelGspVbiosImg
-{
-    NvU8 *pImage;
-    NvU32 biosSize;
-    NvU32 expansionRomOffset;
-} KernelGspVbiosImg;
+#ifndef __nvoc_class_id_CrashCatReport
+#define __nvoc_class_id_CrashCatReport 0xde4777u
+typedef struct CrashCatReport CrashCatReport;
+#endif /* __nvoc_class_id_CrashCatReport */
+
+
 
 /*!
  * Variant of KernelGspFlcnUcode representing a non-Boot-from-HS ucode that
@@ -180,7 +185,7 @@ typedef enum KernelGspFlcnUcodeBootType
 typedef enum KernelGspRpcEventHandlerContext
 {
     KGSP_RPC_EVENT_HANDLER_CONTEXT_POLL, // called after issuing an RPC
-    KGSP_RPC_EVENT_HANDLER_CONTEXT_POLL_BOOTUP, // called from kgspWaitForRmInitDone
+    KGSP_RPC_EVENT_HANDLER_CONTEXT_POLL_BOOTUP, // called when waiting on GSP init or resume
     KGSP_RPC_EVENT_HANDLER_CONTEXT_INTERRUPT // called in bottom-half interrupt path
 } KernelGspRpcEventHandlerContext;
 
@@ -199,23 +204,14 @@ typedef struct KernelGspFlcnUcode
 } KernelGspFlcnUcode;
 
 /*!
- * Structure for used for executing a FWSEC command
- */
-typedef struct KernelGspPreparedFwsecCmd
-{
-    KernelGspFlcnUcode *pFwsecUcode;
-    NvU32 cmd;
-    NvU64 frtsOffset;
-} KernelGspPreparedFwsecCmd;
-
-/*!
  * GSP boot modes (to distinguish normal driver load from resume and GC6 exit)
  */
 typedef enum KernelGspBootMode
 {
-    KGSP_BOOT_MODE_NORMAL    = 0x0,
-    KGSP_BOOT_MODE_SR_RESUME = 0x1,  // including all none GC6 path
-    KGSP_BOOT_MODE_GC6_EXIT  = 0x2
+    KGSP_BOOT_MODE_NORMAL                = 0x0,
+    KGSP_BOOT_MODE_SR_RESUME             = 0x1, // including all none GC6 path
+    KGSP_BOOT_MODE_GC6_EXIT              = 0x2,
+    KGSP_BOOT_MODE_SR_WITH_WPR_IN_SYSMEM = 0x3  // S3 exit path with WPR in Sysmem
 } KernelGspBootMode;
 
 /*!
@@ -223,9 +219,10 @@ typedef enum KernelGspBootMode
  */
 typedef enum KernelGspUnloadMode
 {
-    KGSP_UNLOAD_MODE_NORMAL     = 0x0,
-    KGSP_UNLOAD_MODE_SR_SUSPEND = 0x1,  // including all none GC6 path
-    KGSP_UNLOAD_MODE_GC6_ENTER  = 0x2
+    KGSP_UNLOAD_MODE_NORMAL                = 0x0,
+    KGSP_UNLOAD_MODE_SR_SUSPEND            = 0x1, // including all none GC6 path
+    KGSP_UNLOAD_MODE_GC6_ENTER             = 0x2,
+    KGSP_UNLOAD_MODE_SR_WITH_WPR_IN_SYSMEM = 0x3  // S3 resume path with WPR in Sysmem
 } KernelGspUnloadMode;
 
 /*!
@@ -233,11 +230,6 @@ typedef enum KernelGspUnloadMode
  * extremely slow, so we need a factor (X) to scale timeouts by.
  */
 #define GSP_SCALE_TIMEOUT_EMU_SIM  2500
-
-/*!
- * Size of libos init arguments packet.
- */
-#define LIBOS_INIT_ARGUMENTS_SIZE       0x1000
 
 /*!
  * Structure for passing GSP-RM firmware data
@@ -252,7 +244,15 @@ typedef struct GSP_FIRMWARE
     NvU64       signatureSize;  // GSP FW signature size inside the pBuf buffer
     const void *pLogElf;        // firmware logging section and symbol information to decode logs
     NvU32       logElfSize;     // size of the gsp log elf binary
+    const void *pUcodesBin;     // points to the buffer holding the ucodes_xxx.bin firmware image
+    NvU32       ucodesBinSize;  // size of the ucodes_xxx.bin image
 } GSP_FIRMWARE;
+
+/*!
+ * Forward declare structure for loading/executing generic bootloader
+ */
+typedef struct GspLoadExecGenericBootloaderParams GspLoadExecGenericBootloaderParams;
+typedef struct GspLoadExecHsBinaryParams GspLoadExecHsBinaryParams;
 
 /*!
  * Known ELF section names (or name prefixes) of gsp_*.bin or gsp_log_*.bin.
@@ -263,6 +263,7 @@ typedef struct GSP_FIRMWARE
 #define GSP_SIGNATURE_SECTION_NAME_PREFIX  ".fwsignature_"
 #define GSP_BUILD_ID_SECTION_NAME          ".note.gnu.build-id"
 #define GSP_CC_SIGNATURE_SECTION_NAME_PREFIX  ".fwsignature_cc_"
+#define GSP_SPDM_LITE_SIGNATURE_SECTION_NAME_PREFIX  ".fwsignature_spdm_lite_"
 
 /*!
  * GSP Notify op infra. Used by UVM in HCC mode.
@@ -309,6 +310,7 @@ enum
     LOGIDX_MNOC,
     LOGIDX_DBG,
     LOGIDX_ROOT,
+    LOGIDX_RM_DUMP,
     LOG_IDX_LIBOS3_SIZE,
     LOGIDX_SIZE = LOG_IDX_LIBOS3_SIZE
 };
@@ -320,19 +322,18 @@ typedef struct
 {
     /* Memory for task logging */
     MEMORY_DESCRIPTOR                  *pTaskLogDescriptor;
+
+    /*
+     * Radix3 page table describing pTaskLogDescriptor, for buffers that are
+     * allocated non-contiguously. NULL when the buffer is contiguous, which is
+     * also how the init argument encoding is chosen.
+     */
+    MEMORY_DESCRIPTOR                  *pTaskLogRadix3Descriptor;
+
     NvU64                              *pTaskLogBuffer;
     NvP64                               pTaskLogMappingPriv;
     NvU64                               id8;
 } RM_LIBOS_LOG_MEM;
-
-typedef struct
-{
-    /* Memory for task coverage */
-    MEMORY_DESCRIPTOR                  *pTaskCoverageDescriptor;
-    NvU8                               *pTaskCoverageBuffer;
-    NvP64                               pTaskCoverageMappingPriv;
-    NvU64                               id8;
-} RM_LIBOS_COVERAGE_MEM;
 
 typedef enum
 {
@@ -345,13 +346,15 @@ typedef enum
 #define GSP_NOCAT_SOURCE_ID "GSP"
 #define GSP_NOCAT_SOURCE_ID_RPC_TIMEOUT "GSP_RPC_TIMEOUT"
 #define GSP_NOCAT_SOURCE_ID_RPC_HISTORY "GSP_RPC_HISTORY"
+#define GSP_NOCAT_SOURCE_ID_RPC_PERF "GSP_RPC_PERF"
 
 typedef enum
 {
     GSP_NOCAT_UNDEFINED           = 0x0,
     GSP_NOCAT_CRASHCAT_REPORT     = 0x1,
     GSP_NOCAT_GSP_RPC_HISTORY     = 0x2,
-    GSP_NOCAT_GSP_RPC_TIMEOUT     = 0x3
+    GSP_NOCAT_GSP_RPC_TIMEOUT     = 0x3,
+    GSP_NOCAT_GSP_RPC_PERF        = 0x4
 } GspNocatEvent;
 
 typedef struct GspNocatData
@@ -362,6 +365,20 @@ typedef struct GspNocatData
     // buffer for collecting diagnostic data
     PRB_ENCODER     nocatBuffer;
 } GspNocatData;
+
+/*!
+ * NV_PGSP_MAILBOX usage in RM
+ */
+
+// Used during Instance In System (INST_IN_SYS) boot
+#define NV_PGSP_MAILBOX_REGISTER_INST_IN_SYS 0
+
+// Used during GSP-RM boot with CC
+#define NV_PGSP_MAILBOX_REGISTER_CC_REGKEYS 0
+
+// Used during lifetime of GSP-RM after boot
+#define NV_PGSP_MAILBOX_REGISTER_GSPRM_HEARTBEAT 0
+#define NV_PGSP_MAILBOX_REGISTER_LIBOS_HEARTBEAT 1
 
 /*!
  * KernelGsp object definition
@@ -377,14 +394,22 @@ typedef struct GspNocatData
 #endif
 
 
-// Metadata with per-class RTTI and vtable with ancestor(s)
+// Metadata with per-class RTTI with ancestor(s)
 struct NVOC_METADATA__KernelGsp;
 struct NVOC_METADATA__OBJENGSTATE;
 struct NVOC_METADATA__IntrService;
 struct NVOC_METADATA__KernelFalcon;
-struct NVOC_VTABLE__KernelGsp;
 
 struct MESSAGE_QUEUE_COLLECTION;
+
+struct __nvoc_inner_struc_KernelGsp_1__ {
+    NvU64 nonWprHeapOffset;
+    NvU64 nonWprHeapSize;
+    NvU64 vgaWorkspaceSize;
+    NvU64 frtsOffset;
+    NvU64 frtsSize;
+    NvBool bClockBoost;
+};
 
 
 
@@ -410,85 +435,109 @@ struct KernelGsp {
     struct KernelFalcon *__nvoc_pbase_KernelFalcon;    // kflcn super
     struct KernelGsp *__nvoc_pbase_KernelGsp;    // kgsp
 
-    // Vtable with 61 per-object function pointers
-    void (*__kgspConfigureFalcon__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (3 hals) body
-    NvBool (*__kgspIsDebugModeEnabled__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (3 hals) body
-    NV_STATUS (*__kgspAllocBootArgs__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (3 hals) body
-    void (*__kgspFreeBootArgs__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (3 hals) body
-    void (*__kgspProgramLibosBootArgsAddr__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (2 hals) body
-    NV_STATUS (*__kgspSetCmdQueueHead__)(struct OBJGPU *, struct KernelGsp * /*this*/, NvU32, NvU32);  // halified (2 hals) body
-    NV_STATUS (*__kgspPrepareForBootstrap__)(struct OBJGPU *, struct KernelGsp * /*this*/, KernelGspBootMode);  // halified (3 hals) body
-    NV_STATUS (*__kgspBootstrap__)(struct OBJGPU *, struct KernelGsp * /*this*/, KernelGspBootMode);  // halified (3 hals) body
-    NV_STATUS (*__kgspTeardown__)(struct OBJGPU *, struct KernelGsp * /*this*/, KernelGspUnloadMode);  // halified (3 hals) body
-    void (*__kgspGetGspRmBootUcodeStorage__)(struct OBJGPU *, struct KernelGsp * /*this*/, BINDATA_STORAGE **, BINDATA_STORAGE **);  // halified (5 hals) body
-    const BINDATA_ARCHIVE * (*__kgspGetBinArchiveGspRmBoot__)(struct KernelGsp * /*this*/);  // halified (8 hals) body
-    const BINDATA_ARCHIVE * (*__kgspGetBinArchiveConcatenatedFMCDesc__)(struct KernelGsp * /*this*/);  // halified (4 hals) body
-    const BINDATA_ARCHIVE * (*__kgspGetBinArchiveConcatenatedFMC__)(struct KernelGsp * /*this*/);  // halified (4 hals) body
-    const BINDATA_ARCHIVE * (*__kgspGetBinArchiveGspRmFmcGfwDebugSigned__)(struct KernelGsp * /*this*/);  // halified (5 hals) body
-    const BINDATA_ARCHIVE * (*__kgspGetBinArchiveGspRmFmcGfwProdSigned__)(struct KernelGsp * /*this*/);  // halified (5 hals) body
-    const BINDATA_ARCHIVE * (*__kgspGetBinArchiveGspRmCcFmcGfwProdSigned__)(struct KernelGsp * /*this*/);  // halified (4 hals) body
-    NV_STATUS (*__kgspPopulateWprMeta__)(struct OBJGPU *, struct KernelGsp * /*this*/, GSP_FIRMWARE *);  // halified (4 hals) body
-    NvU32 (*__kgspGetNonWprHeapSize__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (4 hals) body
-    NV_STATUS (*__kgspExecuteSequencerCommand__)(struct OBJGPU *, struct KernelGsp * /*this*/, NvU32, NvU32 *, NvU32);  // halified (3 hals) body
-    NvU32 (*__kgspReadUcodeFuseVersion__)(struct OBJGPU *, struct KernelGsp * /*this*/, NvU32);  // halified (3 hals) body
-    NV_STATUS (*__kgspResetHw__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // virtual halified (4 hals) override (kflcn) base (kflcn) body
-    NvBool (*__kgspHealthCheck__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (2 hals) body
-    NvU32 (*__kgspService__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (2 hals) body
+    // Vtable with 78 per-object function pointers
+    NvU64 (*__kgspGetWprEndMargin__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (4 hals) body
+    void (*__kgspConfigureFalcon__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (4 hals) body
+    NvBool (*__kgspIsDebugModeEnabled__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (5 hals) body
+    NV_STATUS (*__kgspAllocBootArgs__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (4 hals) body
+    void (*__kgspFreeBootArgs__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (4 hals) body
+    void (*__kgspProgramLibosBootArgsAddr__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (3 hals) body
+    NV_STATUS (*__kgspPrepareForBootstrap__)(struct OBJGPU *, struct KernelGsp * /*this*/, KernelGspBootMode);  // halified (4 hals) body
+    NV_STATUS (*__kgspBootstrap__)(struct OBJGPU *, struct KernelGsp * /*this*/, KernelGspBootMode);  // halified (4 hals) body
+    NV_STATUS (*__kgspTeardown__)(struct OBJGPU *, struct KernelGsp * /*this*/, KernelGspUnloadMode);  // halified (4 hals) body
+    void (*__kgspGetGspRmBootUcodeStorage__)(struct OBJGPU *, struct KernelGsp * /*this*/, BINDATA_STORAGE **, BINDATA_STORAGE **);  // halified (6 hals) body
+    const BINDATA_ARCHIVE * (*__kgspGetBinArchiveGspRmBoot__)(struct KernelGsp * /*this*/);  // halified (12 hals) body
+    const BINDATA_ARCHIVE * (*__kgspGetBinArchiveConcatenatedFMCDesc__)(struct KernelGsp * /*this*/);  // halified (6 hals) body
+    const BINDATA_ARCHIVE * (*__kgspGetBinArchiveConcatenatedFMC__)(struct KernelGsp * /*this*/);  // halified (6 hals) body
+    const BINDATA_ARCHIVE * (*__kgspGetBinArchiveConcatenatedFMCDescSpdmLite__)(struct KernelGsp * /*this*/);  // halified (2 hals) body
+    const BINDATA_ARCHIVE * (*__kgspGetBinArchiveConcatenatedFMCSpdmLite__)(struct KernelGsp * /*this*/);  // halified (2 hals) body
+    const BINDATA_ARCHIVE * (*__kgspGetBinArchiveConcatenatedFMCDescTdisp__)(struct KernelGsp * /*this*/);  // halified (3 hals) body
+    const BINDATA_ARCHIVE * (*__kgspGetBinArchiveConcatenatedFMCTdisp__)(struct KernelGsp * /*this*/);  // halified (3 hals) body
+    const BINDATA_ARCHIVE * (*__kgspGetBinArchiveGspRmFmcGfwDebugSigned__)(struct KernelGsp * /*this*/);  // halified (8 hals) body
+    const BINDATA_ARCHIVE * (*__kgspGetBinArchiveGspRmFmcGfwProdSigned__)(struct KernelGsp * /*this*/);  // halified (8 hals) body
+    const BINDATA_ARCHIVE * (*__kgspGetBinArchiveGspRmFmcTdispGfwProdSigned__)(struct KernelGsp * /*this*/);  // halified (3 hals) body
+    const BINDATA_ARCHIVE * (*__kgspGetBinArchiveGspRmCcFmcGfwProdSigned__)(struct KernelGsp * /*this*/);  // halified (6 hals) body
+    NV_STATUS (*__kgspPopulateWprMeta__)(struct OBJGPU *, struct KernelGsp * /*this*/, GSP_FIRMWARE *);  // halified (5 hals) body
+    NvU32 (*__kgspGetNonWprHeapSizePortionForGsp__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (6 hals) body
+    NvU32 (*__kgspReadUcodeFuseVersion__)(struct OBJGPU *, struct KernelGsp * /*this*/, NvU32);  // halified (6 hals) body
+    NV_STATUS (*__kgspResetHw__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // virtual halified (5 hals) override (kflcn) base (kflcn) body
+    NvBool (*__kgspHealthCheck__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (3 hals) body
+    void (*__kgspDumpMailbox__)(struct OBJGPU *, struct KernelGsp * /*this*/, PRB_ENCODER *);  // halified (3 hals) body
+    NV_STATUS (*__kgspEncodeMailboxRegisters__)(struct OBJGPU *, struct KernelGsp * /*this*/, PRB_ENCODER *, const PRB_FIELD_DESC *);  // halified (3 hals) body
+    NvU32 (*__kgspReadMailbox__)(struct OBJGPU *, struct KernelGsp * /*this*/, NvU32);  // halified (3 hals) body
+    NvU32 (*__kgspService__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (3 hals) body
+    NvBool (*__kgspCheckGspPoisonError__)(struct OBJGPU *, struct KernelGsp * /*this*/, NvU32);  // halified (3 hals) body
     void (*__kgspServiceFatalHwError__)(struct OBJGPU *, struct KernelGsp * /*this*/, NvU32);  // halified (3 hals) body
-    void (*__kgspEccServiceEvent__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (3 hals) body
+    NvBool (*__kgspEccIsErrorPending__)(struct OBJGPU *, struct KernelGsp * /*this*/, NvU32);  // halified (4 hals) body
+    NV_STATUS (*__kgspCheckGpuContainmentError__)(struct OBJGPU *, struct KernelGsp * /*this*/, NvU32 *);  // halified (3 hals) body
+    void (*__kgspEccServiceEvent__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (4 hals) body
     void (*__kgspEccServiceUncorrError__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (3 hals) body
-    NvBool (*__kgspIsWpr2Up__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (3 hals) body
+    void (*__kgspEccServiceUncorrErrorIndex__)(struct OBJGPU *, struct KernelGsp * /*this*/, NvU32);  // halified (3 hals) body
+    NvBool (*__kgspIsWpr2Up__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (5 hals) body
     NvU32 (*__kgspGetFrtsSize__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (3 hals) body
-    NvU64 (*__kgspGetPrescrubbedTopFbSize__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (3 hals) body
-    NV_STATUS (*__kgspExtractVbiosFromRom__)(struct OBJGPU *, struct KernelGsp * /*this*/, KernelGspVbiosImg **);  // halified (3 hals) body
-    NV_STATUS (*__kgspPrepareForFwsecFrts__)(struct OBJGPU *, struct KernelGsp * /*this*/, KernelGspFlcnUcode *, const NvU64, KernelGspPreparedFwsecCmd *);  // halified (3 hals) body
-    NV_STATUS (*__kgspPrepareForFwsecSb__)(struct OBJGPU *, struct KernelGsp * /*this*/, KernelGspFlcnUcode *, KernelGspPreparedFwsecCmd *);  // halified (3 hals) body
-    NV_STATUS (*__kgspExecuteFwsec__)(struct OBJGPU *, struct KernelGsp * /*this*/, KernelGspPreparedFwsecCmd *);  // halified (3 hals) body
+    NV_STATUS (*__kgspPrepareScrubberImageIfNeeded__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (4 hals) body
+    NV_STATUS (*__kgspCopyBar0Radix3Buf__)(struct OBJGPU *, struct KernelGsp * /*this*/, const void *, NvU64);  // halified (3 hals) body
+    NV_STATUS (*__kgspCopyFmodelBootloaderToFb__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (3 hals) body
+    void (*__kgspPopulateSrRegionsInfo__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (5 hals) body
+    NvU64 (*__kgspGetPrescrubbedTopFbSize__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (4 hals) body
     NV_STATUS (*__kgspIsScrubberImageSupported__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (3 hals) body
     NV_STATUS (*__kgspExecuteScrubberIfNeeded__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (3 hals) body
     NV_STATUS (*__kgspExecuteBooterLoad__)(struct OBJGPU *, struct KernelGsp * /*this*/, const NvU64);  // halified (3 hals) body
     NV_STATUS (*__kgspExecuteBooterUnloadIfNeeded__)(struct OBJGPU *, struct KernelGsp * /*this*/, const NvU64);  // halified (3 hals) body
     NV_STATUS (*__kgspExecuteHsFalcon__)(struct OBJGPU *, struct KernelGsp * /*this*/, KernelGspFlcnUcode *, struct KernelFalcon *, NvU32 *, NvU32 *);  // halified (4 hals) body
-    NV_STATUS (*__kgspWaitForProcessorSuspend__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (2 hals) body
-    NV_STATUS (*__kgspPrepareSuspendResumeData__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (2 hals) body
-    void (*__kgspFreeSuspendResumeData__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (2 hals) body
-    NV_STATUS (*__kgspWaitForGfwBootOk__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (4 hals) body
+    NV_STATUS (*__kgspWaitForProcessorSuspend__)(struct OBJGPU *, struct KernelGsp * /*this*/, NvBool);  // halified (3 hals) body
+    NV_STATUS (*__kgspPrepareSuspendResumeData__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (3 hals) body
+    void (*__kgspFreeSuspendResumeData__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (3 hals) body
+    NV_STATUS (*__kgspWaitForGfwBootOk__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (5 hals) body
     const BINDATA_ARCHIVE * (*__kgspGetBinArchiveBooterLoadUcode__)(struct KernelGsp * /*this*/);  // halified (7 hals) body
     const BINDATA_ARCHIVE * (*__kgspGetBinArchiveBooterUnloadUcode__)(struct KernelGsp * /*this*/);  // halified (7 hals) body
-    NvU64 (*__kgspGetLogCount__)(struct KernelGsp * /*this*/);  // halified (3 hals) body
-    NvU64 (*__kgspGetMinWprHeapSizeMB__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (3 hals) body
-    NvU64 (*__kgspGetMaxWprHeapSizeMB__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (3 hals) body
-    NvU32 (*__kgspGetFwHeapParamOsCarveoutSize__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (3 hals) body
-    NV_STATUS (*__kgspInitVgpuPartitionLogging__)(struct OBJGPU *, struct KernelGsp * /*this*/, NvU32, NvU64, NvU64, NvU64, NvU64, NvU64, NvU64, NvBool *);  // halified (3 hals) body
-    NV_STATUS (*__kgspPreserveVgpuPartitionLogging__)(struct OBJGPU *, struct KernelGsp * /*this*/, NvU32);  // halified (3 hals) body
-    NV_STATUS (*__kgspFreeVgpuPartitionLogging__)(struct OBJGPU *, struct KernelGsp * /*this*/, NvU32);  // halified (3 hals) body
-    kgspLibosVersion (*__kgspGetLibosVersion__)(struct KernelGsp * /*this*/);  // halified (3 hals) body
+    NvU64 (*__kgspGetLogCount__)(struct KernelGsp * /*this*/);  // halified (4 hals) body
+    NvU64 (*__kgspGetMinWprHeapSizeMB__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (4 hals) body
+    NvU64 (*__kgspGetLibos3BaremetalMinWprHeapSizeMB__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (2 hals) body
+    NvU64 (*__kgspGetMaxWprHeapSizeMB__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (4 hals) body
+    NvU32 (*__kgspGetFwHeapParamOsCarveoutSize__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (4 hals) body
+    NV_STATUS (*__kgspInitVgpuPartitionLogging__)(struct OBJGPU *, struct KernelGsp * /*this*/, NvU32, NvU64, NvU64, NvU64, NvU64, NvU64, NvU64);  // halified (4 hals) body
+    NV_STATUS (*__kgspPreserveVgpuPartitionLogging__)(struct OBJGPU *, struct KernelGsp * /*this*/, NvU32);  // halified (4 hals) body
+    NV_STATUS (*__kgspFreeVgpuPartitionLogging__)(struct OBJGPU *, struct KernelGsp * /*this*/, NvU32);  // halified (4 hals) body
+    kgspLibosVersion (*__kgspGetLibosVersion__)(struct KernelGsp * /*this*/);  // halified (4 hals) body
+    NvU64 (*__kgspVgpuFwHeapSize__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (4 hals) body
+    NvU64 (*__kgspVgpuNumVgpuPartitions__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (3 hals) body
     const char * (*__kgspGetSignatureSectionNamePrefix__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (4 hals) body
+    const char * (*__kgspGetTdispSignatureSectionNamePrefix__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (4 hals) body
     NV_STATUS (*__kgspSetupGspFmcArgs__)(struct OBJGPU *, struct KernelGsp * /*this*/, KernelGspBootMode);  // halified (3 hals) body
-    void (*__kgspReadEmem__)(struct KernelGsp * /*this*/, NvU64, NvU64, void *);  // virtual halified (2 hals) override (kcrashcatEngine) base (kflcn) body
+    void (*__kgspReadEmem__)(struct KernelGsp * /*this*/, NvU64, NvU64, void *);  // virtual halified (3 hals) override (kcrashcatEngine) base (kflcn) body
     NvU64 (*__kgspGetCrashcatSysmemBufferSize__)(struct KernelGsp * /*this*/);  // halified (2 hals) body
     NV_STATUS (*__kgspIssueNotifyOp__)(struct OBJGPU *, struct KernelGsp * /*this*/, NvU32, NvU32 *, NvU32);  // halified (3 hals) body
     NV_STATUS (*__kgspCheckGspRmCcCleanup__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (3 hals) body
-    NvU32 (*__kgspRegRead__)(struct OBJGPU *, struct KernelGsp * /*this*/, NvU32);  // virtual halified (2 hals) inherited (kflcn) base (kflcn) body
-    void (*__kgspRegWrite__)(struct OBJGPU *, struct KernelGsp * /*this*/, NvU32, NvU32);  // virtual halified (2 hals) inherited (kflcn) base (kflcn) body
-    NvU32 (*__kgspMaskDmemAddr__)(struct OBJGPU *, struct KernelGsp * /*this*/, NvU32);  // virtual halified (3 hals) inherited (kflcn) base (kflcn) body
+    NV_STATUS (*__kgspExecuteCoreResume__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // halified (3 hals) body
+    NV_STATUS (*__kgspLoadAndExecuteGenericBootloader__)(struct OBJGPU *, struct KernelGsp * /*this*/, GspLoadExecGenericBootloaderParams *);  // halified (3 hals) body
+    NV_STATUS (*__kgspLoadAndExecuteHsBinary__)(struct OBJGPU *, struct KernelGsp * /*this*/, GspLoadExecHsBinaryParams *);  // halified (3 hals) body
+    NV_STATUS (*__kgspGetGspScratchAperture__)(struct OBJGPU *, struct KernelGsp * /*this*/, struct IoAperture **);  // halified (2 hals) body
+    void (*__kgspReleaseGspScratchAperture__)(struct OBJGPU *, struct KernelGsp * /*this*/, struct IoAperture **);  // halified (2 hals) body
 
     // 1 PDB property
+//  NvBool PDB_PROP_KGSP_IS_MISSING inherited from OBJENGSTATE
 
     // Data members
     struct MESSAGE_QUEUE_COLLECTION *pMQCollection;
     struct OBJRPC *pRpc;
-    char vbiosVersionStr[16];
-    KernelGspFlcnUcode *pFwsecUcode;
+    char gspRmFwVersionStr[16];
     KernelGspFlcnUcode *pScrubberUcode;
     KernelGspFlcnUcode *pBooterLoadUcode;
     KernelGspFlcnUcode *pBooterUnloadUcode;
-    MEMORY_DESCRIPTOR *pWprMetaDescriptor;
-    GspFwWprMeta *pWprMeta;
-    NvP64 pWprMetaMappingPriv;
+    MEMORY_DESCRIPTOR *pWprMetaV1Descriptor;
+    GspFwWprMetaV1 *pWprMetaV1;
+    NvP64 pWprMetaV1MappingPriv;
+    MEMORY_DESCRIPTOR *pWprMetaHopperDescriptor;
+    GspFwWprMeta *pWprMetaHopper;
+    NvP64 pWprMetaHopperMappingPriv;
+    struct __nvoc_inner_struc_KernelGsp_1__ srRegionsInfo;
     NvU32 wprEndMarginOverride;
     NvU32 heapSizeMBOverride;
-    KernelGspPreparedFwsecCmd *pPreparedFwsecCmd;
+    NvU32 stateMonitorEnabled;
+    NvU32 pagingConfig;
+    NvBool bVgpuGspSingleVmMode;
+    NvS32 singleVmHeapAdjustmentMB;
     MEMORY_DESCRIPTOR *pSRMetaDescriptor;
     MEMORY_DESCRIPTOR *pSRRadix3Descriptor;
     MEMORY_DESCRIPTOR *pGspFmcArgumentsDescriptor;
@@ -497,6 +546,7 @@ struct KernelGsp {
     MEMORY_DESCRIPTOR *pLibosInitArgumentsDescriptor;
     LibosMemoryRegionInitArgument *pLibosInitArgumentsCached;
     NvP64 pLibosInitArgumentsMappingPriv;
+    MEMORY_DESCRIPTOR *pOomReportMemDesc;
     MEMORY_DESCRIPTOR *pGspArgumentsDescriptor;
     GSP_ARGUMENTS_CACHED *pGspArgumentsCached;
     NvP64 pGspArgumentsMappingPriv;
@@ -508,24 +558,35 @@ struct KernelGsp {
     RM_RISCV_UCODE_DESC *pGspRmBootUcodeDesc;
     MEMORY_DESCRIPTOR *pGspUCodeRadix3Descriptor;
     MEMORY_DESCRIPTOR *pSignatureMemdesc;
+    NvU32 regTableSize;
+    PACKED_REGISTRY_TABLE *pRegTable;
+    NvU64 *pEncodedSystemInfo;
+    NvU32 encodedSystemInfoCount;
+    NvU32 encodedSystemInfoKeyLimit;
     LIBOS_LOG_DECODE logDecode;
-    LIBOS_LOG_DECODE logDecodeVgpuPartition[32];
-    RM_LIBOS_LOG_MEM rmLibosLogMem[7];
-    RM_LIBOS_LOG_MEM gspPluginInitTaskLogMem[32];
-    RM_LIBOS_LOG_MEM gspPluginVgpuTaskLogMem[32];
-    RM_LIBOS_LOG_MEM libosKernelLogMem[32];
+    LIBOS_LOG_DECODE logDecodeVgpuPartition[48];
+    RM_LIBOS_LOG_MEM rmLibosLogMem[8];
+    RM_LIBOS_LOG_MEM gspPluginInitTaskLogMem[48];
+    RM_LIBOS_LOG_MEM gspPluginVgpuTaskLogMem[48];
+    RM_LIBOS_LOG_MEM libosKernelLogMem[48];
     NvBool bHasVgpuLogs;
     void *pLogElf;
     NvU64 logElfDataSize;
     void *pBuildIdSection;
     NvU64 buildIdSectionSize;
-    volatile NvS32 logDumpLock;
+    _Atomic(NvS32) logDumpLock;
+    NvU32 preserveLogs;
+    NvBool bGspLoggingEnabled;
     NvU32 bootAttempts;
-    NvBool bLibosLogsPollingEnabled;
     NvBool bInInit;
     NvBool bInLockdown;
     NvBool bPollingForRpcResponse;
     NvBool bFatalError;
+    NvBool bHeartbeatTimeoutDumped;
+    NvBool bGspRmForceUnloaded;
+    NvBool bGspRmUnloaded;
+    NvBool bResumeDoneEventReceived;
+    struct CrashCatReport *pWatchdogReport;
     MEMORY_DESCRIPTOR *pMemDesc_simAccessBuf;
     SimAccessBuffer *pSimAccessBuf;
     NvP64 pSimAccessBufPriv;
@@ -535,65 +596,56 @@ struct KernelGsp {
     MEMORY_DESCRIPTOR *pProfilerSamplesMD;
     void *pProfilerSamplesMDPriv;
     void *pProfilerSamples;
+    MEMORY_DESCRIPTOR *pRmStateMonitorBufferMD;
+    void *pRmStateMonitorBufferMDPriv;
+    void *pRmStateMonitorBuffer;
+    MEMORY_DESCRIPTOR *pCtxswDumpMemDesc;
+    void *pCtxswDumpMemDescPriv;
+    void *pCtxswDumpCpuVa;
+    MEMORY_DESCRIPTOR *pCtxswDumpRadix3MD;
+    MEMORY_DESCRIPTOR *pExternalBindata;
+    NvLength externalBindataSize;
     GspStaticConfigInfo gspStaticInfo;
+    MEMORY_DESCRIPTOR *pRatsCrashBufferRawMemDesc;
+    void *pRatsCrashBufferRawMemDescPriv;
+    NV_RATS_RECORD_V2 *pRatsCrashBufferRaw;
+    NvU32 ratsCrashBufferSize;
+    MEMORY_DESCRIPTOR *pLibosRatsCrashBufferRawMemDesc;
+    void *pLibosRatsCrashBufferRawMemDescPriv;
+    NV_RATS_RECORD_V2 *pLibosRatsCrashBufferRaw;
+    NvU32 libosRatsCrashBufferSize;
+    NvU64 gspRmHeartbeatTimeoutMs;
+    NvU64 libosHeartbeatTimeoutMs;
+    NvU32 gspRmHeartbeatTimeoutOverrideMs;
+    NvBool bWatchdogReported;
+    NvU32 gspStallDetection;
+    NvU32 gspPeriodicHealthcheck;
+    NvU32 gspGpuContainmentCheck;
+    NvU32 gspHangDebugDump;
+    NvU32 gspTimeoutClassification;
+    NvU32 gspRpcTimeoutGpuResetThreshold;
     NvBool bPartitionedFmc;
     NvBool bScrubberUcodeSupported;
+    NvBool bImemPagingSupported;
     NvU32 fwHeapParamBaseSize;
+    NvU32 fwHeapParamUcodeReclaim;
     NvBool bBootGspRmWithBoostClocks;
     NvU8 ememPort;
     GspNocatData nocatData;
 };
 
 
-// Vtable with 29 per-class function pointers
-struct NVOC_VTABLE__KernelGsp {
-    NV_STATUS (*__kgspConstructEngine__)(struct OBJGPU *, struct KernelGsp * /*this*/, ENGDESCRIPTOR);  // virtual override (engstate) base (engstate)
-    NV_STATUS (*__kgspStateInitLocked__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // virtual override (engstate) base (engstate)
-    void (*__kgspRegisterIntrService__)(struct OBJGPU *, struct KernelGsp * /*this*/, IntrServiceRecord *);  // virtual override (intrserv) base (intrserv)
-    NvU32 (*__kgspServiceInterrupt__)(struct OBJGPU *, struct KernelGsp * /*this*/, IntrServiceServiceInterruptArguments *);  // virtual override (intrserv) base (intrserv)
-    void (*__kgspInitMissing__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // virtual inherited (engstate) base (engstate)
-    NV_STATUS (*__kgspStatePreInitLocked__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // virtual inherited (engstate) base (engstate)
-    NV_STATUS (*__kgspStatePreInitUnlocked__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // virtual inherited (engstate) base (engstate)
-    NV_STATUS (*__kgspStateInitUnlocked__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // virtual inherited (engstate) base (engstate)
-    NV_STATUS (*__kgspStatePreLoad__)(struct OBJGPU *, struct KernelGsp * /*this*/, NvU32);  // virtual inherited (engstate) base (engstate)
-    NV_STATUS (*__kgspStateLoad__)(struct OBJGPU *, struct KernelGsp * /*this*/, NvU32);  // virtual inherited (engstate) base (engstate)
-    NV_STATUS (*__kgspStatePostLoad__)(struct OBJGPU *, struct KernelGsp * /*this*/, NvU32);  // virtual inherited (engstate) base (engstate)
-    NV_STATUS (*__kgspStatePreUnload__)(struct OBJGPU *, struct KernelGsp * /*this*/, NvU32);  // virtual inherited (engstate) base (engstate)
-    NV_STATUS (*__kgspStateUnload__)(struct OBJGPU *, struct KernelGsp * /*this*/, NvU32);  // virtual inherited (engstate) base (engstate)
-    NV_STATUS (*__kgspStatePostUnload__)(struct OBJGPU *, struct KernelGsp * /*this*/, NvU32);  // virtual inherited (engstate) base (engstate)
-    void (*__kgspStateDestroy__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // virtual inherited (engstate) base (engstate)
-    NvBool (*__kgspIsPresent__)(struct OBJGPU *, struct KernelGsp * /*this*/);  // virtual inherited (engstate) base (engstate)
-    NvBool (*__kgspClearInterrupt__)(struct OBJGPU *, struct KernelGsp * /*this*/, IntrServiceClearInterruptArguments *);  // virtual inherited (intrserv) base (intrserv)
-    NV_STATUS (*__kgspServiceNotificationInterrupt__)(struct OBJGPU *, struct KernelGsp * /*this*/, IntrServiceServiceNotificationInterruptArguments *);  // virtual inherited (intrserv) base (intrserv)
-    NvBool (*__kgspConfigured__)(struct KernelGsp * /*this*/);  // virtual inherited (kcrashcatEngine) base (kflcn)
-    void (*__kgspUnload__)(struct KernelGsp * /*this*/);  // virtual inherited (kcrashcatEngine) base (kflcn)
-    void (*__kgspVprintf__)(struct KernelGsp * /*this*/, NvBool, const char *, va_list);  // virtual inherited (kcrashcatEngine) base (kflcn)
-    NvU32 (*__kgspPriRead__)(struct KernelGsp * /*this*/, NvU32);  // virtual inherited (kcrashcatEngine) base (kflcn)
-    void (*__kgspPriWrite__)(struct KernelGsp * /*this*/, NvU32, NvU32);  // virtual inherited (kcrashcatEngine) base (kflcn)
-    void * (*__kgspMapBufferDescriptor__)(struct KernelGsp * /*this*/, CrashCatBufferDescriptor *);  // virtual inherited (kcrashcatEngine) base (kflcn)
-    void (*__kgspUnmapBufferDescriptor__)(struct KernelGsp * /*this*/, CrashCatBufferDescriptor *);  // virtual inherited (kcrashcatEngine) base (kflcn)
-    void (*__kgspSyncBufferDescriptor__)(struct KernelGsp * /*this*/, CrashCatBufferDescriptor *, NvU32, NvU32);  // virtual inherited (kcrashcatEngine) base (kflcn)
-    void (*__kgspReadDmem__)(struct KernelGsp * /*this*/, NvU32, NvU32, void *);  // virtual halified (singleton optimized) inherited (kcrashcatEngine) base (kflcn)
-    const NvU32 * (*__kgspGetScratchOffsets__)(struct KernelGsp * /*this*/, NV_CRASHCAT_SCRATCH_GROUP_ID);  // virtual halified (singleton optimized) inherited (kcrashcatEngine) base (kflcn)
-    NvU32 (*__kgspGetWFL0Offset__)(struct KernelGsp * /*this*/);  // virtual halified (singleton optimized) inherited (kcrashcatEngine) base (kflcn)
-};
-
-// Metadata with per-class RTTI and vtable with ancestor(s)
+// Metadata with per-class RTTI with ancestor(s)
 struct NVOC_METADATA__KernelGsp {
     const struct NVOC_RTTI rtti;
     const struct NVOC_METADATA__OBJENGSTATE metadata__OBJENGSTATE;
     const struct NVOC_METADATA__IntrService metadata__IntrService;
     const struct NVOC_METADATA__KernelFalcon metadata__KernelFalcon;
-    const struct NVOC_VTABLE__KernelGsp vtable;
 };
 
-#ifndef __NVOC_CLASS_KernelGsp_TYPEDEF__
-#define __NVOC_CLASS_KernelGsp_TYPEDEF__
-typedef struct KernelGsp KernelGsp;
-#endif /* __NVOC_CLASS_KernelGsp_TYPEDEF__ */
-
 #ifndef __nvoc_class_id_KernelGsp
-#define __nvoc_class_id_KernelGsp 0x311d4e
+#define __nvoc_class_id_KernelGsp 0x311d4eu
+typedef struct KernelGsp KernelGsp;
 #endif /* __nvoc_class_id_KernelGsp */
 
 // Casting support
@@ -613,21 +665,294 @@ extern const struct NVOC_CLASS_DEF __nvoc_class_def_KernelGsp;
 #define PDB_PROP_KGSP_IS_MISSING_BASE_CAST __nvoc_base_OBJENGSTATE.
 #define PDB_PROP_KGSP_IS_MISSING_BASE_NAME PDB_PROP_ENGSTATE_IS_MISSING
 
-NV_STATUS __nvoc_objCreateDynamic_KernelGsp(KernelGsp**, Dynamic*, NvU32, va_list);
+
+NV_STATUS __nvoc_objCreateDynamic_KernelGsp(Dynamic**, Dynamic*, NvU32, va_list);
 
 NV_STATUS __nvoc_objCreate_KernelGsp(KernelGsp**, Dynamic*, NvU32);
-#define __objCreate_KernelGsp(ppNewObj, pParent, createFlags) \
-    __nvoc_objCreate_KernelGsp((ppNewObj), staticCast((pParent), Dynamic), (createFlags))
+#define __objCreate_KernelGsp(__nvoc_ppNewObj, __nvoc_pParent, __nvoc_createFlags) \
+    __nvoc_objCreate_KernelGsp((__nvoc_ppNewObj), staticCast((__nvoc_pParent), Dynamic), (__nvoc_createFlags))
 
 
-// Wrapper macros
-#define kgspConstructEngine_FNPTR(pKernelGsp) pKernelGsp->__nvoc_metadata_ptr->vtable.__kgspConstructEngine__
+// Wrapper macros for implementation functions
+void kgspDestruct_IMPL(struct KernelGsp *pKernelGsp);
+#define __nvoc_kgspDestruct(pKernelGsp) kgspDestruct_IMPL(pKernelGsp)
+
+void kgspPopulateGspRmInitArgs_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, GSP_SR_INIT_ARGUMENTS *pGspSrInitArgs);
+#ifdef __nvoc_kernel_gsp_h_disabled
+static inline void kgspPopulateGspRmInitArgs(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, GSP_SR_INIT_ARGUMENTS *pGspSrInitArgs) {
+    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+}
+#else // __nvoc_kernel_gsp_h_disabled
+#define kgspPopulateGspRmInitArgs(pGpu, pKernelGsp, pGspSrInitArgs) kgspPopulateGspRmInitArgs_IMPL(pGpu, pKernelGsp, pGspSrInitArgs)
+#endif // __nvoc_kernel_gsp_h_disabled
+
+NV_STATUS kgspInitRm_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, GSP_FIRMWARE *pGspFw);
+#ifdef __nvoc_kernel_gsp_h_disabled
+static inline NV_STATUS kgspInitRm(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, GSP_FIRMWARE *pGspFw) {
+    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_kernel_gsp_h_disabled
+#define kgspInitRm(pGpu, pKernelGsp, pGspFw) kgspInitRm_IMPL(pGpu, pKernelGsp, pGspFw)
+#endif // __nvoc_kernel_gsp_h_disabled
+
+NV_STATUS kgspCreateRadix3_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, MEMORY_DESCRIPTOR **ppMemdescRadix3, MEMORY_DESCRIPTOR *pMemdescData, const void *pData, NvU64 sizeOfData);
+#ifdef __nvoc_kernel_gsp_h_disabled
+static inline NV_STATUS kgspCreateRadix3(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, MEMORY_DESCRIPTOR **ppMemdescRadix3, MEMORY_DESCRIPTOR *pMemdescData, const void *pData, NvU64 sizeOfData) {
+    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_kernel_gsp_h_disabled
+#define kgspCreateRadix3(pGpu, pKernelGsp, ppMemdescRadix3, pMemdescData, pData, sizeOfData) kgspCreateRadix3_IMPL(pGpu, pKernelGsp, ppMemdescRadix3, pMemdescData, pData, sizeOfData)
+#endif // __nvoc_kernel_gsp_h_disabled
+
+NV_STATUS kgspUnloadRm_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspUnloadMode unloadMode, NvU32 newPmLevel);
+#ifdef __nvoc_kernel_gsp_h_disabled
+static inline NV_STATUS kgspUnloadRm(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspUnloadMode unloadMode, NvU32 newPmLevel) {
+    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_kernel_gsp_h_disabled
+#define kgspUnloadRm(pGpu, pKernelGsp, unloadMode, newPmLevel) kgspUnloadRm_IMPL(pGpu, pKernelGsp, unloadMode, newPmLevel)
+#endif // __nvoc_kernel_gsp_h_disabled
+
+NV_STATUS kgspPrepareBootBinaryImage_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
+#ifdef __nvoc_kernel_gsp_h_disabled
+static inline NV_STATUS kgspPrepareBootBinaryImage(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
+    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_kernel_gsp_h_disabled
+#define kgspPrepareBootBinaryImage(pGpu, pKernelGsp) kgspPrepareBootBinaryImage_IMPL(pGpu, pKernelGsp)
+#endif // __nvoc_kernel_gsp_h_disabled
+
+NvU64 kgspGetFwHeapSize_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU64 anteriorFbSize, NvU64 posteriorFbSize);
+#ifdef __nvoc_kernel_gsp_h_disabled
+static inline NvU64 kgspGetFwHeapSize(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU64 anteriorFbSize, NvU64 posteriorFbSize) {
+    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+    return 0;
+}
+#else // __nvoc_kernel_gsp_h_disabled
+#define kgspGetFwHeapSize(pGpu, pKernelGsp, anteriorFbSize, posteriorFbSize) kgspGetFwHeapSize_IMPL(pGpu, pKernelGsp, anteriorFbSize, posteriorFbSize)
+#endif // __nvoc_kernel_gsp_h_disabled
+
+void kgspSetupLibosInitArgs_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
+#ifdef __nvoc_kernel_gsp_h_disabled
+static inline void kgspSetupLibosInitArgs(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
+    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+}
+#else // __nvoc_kernel_gsp_h_disabled
+#define kgspSetupLibosInitArgs(pGpu, pKernelGsp) kgspSetupLibosInitArgs_IMPL(pGpu, pKernelGsp)
+#endif // __nvoc_kernel_gsp_h_disabled
+
+NV_STATUS kgspGetOomReport_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, GSP_OOM_REPORT_SHARED *pOut);
+#ifdef __nvoc_kernel_gsp_h_disabled
+static inline NV_STATUS kgspGetOomReport(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, GSP_OOM_REPORT_SHARED *pOut) {
+    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_kernel_gsp_h_disabled
+#define kgspGetOomReport(pGpu, pKernelGsp, pOut) kgspGetOomReport_IMPL(pGpu, pKernelGsp, pOut)
+#endif // __nvoc_kernel_gsp_h_disabled
+
+NV_STATUS kgspSendInitRpcs_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
+#ifdef __nvoc_kernel_gsp_h_disabled
+static inline NV_STATUS kgspSendInitRpcs(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
+    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_kernel_gsp_h_disabled
+#define kgspSendInitRpcs(pGpu, pKernelGsp) kgspSendInitRpcs_IMPL(pGpu, pKernelGsp)
+#endif // __nvoc_kernel_gsp_h_disabled
+
+void kgspRpcRecvEvents_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
+#ifdef __nvoc_kernel_gsp_h_disabled
+static inline void kgspRpcRecvEvents(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
+    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+}
+#else // __nvoc_kernel_gsp_h_disabled
+#define kgspRpcRecvEvents(pGpu, pKernelGsp) kgspRpcRecvEvents_IMPL(pGpu, pKernelGsp)
+#endif // __nvoc_kernel_gsp_h_disabled
+
+NV_STATUS kgspSendRpc_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 nvdmType, NvU32 size, NvBool bSync);
+#ifdef __nvoc_kernel_gsp_h_disabled
+static inline NV_STATUS kgspSendRpc(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 nvdmType, NvU32 size, NvBool bSync) {
+    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_kernel_gsp_h_disabled
+#define kgspSendRpc(pGpu, pKernelGsp, nvdmType, size, bSync) kgspSendRpc_IMPL(pGpu, pKernelGsp, nvdmType, size, bSync)
+#endif // __nvoc_kernel_gsp_h_disabled
+
+NV_STATUS kgspWaitForRmResumeDone_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
+#ifdef __nvoc_kernel_gsp_h_disabled
+static inline NV_STATUS kgspWaitForRmResumeDone(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
+    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_kernel_gsp_h_disabled
+#define kgspWaitForRmResumeDone(pGpu, pKernelGsp) kgspWaitForRmResumeDone_IMPL(pGpu, pKernelGsp)
+#endif // __nvoc_kernel_gsp_h_disabled
+
+NV_STATUS kgspStartLogPolling_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
+#ifdef __nvoc_kernel_gsp_h_disabled
+static inline NV_STATUS kgspStartLogPolling(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
+    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_kernel_gsp_h_disabled
+#define kgspStartLogPolling(pGpu, pKernelGsp) kgspStartLogPolling_IMPL(pGpu, pKernelGsp)
+#endif // __nvoc_kernel_gsp_h_disabled
+
+void kgspDumpGspLogs_IMPL(struct KernelGsp *pKernelGsp, NvBool bSyncNvLog);
+#ifdef __nvoc_kernel_gsp_h_disabled
+static inline void kgspDumpGspLogs(struct KernelGsp *pKernelGsp, NvBool bSyncNvLog) {
+    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+}
+#else // __nvoc_kernel_gsp_h_disabled
+#define kgspDumpGspLogs(pKernelGsp, bSyncNvLog) kgspDumpGspLogs_IMPL(pKernelGsp, bSyncNvLog)
+#endif // __nvoc_kernel_gsp_h_disabled
+
+NV_STATUS kgspAllocateScrubberUcodeImage_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspFlcnUcode **ppScrubberUcode);
+#ifdef __nvoc_kernel_gsp_h_disabled
+static inline NV_STATUS kgspAllocateScrubberUcodeImage(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspFlcnUcode **ppScrubberUcode) {
+    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_kernel_gsp_h_disabled
+#define kgspAllocateScrubberUcodeImage(pGpu, pKernelGsp, ppScrubberUcode) kgspAllocateScrubberUcodeImage_IMPL(pGpu, pKernelGsp, ppScrubberUcode)
+#endif // __nvoc_kernel_gsp_h_disabled
+
+NV_STATUS kgspAllocateBooterLoadUcodeImage_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspFlcnUcode **ppBooterLoadUcode);
+#ifdef __nvoc_kernel_gsp_h_disabled
+static inline NV_STATUS kgspAllocateBooterLoadUcodeImage(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspFlcnUcode **ppBooterLoadUcode) {
+    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_kernel_gsp_h_disabled
+#define kgspAllocateBooterLoadUcodeImage(pGpu, pKernelGsp, ppBooterLoadUcode) kgspAllocateBooterLoadUcodeImage_IMPL(pGpu, pKernelGsp, ppBooterLoadUcode)
+#endif // __nvoc_kernel_gsp_h_disabled
+
+NV_STATUS kgspAllocateBooterUnloadUcodeImage_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspFlcnUcode **ppBooterUnloadUcode);
+#ifdef __nvoc_kernel_gsp_h_disabled
+static inline NV_STATUS kgspAllocateBooterUnloadUcodeImage(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspFlcnUcode **ppBooterUnloadUcode) {
+    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_kernel_gsp_h_disabled
+#define kgspAllocateBooterUnloadUcodeImage(pGpu, pKernelGsp, ppBooterUnloadUcode) kgspAllocateBooterUnloadUcodeImage_IMPL(pGpu, pKernelGsp, ppBooterUnloadUcode)
+#endif // __nvoc_kernel_gsp_h_disabled
+
+NvBool kgspHeartbeatIsGspRmHeartbeatTimedOut_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
+#ifdef __nvoc_kernel_gsp_h_disabled
+static inline NvBool kgspHeartbeatIsGspRmHeartbeatTimedOut(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
+    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+    return NV_FALSE;
+}
+#else // __nvoc_kernel_gsp_h_disabled
+#define kgspHeartbeatIsGspRmHeartbeatTimedOut(pGpu, pKernelGsp) kgspHeartbeatIsGspRmHeartbeatTimedOut_IMPL(pGpu, pKernelGsp)
+#endif // __nvoc_kernel_gsp_h_disabled
+
+NvBool kgspHeartbeatIsLibosHeartbeatTimedOut_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
+#ifdef __nvoc_kernel_gsp_h_disabled
+static inline NvBool kgspHeartbeatIsLibosHeartbeatTimedOut(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
+    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+    return NV_FALSE;
+}
+#else // __nvoc_kernel_gsp_h_disabled
+#define kgspHeartbeatIsLibosHeartbeatTimedOut(pGpu, pKernelGsp) kgspHeartbeatIsLibosHeartbeatTimedOut_IMPL(pGpu, pKernelGsp)
+#endif // __nvoc_kernel_gsp_h_disabled
+
+void kgspHeartbeatUpdateTimeouts_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
+#ifdef __nvoc_kernel_gsp_h_disabled
+static inline void kgspHeartbeatUpdateTimeouts(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
+    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+}
+#else // __nvoc_kernel_gsp_h_disabled
+#define kgspHeartbeatUpdateTimeouts(pGpu, pKernelGsp) kgspHeartbeatUpdateTimeouts_IMPL(pGpu, pKernelGsp)
+#endif // __nvoc_kernel_gsp_h_disabled
+
+NvU32 kgspGetNonWprHeapSize_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
+#ifdef __nvoc_kernel_gsp_h_disabled
+static inline NvU32 kgspGetNonWprHeapSize(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
+    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+    return 0;
+}
+#else // __nvoc_kernel_gsp_h_disabled
+#define kgspGetNonWprHeapSize(pGpu, pKernelGsp) kgspGetNonWprHeapSize_IMPL(pGpu, pKernelGsp)
+#endif // __nvoc_kernel_gsp_h_disabled
+
+NV_STATUS kgspInitNocatData_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, GspNocatEvent gspNocatEvent);
+#ifdef __nvoc_kernel_gsp_h_disabled
+static inline NV_STATUS kgspInitNocatData(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, GspNocatEvent gspNocatEvent) {
+    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_kernel_gsp_h_disabled
+#define kgspInitNocatData(pGpu, pKernelGsp, gspNocatEvent) kgspInitNocatData_IMPL(pGpu, pKernelGsp, gspNocatEvent)
+#endif // __nvoc_kernel_gsp_h_disabled
+
+NV_STATUS kgspPostNocatData_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU64 timestamp);
+#ifdef __nvoc_kernel_gsp_h_disabled
+static inline NV_STATUS kgspPostNocatData(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU64 timestamp) {
+    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_kernel_gsp_h_disabled
+#define kgspPostNocatData(pGpu, pKernelGsp, timestamp) kgspPostNocatData_IMPL(pGpu, pKernelGsp, timestamp)
+#endif // __nvoc_kernel_gsp_h_disabled
+
+NV_STATUS kgspPostCrashcatReportToNocat_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, struct CrashCatReport *pReport, NvU32 xid);
+#ifdef __nvoc_kernel_gsp_h_disabled
+static inline NV_STATUS kgspPostCrashcatReportToNocat(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, struct CrashCatReport *pReport, NvU32 xid) {
+    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_kernel_gsp_h_disabled
+#define kgspPostCrashcatReportToNocat(pGpu, pKernelGsp, pReport, xid) kgspPostCrashcatReportToNocat_IMPL(pGpu, pKernelGsp, pReport, xid)
+#endif // __nvoc_kernel_gsp_h_disabled
+
+NV_STATUS kgspPostCrashcatReportToRmcd_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, struct CrashCatReport *pReport, NvU32 xid);
+#ifdef __nvoc_kernel_gsp_h_disabled
+static inline NV_STATUS kgspPostCrashcatReportToRmcd(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, struct CrashCatReport *pReport, NvU32 xid) {
+    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_kernel_gsp_h_disabled
+#define kgspPostCrashcatReportToRmcd(pGpu, pKernelGsp, pReport, xid) kgspPostCrashcatReportToRmcd_IMPL(pGpu, pKernelGsp, pReport, xid)
+#endif // __nvoc_kernel_gsp_h_disabled
+
+void kgspPrintGspBinBuildId_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
+#ifdef __nvoc_kernel_gsp_h_disabled
+static inline void kgspPrintGspBinBuildId(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
+    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+}
+#else // __nvoc_kernel_gsp_h_disabled
+#define kgspPrintGspBinBuildId(pGpu, pKernelGsp) kgspPrintGspBinBuildId_IMPL(pGpu, pKernelGsp)
+#endif // __nvoc_kernel_gsp_h_disabled
+
+NV_STATUS kgspRecvPoll_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 functionId, NvU32 sequence, GpuWaitConditionFunc *pConditionFunc, void *pConditionData);
+#ifdef __nvoc_kernel_gsp_h_disabled
+static inline NV_STATUS kgspRecvPoll(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 functionId, NvU32 sequence, GpuWaitConditionFunc *pConditionFunc, void *pConditionData) {
+    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_kernel_gsp_h_disabled
+#define kgspRecvPoll(pGpu, pKernelGsp, functionId, sequence, pConditionFunc, pConditionData) kgspRecvPoll_IMPL(pGpu, pKernelGsp, functionId, sequence, pConditionFunc, pConditionData)
+#endif // __nvoc_kernel_gsp_h_disabled
+
+
+// Wrapper macros for halified functions
+#define kgspConstructEngine_FNPTR(pKernelGsp) pKernelGsp->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateConstructEngine__
 #define kgspConstructEngine(pGpu, pKernelGsp, arg3) kgspConstructEngine_DISPATCH(pGpu, pKernelGsp, arg3)
-#define kgspStateInitLocked_FNPTR(pKernelGsp) pKernelGsp->__nvoc_metadata_ptr->vtable.__kgspStateInitLocked__
+#define kgspStateInitLocked_FNPTR(pKernelGsp) pKernelGsp->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateStateInitLocked__
 #define kgspStateInitLocked(pGpu, pKernelGsp) kgspStateInitLocked_DISPATCH(pGpu, pKernelGsp)
-#define kgspRegisterIntrService_FNPTR(pKernelGsp) pKernelGsp->__nvoc_metadata_ptr->vtable.__kgspRegisterIntrService__
+#define kgspGetWprEndMargin_FNPTR(pKernelGsp) pKernelGsp->__kgspGetWprEndMargin__
+#define kgspGetWprEndMargin(pGpu, pKernelGsp) kgspGetWprEndMargin_DISPATCH(pGpu, pKernelGsp)
+#define kgspGetWprEndMargin_HAL(pGpu, pKernelGsp) kgspGetWprEndMargin_DISPATCH(pGpu, pKernelGsp)
+#define kgspRegisterIntrService_FNPTR(pKernelGsp) pKernelGsp->__nvoc_base_IntrService.__nvoc_metadata_ptr->vtable.__intrservRegisterIntrService__
 #define kgspRegisterIntrService(pGpu, pKernelGsp, pRecords) kgspRegisterIntrService_DISPATCH(pGpu, pKernelGsp, pRecords)
-#define kgspServiceInterrupt_FNPTR(pKernelGsp) pKernelGsp->__nvoc_metadata_ptr->vtable.__kgspServiceInterrupt__
+#define kgspServiceInterrupt_FNPTR(pKernelGsp) pKernelGsp->__nvoc_base_IntrService.__nvoc_metadata_ptr->vtable.__intrservServiceInterrupt__
 #define kgspServiceInterrupt(pGpu, pKernelGsp, pParams) kgspServiceInterrupt_DISPATCH(pGpu, pKernelGsp, pParams)
 #define kgspConfigureFalcon_FNPTR(pKernelGsp) pKernelGsp->__kgspConfigureFalcon__
 #define kgspConfigureFalcon(pGpu, pKernelGsp) kgspConfigureFalcon_DISPATCH(pGpu, pKernelGsp)
@@ -644,9 +969,6 @@ NV_STATUS __nvoc_objCreate_KernelGsp(KernelGsp**, Dynamic*, NvU32);
 #define kgspProgramLibosBootArgsAddr_FNPTR(pKernelGsp) pKernelGsp->__kgspProgramLibosBootArgsAddr__
 #define kgspProgramLibosBootArgsAddr(pGpu, pKernelGsp) kgspProgramLibosBootArgsAddr_DISPATCH(pGpu, pKernelGsp)
 #define kgspProgramLibosBootArgsAddr_HAL(pGpu, pKernelGsp) kgspProgramLibosBootArgsAddr_DISPATCH(pGpu, pKernelGsp)
-#define kgspSetCmdQueueHead_FNPTR(pKernelGsp) pKernelGsp->__kgspSetCmdQueueHead__
-#define kgspSetCmdQueueHead(pGpu, pKernelGsp, queueIdx, value) kgspSetCmdQueueHead_DISPATCH(pGpu, pKernelGsp, queueIdx, value)
-#define kgspSetCmdQueueHead_HAL(pGpu, pKernelGsp, queueIdx, value) kgspSetCmdQueueHead_DISPATCH(pGpu, pKernelGsp, queueIdx, value)
 #define kgspPrepareForBootstrap_FNPTR(pKernelGsp) pKernelGsp->__kgspPrepareForBootstrap__
 #define kgspPrepareForBootstrap(pGpu, pKernelGsp, bootMode) kgspPrepareForBootstrap_DISPATCH(pGpu, pKernelGsp, bootMode)
 #define kgspPrepareForBootstrap_HAL(pGpu, pKernelGsp, bootMode) kgspPrepareForBootstrap_DISPATCH(pGpu, pKernelGsp, bootMode)
@@ -668,24 +990,36 @@ NV_STATUS __nvoc_objCreate_KernelGsp(KernelGsp**, Dynamic*, NvU32);
 #define kgspGetBinArchiveConcatenatedFMC_FNPTR(pKernelGsp) pKernelGsp->__kgspGetBinArchiveConcatenatedFMC__
 #define kgspGetBinArchiveConcatenatedFMC(pKernelGsp) kgspGetBinArchiveConcatenatedFMC_DISPATCH(pKernelGsp)
 #define kgspGetBinArchiveConcatenatedFMC_HAL(pKernelGsp) kgspGetBinArchiveConcatenatedFMC_DISPATCH(pKernelGsp)
+#define kgspGetBinArchiveConcatenatedFMCDescSpdmLite_FNPTR(pKernelGsp) pKernelGsp->__kgspGetBinArchiveConcatenatedFMCDescSpdmLite__
+#define kgspGetBinArchiveConcatenatedFMCDescSpdmLite(pKernelGsp) kgspGetBinArchiveConcatenatedFMCDescSpdmLite_DISPATCH(pKernelGsp)
+#define kgspGetBinArchiveConcatenatedFMCDescSpdmLite_HAL(pKernelGsp) kgspGetBinArchiveConcatenatedFMCDescSpdmLite_DISPATCH(pKernelGsp)
+#define kgspGetBinArchiveConcatenatedFMCSpdmLite_FNPTR(pKernelGsp) pKernelGsp->__kgspGetBinArchiveConcatenatedFMCSpdmLite__
+#define kgspGetBinArchiveConcatenatedFMCSpdmLite(pKernelGsp) kgspGetBinArchiveConcatenatedFMCSpdmLite_DISPATCH(pKernelGsp)
+#define kgspGetBinArchiveConcatenatedFMCSpdmLite_HAL(pKernelGsp) kgspGetBinArchiveConcatenatedFMCSpdmLite_DISPATCH(pKernelGsp)
+#define kgspGetBinArchiveConcatenatedFMCDescTdisp_FNPTR(pKernelGsp) pKernelGsp->__kgspGetBinArchiveConcatenatedFMCDescTdisp__
+#define kgspGetBinArchiveConcatenatedFMCDescTdisp(pKernelGsp) kgspGetBinArchiveConcatenatedFMCDescTdisp_DISPATCH(pKernelGsp)
+#define kgspGetBinArchiveConcatenatedFMCDescTdisp_HAL(pKernelGsp) kgspGetBinArchiveConcatenatedFMCDescTdisp_DISPATCH(pKernelGsp)
+#define kgspGetBinArchiveConcatenatedFMCTdisp_FNPTR(pKernelGsp) pKernelGsp->__kgspGetBinArchiveConcatenatedFMCTdisp__
+#define kgspGetBinArchiveConcatenatedFMCTdisp(pKernelGsp) kgspGetBinArchiveConcatenatedFMCTdisp_DISPATCH(pKernelGsp)
+#define kgspGetBinArchiveConcatenatedFMCTdisp_HAL(pKernelGsp) kgspGetBinArchiveConcatenatedFMCTdisp_DISPATCH(pKernelGsp)
 #define kgspGetBinArchiveGspRmFmcGfwDebugSigned_FNPTR(pKernelGsp) pKernelGsp->__kgspGetBinArchiveGspRmFmcGfwDebugSigned__
 #define kgspGetBinArchiveGspRmFmcGfwDebugSigned(pKernelGsp) kgspGetBinArchiveGspRmFmcGfwDebugSigned_DISPATCH(pKernelGsp)
 #define kgspGetBinArchiveGspRmFmcGfwDebugSigned_HAL(pKernelGsp) kgspGetBinArchiveGspRmFmcGfwDebugSigned_DISPATCH(pKernelGsp)
 #define kgspGetBinArchiveGspRmFmcGfwProdSigned_FNPTR(pKernelGsp) pKernelGsp->__kgspGetBinArchiveGspRmFmcGfwProdSigned__
 #define kgspGetBinArchiveGspRmFmcGfwProdSigned(pKernelGsp) kgspGetBinArchiveGspRmFmcGfwProdSigned_DISPATCH(pKernelGsp)
 #define kgspGetBinArchiveGspRmFmcGfwProdSigned_HAL(pKernelGsp) kgspGetBinArchiveGspRmFmcGfwProdSigned_DISPATCH(pKernelGsp)
+#define kgspGetBinArchiveGspRmFmcTdispGfwProdSigned_FNPTR(pKernelGsp) pKernelGsp->__kgspGetBinArchiveGspRmFmcTdispGfwProdSigned__
+#define kgspGetBinArchiveGspRmFmcTdispGfwProdSigned(pKernelGsp) kgspGetBinArchiveGspRmFmcTdispGfwProdSigned_DISPATCH(pKernelGsp)
+#define kgspGetBinArchiveGspRmFmcTdispGfwProdSigned_HAL(pKernelGsp) kgspGetBinArchiveGspRmFmcTdispGfwProdSigned_DISPATCH(pKernelGsp)
 #define kgspGetBinArchiveGspRmCcFmcGfwProdSigned_FNPTR(pKernelGsp) pKernelGsp->__kgspGetBinArchiveGspRmCcFmcGfwProdSigned__
 #define kgspGetBinArchiveGspRmCcFmcGfwProdSigned(pKernelGsp) kgspGetBinArchiveGspRmCcFmcGfwProdSigned_DISPATCH(pKernelGsp)
 #define kgspGetBinArchiveGspRmCcFmcGfwProdSigned_HAL(pKernelGsp) kgspGetBinArchiveGspRmCcFmcGfwProdSigned_DISPATCH(pKernelGsp)
 #define kgspPopulateWprMeta_FNPTR(pKernelGsp) pKernelGsp->__kgspPopulateWprMeta__
 #define kgspPopulateWprMeta(pGpu, pKernelGsp, pGspFw) kgspPopulateWprMeta_DISPATCH(pGpu, pKernelGsp, pGspFw)
 #define kgspPopulateWprMeta_HAL(pGpu, pKernelGsp, pGspFw) kgspPopulateWprMeta_DISPATCH(pGpu, pKernelGsp, pGspFw)
-#define kgspGetNonWprHeapSize_FNPTR(pKernelGsp) pKernelGsp->__kgspGetNonWprHeapSize__
-#define kgspGetNonWprHeapSize(pGpu, pKernelGsp) kgspGetNonWprHeapSize_DISPATCH(pGpu, pKernelGsp)
-#define kgspGetNonWprHeapSize_HAL(pGpu, pKernelGsp) kgspGetNonWprHeapSize_DISPATCH(pGpu, pKernelGsp)
-#define kgspExecuteSequencerCommand_FNPTR(pKernelGsp) pKernelGsp->__kgspExecuteSequencerCommand__
-#define kgspExecuteSequencerCommand(pGpu, pKernelGsp, opCode, pPayLoad, payloadSize) kgspExecuteSequencerCommand_DISPATCH(pGpu, pKernelGsp, opCode, pPayLoad, payloadSize)
-#define kgspExecuteSequencerCommand_HAL(pGpu, pKernelGsp, opCode, pPayLoad, payloadSize) kgspExecuteSequencerCommand_DISPATCH(pGpu, pKernelGsp, opCode, pPayLoad, payloadSize)
+#define kgspGetNonWprHeapSizePortionForGsp_FNPTR(pKernelGsp) pKernelGsp->__kgspGetNonWprHeapSizePortionForGsp__
+#define kgspGetNonWprHeapSizePortionForGsp(pGpu, pKernelGsp) kgspGetNonWprHeapSizePortionForGsp_DISPATCH(pGpu, pKernelGsp)
+#define kgspGetNonWprHeapSizePortionForGsp_HAL(pGpu, pKernelGsp) kgspGetNonWprHeapSizePortionForGsp_DISPATCH(pGpu, pKernelGsp)
 #define kgspReadUcodeFuseVersion_FNPTR(pKernelGsp) pKernelGsp->__kgspReadUcodeFuseVersion__
 #define kgspReadUcodeFuseVersion(pGpu, pKernelGsp, ucodeId) kgspReadUcodeFuseVersion_DISPATCH(pGpu, pKernelGsp, ucodeId)
 #define kgspReadUcodeFuseVersion_HAL(pGpu, pKernelGsp, ucodeId) kgspReadUcodeFuseVersion_DISPATCH(pGpu, pKernelGsp, ucodeId)
@@ -695,39 +1029,60 @@ NV_STATUS __nvoc_objCreate_KernelGsp(KernelGsp**, Dynamic*, NvU32);
 #define kgspHealthCheck_FNPTR(pKernelGsp) pKernelGsp->__kgspHealthCheck__
 #define kgspHealthCheck(pGpu, pKernelGsp) kgspHealthCheck_DISPATCH(pGpu, pKernelGsp)
 #define kgspHealthCheck_HAL(pGpu, pKernelGsp) kgspHealthCheck_DISPATCH(pGpu, pKernelGsp)
+#define kgspDumpMailbox_FNPTR(pKernelGsp) pKernelGsp->__kgspDumpMailbox__
+#define kgspDumpMailbox(pGpu, pKernelGsp, pTimeoutReport) kgspDumpMailbox_DISPATCH(pGpu, pKernelGsp, pTimeoutReport)
+#define kgspDumpMailbox_HAL(pGpu, pKernelGsp, pTimeoutReport) kgspDumpMailbox_DISPATCH(pGpu, pKernelGsp, pTimeoutReport)
+#define kgspEncodeMailboxRegisters_FNPTR(pKernelGsp) pKernelGsp->__kgspEncodeMailboxRegisters__
+#define kgspEncodeMailboxRegisters(pGpu, pKernelGsp, pPrbEnc, pMailboxField) kgspEncodeMailboxRegisters_DISPATCH(pGpu, pKernelGsp, pPrbEnc, pMailboxField)
+#define kgspEncodeMailboxRegisters_HAL(pGpu, pKernelGsp, pPrbEnc, pMailboxField) kgspEncodeMailboxRegisters_DISPATCH(pGpu, pKernelGsp, pPrbEnc, pMailboxField)
+#define kgspReadMailbox_FNPTR(pKernelGsp) pKernelGsp->__kgspReadMailbox__
+#define kgspReadMailbox(pGpu, pKernelGsp, idx) kgspReadMailbox_DISPATCH(pGpu, pKernelGsp, idx)
+#define kgspReadMailbox_HAL(pGpu, pKernelGsp, idx) kgspReadMailbox_DISPATCH(pGpu, pKernelGsp, idx)
 #define kgspService_FNPTR(pKernelGsp) pKernelGsp->__kgspService__
 #define kgspService(pGpu, pKernelGsp) kgspService_DISPATCH(pGpu, pKernelGsp)
 #define kgspService_HAL(pGpu, pKernelGsp) kgspService_DISPATCH(pGpu, pKernelGsp)
+#define kgspCheckGspPoisonError_FNPTR(pKernelGsp) pKernelGsp->__kgspCheckGspPoisonError__
+#define kgspCheckGspPoisonError(pGpu, pKernelGsp, intrStatus) kgspCheckGspPoisonError_DISPATCH(pGpu, pKernelGsp, intrStatus)
+#define kgspCheckGspPoisonError_HAL(pGpu, pKernelGsp, intrStatus) kgspCheckGspPoisonError_DISPATCH(pGpu, pKernelGsp, intrStatus)
 #define kgspServiceFatalHwError_FNPTR(pKernelGsp) pKernelGsp->__kgspServiceFatalHwError__
 #define kgspServiceFatalHwError(pGpu, pKernelGsp, intrStatus) kgspServiceFatalHwError_DISPATCH(pGpu, pKernelGsp, intrStatus)
 #define kgspServiceFatalHwError_HAL(pGpu, pKernelGsp, intrStatus) kgspServiceFatalHwError_DISPATCH(pGpu, pKernelGsp, intrStatus)
+#define kgspEccIsErrorPending_FNPTR(pKernelGsp) pKernelGsp->__kgspEccIsErrorPending__
+#define kgspEccIsErrorPending(pGpu, pKernelGsp, intrStatus) kgspEccIsErrorPending_DISPATCH(pGpu, pKernelGsp, intrStatus)
+#define kgspEccIsErrorPending_HAL(pGpu, pKernelGsp, intrStatus) kgspEccIsErrorPending_DISPATCH(pGpu, pKernelGsp, intrStatus)
+#define kgspCheckGpuContainmentError_FNPTR(pKernelGsp) pKernelGsp->__kgspCheckGpuContainmentError__
+#define kgspCheckGpuContainmentError(pGpu, pKernelGsp, pContainmentCode) kgspCheckGpuContainmentError_DISPATCH(pGpu, pKernelGsp, pContainmentCode)
+#define kgspCheckGpuContainmentError_HAL(pGpu, pKernelGsp, pContainmentCode) kgspCheckGpuContainmentError_DISPATCH(pGpu, pKernelGsp, pContainmentCode)
 #define kgspEccServiceEvent_FNPTR(pKernelGsp) pKernelGsp->__kgspEccServiceEvent__
 #define kgspEccServiceEvent(pGpu, pKernelGsp) kgspEccServiceEvent_DISPATCH(pGpu, pKernelGsp)
 #define kgspEccServiceEvent_HAL(pGpu, pKernelGsp) kgspEccServiceEvent_DISPATCH(pGpu, pKernelGsp)
 #define kgspEccServiceUncorrError_FNPTR(pKernelGsp) pKernelGsp->__kgspEccServiceUncorrError__
 #define kgspEccServiceUncorrError(pGpu, pKernelGsp) kgspEccServiceUncorrError_DISPATCH(pGpu, pKernelGsp)
 #define kgspEccServiceUncorrError_HAL(pGpu, pKernelGsp) kgspEccServiceUncorrError_DISPATCH(pGpu, pKernelGsp)
+#define kgspEccServiceUncorrErrorIndex_FNPTR(pKernelGsp) pKernelGsp->__kgspEccServiceUncorrErrorIndex__
+#define kgspEccServiceUncorrErrorIndex(pGpu, pKernelGsp, errorIdx) kgspEccServiceUncorrErrorIndex_DISPATCH(pGpu, pKernelGsp, errorIdx)
+#define kgspEccServiceUncorrErrorIndex_HAL(pGpu, pKernelGsp, errorIdx) kgspEccServiceUncorrErrorIndex_DISPATCH(pGpu, pKernelGsp, errorIdx)
 #define kgspIsWpr2Up_FNPTR(pKernelGsp) pKernelGsp->__kgspIsWpr2Up__
 #define kgspIsWpr2Up(pGpu, pKernelGsp) kgspIsWpr2Up_DISPATCH(pGpu, pKernelGsp)
 #define kgspIsWpr2Up_HAL(pGpu, pKernelGsp) kgspIsWpr2Up_DISPATCH(pGpu, pKernelGsp)
 #define kgspGetFrtsSize_FNPTR(pKernelGsp) pKernelGsp->__kgspGetFrtsSize__
 #define kgspGetFrtsSize(pGpu, pKernelGsp) kgspGetFrtsSize_DISPATCH(pGpu, pKernelGsp)
 #define kgspGetFrtsSize_HAL(pGpu, pKernelGsp) kgspGetFrtsSize_DISPATCH(pGpu, pKernelGsp)
+#define kgspPrepareScrubberImageIfNeeded_FNPTR(pKernelGsp) pKernelGsp->__kgspPrepareScrubberImageIfNeeded__
+#define kgspPrepareScrubberImageIfNeeded(pGpu, pKernelGsp) kgspPrepareScrubberImageIfNeeded_DISPATCH(pGpu, pKernelGsp)
+#define kgspPrepareScrubberImageIfNeeded_HAL(pGpu, pKernelGsp) kgspPrepareScrubberImageIfNeeded_DISPATCH(pGpu, pKernelGsp)
+#define kgspCopyBar0Radix3Buf_FNPTR(pKernelGsp) pKernelGsp->__kgspCopyBar0Radix3Buf__
+#define kgspCopyBar0Radix3Buf(pGpu, pKernelGsp, pRadix3SysMem, size) kgspCopyBar0Radix3Buf_DISPATCH(pGpu, pKernelGsp, pRadix3SysMem, size)
+#define kgspCopyBar0Radix3Buf_HAL(pGpu, pKernelGsp, pRadix3SysMem, size) kgspCopyBar0Radix3Buf_DISPATCH(pGpu, pKernelGsp, pRadix3SysMem, size)
+#define kgspCopyFmodelBootloaderToFb_FNPTR(pKernelGsp) pKernelGsp->__kgspCopyFmodelBootloaderToFb__
+#define kgspCopyFmodelBootloaderToFb(pGpu, pKernelGsp) kgspCopyFmodelBootloaderToFb_DISPATCH(pGpu, pKernelGsp)
+#define kgspCopyFmodelBootloaderToFb_HAL(pGpu, pKernelGsp) kgspCopyFmodelBootloaderToFb_DISPATCH(pGpu, pKernelGsp)
+#define kgspPopulateSrRegionsInfo_FNPTR(pKernelGsp) pKernelGsp->__kgspPopulateSrRegionsInfo__
+#define kgspPopulateSrRegionsInfo(pGpu, pKernelGsp) kgspPopulateSrRegionsInfo_DISPATCH(pGpu, pKernelGsp)
+#define kgspPopulateSrRegionsInfo_HAL(pGpu, pKernelGsp) kgspPopulateSrRegionsInfo_DISPATCH(pGpu, pKernelGsp)
 #define kgspGetPrescrubbedTopFbSize_FNPTR(pKernelGsp) pKernelGsp->__kgspGetPrescrubbedTopFbSize__
 #define kgspGetPrescrubbedTopFbSize(pGpu, pKernelGsp) kgspGetPrescrubbedTopFbSize_DISPATCH(pGpu, pKernelGsp)
 #define kgspGetPrescrubbedTopFbSize_HAL(pGpu, pKernelGsp) kgspGetPrescrubbedTopFbSize_DISPATCH(pGpu, pKernelGsp)
-#define kgspExtractVbiosFromRom_FNPTR(pKernelGsp) pKernelGsp->__kgspExtractVbiosFromRom__
-#define kgspExtractVbiosFromRom(pGpu, pKernelGsp, ppVbiosImg) kgspExtractVbiosFromRom_DISPATCH(pGpu, pKernelGsp, ppVbiosImg)
-#define kgspExtractVbiosFromRom_HAL(pGpu, pKernelGsp, ppVbiosImg) kgspExtractVbiosFromRom_DISPATCH(pGpu, pKernelGsp, ppVbiosImg)
-#define kgspPrepareForFwsecFrts_FNPTR(pKernelGsp) pKernelGsp->__kgspPrepareForFwsecFrts__
-#define kgspPrepareForFwsecFrts(pGpu, pKernelGsp, pFwsecUcode, frtsOffset, preparedCmd) kgspPrepareForFwsecFrts_DISPATCH(pGpu, pKernelGsp, pFwsecUcode, frtsOffset, preparedCmd)
-#define kgspPrepareForFwsecFrts_HAL(pGpu, pKernelGsp, pFwsecUcode, frtsOffset, preparedCmd) kgspPrepareForFwsecFrts_DISPATCH(pGpu, pKernelGsp, pFwsecUcode, frtsOffset, preparedCmd)
-#define kgspPrepareForFwsecSb_FNPTR(pKernelGsp) pKernelGsp->__kgspPrepareForFwsecSb__
-#define kgspPrepareForFwsecSb(pGpu, pKernelGsp, pFwsecUcode, preparedCmd) kgspPrepareForFwsecSb_DISPATCH(pGpu, pKernelGsp, pFwsecUcode, preparedCmd)
-#define kgspPrepareForFwsecSb_HAL(pGpu, pKernelGsp, pFwsecUcode, preparedCmd) kgspPrepareForFwsecSb_DISPATCH(pGpu, pKernelGsp, pFwsecUcode, preparedCmd)
-#define kgspExecuteFwsec_FNPTR(pKernelGsp) pKernelGsp->__kgspExecuteFwsec__
-#define kgspExecuteFwsec(pGpu, pKernelGsp, preparedCmd) kgspExecuteFwsec_DISPATCH(pGpu, pKernelGsp, preparedCmd)
-#define kgspExecuteFwsec_HAL(pGpu, pKernelGsp, preparedCmd) kgspExecuteFwsec_DISPATCH(pGpu, pKernelGsp, preparedCmd)
 #define kgspIsScrubberImageSupported_FNPTR(pKernelGsp) pKernelGsp->__kgspIsScrubberImageSupported__
 #define kgspIsScrubberImageSupported(pGpu, pKernelGsp) kgspIsScrubberImageSupported_DISPATCH(pGpu, pKernelGsp)
 #define kgspIsScrubberImageSupported_HAL(pGpu, pKernelGsp) kgspIsScrubberImageSupported_DISPATCH(pGpu, pKernelGsp)
@@ -744,8 +1099,8 @@ NV_STATUS __nvoc_objCreate_KernelGsp(KernelGsp**, Dynamic*, NvU32);
 #define kgspExecuteHsFalcon(pGpu, pKernelGsp, pFlcnUcode, pKernelFlcn, pMailbox0, pMailbox1) kgspExecuteHsFalcon_DISPATCH(pGpu, pKernelGsp, pFlcnUcode, pKernelFlcn, pMailbox0, pMailbox1)
 #define kgspExecuteHsFalcon_HAL(pGpu, pKernelGsp, pFlcnUcode, pKernelFlcn, pMailbox0, pMailbox1) kgspExecuteHsFalcon_DISPATCH(pGpu, pKernelGsp, pFlcnUcode, pKernelFlcn, pMailbox0, pMailbox1)
 #define kgspWaitForProcessorSuspend_FNPTR(pKernelGsp) pKernelGsp->__kgspWaitForProcessorSuspend__
-#define kgspWaitForProcessorSuspend(pGpu, pKernelGsp) kgspWaitForProcessorSuspend_DISPATCH(pGpu, pKernelGsp)
-#define kgspWaitForProcessorSuspend_HAL(pGpu, pKernelGsp) kgspWaitForProcessorSuspend_DISPATCH(pGpu, pKernelGsp)
+#define kgspWaitForProcessorSuspend(pGpu, pKernelGsp, bProcessRpcs) kgspWaitForProcessorSuspend_DISPATCH(pGpu, pKernelGsp, bProcessRpcs)
+#define kgspWaitForProcessorSuspend_HAL(pGpu, pKernelGsp, bProcessRpcs) kgspWaitForProcessorSuspend_DISPATCH(pGpu, pKernelGsp, bProcessRpcs)
 #define kgspPrepareSuspendResumeData_FNPTR(pKernelGsp) pKernelGsp->__kgspPrepareSuspendResumeData__
 #define kgspPrepareSuspendResumeData(pGpu, pKernelGsp) kgspPrepareSuspendResumeData_DISPATCH(pGpu, pKernelGsp)
 #define kgspPrepareSuspendResumeData_HAL(pGpu, pKernelGsp) kgspPrepareSuspendResumeData_DISPATCH(pGpu, pKernelGsp)
@@ -761,6 +1116,8 @@ NV_STATUS __nvoc_objCreate_KernelGsp(KernelGsp**, Dynamic*, NvU32);
 #define kgspGetBinArchiveBooterUnloadUcode_FNPTR(pKernelGsp) pKernelGsp->__kgspGetBinArchiveBooterUnloadUcode__
 #define kgspGetBinArchiveBooterUnloadUcode(pKernelGsp) kgspGetBinArchiveBooterUnloadUcode_DISPATCH(pKernelGsp)
 #define kgspGetBinArchiveBooterUnloadUcode_HAL(pKernelGsp) kgspGetBinArchiveBooterUnloadUcode_DISPATCH(pKernelGsp)
+#define kgspIsHeartbeatSupported(pGpu) kgspIsHeartbeatSupported_STATIC_DISPATCH(pGpu)
+#define kgspIsHeartbeatSupported_HAL(pGpu) kgspIsHeartbeatSupported_STATIC_DISPATCH(pGpu)
 #define kgspHasLibosKernelLogging(pGpu) kgspHasLibosKernelLogging_STATIC_DISPATCH(pGpu)
 #define kgspHasLibosKernelLogging_HAL(pGpu) kgspHasLibosKernelLogging_STATIC_DISPATCH(pGpu)
 #define kgspGetLogCount_FNPTR(pKernelGSp) pKernelGSp->__kgspGetLogCount__
@@ -769,6 +1126,9 @@ NV_STATUS __nvoc_objCreate_KernelGsp(KernelGsp**, Dynamic*, NvU32);
 #define kgspGetMinWprHeapSizeMB_FNPTR(pKernelGsp) pKernelGsp->__kgspGetMinWprHeapSizeMB__
 #define kgspGetMinWprHeapSizeMB(pGpu, pKernelGsp) kgspGetMinWprHeapSizeMB_DISPATCH(pGpu, pKernelGsp)
 #define kgspGetMinWprHeapSizeMB_HAL(pGpu, pKernelGsp) kgspGetMinWprHeapSizeMB_DISPATCH(pGpu, pKernelGsp)
+#define kgspGetLibos3BaremetalMinWprHeapSizeMB_FNPTR(pKernelGsp) pKernelGsp->__kgspGetLibos3BaremetalMinWprHeapSizeMB__
+#define kgspGetLibos3BaremetalMinWprHeapSizeMB(pGpu, pKernelGsp) kgspGetLibos3BaremetalMinWprHeapSizeMB_DISPATCH(pGpu, pKernelGsp)
+#define kgspGetLibos3BaremetalMinWprHeapSizeMB_HAL(pGpu, pKernelGsp) kgspGetLibos3BaremetalMinWprHeapSizeMB_DISPATCH(pGpu, pKernelGsp)
 #define kgspGetMaxWprHeapSizeMB_FNPTR(pKernelGsp) pKernelGsp->__kgspGetMaxWprHeapSizeMB__
 #define kgspGetMaxWprHeapSizeMB(pGpu, pKernelGsp) kgspGetMaxWprHeapSizeMB_DISPATCH(pGpu, pKernelGsp)
 #define kgspGetMaxWprHeapSizeMB_HAL(pGpu, pKernelGsp) kgspGetMaxWprHeapSizeMB_DISPATCH(pGpu, pKernelGsp)
@@ -776,8 +1136,8 @@ NV_STATUS __nvoc_objCreate_KernelGsp(KernelGsp**, Dynamic*, NvU32);
 #define kgspGetFwHeapParamOsCarveoutSize(pGpu, pKernelGsp) kgspGetFwHeapParamOsCarveoutSize_DISPATCH(pGpu, pKernelGsp)
 #define kgspGetFwHeapParamOsCarveoutSize_HAL(pGpu, pKernelGsp) kgspGetFwHeapParamOsCarveoutSize_DISPATCH(pGpu, pKernelGsp)
 #define kgspInitVgpuPartitionLogging_FNPTR(pKernelGsp) pKernelGsp->__kgspInitVgpuPartitionLogging__
-#define kgspInitVgpuPartitionLogging(pGpu, pKernelGsp, gfid, initTaskLogBUffOffset, initTaskLogBUffSize, vgpuTaskLogBUffOffset, vgpuTaskLogBuffSize, kernelLogBuffOffset, kernelLogBuffSize, pPreserveLogBufferFull) kgspInitVgpuPartitionLogging_DISPATCH(pGpu, pKernelGsp, gfid, initTaskLogBUffOffset, initTaskLogBUffSize, vgpuTaskLogBUffOffset, vgpuTaskLogBuffSize, kernelLogBuffOffset, kernelLogBuffSize, pPreserveLogBufferFull)
-#define kgspInitVgpuPartitionLogging_HAL(pGpu, pKernelGsp, gfid, initTaskLogBUffOffset, initTaskLogBUffSize, vgpuTaskLogBUffOffset, vgpuTaskLogBuffSize, kernelLogBuffOffset, kernelLogBuffSize, pPreserveLogBufferFull) kgspInitVgpuPartitionLogging_DISPATCH(pGpu, pKernelGsp, gfid, initTaskLogBUffOffset, initTaskLogBUffSize, vgpuTaskLogBUffOffset, vgpuTaskLogBuffSize, kernelLogBuffOffset, kernelLogBuffSize, pPreserveLogBufferFull)
+#define kgspInitVgpuPartitionLogging(pGpu, pKernelGsp, gfid, initTaskLogBUffOffset, initTaskLogBUffSize, vgpuTaskLogBUffOffset, vgpuTaskLogBuffSize, kernelLogBuffOffset, kernelLogBuffSize) kgspInitVgpuPartitionLogging_DISPATCH(pGpu, pKernelGsp, gfid, initTaskLogBUffOffset, initTaskLogBUffSize, vgpuTaskLogBUffOffset, vgpuTaskLogBuffSize, kernelLogBuffOffset, kernelLogBuffSize)
+#define kgspInitVgpuPartitionLogging_HAL(pGpu, pKernelGsp, gfid, initTaskLogBUffOffset, initTaskLogBUffSize, vgpuTaskLogBUffOffset, vgpuTaskLogBuffSize, kernelLogBuffOffset, kernelLogBuffSize) kgspInitVgpuPartitionLogging_DISPATCH(pGpu, pKernelGsp, gfid, initTaskLogBUffOffset, initTaskLogBUffSize, vgpuTaskLogBUffOffset, vgpuTaskLogBuffSize, kernelLogBuffOffset, kernelLogBuffSize)
 #define kgspPreserveVgpuPartitionLogging_FNPTR(pKernelGsp) pKernelGsp->__kgspPreserveVgpuPartitionLogging__
 #define kgspPreserveVgpuPartitionLogging(pGpu, pKernelGsp, gfid) kgspPreserveVgpuPartitionLogging_DISPATCH(pGpu, pKernelGsp, gfid)
 #define kgspPreserveVgpuPartitionLogging_HAL(pGpu, pKernelGsp, gfid) kgspPreserveVgpuPartitionLogging_DISPATCH(pGpu, pKernelGsp, gfid)
@@ -787,9 +1147,18 @@ NV_STATUS __nvoc_objCreate_KernelGsp(KernelGsp**, Dynamic*, NvU32);
 #define kgspGetLibosVersion_FNPTR(pKernelGsp) pKernelGsp->__kgspGetLibosVersion__
 #define kgspGetLibosVersion(pKernelGsp) kgspGetLibosVersion_DISPATCH(pKernelGsp)
 #define kgspGetLibosVersion_HAL(pKernelGsp) kgspGetLibosVersion_DISPATCH(pKernelGsp)
+#define kgspVgpuFwHeapSize_FNPTR(pKernelGsp) pKernelGsp->__kgspVgpuFwHeapSize__
+#define kgspVgpuFwHeapSize(pGpu, pKernelGsp) kgspVgpuFwHeapSize_DISPATCH(pGpu, pKernelGsp)
+#define kgspVgpuFwHeapSize_HAL(pGpu, pKernelGsp) kgspVgpuFwHeapSize_DISPATCH(pGpu, pKernelGsp)
+#define kgspVgpuNumVgpuPartitions_FNPTR(pKernelGsp) pKernelGsp->__kgspVgpuNumVgpuPartitions__
+#define kgspVgpuNumVgpuPartitions(pGpu, pKernelGsp) kgspVgpuNumVgpuPartitions_DISPATCH(pGpu, pKernelGsp)
+#define kgspVgpuNumVgpuPartitions_HAL(pGpu, pKernelGsp) kgspVgpuNumVgpuPartitions_DISPATCH(pGpu, pKernelGsp)
 #define kgspGetSignatureSectionNamePrefix_FNPTR(pKernelGsp) pKernelGsp->__kgspGetSignatureSectionNamePrefix__
 #define kgspGetSignatureSectionNamePrefix(pGpu, pKernelGsp) kgspGetSignatureSectionNamePrefix_DISPATCH(pGpu, pKernelGsp)
 #define kgspGetSignatureSectionNamePrefix_HAL(pGpu, pKernelGsp) kgspGetSignatureSectionNamePrefix_DISPATCH(pGpu, pKernelGsp)
+#define kgspGetTdispSignatureSectionNamePrefix_FNPTR(pKernelGsp) pKernelGsp->__kgspGetTdispSignatureSectionNamePrefix__
+#define kgspGetTdispSignatureSectionNamePrefix(pGpu, pKernelGsp) kgspGetTdispSignatureSectionNamePrefix_DISPATCH(pGpu, pKernelGsp)
+#define kgspGetTdispSignatureSectionNamePrefix_HAL(pGpu, pKernelGsp) kgspGetTdispSignatureSectionNamePrefix_DISPATCH(pGpu, pKernelGsp)
 #define kgspSetupGspFmcArgs_FNPTR(pKernelGsp) pKernelGsp->__kgspSetupGspFmcArgs__
 #define kgspSetupGspFmcArgs(pGpu, pKernelGsp, bootMode) kgspSetupGspFmcArgs_DISPATCH(pGpu, pKernelGsp, bootMode)
 #define kgspSetupGspFmcArgs_HAL(pGpu, pKernelGsp, bootMode) kgspSetupGspFmcArgs_DISPATCH(pGpu, pKernelGsp, bootMode)
@@ -805,6 +1174,25 @@ NV_STATUS __nvoc_objCreate_KernelGsp(KernelGsp**, Dynamic*, NvU32);
 #define kgspCheckGspRmCcCleanup_FNPTR(pKernelGsp) pKernelGsp->__kgspCheckGspRmCcCleanup__
 #define kgspCheckGspRmCcCleanup(pGpu, pKernelGsp) kgspCheckGspRmCcCleanup_DISPATCH(pGpu, pKernelGsp)
 #define kgspCheckGspRmCcCleanup_HAL(pGpu, pKernelGsp) kgspCheckGspRmCcCleanup_DISPATCH(pGpu, pKernelGsp)
+#define kgspExecuteCoreResume_FNPTR(pKernelGsp) pKernelGsp->__kgspExecuteCoreResume__
+#define kgspExecuteCoreResume(pGpu, pKernelGsp) kgspExecuteCoreResume_DISPATCH(pGpu, pKernelGsp)
+#define kgspExecuteCoreResume_HAL(pGpu, pKernelGsp) kgspExecuteCoreResume_DISPATCH(pGpu, pKernelGsp)
+#define kgspLoadAndExecuteGenericBootloader_FNPTR(pKernelGsp) pKernelGsp->__kgspLoadAndExecuteGenericBootloader__
+#define kgspLoadAndExecuteGenericBootloader(pGpu, pKernelGsp, pParams) kgspLoadAndExecuteGenericBootloader_DISPATCH(pGpu, pKernelGsp, pParams)
+#define kgspLoadAndExecuteGenericBootloader_HAL(pGpu, pKernelGsp, pParams) kgspLoadAndExecuteGenericBootloader_DISPATCH(pGpu, pKernelGsp, pParams)
+#define kgspLoadAndExecuteHsBinary_FNPTR(pKernelGsp) pKernelGsp->__kgspLoadAndExecuteHsBinary__
+#define kgspLoadAndExecuteHsBinary(pGpu, pKernelGsp, pParams) kgspLoadAndExecuteHsBinary_DISPATCH(pGpu, pKernelGsp, pParams)
+#define kgspLoadAndExecuteHsBinary_HAL(pGpu, pKernelGsp, pParams) kgspLoadAndExecuteHsBinary_DISPATCH(pGpu, pKernelGsp, pParams)
+#define kgspGetGspScratchAperture_FNPTR(pKernelGsp) pKernelGsp->__kgspGetGspScratchAperture__
+#define kgspGetGspScratchAperture(pGpu, pKernelGsp, ppAperture) kgspGetGspScratchAperture_DISPATCH(pGpu, pKernelGsp, ppAperture)
+#define kgspGetGspScratchAperture_HAL(pGpu, pKernelGsp, ppAperture) kgspGetGspScratchAperture_DISPATCH(pGpu, pKernelGsp, ppAperture)
+#define kgspReleaseGspScratchAperture_FNPTR(pKernelGsp) pKernelGsp->__kgspReleaseGspScratchAperture__
+#define kgspReleaseGspScratchAperture(pGpu, pKernelGsp, ppAperture) kgspReleaseGspScratchAperture_DISPATCH(pGpu, pKernelGsp, ppAperture)
+#define kgspReleaseGspScratchAperture_HAL(pGpu, pKernelGsp, ppAperture) kgspReleaseGspScratchAperture_DISPATCH(pGpu, pKernelGsp, ppAperture)
+#define kgspConstructApertures_FNPTR(pEngstate) pEngstate->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateConstructApertures__
+#define kgspConstructApertures(pGpu, pEngstate) kgspConstructApertures_DISPATCH(pGpu, pEngstate)
+#define kgspDestructApertures_FNPTR(pEngstate) pEngstate->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateDestructApertures__
+#define kgspDestructApertures(pGpu, pEngstate) kgspDestructApertures_DISPATCH(pGpu, pEngstate)
 #define kgspInitMissing_FNPTR(pEngstate) pEngstate->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateInitMissing__
 #define kgspInitMissing(pGpu, pEngstate) kgspInitMissing_DISPATCH(pGpu, pEngstate)
 #define kgspStatePreInitLocked_FNPTR(pEngstate) pEngstate->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateStatePreInitLocked__
@@ -842,47 +1230,53 @@ NV_STATUS __nvoc_objCreate_KernelGsp(KernelGsp**, Dynamic*, NvU32);
 #define kgspMaskDmemAddr_FNPTR(pKernelFlcn) pKernelFlcn->__nvoc_base_KernelFalcon.__kflcnMaskDmemAddr__
 #define kgspMaskDmemAddr(pGpu, pKernelFlcn, addr) kgspMaskDmemAddr_DISPATCH(pGpu, pKernelFlcn, addr)
 #define kgspMaskDmemAddr_HAL(pGpu, pKernelFlcn, addr) kgspMaskDmemAddr_DISPATCH(pGpu, pKernelFlcn, addr)
-#define kgspConfigured_FNPTR(arg_this) arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__nvoc_metadata_ptr->vtable.__kcrashcatEngineConfigured__
+#define kgspConfigured_FNPTR(arg_this) arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__nvoc_base_CrashCatEngine.__nvoc_metadata_ptr->vtable.__crashcatEngineConfigured__
 #define kgspConfigured(arg_this) kgspConfigured_DISPATCH(arg_this)
-#define kgspUnload_FNPTR(arg_this) arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__nvoc_metadata_ptr->vtable.__kcrashcatEngineUnload__
+#define kgspUnload_FNPTR(arg_this) arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__nvoc_base_CrashCatEngine.__nvoc_metadata_ptr->vtable.__crashcatEngineUnload__
 #define kgspUnload(arg_this) kgspUnload_DISPATCH(arg_this)
-#define kgspVprintf_FNPTR(arg_this) arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__nvoc_metadata_ptr->vtable.__kcrashcatEngineVprintf__
-#define kgspVprintf(arg_this, bReportStart, fmt, args) kgspVprintf_DISPATCH(arg_this, bReportStart, fmt, args)
-#define kgspPriRead_FNPTR(arg_this) arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__nvoc_metadata_ptr->vtable.__kcrashcatEnginePriRead__
+#define kgspResetLog_FNPTR(arg_this) arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__nvoc_base_CrashCatEngine.__nvoc_metadata_ptr->vtable.__crashcatEngineResetLog__
+#define kgspResetLog(arg_this) kgspResetLog_DISPATCH(arg_this)
+#define kgspVprintf_FNPTR(arg_this) arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__nvoc_base_CrashCatEngine.__nvoc_metadata_ptr->vtable.__crashcatEngineVprintf__
+#define kgspVprintf(arg_this, errorId, fmt, args) kgspVprintf_DISPATCH(arg_this, errorId, fmt, args)
+#define kgspPriRead_FNPTR(arg_this) arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__nvoc_base_CrashCatEngine.__nvoc_metadata_ptr->vtable.__crashcatEnginePriRead__
 #define kgspPriRead(arg_this, offset) kgspPriRead_DISPATCH(arg_this, offset)
-#define kgspPriWrite_FNPTR(arg_this) arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__nvoc_metadata_ptr->vtable.__kcrashcatEnginePriWrite__
+#define kgspPriWrite_FNPTR(arg_this) arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__nvoc_base_CrashCatEngine.__nvoc_metadata_ptr->vtable.__crashcatEnginePriWrite__
 #define kgspPriWrite(arg_this, offset, data) kgspPriWrite_DISPATCH(arg_this, offset, data)
-#define kgspMapBufferDescriptor_FNPTR(arg_this) arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__nvoc_metadata_ptr->vtable.__kcrashcatEngineMapBufferDescriptor__
+#define kgspMapBufferDescriptor_FNPTR(arg_this) arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__nvoc_base_CrashCatEngine.__nvoc_metadata_ptr->vtable.__crashcatEngineMapBufferDescriptor__
 #define kgspMapBufferDescriptor(arg_this, pBufDesc) kgspMapBufferDescriptor_DISPATCH(arg_this, pBufDesc)
-#define kgspUnmapBufferDescriptor_FNPTR(arg_this) arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__nvoc_metadata_ptr->vtable.__kcrashcatEngineUnmapBufferDescriptor__
+#define kgspUnmapBufferDescriptor_FNPTR(arg_this) arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__nvoc_base_CrashCatEngine.__nvoc_metadata_ptr->vtable.__crashcatEngineUnmapBufferDescriptor__
 #define kgspUnmapBufferDescriptor(arg_this, pBufDesc) kgspUnmapBufferDescriptor_DISPATCH(arg_this, pBufDesc)
-#define kgspSyncBufferDescriptor_FNPTR(arg_this) arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__nvoc_metadata_ptr->vtable.__kcrashcatEngineSyncBufferDescriptor__
+#define kgspSyncBufferDescriptor_FNPTR(arg_this) arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__nvoc_base_CrashCatEngine.__nvoc_metadata_ptr->vtable.__crashcatEngineSyncBufferDescriptor__
 #define kgspSyncBufferDescriptor(arg_this, pBufDesc, offset, size) kgspSyncBufferDescriptor_DISPATCH(arg_this, pBufDesc, offset, size)
-#define kgspReadDmem_FNPTR(arg_this) arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__nvoc_metadata_ptr->vtable.__kcrashcatEngineReadDmem__
+#define kgspReadDmem_FNPTR(arg_this) arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__kcrashcatEngineReadDmem__
 #define kgspReadDmem(arg_this, offset, size, pBuf) kgspReadDmem_DISPATCH(arg_this, offset, size, pBuf)
 #define kgspReadDmem_HAL(arg_this, offset, size, pBuf) kgspReadDmem_DISPATCH(arg_this, offset, size, pBuf)
-#define kgspGetScratchOffsets_FNPTR(arg_this) arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__nvoc_metadata_ptr->vtable.__kcrashcatEngineGetScratchOffsets__
+#define kgspGetScratchOffsets_FNPTR(arg_this) arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__kcrashcatEngineGetScratchOffsets__
 #define kgspGetScratchOffsets(arg_this, scratchGroupId) kgspGetScratchOffsets_DISPATCH(arg_this, scratchGroupId)
 #define kgspGetScratchOffsets_HAL(arg_this, scratchGroupId) kgspGetScratchOffsets_DISPATCH(arg_this, scratchGroupId)
-#define kgspGetWFL0Offset_FNPTR(arg_this) arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__nvoc_metadata_ptr->vtable.__kcrashcatEngineGetWFL0Offset__
+#define kgspGetWFL0Offset_FNPTR(arg_this) arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__kcrashcatEngineGetWFL0Offset__
 #define kgspGetWFL0Offset(arg_this) kgspGetWFL0Offset_DISPATCH(arg_this)
 #define kgspGetWFL0Offset_HAL(arg_this) kgspGetWFL0Offset_DISPATCH(arg_this)
 
 // Dispatch functions
 static inline NV_STATUS kgspConstructEngine_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, ENGDESCRIPTOR arg3) {
-    return pKernelGsp->__nvoc_metadata_ptr->vtable.__kgspConstructEngine__(pGpu, pKernelGsp, arg3);
+    return pKernelGsp->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateConstructEngine__(pGpu, staticCast(pKernelGsp, OBJENGSTATE), arg3);
 }
 
 static inline NV_STATUS kgspStateInitLocked_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    return pKernelGsp->__nvoc_metadata_ptr->vtable.__kgspStateInitLocked__(pGpu, pKernelGsp);
+    return pKernelGsp->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateStateInitLocked__(pGpu, staticCast(pKernelGsp, OBJENGSTATE));
 }
 
-static inline void kgspRegisterIntrService_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, IntrServiceRecord pRecords[179]) {
-    pKernelGsp->__nvoc_metadata_ptr->vtable.__kgspRegisterIntrService__(pGpu, pKernelGsp, pRecords);
+static inline NvU64 kgspGetWprEndMargin_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
+    return pKernelGsp->__kgspGetWprEndMargin__(pGpu, pKernelGsp);
+}
+
+static inline void kgspRegisterIntrService_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, IntrServiceRecord pRecords[320]) {
+    pKernelGsp->__nvoc_base_IntrService.__nvoc_metadata_ptr->vtable.__intrservRegisterIntrService__(pGpu, staticCast(pKernelGsp, IntrService), pRecords);
 }
 
 static inline NvU32 kgspServiceInterrupt_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, IntrServiceServiceInterruptArguments *pParams) {
-    return pKernelGsp->__nvoc_metadata_ptr->vtable.__kgspServiceInterrupt__(pGpu, pKernelGsp, pParams);
+    return pKernelGsp->__nvoc_base_IntrService.__nvoc_metadata_ptr->vtable.__intrservServiceInterrupt__(pGpu, staticCast(pKernelGsp, IntrService), pParams);
 }
 
 static inline void kgspConfigureFalcon_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
@@ -903,10 +1297,6 @@ static inline void kgspFreeBootArgs_DISPATCH(struct OBJGPU *pGpu, struct KernelG
 
 static inline void kgspProgramLibosBootArgsAddr_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
     pKernelGsp->__kgspProgramLibosBootArgsAddr__(pGpu, pKernelGsp);
-}
-
-static inline NV_STATUS kgspSetCmdQueueHead_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 queueIdx, NvU32 value) {
-    return pKernelGsp->__kgspSetCmdQueueHead__(pGpu, pKernelGsp, queueIdx, value);
 }
 
 static inline NV_STATUS kgspPrepareForBootstrap_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspBootMode bootMode) {
@@ -937,12 +1327,32 @@ static inline const BINDATA_ARCHIVE * kgspGetBinArchiveConcatenatedFMC_DISPATCH(
     return pKernelGsp->__kgspGetBinArchiveConcatenatedFMC__(pKernelGsp);
 }
 
+static inline const BINDATA_ARCHIVE * kgspGetBinArchiveConcatenatedFMCDescSpdmLite_DISPATCH(struct KernelGsp *pKernelGsp) {
+    return pKernelGsp->__kgspGetBinArchiveConcatenatedFMCDescSpdmLite__(pKernelGsp);
+}
+
+static inline const BINDATA_ARCHIVE * kgspGetBinArchiveConcatenatedFMCSpdmLite_DISPATCH(struct KernelGsp *pKernelGsp) {
+    return pKernelGsp->__kgspGetBinArchiveConcatenatedFMCSpdmLite__(pKernelGsp);
+}
+
+static inline const BINDATA_ARCHIVE * kgspGetBinArchiveConcatenatedFMCDescTdisp_DISPATCH(struct KernelGsp *pKernelGsp) {
+    return pKernelGsp->__kgspGetBinArchiveConcatenatedFMCDescTdisp__(pKernelGsp);
+}
+
+static inline const BINDATA_ARCHIVE * kgspGetBinArchiveConcatenatedFMCTdisp_DISPATCH(struct KernelGsp *pKernelGsp) {
+    return pKernelGsp->__kgspGetBinArchiveConcatenatedFMCTdisp__(pKernelGsp);
+}
+
 static inline const BINDATA_ARCHIVE * kgspGetBinArchiveGspRmFmcGfwDebugSigned_DISPATCH(struct KernelGsp *pKernelGsp) {
     return pKernelGsp->__kgspGetBinArchiveGspRmFmcGfwDebugSigned__(pKernelGsp);
 }
 
 static inline const BINDATA_ARCHIVE * kgspGetBinArchiveGspRmFmcGfwProdSigned_DISPATCH(struct KernelGsp *pKernelGsp) {
     return pKernelGsp->__kgspGetBinArchiveGspRmFmcGfwProdSigned__(pKernelGsp);
+}
+
+static inline const BINDATA_ARCHIVE * kgspGetBinArchiveGspRmFmcTdispGfwProdSigned_DISPATCH(struct KernelGsp *pKernelGsp) {
+    return pKernelGsp->__kgspGetBinArchiveGspRmFmcTdispGfwProdSigned__(pKernelGsp);
 }
 
 static inline const BINDATA_ARCHIVE * kgspGetBinArchiveGspRmCcFmcGfwProdSigned_DISPATCH(struct KernelGsp *pKernelGsp) {
@@ -953,12 +1363,8 @@ static inline NV_STATUS kgspPopulateWprMeta_DISPATCH(struct OBJGPU *pGpu, struct
     return pKernelGsp->__kgspPopulateWprMeta__(pGpu, pKernelGsp, pGspFw);
 }
 
-static inline NvU32 kgspGetNonWprHeapSize_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    return pKernelGsp->__kgspGetNonWprHeapSize__(pGpu, pKernelGsp);
-}
-
-static inline NV_STATUS kgspExecuteSequencerCommand_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 opCode, NvU32 *pPayLoad, NvU32 payloadSize) {
-    return pKernelGsp->__kgspExecuteSequencerCommand__(pGpu, pKernelGsp, opCode, pPayLoad, payloadSize);
+static inline NvU32 kgspGetNonWprHeapSizePortionForGsp_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
+    return pKernelGsp->__kgspGetNonWprHeapSizePortionForGsp__(pGpu, pKernelGsp);
 }
 
 static inline NvU32 kgspReadUcodeFuseVersion_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 ucodeId) {
@@ -973,12 +1379,36 @@ static inline NvBool kgspHealthCheck_DISPATCH(struct OBJGPU *pGpu, struct Kernel
     return pKernelGsp->__kgspHealthCheck__(pGpu, pKernelGsp);
 }
 
+static inline void kgspDumpMailbox_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, PRB_ENCODER *pTimeoutReport) {
+    pKernelGsp->__kgspDumpMailbox__(pGpu, pKernelGsp, pTimeoutReport);
+}
+
+static inline NV_STATUS kgspEncodeMailboxRegisters_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, PRB_ENCODER *pPrbEnc, const PRB_FIELD_DESC *pMailboxField) {
+    return pKernelGsp->__kgspEncodeMailboxRegisters__(pGpu, pKernelGsp, pPrbEnc, pMailboxField);
+}
+
+static inline NvU32 kgspReadMailbox_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 idx) {
+    return pKernelGsp->__kgspReadMailbox__(pGpu, pKernelGsp, idx);
+}
+
 static inline NvU32 kgspService_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
     return pKernelGsp->__kgspService__(pGpu, pKernelGsp);
 }
 
+static inline NvBool kgspCheckGspPoisonError_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 intrStatus) {
+    return pKernelGsp->__kgspCheckGspPoisonError__(pGpu, pKernelGsp, intrStatus);
+}
+
 static inline void kgspServiceFatalHwError_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 intrStatus) {
     pKernelGsp->__kgspServiceFatalHwError__(pGpu, pKernelGsp, intrStatus);
+}
+
+static inline NvBool kgspEccIsErrorPending_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 intrStatus) {
+    return pKernelGsp->__kgspEccIsErrorPending__(pGpu, pKernelGsp, intrStatus);
+}
+
+static inline NV_STATUS kgspCheckGpuContainmentError_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 *pContainmentCode) {
+    return pKernelGsp->__kgspCheckGpuContainmentError__(pGpu, pKernelGsp, pContainmentCode);
 }
 
 static inline void kgspEccServiceEvent_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
@@ -989,6 +1419,10 @@ static inline void kgspEccServiceUncorrError_DISPATCH(struct OBJGPU *pGpu, struc
     pKernelGsp->__kgspEccServiceUncorrError__(pGpu, pKernelGsp);
 }
 
+static inline void kgspEccServiceUncorrErrorIndex_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 errorIdx) {
+    pKernelGsp->__kgspEccServiceUncorrErrorIndex__(pGpu, pKernelGsp, errorIdx);
+}
+
 static inline NvBool kgspIsWpr2Up_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
     return pKernelGsp->__kgspIsWpr2Up__(pGpu, pKernelGsp);
 }
@@ -997,24 +1431,24 @@ static inline NvU32 kgspGetFrtsSize_DISPATCH(struct OBJGPU *pGpu, struct KernelG
     return pKernelGsp->__kgspGetFrtsSize__(pGpu, pKernelGsp);
 }
 
+static inline NV_STATUS kgspPrepareScrubberImageIfNeeded_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
+    return pKernelGsp->__kgspPrepareScrubberImageIfNeeded__(pGpu, pKernelGsp);
+}
+
+static inline NV_STATUS kgspCopyBar0Radix3Buf_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, const void *pRadix3SysMem, NvU64 size) {
+    return pKernelGsp->__kgspCopyBar0Radix3Buf__(pGpu, pKernelGsp, pRadix3SysMem, size);
+}
+
+static inline NV_STATUS kgspCopyFmodelBootloaderToFb_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
+    return pKernelGsp->__kgspCopyFmodelBootloaderToFb__(pGpu, pKernelGsp);
+}
+
+static inline void kgspPopulateSrRegionsInfo_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
+    pKernelGsp->__kgspPopulateSrRegionsInfo__(pGpu, pKernelGsp);
+}
+
 static inline NvU64 kgspGetPrescrubbedTopFbSize_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
     return pKernelGsp->__kgspGetPrescrubbedTopFbSize__(pGpu, pKernelGsp);
-}
-
-static inline NV_STATUS kgspExtractVbiosFromRom_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspVbiosImg **ppVbiosImg) {
-    return pKernelGsp->__kgspExtractVbiosFromRom__(pGpu, pKernelGsp, ppVbiosImg);
-}
-
-static inline NV_STATUS kgspPrepareForFwsecFrts_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspFlcnUcode *pFwsecUcode, const NvU64 frtsOffset, KernelGspPreparedFwsecCmd *preparedCmd) {
-    return pKernelGsp->__kgspPrepareForFwsecFrts__(pGpu, pKernelGsp, pFwsecUcode, frtsOffset, preparedCmd);
-}
-
-static inline NV_STATUS kgspPrepareForFwsecSb_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspFlcnUcode *pFwsecUcode, KernelGspPreparedFwsecCmd *preparedCmd) {
-    return pKernelGsp->__kgspPrepareForFwsecSb__(pGpu, pKernelGsp, pFwsecUcode, preparedCmd);
-}
-
-static inline NV_STATUS kgspExecuteFwsec_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspPreparedFwsecCmd *preparedCmd) {
-    return pKernelGsp->__kgspExecuteFwsec__(pGpu, pKernelGsp, preparedCmd);
 }
 
 static inline NV_STATUS kgspIsScrubberImageSupported_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
@@ -1037,8 +1471,8 @@ static inline NV_STATUS kgspExecuteHsFalcon_DISPATCH(struct OBJGPU *pGpu, struct
     return pKernelGsp->__kgspExecuteHsFalcon__(pGpu, pKernelGsp, pFlcnUcode, pKernelFlcn, pMailbox0, pMailbox1);
 }
 
-static inline NV_STATUS kgspWaitForProcessorSuspend_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    return pKernelGsp->__kgspWaitForProcessorSuspend__(pGpu, pKernelGsp);
+static inline NV_STATUS kgspWaitForProcessorSuspend_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvBool bProcessRpcs) {
+    return pKernelGsp->__kgspWaitForProcessorSuspend__(pGpu, pKernelGsp, bProcessRpcs);
 }
 
 static inline NV_STATUS kgspPrepareSuspendResumeData_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
@@ -1069,6 +1503,10 @@ static inline NvU64 kgspGetMinWprHeapSizeMB_DISPATCH(struct OBJGPU *pGpu, struct
     return pKernelGsp->__kgspGetMinWprHeapSizeMB__(pGpu, pKernelGsp);
 }
 
+static inline NvU64 kgspGetLibos3BaremetalMinWprHeapSizeMB_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
+    return pKernelGsp->__kgspGetLibos3BaremetalMinWprHeapSizeMB__(pGpu, pKernelGsp);
+}
+
 static inline NvU64 kgspGetMaxWprHeapSizeMB_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
     return pKernelGsp->__kgspGetMaxWprHeapSizeMB__(pGpu, pKernelGsp);
 }
@@ -1077,8 +1515,8 @@ static inline NvU32 kgspGetFwHeapParamOsCarveoutSize_DISPATCH(struct OBJGPU *pGp
     return pKernelGsp->__kgspGetFwHeapParamOsCarveoutSize__(pGpu, pKernelGsp);
 }
 
-static inline NV_STATUS kgspInitVgpuPartitionLogging_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 gfid, NvU64 initTaskLogBUffOffset, NvU64 initTaskLogBUffSize, NvU64 vgpuTaskLogBUffOffset, NvU64 vgpuTaskLogBuffSize, NvU64 kernelLogBuffOffset, NvU64 kernelLogBuffSize, NvBool *pPreserveLogBufferFull) {
-    return pKernelGsp->__kgspInitVgpuPartitionLogging__(pGpu, pKernelGsp, gfid, initTaskLogBUffOffset, initTaskLogBUffSize, vgpuTaskLogBUffOffset, vgpuTaskLogBuffSize, kernelLogBuffOffset, kernelLogBuffSize, pPreserveLogBufferFull);
+static inline NV_STATUS kgspInitVgpuPartitionLogging_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 gfid, NvU64 initTaskLogBUffOffset, NvU64 initTaskLogBUffSize, NvU64 vgpuTaskLogBUffOffset, NvU64 vgpuTaskLogBuffSize, NvU64 kernelLogBuffOffset, NvU64 kernelLogBuffSize) {
+    return pKernelGsp->__kgspInitVgpuPartitionLogging__(pGpu, pKernelGsp, gfid, initTaskLogBUffOffset, initTaskLogBUffSize, vgpuTaskLogBUffOffset, vgpuTaskLogBuffSize, kernelLogBuffOffset, kernelLogBuffSize);
 }
 
 static inline NV_STATUS kgspPreserveVgpuPartitionLogging_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 gfid) {
@@ -1093,8 +1531,20 @@ static inline kgspLibosVersion kgspGetLibosVersion_DISPATCH(struct KernelGsp *pK
     return pKernelGsp->__kgspGetLibosVersion__(pKernelGsp);
 }
 
+static inline NvU64 kgspVgpuFwHeapSize_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
+    return pKernelGsp->__kgspVgpuFwHeapSize__(pGpu, pKernelGsp);
+}
+
+static inline NvU64 kgspVgpuNumVgpuPartitions_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
+    return pKernelGsp->__kgspVgpuNumVgpuPartitions__(pGpu, pKernelGsp);
+}
+
 static inline const char * kgspGetSignatureSectionNamePrefix_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
     return pKernelGsp->__kgspGetSignatureSectionNamePrefix__(pGpu, pKernelGsp);
+}
+
+static inline const char * kgspGetTdispSignatureSectionNamePrefix_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
+    return pKernelGsp->__kgspGetTdispSignatureSectionNamePrefix__(pGpu, pKernelGsp);
 }
 
 static inline NV_STATUS kgspSetupGspFmcArgs_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspBootMode bootMode) {
@@ -1117,885 +1567,675 @@ static inline NV_STATUS kgspCheckGspRmCcCleanup_DISPATCH(struct OBJGPU *pGpu, st
     return pKernelGsp->__kgspCheckGspRmCcCleanup__(pGpu, pKernelGsp);
 }
 
+static inline NV_STATUS kgspExecuteCoreResume_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
+    return pKernelGsp->__kgspExecuteCoreResume__(pGpu, pKernelGsp);
+}
+
+static inline NV_STATUS kgspLoadAndExecuteGenericBootloader_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, GspLoadExecGenericBootloaderParams *pParams) {
+    return pKernelGsp->__kgspLoadAndExecuteGenericBootloader__(pGpu, pKernelGsp, pParams);
+}
+
+static inline NV_STATUS kgspLoadAndExecuteHsBinary_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, GspLoadExecHsBinaryParams *pParams) {
+    return pKernelGsp->__kgspLoadAndExecuteHsBinary__(pGpu, pKernelGsp, pParams);
+}
+
+static inline NV_STATUS kgspGetGspScratchAperture_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, struct IoAperture **ppAperture) {
+    return pKernelGsp->__kgspGetGspScratchAperture__(pGpu, pKernelGsp, ppAperture);
+}
+
+static inline void kgspReleaseGspScratchAperture_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, struct IoAperture **ppAperture) {
+    pKernelGsp->__kgspReleaseGspScratchAperture__(pGpu, pKernelGsp, ppAperture);
+}
+
+static inline NV_STATUS kgspConstructApertures_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pEngstate) {
+    return pEngstate->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateConstructApertures__(pGpu, staticCast(pEngstate, OBJENGSTATE));
+}
+
+static inline void kgspDestructApertures_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pEngstate) {
+    pEngstate->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateDestructApertures__(pGpu, staticCast(pEngstate, OBJENGSTATE));
+}
+
 static inline void kgspInitMissing_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pEngstate) {
-    pEngstate->__nvoc_metadata_ptr->vtable.__kgspInitMissing__(pGpu, pEngstate);
+    pEngstate->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateInitMissing__(pGpu, staticCast(pEngstate, OBJENGSTATE));
 }
 
 static inline NV_STATUS kgspStatePreInitLocked_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pEngstate) {
-    return pEngstate->__nvoc_metadata_ptr->vtable.__kgspStatePreInitLocked__(pGpu, pEngstate);
+    return pEngstate->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateStatePreInitLocked__(pGpu, staticCast(pEngstate, OBJENGSTATE));
 }
 
 static inline NV_STATUS kgspStatePreInitUnlocked_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pEngstate) {
-    return pEngstate->__nvoc_metadata_ptr->vtable.__kgspStatePreInitUnlocked__(pGpu, pEngstate);
+    return pEngstate->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateStatePreInitUnlocked__(pGpu, staticCast(pEngstate, OBJENGSTATE));
 }
 
 static inline NV_STATUS kgspStateInitUnlocked_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pEngstate) {
-    return pEngstate->__nvoc_metadata_ptr->vtable.__kgspStateInitUnlocked__(pGpu, pEngstate);
+    return pEngstate->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateStateInitUnlocked__(pGpu, staticCast(pEngstate, OBJENGSTATE));
 }
 
 static inline NV_STATUS kgspStatePreLoad_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pEngstate, NvU32 arg3) {
-    return pEngstate->__nvoc_metadata_ptr->vtable.__kgspStatePreLoad__(pGpu, pEngstate, arg3);
+    return pEngstate->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateStatePreLoad__(pGpu, staticCast(pEngstate, OBJENGSTATE), arg3);
 }
 
 static inline NV_STATUS kgspStateLoad_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pEngstate, NvU32 arg3) {
-    return pEngstate->__nvoc_metadata_ptr->vtable.__kgspStateLoad__(pGpu, pEngstate, arg3);
+    return pEngstate->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateStateLoad__(pGpu, staticCast(pEngstate, OBJENGSTATE), arg3);
 }
 
 static inline NV_STATUS kgspStatePostLoad_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pEngstate, NvU32 arg3) {
-    return pEngstate->__nvoc_metadata_ptr->vtable.__kgspStatePostLoad__(pGpu, pEngstate, arg3);
+    return pEngstate->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateStatePostLoad__(pGpu, staticCast(pEngstate, OBJENGSTATE), arg3);
 }
 
 static inline NV_STATUS kgspStatePreUnload_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pEngstate, NvU32 arg3) {
-    return pEngstate->__nvoc_metadata_ptr->vtable.__kgspStatePreUnload__(pGpu, pEngstate, arg3);
+    return pEngstate->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateStatePreUnload__(pGpu, staticCast(pEngstate, OBJENGSTATE), arg3);
 }
 
 static inline NV_STATUS kgspStateUnload_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pEngstate, NvU32 arg3) {
-    return pEngstate->__nvoc_metadata_ptr->vtable.__kgspStateUnload__(pGpu, pEngstate, arg3);
+    return pEngstate->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateStateUnload__(pGpu, staticCast(pEngstate, OBJENGSTATE), arg3);
 }
 
 static inline NV_STATUS kgspStatePostUnload_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pEngstate, NvU32 arg3) {
-    return pEngstate->__nvoc_metadata_ptr->vtable.__kgspStatePostUnload__(pGpu, pEngstate, arg3);
+    return pEngstate->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateStatePostUnload__(pGpu, staticCast(pEngstate, OBJENGSTATE), arg3);
 }
 
 static inline void kgspStateDestroy_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pEngstate) {
-    pEngstate->__nvoc_metadata_ptr->vtable.__kgspStateDestroy__(pGpu, pEngstate);
+    pEngstate->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateStateDestroy__(pGpu, staticCast(pEngstate, OBJENGSTATE));
 }
 
 static inline NvBool kgspIsPresent_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pEngstate) {
-    return pEngstate->__nvoc_metadata_ptr->vtable.__kgspIsPresent__(pGpu, pEngstate);
+    return pEngstate->__nvoc_base_OBJENGSTATE.__nvoc_metadata_ptr->vtable.__engstateIsPresent__(pGpu, staticCast(pEngstate, OBJENGSTATE));
 }
 
 static inline NvBool kgspClearInterrupt_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pIntrService, IntrServiceClearInterruptArguments *pParams) {
-    return pIntrService->__nvoc_metadata_ptr->vtable.__kgspClearInterrupt__(pGpu, pIntrService, pParams);
+    return pIntrService->__nvoc_base_IntrService.__nvoc_metadata_ptr->vtable.__intrservClearInterrupt__(pGpu, staticCast(pIntrService, IntrService), pParams);
 }
 
 static inline NV_STATUS kgspServiceNotificationInterrupt_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pIntrService, IntrServiceServiceNotificationInterruptArguments *pParams) {
-    return pIntrService->__nvoc_metadata_ptr->vtable.__kgspServiceNotificationInterrupt__(pGpu, pIntrService, pParams);
+    return pIntrService->__nvoc_base_IntrService.__nvoc_metadata_ptr->vtable.__intrservServiceNotificationInterrupt__(pGpu, staticCast(pIntrService, IntrService), pParams);
 }
 
 static inline NvU32 kgspRegRead_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelFlcn, NvU32 offset) {
-    return pKernelFlcn->__kgspRegRead__(pGpu, pKernelFlcn, offset);
+    return pKernelFlcn->__nvoc_base_KernelFalcon.__kflcnRegRead__(pGpu, staticCast(pKernelFlcn, KernelFalcon), offset);
 }
 
 static inline void kgspRegWrite_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelFlcn, NvU32 offset, NvU32 data) {
-    pKernelFlcn->__kgspRegWrite__(pGpu, pKernelFlcn, offset, data);
+    pKernelFlcn->__nvoc_base_KernelFalcon.__kflcnRegWrite__(pGpu, staticCast(pKernelFlcn, KernelFalcon), offset, data);
 }
 
 static inline NvU32 kgspMaskDmemAddr_DISPATCH(struct OBJGPU *pGpu, struct KernelGsp *pKernelFlcn, NvU32 addr) {
-    return pKernelFlcn->__kgspMaskDmemAddr__(pGpu, pKernelFlcn, addr);
+    return pKernelFlcn->__nvoc_base_KernelFalcon.__kflcnMaskDmemAddr__(pGpu, staticCast(pKernelFlcn, KernelFalcon), addr);
 }
 
 static inline NvBool kgspConfigured_DISPATCH(struct KernelGsp *arg_this) {
-    return arg_this->__nvoc_metadata_ptr->vtable.__kgspConfigured__(arg_this);
+    return arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__nvoc_base_CrashCatEngine.__nvoc_metadata_ptr->vtable.__crashcatEngineConfigured__(staticCast(arg_this, CrashCatEngine));
 }
 
 static inline void kgspUnload_DISPATCH(struct KernelGsp *arg_this) {
-    arg_this->__nvoc_metadata_ptr->vtable.__kgspUnload__(arg_this);
+    arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__nvoc_base_CrashCatEngine.__nvoc_metadata_ptr->vtable.__crashcatEngineUnload__(staticCast(arg_this, CrashCatEngine));
 }
 
-static inline void kgspVprintf_DISPATCH(struct KernelGsp *arg_this, NvBool bReportStart, const char *fmt, va_list args) {
-    arg_this->__nvoc_metadata_ptr->vtable.__kgspVprintf__(arg_this, bReportStart, fmt, args);
+static inline void kgspResetLog_DISPATCH(struct KernelGsp *arg_this) {
+    arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__nvoc_base_CrashCatEngine.__nvoc_metadata_ptr->vtable.__crashcatEngineResetLog__(staticCast(arg_this, CrashCatEngine));
+}
+
+static inline void kgspVprintf_DISPATCH(struct KernelGsp *arg_this, NvU64 errorId, const char *fmt, va_list args) {
+    arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__nvoc_base_CrashCatEngine.__nvoc_metadata_ptr->vtable.__crashcatEngineVprintf__(staticCast(arg_this, CrashCatEngine), errorId, fmt, args);
 }
 
 static inline NvU32 kgspPriRead_DISPATCH(struct KernelGsp *arg_this, NvU32 offset) {
-    return arg_this->__nvoc_metadata_ptr->vtable.__kgspPriRead__(arg_this, offset);
+    return arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__nvoc_base_CrashCatEngine.__nvoc_metadata_ptr->vtable.__crashcatEnginePriRead__(staticCast(arg_this, CrashCatEngine), offset);
 }
 
 static inline void kgspPriWrite_DISPATCH(struct KernelGsp *arg_this, NvU32 offset, NvU32 data) {
-    arg_this->__nvoc_metadata_ptr->vtable.__kgspPriWrite__(arg_this, offset, data);
+    arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__nvoc_base_CrashCatEngine.__nvoc_metadata_ptr->vtable.__crashcatEnginePriWrite__(staticCast(arg_this, CrashCatEngine), offset, data);
 }
 
 static inline void * kgspMapBufferDescriptor_DISPATCH(struct KernelGsp *arg_this, CrashCatBufferDescriptor *pBufDesc) {
-    return arg_this->__nvoc_metadata_ptr->vtable.__kgspMapBufferDescriptor__(arg_this, pBufDesc);
+    return arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__nvoc_base_CrashCatEngine.__nvoc_metadata_ptr->vtable.__crashcatEngineMapBufferDescriptor__(staticCast(arg_this, CrashCatEngine), pBufDesc);
 }
 
 static inline void kgspUnmapBufferDescriptor_DISPATCH(struct KernelGsp *arg_this, CrashCatBufferDescriptor *pBufDesc) {
-    arg_this->__nvoc_metadata_ptr->vtable.__kgspUnmapBufferDescriptor__(arg_this, pBufDesc);
+    arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__nvoc_base_CrashCatEngine.__nvoc_metadata_ptr->vtable.__crashcatEngineUnmapBufferDescriptor__(staticCast(arg_this, CrashCatEngine), pBufDesc);
 }
 
 static inline void kgspSyncBufferDescriptor_DISPATCH(struct KernelGsp *arg_this, CrashCatBufferDescriptor *pBufDesc, NvU32 offset, NvU32 size) {
-    arg_this->__nvoc_metadata_ptr->vtable.__kgspSyncBufferDescriptor__(arg_this, pBufDesc, offset, size);
+    arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__nvoc_base_CrashCatEngine.__nvoc_metadata_ptr->vtable.__crashcatEngineSyncBufferDescriptor__(staticCast(arg_this, CrashCatEngine), pBufDesc, offset, size);
 }
 
 static inline void kgspReadDmem_DISPATCH(struct KernelGsp *arg_this, NvU32 offset, NvU32 size, void *pBuf) {
-    arg_this->__nvoc_metadata_ptr->vtable.__kgspReadDmem__(arg_this, offset, size, pBuf);
+    arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__kcrashcatEngineReadDmem__(staticCast(arg_this, KernelCrashCatEngine), offset, size, pBuf);
 }
 
 static inline const NvU32 * kgspGetScratchOffsets_DISPATCH(struct KernelGsp *arg_this, NV_CRASHCAT_SCRATCH_GROUP_ID scratchGroupId) {
-    return arg_this->__nvoc_metadata_ptr->vtable.__kgspGetScratchOffsets__(arg_this, scratchGroupId);
+    return arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__kcrashcatEngineGetScratchOffsets__(staticCast(arg_this, KernelCrashCatEngine), scratchGroupId);
 }
 
 static inline NvU32 kgspGetWFL0Offset_DISPATCH(struct KernelGsp *arg_this) {
-    return arg_this->__nvoc_metadata_ptr->vtable.__kgspGetWFL0Offset__(arg_this);
+    return arg_this->__nvoc_base_KernelFalcon.__nvoc_base_KernelCrashCatEngine.__kcrashcatEngineGetWFL0Offset__(staticCast(arg_this, KernelCrashCatEngine));
 }
 
+// Virtual method declarations and/or inline definitions
 NV_STATUS kgspConstructEngine_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, ENGDESCRIPTOR arg3);
 
 NV_STATUS kgspStateInitLocked_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
-void kgspRegisterIntrService_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, IntrServiceRecord pRecords[179]);
+void kgspRegisterIntrService_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, IntrServiceRecord pRecords[320]);
 
 NvU32 kgspServiceInterrupt_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, IntrServiceServiceInterruptArguments *pParams);
+
+// Exported method declarations and/or inline definitions
+// HAL method declarations without bodies
+NvU64 kgspGetWprEndMargin_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
+
+NvU64 kgspGetWprEndMargin_GH100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
 void kgspConfigureFalcon_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
 void kgspConfigureFalcon_GA102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
-static inline void kgspConfigureFalcon_f2d351(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_PRECOMP(0);
-}
-
 NvBool kgspIsDebugModeEnabled_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
 NvBool kgspIsDebugModeEnabled_GA100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
-static inline NvBool kgspIsDebugModeEnabled_86b752(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_FALSE);
-}
+NvBool kgspIsDebugModeEnabled_GB100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
 NV_STATUS kgspAllocBootArgs_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
 NV_STATUS kgspAllocBootArgs_GH100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
-static inline NV_STATUS kgspAllocBootArgs_5baef9(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
-}
-
 void kgspFreeBootArgs_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
 void kgspFreeBootArgs_GH100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
-static inline void kgspFreeBootArgs_f2d351(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_PRECOMP(0);
-}
-
 void kgspProgramLibosBootArgsAddr_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
-
-static inline void kgspProgramLibosBootArgsAddr_f2d351(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_PRECOMP(0);
-}
-
-NV_STATUS kgspSetCmdQueueHead_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 queueIdx, NvU32 value);
-
-static inline NV_STATUS kgspSetCmdQueueHead_5baef9(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 queueIdx, NvU32 value) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
-}
 
 NV_STATUS kgspPrepareForBootstrap_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspBootMode bootMode);
 
 NV_STATUS kgspPrepareForBootstrap_GH100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspBootMode bootMode);
 
-static inline NV_STATUS kgspPrepareForBootstrap_5baef9(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspBootMode bootMode) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
-}
-
 NV_STATUS kgspBootstrap_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspBootMode bootMode);
 
 NV_STATUS kgspBootstrap_GH100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspBootMode bootMode);
-
-static inline NV_STATUS kgspBootstrap_5baef9(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspBootMode bootMode) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
-}
 
 NV_STATUS kgspTeardown_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspUnloadMode unloadMode);
 
 NV_STATUS kgspTeardown_GH100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspUnloadMode unloadMode);
 
-static inline NV_STATUS kgspTeardown_5baef9(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspUnloadMode unloadMode) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
-}
+void kgspGetGspRmBootUcodeStorage_GH100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, BINDATA_STORAGE **ppBinStorageImage, BINDATA_STORAGE **ppBinStorageDesc);
 
 void kgspGetGspRmBootUcodeStorage_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, BINDATA_STORAGE **ppBinStorageImage, BINDATA_STORAGE **ppBinStorageDesc);
 
 void kgspGetGspRmBootUcodeStorage_GA102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, BINDATA_STORAGE **ppBinStorageImage, BINDATA_STORAGE **ppBinStorageDesc);
 
-void kgspGetGspRmBootUcodeStorage_GH100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, BINDATA_STORAGE **ppBinStorageImage, BINDATA_STORAGE **ppBinStorageDesc);
-
 void kgspGetGspRmBootUcodeStorage_GB100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, BINDATA_STORAGE **ppBinStorageImage, BINDATA_STORAGE **ppBinStorageDesc);
 
-static inline void kgspGetGspRmBootUcodeStorage_f2d351(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, BINDATA_STORAGE **ppBinStorageImage, BINDATA_STORAGE **ppBinStorageDesc) {
-    NV_ASSERT_PRECOMP(0);
-}
+const BINDATA_ARCHIVE * kgspGetBinArchiveGspRmBoot_GA100(struct KernelGsp *pKernelGsp);
 
-const BINDATA_ARCHIVE *kgspGetBinArchiveGspRmBoot_TU102(struct KernelGsp *pKernelGsp);
+const BINDATA_ARCHIVE * kgspGetBinArchiveGspRmBoot_GH100(struct KernelGsp *pKernelGsp);
 
-const BINDATA_ARCHIVE *kgspGetBinArchiveGspRmBoot_GA100(struct KernelGsp *pKernelGsp);
+const BINDATA_ARCHIVE * kgspGetBinArchiveGspRmBoot_GB10B(struct KernelGsp *pKernelGsp);
 
-const BINDATA_ARCHIVE *kgspGetBinArchiveGspRmBoot_GA102(struct KernelGsp *pKernelGsp);
+const BINDATA_ARCHIVE * kgspGetBinArchiveGspRmBoot_GB20B(struct KernelGsp *pKernelGsp);
 
-const BINDATA_ARCHIVE *kgspGetBinArchiveGspRmBoot_GH100(struct KernelGsp *pKernelGsp);
+const BINDATA_ARCHIVE * kgspGetBinArchiveGspRmBoot_GR100(struct KernelGsp *pKernelGsp);
 
-const BINDATA_ARCHIVE *kgspGetBinArchiveGspRmBoot_AD102(struct KernelGsp *pKernelGsp);
+const BINDATA_ARCHIVE * kgspGetBinArchiveGspRmBoot_TU102(struct KernelGsp *pKernelGsp);
 
-const BINDATA_ARCHIVE *kgspGetBinArchiveGspRmBoot_GB100(struct KernelGsp *pKernelGsp);
+const BINDATA_ARCHIVE * kgspGetBinArchiveGspRmBoot_GA102(struct KernelGsp *pKernelGsp);
 
-const BINDATA_ARCHIVE *kgspGetBinArchiveGspRmBoot_GB202(struct KernelGsp *pKernelGsp);
+const BINDATA_ARCHIVE * kgspGetBinArchiveGspRmBoot_AD102(struct KernelGsp *pKernelGsp);
 
-static inline const BINDATA_ARCHIVE *kgspGetBinArchiveGspRmBoot_80f438(struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, ((void *)0));
-}
+const BINDATA_ARCHIVE * kgspGetBinArchiveGspRmBoot_GB202(struct KernelGsp *pKernelGsp);
 
-const BINDATA_ARCHIVE *kgspGetBinArchiveConcatenatedFMCDesc_GH100(struct KernelGsp *pKernelGsp);
+const BINDATA_ARCHIVE * kgspGetBinArchiveGspRmBoot_GB100(struct KernelGsp *pKernelGsp);
 
-const BINDATA_ARCHIVE *kgspGetBinArchiveConcatenatedFMCDesc_GB100(struct KernelGsp *pKernelGsp);
+const BINDATA_ARCHIVE * kgspGetBinArchiveConcatenatedFMCDesc_GH100(struct KernelGsp *pKernelGsp);
 
-static inline const BINDATA_ARCHIVE *kgspGetBinArchiveConcatenatedFMCDesc_80f438(struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, ((void *)0));
-}
+const BINDATA_ARCHIVE * kgspGetBinArchiveConcatenatedFMCDesc_GR100(struct KernelGsp *pKernelGsp);
 
-const BINDATA_ARCHIVE *kgspGetBinArchiveConcatenatedFMC_GH100(struct KernelGsp *pKernelGsp);
+const BINDATA_ARCHIVE * kgspGetBinArchiveConcatenatedFMCDesc_GB202(struct KernelGsp *pKernelGsp);
 
-const BINDATA_ARCHIVE *kgspGetBinArchiveConcatenatedFMC_GB100(struct KernelGsp *pKernelGsp);
+const BINDATA_ARCHIVE * kgspGetBinArchiveConcatenatedFMCDesc_GB100(struct KernelGsp *pKernelGsp);
 
-static inline const BINDATA_ARCHIVE *kgspGetBinArchiveConcatenatedFMC_80f438(struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, ((void *)0));
-}
+const BINDATA_ARCHIVE * kgspGetBinArchiveConcatenatedFMC_GH100(struct KernelGsp *pKernelGsp);
 
-const BINDATA_ARCHIVE *kgspGetBinArchiveGspRmFmcGfwDebugSigned_GH100(struct KernelGsp *pKernelGsp);
+const BINDATA_ARCHIVE * kgspGetBinArchiveConcatenatedFMC_GR100(struct KernelGsp *pKernelGsp);
 
-const BINDATA_ARCHIVE *kgspGetBinArchiveGspRmFmcGfwDebugSigned_GB100(struct KernelGsp *pKernelGsp);
+const BINDATA_ARCHIVE * kgspGetBinArchiveConcatenatedFMC_GB202(struct KernelGsp *pKernelGsp);
 
-const BINDATA_ARCHIVE *kgspGetBinArchiveGspRmFmcGfwDebugSigned_GB202(struct KernelGsp *pKernelGsp);
+const BINDATA_ARCHIVE * kgspGetBinArchiveConcatenatedFMC_GB100(struct KernelGsp *pKernelGsp);
 
-static inline const BINDATA_ARCHIVE *kgspGetBinArchiveGspRmFmcGfwDebugSigned_80f438(struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, ((void *)0));
-}
+const BINDATA_ARCHIVE * kgspGetBinArchiveConcatenatedFMCDescTdisp_GR100(struct KernelGsp *pKernelGsp);
 
-const BINDATA_ARCHIVE *kgspGetBinArchiveGspRmFmcGfwProdSigned_GH100(struct KernelGsp *pKernelGsp);
+const BINDATA_ARCHIVE * kgspGetBinArchiveConcatenatedFMCTdisp_GR100(struct KernelGsp *pKernelGsp);
 
-const BINDATA_ARCHIVE *kgspGetBinArchiveGspRmFmcGfwProdSigned_GB100(struct KernelGsp *pKernelGsp);
+const BINDATA_ARCHIVE * kgspGetBinArchiveGspRmFmcGfwDebugSigned_GH100(struct KernelGsp *pKernelGsp);
 
-const BINDATA_ARCHIVE *kgspGetBinArchiveGspRmFmcGfwProdSigned_GB202(struct KernelGsp *pKernelGsp);
+const BINDATA_ARCHIVE * kgspGetBinArchiveGspRmFmcGfwDebugSigned_GB10B(struct KernelGsp *pKernelGsp);
 
-static inline const BINDATA_ARCHIVE *kgspGetBinArchiveGspRmFmcGfwProdSigned_80f438(struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, ((void *)0));
-}
+const BINDATA_ARCHIVE * kgspGetBinArchiveGspRmFmcGfwDebugSigned_GB20B(struct KernelGsp *pKernelGsp);
 
-const BINDATA_ARCHIVE *kgspGetBinArchiveGspRmCcFmcGfwProdSigned_GH100(struct KernelGsp *pKernelGsp);
+const BINDATA_ARCHIVE * kgspGetBinArchiveGspRmFmcGfwDebugSigned_GR100(struct KernelGsp *pKernelGsp);
 
-const BINDATA_ARCHIVE *kgspGetBinArchiveGspRmCcFmcGfwProdSigned_GB100(struct KernelGsp *pKernelGsp);
+const BINDATA_ARCHIVE * kgspGetBinArchiveGspRmFmcGfwDebugSigned_GB202(struct KernelGsp *pKernelGsp);
 
-static inline const BINDATA_ARCHIVE *kgspGetBinArchiveGspRmCcFmcGfwProdSigned_80f438(struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, ((void *)0));
-}
+const BINDATA_ARCHIVE * kgspGetBinArchiveGspRmFmcGfwDebugSigned_GB100(struct KernelGsp *pKernelGsp);
+
+const BINDATA_ARCHIVE * kgspGetBinArchiveGspRmFmcGfwProdSigned_GH100(struct KernelGsp *pKernelGsp);
+
+const BINDATA_ARCHIVE * kgspGetBinArchiveGspRmFmcGfwProdSigned_GB10B(struct KernelGsp *pKernelGsp);
+
+const BINDATA_ARCHIVE * kgspGetBinArchiveGspRmFmcGfwProdSigned_GB20B(struct KernelGsp *pKernelGsp);
+
+const BINDATA_ARCHIVE * kgspGetBinArchiveGspRmFmcGfwProdSigned_GR100(struct KernelGsp *pKernelGsp);
+
+const BINDATA_ARCHIVE * kgspGetBinArchiveGspRmFmcGfwProdSigned_GB202(struct KernelGsp *pKernelGsp);
+
+const BINDATA_ARCHIVE * kgspGetBinArchiveGspRmFmcGfwProdSigned_GB100(struct KernelGsp *pKernelGsp);
+
+const BINDATA_ARCHIVE * kgspGetBinArchiveGspRmFmcTdispGfwProdSigned_GR100(struct KernelGsp *pKernelGsp);
+
+const BINDATA_ARCHIVE * kgspGetBinArchiveGspRmCcFmcGfwProdSigned_GH100(struct KernelGsp *pKernelGsp);
+
+const BINDATA_ARCHIVE * kgspGetBinArchiveGspRmCcFmcGfwProdSigned_GR100(struct KernelGsp *pKernelGsp);
+
+const BINDATA_ARCHIVE * kgspGetBinArchiveGspRmCcFmcGfwProdSigned_GB202(struct KernelGsp *pKernelGsp);
+
+const BINDATA_ARCHIVE * kgspGetBinArchiveGspRmCcFmcGfwProdSigned_GB100(struct KernelGsp *pKernelGsp);
 
 NV_STATUS kgspPopulateWprMeta_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, GSP_FIRMWARE *pGspFw);
 
-NV_STATUS kgspPopulateWprMeta_GH100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, GSP_FIRMWARE *pGspFw);
-
 NV_STATUS kgspPopulateWprMeta_GB10B(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, GSP_FIRMWARE *pGspFw);
 
-static inline NV_STATUS kgspPopulateWprMeta_5baef9(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, GSP_FIRMWARE *pGspFw) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
-}
+NV_STATUS kgspPopulateWprMeta_GH100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, GSP_FIRMWARE *pGspFw);
 
-static inline NvU32 kgspGetNonWprHeapSize_ed6b8b(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    return 1048576;
-}
-
-static inline NvU32 kgspGetNonWprHeapSize_d505ea(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    return 2097152;
-}
-
-static inline NvU32 kgspGetNonWprHeapSize_ad951d(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    return 2293760;
-}
-
-static inline NvU32 kgspGetNonWprHeapSize_5baef9(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
-}
-
-NV_STATUS kgspExecuteSequencerCommand_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 opCode, NvU32 *pPayLoad, NvU32 payloadSize);
-
-NV_STATUS kgspExecuteSequencerCommand_GA102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 opCode, NvU32 *pPayLoad, NvU32 payloadSize);
-
-static inline NV_STATUS kgspExecuteSequencerCommand_5baef9(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 opCode, NvU32 *pPayLoad, NvU32 payloadSize) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
-}
-
-static inline NvU32 kgspReadUcodeFuseVersion_b2b553(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 ucodeId) {
-    return 0;
-}
+NvU32 kgspReadUcodeFuseVersion_GB202(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 ucodeId);
 
 NvU32 kgspReadUcodeFuseVersion_GA100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 ucodeId);
 
-static inline NvU32 kgspReadUcodeFuseVersion_474d46(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 ucodeId) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, 0);
-}
-
-NV_STATUS kgspResetHw_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
+NvU32 kgspReadUcodeFuseVersion_GB100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 ucodeId);
 
 NV_STATUS kgspResetHw_GH100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
-NV_STATUS kgspResetHw_GB100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
+NV_STATUS kgspResetHw_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
-static inline NV_STATUS kgspResetHw_5baef9(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
-}
+NV_STATUS kgspResetHw_GB100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
 NvBool kgspHealthCheck_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
-static inline NvBool kgspHealthCheck_86b752(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_FALSE);
-}
+void kgspDumpMailbox_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, PRB_ENCODER *pTimeoutReport);
+
+NV_STATUS kgspEncodeMailboxRegisters_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, PRB_ENCODER *pPrbEnc, const PRB_FIELD_DESC *pMailboxField);
+
+NvU32 kgspReadMailbox_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 idx);
 
 NvU32 kgspService_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
-static inline NvU32 kgspService_474d46(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, 0);
-}
+NvBool kgspCheckGspPoisonError_GB100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 intrStatus);
 
 void kgspServiceFatalHwError_GB100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 intrStatus);
 
-static inline void kgspServiceFatalHwError_b3696a(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 intrStatus) {
-    return;
-}
+NvBool kgspEccIsErrorPending_GR100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 intrStatus);
 
-static inline void kgspServiceFatalHwError_f2d351(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 intrStatus) {
-    NV_ASSERT_PRECOMP(0);
-}
+NvBool kgspEccIsErrorPending_GB100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 intrStatus);
+
+NV_STATUS kgspCheckGpuContainmentError_GB100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 *pContainmentCode);
+
+void kgspEccServiceEvent_GR100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
 void kgspEccServiceEvent_GB100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
-static inline void kgspEccServiceEvent_d44104(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    return;
-}
-
-static inline void kgspEccServiceEvent_f2d351(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_PRECOMP(0);
-}
-
 void kgspEccServiceUncorrError_GB100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
-static inline void kgspEccServiceUncorrError_d44104(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    return;
-}
-
-static inline void kgspEccServiceUncorrError_f2d351(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_PRECOMP(0);
-}
-
-NvBool kgspIsWpr2Up_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
+void kgspEccServiceUncorrErrorIndex_GR100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 errorIdx);
 
 NvBool kgspIsWpr2Up_GH100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
-static inline NvBool kgspIsWpr2Up_86b752(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_FALSE);
-}
+NvBool kgspIsWpr2Up_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
+
+NvBool kgspIsWpr2Up_GB100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
 NvU32 kgspGetFrtsSize_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
-static inline NvU32 kgspGetFrtsSize_4a4dee(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    return 0;
-}
+NV_STATUS kgspPrepareScrubberImageIfNeeded_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
-static inline NvU32 kgspGetFrtsSize_474d46(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, 0);
-}
+NV_STATUS kgspCopyBar0Radix3Buf_GH100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, const void *pRadix3SysMem, NvU64 size);
 
-static inline NvU64 kgspGetPrescrubbedTopFbSize_e1e623(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    return 256 * 1024 * 1024;
-}
+NV_STATUS kgspCopyFmodelBootloaderToFb_GH100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
-static inline NvU64 kgspGetPrescrubbedTopFbSize_604eb7(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    return (+18446744073709551615ULL);
-}
+void kgspPopulateSrRegionsInfo_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
-static inline NvU64 kgspGetPrescrubbedTopFbSize_474d46(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, 0);
-}
+void kgspPopulateSrRegionsInfo_GB10B(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
-NV_STATUS kgspExtractVbiosFromRom_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspVbiosImg **ppVbiosImg);
-
-static inline NV_STATUS kgspExtractVbiosFromRom_395e98(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspVbiosImg **ppVbiosImg) {
-    return NV_ERR_NOT_SUPPORTED;
-}
-
-static inline NV_STATUS kgspExtractVbiosFromRom_5baef9(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspVbiosImg **ppVbiosImg) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
-}
-
-NV_STATUS kgspPrepareForFwsecFrts_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspFlcnUcode *pFwsecUcode, const NvU64 frtsOffset, KernelGspPreparedFwsecCmd *preparedCmd);
-
-static inline NV_STATUS kgspPrepareForFwsecFrts_5baef9(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspFlcnUcode *pFwsecUcode, const NvU64 frtsOffset, KernelGspPreparedFwsecCmd *preparedCmd) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
-}
-
-NV_STATUS kgspPrepareForFwsecSb_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspFlcnUcode *pFwsecUcode, KernelGspPreparedFwsecCmd *preparedCmd);
-
-static inline NV_STATUS kgspPrepareForFwsecSb_395e98(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspFlcnUcode *pFwsecUcode, KernelGspPreparedFwsecCmd *preparedCmd) {
-    return NV_ERR_NOT_SUPPORTED;
-}
-
-static inline NV_STATUS kgspPrepareForFwsecSb_5baef9(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspFlcnUcode *pFwsecUcode, KernelGspPreparedFwsecCmd *preparedCmd) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
-}
-
-NV_STATUS kgspExecuteFwsec_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspPreparedFwsecCmd *preparedCmd);
-
-static inline NV_STATUS kgspExecuteFwsec_5baef9(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspPreparedFwsecCmd *preparedCmd) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
-}
-
-static inline NV_STATUS kgspIsScrubberImageSupported_e661f0(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    return NV_TRUE;
-}
-
-static inline NV_STATUS kgspIsScrubberImageSupported_d69453(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    return NV_FALSE;
-}
+void kgspPopulateSrRegionsInfo_GH100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
 NV_STATUS kgspExecuteScrubberIfNeeded_AD102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
-static inline NV_STATUS kgspExecuteScrubberIfNeeded_5baef9(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
-}
-
 NV_STATUS kgspExecuteBooterLoad_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, const NvU64 sysmemAddrOfData);
 
-static inline NV_STATUS kgspExecuteBooterLoad_5baef9(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, const NvU64 sysmemAddrOfData) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
-}
-
 NV_STATUS kgspExecuteBooterUnloadIfNeeded_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, const NvU64 sysmemAddrOfSuspendResumeData);
-
-static inline NV_STATUS kgspExecuteBooterUnloadIfNeeded_5baef9(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, const NvU64 sysmemAddrOfSuspendResumeData) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
-}
 
 NV_STATUS kgspExecuteHsFalcon_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspFlcnUcode *pFlcnUcode, struct KernelFalcon *pKernelFlcn, NvU32 *pMailbox0, NvU32 *pMailbox1);
 
 NV_STATUS kgspExecuteHsFalcon_GA102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspFlcnUcode *pFlcnUcode, struct KernelFalcon *pKernelFlcn, NvU32 *pMailbox0, NvU32 *pMailbox1);
 
-static inline NV_STATUS kgspExecuteHsFalcon_5baef9(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspFlcnUcode *pFlcnUcode, struct KernelFalcon *pKernelFlcn, NvU32 *pMailbox0, NvU32 *pMailbox1) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
-}
-
-NV_STATUS kgspWaitForProcessorSuspend_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
-
-static inline NV_STATUS kgspWaitForProcessorSuspend_5baef9(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
-}
+NV_STATUS kgspWaitForProcessorSuspend_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvBool bProcessRpcs);
 
 NV_STATUS kgspPrepareSuspendResumeData_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
-static inline NV_STATUS kgspPrepareSuspendResumeData_5baef9(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
-}
-
 void kgspFreeSuspendResumeData_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
-
-static inline void kgspFreeSuspendResumeData_f2d351(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_PRECOMP(0);
-}
 
 NV_STATUS kgspWaitForGfwBootOk_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
 NV_STATUS kgspWaitForGfwBootOk_GH100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
-static inline NV_STATUS kgspWaitForGfwBootOk_ac1694(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    return NV_OK;
-}
+const BINDATA_ARCHIVE * kgspGetBinArchiveBooterLoadUcode_GA100(struct KernelGsp *pKernelGsp);
 
-static inline NV_STATUS kgspWaitForGfwBootOk_5baef9(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
-}
+const BINDATA_ARCHIVE * kgspGetBinArchiveBooterLoadUcode_TU116(struct KernelGsp *pKernelGsp);
 
-const BINDATA_ARCHIVE *kgspGetBinArchiveBooterLoadUcode_TU102(struct KernelGsp *pKernelGsp);
+const BINDATA_ARCHIVE * kgspGetBinArchiveBooterLoadUcode_TU102(struct KernelGsp *pKernelGsp);
 
-const BINDATA_ARCHIVE *kgspGetBinArchiveBooterLoadUcode_TU116(struct KernelGsp *pKernelGsp);
+const BINDATA_ARCHIVE * kgspGetBinArchiveBooterLoadUcode_GA102(struct KernelGsp *pKernelGsp);
 
-const BINDATA_ARCHIVE *kgspGetBinArchiveBooterLoadUcode_GA100(struct KernelGsp *pKernelGsp);
+const BINDATA_ARCHIVE * kgspGetBinArchiveBooterLoadUcode_AD102(struct KernelGsp *pKernelGsp);
 
-const BINDATA_ARCHIVE *kgspGetBinArchiveBooterLoadUcode_GA102(struct KernelGsp *pKernelGsp);
+const BINDATA_ARCHIVE * kgspGetBinArchiveBooterUnloadUcode_GA100(struct KernelGsp *pKernelGsp);
 
-const BINDATA_ARCHIVE *kgspGetBinArchiveBooterLoadUcode_AD102(struct KernelGsp *pKernelGsp);
+const BINDATA_ARCHIVE * kgspGetBinArchiveBooterUnloadUcode_TU116(struct KernelGsp *pKernelGsp);
 
-static inline const BINDATA_ARCHIVE *kgspGetBinArchiveBooterLoadUcode_80f438(struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, ((void *)0));
-}
+const BINDATA_ARCHIVE * kgspGetBinArchiveBooterUnloadUcode_TU102(struct KernelGsp *pKernelGsp);
 
-const BINDATA_ARCHIVE *kgspGetBinArchiveBooterUnloadUcode_TU102(struct KernelGsp *pKernelGsp);
+const BINDATA_ARCHIVE * kgspGetBinArchiveBooterUnloadUcode_GA102(struct KernelGsp *pKernelGsp);
 
-const BINDATA_ARCHIVE *kgspGetBinArchiveBooterUnloadUcode_TU116(struct KernelGsp *pKernelGsp);
+const BINDATA_ARCHIVE * kgspGetBinArchiveBooterUnloadUcode_AD102(struct KernelGsp *pKernelGsp);
 
-const BINDATA_ARCHIVE *kgspGetBinArchiveBooterUnloadUcode_GA100(struct KernelGsp *pKernelGsp);
+NvU64 kgspGetMinWprHeapSizeMB_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
-const BINDATA_ARCHIVE *kgspGetBinArchiveBooterUnloadUcode_GA102(struct KernelGsp *pKernelGsp);
+NvU64 kgspGetLibos3BaremetalMinWprHeapSizeMB_GR100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
-const BINDATA_ARCHIVE *kgspGetBinArchiveBooterUnloadUcode_AD102(struct KernelGsp *pKernelGsp);
+NvU64 kgspGetMaxWprHeapSizeMB_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
-static inline const BINDATA_ARCHIVE *kgspGetBinArchiveBooterUnloadUcode_80f438(struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, ((void *)0));
-}
-
-static inline NvBool kgspHasLibosKernelLogging_d69453(struct OBJGPU *pGpu) {
-    return NV_FALSE;
-}
-
-static inline NvBool kgspHasLibosKernelLogging_e661f0(struct OBJGPU *pGpu) {
-    return NV_TRUE;
-}
-
-static inline NvBool kgspHasLibosKernelLogging_72a2e1(struct OBJGPU *pGpu) {
-    NV_ASSERT_PRECOMP(0);
-    return NV_FALSE;
-}
-
-NvBool kgspHasLibosKernelLogging_STATIC_DISPATCH(struct OBJGPU *pGpu);
-
-static inline NvU64 kgspGetLogCount_895ae1(struct KernelGsp *pKernelGSp) {
-    return LOG_IDX_LIBOS2_SIZE;
-}
-
-static inline NvU64 kgspGetLogCount_520858(struct KernelGsp *pKernelGSp) {
-    return LOG_IDX_LIBOS3_SIZE;
-}
-
-static inline NvU64 kgspGetLogCount_13cd8d(struct KernelGsp *pKernelGSp) {
-    NV_ASSERT_PRECOMP(0);
-    return 0;
-}
-
-static inline NvU64 kgspGetMinWprHeapSizeMB_7185bf(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    return (64U);
-}
-
-static inline NvU64 kgspGetMinWprHeapSizeMB_647ce6(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    return pGpu->bVgpuGspPluginOffloadEnabled ? (581U) : (88U);
-}
-
-static inline NvU64 kgspGetMinWprHeapSizeMB_b2b553(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    return 0;
-}
-
-static inline NvU64 kgspGetMaxWprHeapSizeMB_ad4e6a(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    return (256U);
-}
-
-static inline NvU64 kgspGetMaxWprHeapSizeMB_e7e092(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    return pGpu->bVgpuGspPluginOffloadEnabled ? (1040U) : (280U);
-}
-
-static inline NvU64 kgspGetMaxWprHeapSizeMB_b2b553(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    return 0;
-}
-
-static inline NvU32 kgspGetFwHeapParamOsCarveoutSize_397f70(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    return (0 << 20);
-}
-
-static inline NvU32 kgspGetFwHeapParamOsCarveoutSize_4b5307(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    return pGpu->bVgpuGspPluginOffloadEnabled ? (36 << 20) : (22 << 20);
-}
-
-static inline NvU32 kgspGetFwHeapParamOsCarveoutSize_b2b553(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    return 0;
-}
-
-static inline NV_STATUS kgspInitVgpuPartitionLogging_395e98(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 gfid, NvU64 initTaskLogBUffOffset, NvU64 initTaskLogBUffSize, NvU64 vgpuTaskLogBUffOffset, NvU64 vgpuTaskLogBuffSize, NvU64 kernelLogBuffOffset, NvU64 kernelLogBuffSize, NvBool *pPreserveLogBufferFull) {
-    return NV_ERR_NOT_SUPPORTED;
-}
-
-NV_STATUS kgspInitVgpuPartitionLogging_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 gfid, NvU64 initTaskLogBUffOffset, NvU64 initTaskLogBUffSize, NvU64 vgpuTaskLogBUffOffset, NvU64 vgpuTaskLogBuffSize, NvU64 kernelLogBuffOffset, NvU64 kernelLogBuffSize, NvBool *pPreserveLogBufferFull);
-
-static inline NV_STATUS kgspPreserveVgpuPartitionLogging_395e98(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 gfid) {
-    return NV_ERR_NOT_SUPPORTED;
-}
+NV_STATUS kgspInitVgpuPartitionLogging_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 gfid, NvU64 initTaskLogBUffOffset, NvU64 initTaskLogBUffSize, NvU64 vgpuTaskLogBUffOffset, NvU64 vgpuTaskLogBuffSize, NvU64 kernelLogBuffOffset, NvU64 kernelLogBuffSize);
 
 NV_STATUS kgspPreserveVgpuPartitionLogging_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 gfid);
 
-static inline NV_STATUS kgspFreeVgpuPartitionLogging_395e98(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 gfid) {
-    return NV_ERR_NOT_SUPPORTED;
-}
-
 NV_STATUS kgspFreeVgpuPartitionLogging_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 gfid);
 
-static inline kgspLibosVersion kgspGetLibosVersion_5bf0ec(struct KernelGsp *pKernelGsp) {
-    return KGSP_LIBOS_VERSION_2;
-}
+NvU64 kgspVgpuFwHeapSize_GB202(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
-static inline kgspLibosVersion kgspGetLibosVersion_61db9f(struct KernelGsp *pKernelGsp) {
-    return KGSP_LIBOS_VERSION_3;
-}
+NvU64 kgspVgpuFwHeapSize_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
-static inline kgspLibosVersion kgspGetLibosVersion_25c6f4(struct KernelGsp *pKernelGsp) {
-    return KGSP_LIBOS_VERSION_UNKNOWN;
-}
+NvU64 kgspVgpuNumVgpuPartitions_GB202(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
-const char *kgspGetSignatureSectionNamePrefix_GH100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
+const char * kgspGetSignatureSectionNamePrefix_GH100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
-const char *kgspGetSignatureSectionNamePrefix_GB100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
+const char * kgspGetSignatureSectionNamePrefix_GB100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
-static inline const char *kgspGetSignatureSectionNamePrefix_789efb(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    return ".fwsignature_";
-}
+const char * kgspGetTdispSignatureSectionNamePrefix_GR100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
-static inline const char *kgspGetSignatureSectionNamePrefix_80f438(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, ((void *)0));
-}
+const char * kgspGetTdispSignatureSectionNamePrefix_GB100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
 NV_STATUS kgspSetupGspFmcArgs_GH100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspBootMode bootMode);
 
-static inline NV_STATUS kgspSetupGspFmcArgs_5baef9(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspBootMode bootMode) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
-}
-
 void kgspReadEmem_TU102(struct KernelGsp *pKernelGsp, NvU64 offset, NvU64 size, void *pBuf);
-
-static inline void kgspReadEmem_366c4c(struct KernelGsp *pKernelGsp, NvU64 offset, NvU64 size, void *pBuf) {
-    NV_ASSERT(0);
-}
-
-static inline NvU64 kgspGetCrashcatSysmemBufferSize_b845ef(struct KernelGsp *pKernelGsp) {
-    return 4096;
-}
-
-static inline NvU64 kgspGetCrashcatSysmemBufferSize_4a4dee(struct KernelGsp *pKernelGsp) {
-    return 0;
-}
 
 NV_STATUS kgspIssueNotifyOp_GH100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 opCode, NvU32 *pArgs, NvU32 argc);
 
-static inline NV_STATUS kgspIssueNotifyOp_5baef9(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 opCode, NvU32 *pArgs, NvU32 argc) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
-}
-
 NV_STATUS kgspCheckGspRmCcCleanup_GH100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
 
-static inline NV_STATUS kgspCheckGspRmCcCleanup_5baef9(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
+NV_STATUS kgspExecuteCoreResume_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
+
+NV_STATUS kgspLoadAndExecuteGenericBootloader_TU102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, GspLoadExecGenericBootloaderParams *pParams);
+
+NV_STATUS kgspLoadAndExecuteHsBinary_GA102(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, GspLoadExecHsBinaryParams *pParams);
+
+NV_STATUS kgspGetGspScratchAperture_GR100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, struct IoAperture **ppAperture);
+
+void kgspReleaseGspScratchAperture_GR100(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, struct IoAperture **ppAperture);
+
+// Inline HAL method definitions
+static inline NvU64 kgspGetWprEndMargin_474d46(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp){
+    NV_ASSERT_OR_RETURN_PRECOMP(0, 0);
+}
+
+static inline const BINDATA_ARCHIVE * kgspGetBinArchiveConcatenatedFMCDescTdisp_80f438(struct KernelGsp *pKernelGsp){
+    NV_ASSERT_OR_RETURN_PRECOMP(0, ((void *)0));
+}
+
+static inline const BINDATA_ARCHIVE * kgspGetBinArchiveConcatenatedFMCTdisp_80f438(struct KernelGsp *pKernelGsp){
+    NV_ASSERT_OR_RETURN_PRECOMP(0, ((void *)0));
+}
+
+static inline const BINDATA_ARCHIVE * kgspGetBinArchiveGspRmFmcTdispGfwProdSigned_80f438(struct KernelGsp *pKernelGsp){
+    NV_ASSERT_OR_RETURN_PRECOMP(0, ((void *)0));
+}
+
+static inline NvU32 kgspGetNonWprHeapSizePortionForGsp_ac2203(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp){
+    return 4194304;
+}
+
+static inline NvU32 kgspGetNonWprHeapSizePortionForGsp_b5d989(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp){
+    return 3145728;
+}
+
+static inline NvU32 kgspGetNonWprHeapSizePortionForGsp_ed6b8b(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp){
+    return 1048576;
+}
+
+static inline NvU32 kgspGetNonWprHeapSizePortionForGsp_d505ea(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp){
+    return 2097152;
+}
+
+static inline NvU32 kgspReadUcodeFuseVersion_b2b553(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 ucodeId){
+    return 0;
+}
+
+static inline NvBool kgspCheckGspPoisonError_d69453(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 intrStatus){
+    return NV_FALSE;
+}
+
+static inline void kgspServiceFatalHwError_d44104(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 intrStatus){
+    return;
+}
+
+static inline NvBool kgspEccIsErrorPending_d69453(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 intrStatus){
+    return NV_FALSE;
+}
+
+static inline NV_STATUS kgspCheckGpuContainmentError_ac1694(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 *pContainmentCode){
+    return NV_OK;
+}
+
+static inline void kgspEccServiceEvent_d44104(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp){
+    return;
+}
+
+static inline void kgspEccServiceUncorrError_d44104(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp){
+    return;
+}
+
+static inline void kgspEccServiceUncorrErrorIndex_d44104(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 errorIdx){
+    return;
+}
+
+static inline NvU32 kgspGetFrtsSize_b2b553(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp){
+    return 0;
+}
+
+static inline NV_STATUS kgspPrepareScrubberImageIfNeeded_5baef9(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp){
     NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
 }
 
-void kgspDestruct_IMPL(struct KernelGsp *pKernelGsp);
-
-#define __nvoc_kgspDestruct(pKernelGsp) kgspDestruct_IMPL(pKernelGsp)
-void kgspPopulateGspRmInitArgs_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, GSP_SR_INIT_ARGUMENTS *pGspSrInitArgs);
-
-#ifdef __nvoc_kernel_gsp_h_disabled
-static inline void kgspPopulateGspRmInitArgs(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, GSP_SR_INIT_ARGUMENTS *pGspSrInitArgs) {
-    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+static inline NV_STATUS kgspPrepareScrubberImageIfNeeded_ac1694(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp){
+    return NV_OK;
 }
-#else //__nvoc_kernel_gsp_h_disabled
-#define kgspPopulateGspRmInitArgs(pGpu, pKernelGsp, pGspSrInitArgs) kgspPopulateGspRmInitArgs_IMPL(pGpu, pKernelGsp, pGspSrInitArgs)
-#endif //__nvoc_kernel_gsp_h_disabled
 
-NV_STATUS kgspInitRm_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, GSP_FIRMWARE *pGspFw);
-
-#ifdef __nvoc_kernel_gsp_h_disabled
-static inline NV_STATUS kgspInitRm(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, GSP_FIRMWARE *pGspFw) {
-    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
+static inline NV_STATUS kgspCopyBar0Radix3Buf_5baef9(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, const void *pRadix3SysMem, NvU64 size){
+    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
 }
-#else //__nvoc_kernel_gsp_h_disabled
-#define kgspInitRm(pGpu, pKernelGsp, pGspFw) kgspInitRm_IMPL(pGpu, pKernelGsp, pGspFw)
-#endif //__nvoc_kernel_gsp_h_disabled
 
-NV_STATUS kgspCreateRadix3_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, MEMORY_DESCRIPTOR **ppMemdescRadix3, MEMORY_DESCRIPTOR *pMemdescData, const void *pData, NvU64 sizeOfData);
-
-#ifdef __nvoc_kernel_gsp_h_disabled
-static inline NV_STATUS kgspCreateRadix3(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, MEMORY_DESCRIPTOR **ppMemdescRadix3, MEMORY_DESCRIPTOR *pMemdescData, const void *pData, NvU64 sizeOfData) {
-    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
+static inline NV_STATUS kgspCopyFmodelBootloaderToFb_5baef9(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp){
+    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_ERR_NOT_SUPPORTED);
 }
-#else //__nvoc_kernel_gsp_h_disabled
-#define kgspCreateRadix3(pGpu, pKernelGsp, ppMemdescRadix3, pMemdescData, pData, sizeOfData) kgspCreateRadix3_IMPL(pGpu, pKernelGsp, ppMemdescRadix3, pMemdescData, pData, sizeOfData)
-#endif //__nvoc_kernel_gsp_h_disabled
 
-NV_STATUS kgspUnloadRm_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspUnloadMode unloadMode, NvU32 newPmLevel);
-
-#ifdef __nvoc_kernel_gsp_h_disabled
-static inline NV_STATUS kgspUnloadRm(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspUnloadMode unloadMode, NvU32 newPmLevel) {
-    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
+static inline void kgspPopulateSrRegionsInfo_f2d351(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp){
+    NV_ASSERT_PRECOMP(0);
 }
-#else //__nvoc_kernel_gsp_h_disabled
-#define kgspUnloadRm(pGpu, pKernelGsp, unloadMode, newPmLevel) kgspUnloadRm_IMPL(pGpu, pKernelGsp, unloadMode, newPmLevel)
-#endif //__nvoc_kernel_gsp_h_disabled
 
-NV_STATUS kgspPrepareBootBinaryImage_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
-
-#ifdef __nvoc_kernel_gsp_h_disabled
-static inline NV_STATUS kgspPrepareBootBinaryImage(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
+static inline void kgspPopulateSrRegionsInfo_d44104(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp){
+    return;
 }
-#else //__nvoc_kernel_gsp_h_disabled
-#define kgspPrepareBootBinaryImage(pGpu, pKernelGsp) kgspPrepareBootBinaryImage_IMPL(pGpu, pKernelGsp)
-#endif //__nvoc_kernel_gsp_h_disabled
 
-NvU64 kgspGetFwHeapSize_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU64 anteriorFbSize, NvU64 posteriorFbSize);
+static inline NvU64 kgspGetPrescrubbedTopFbSize_13afc5(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp){
+    return 256 * 1024 * 1024;
+}
 
-#ifdef __nvoc_kernel_gsp_h_disabled
-static inline NvU64 kgspGetFwHeapSize(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU64 anteriorFbSize, NvU64 posteriorFbSize) {
-    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+static inline NvU64 kgspGetPrescrubbedTopFbSize_7250dc(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp){
+    return (+18446744073709551615ULL);
+}
+
+static inline NV_STATUS kgspIsScrubberImageSupported_d69453(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp){
+    return NV_FALSE;
+}
+
+static inline NV_STATUS kgspIsScrubberImageSupported_e661f0(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp){
+    return NV_TRUE;
+}
+
+static inline NV_STATUS kgspWaitForGfwBootOk_ac1694(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp){
+    return NV_OK;
+}
+
+static inline NvBool kgspIsHeartbeatSupported_72a2e1(struct OBJGPU *pGpu){
+    NV_ASSERT_PRECOMP(0);
+    return NV_FALSE;
+}
+
+static inline NvBool kgspIsHeartbeatSupported_d69453(struct OBJGPU *pGpu){
+    return NV_FALSE;
+}
+
+static inline NvBool kgspIsHeartbeatSupported_e661f0(struct OBJGPU *pGpu){
+    return NV_TRUE;
+}
+
+static inline NvBool kgspHasLibosKernelLogging_72a2e1(struct OBJGPU *pGpu){
+    NV_ASSERT_PRECOMP(0);
+    return NV_FALSE;
+}
+
+static inline NvBool kgspHasLibosKernelLogging_d69453(struct OBJGPU *pGpu){
+    return NV_FALSE;
+}
+
+static inline NvBool kgspHasLibosKernelLogging_e661f0(struct OBJGPU *pGpu){
+    return NV_TRUE;
+}
+
+static inline NvU64 kgspGetLogCount_13cd8d(struct KernelGsp *pKernelGSp){
+    NV_ASSERT_PRECOMP(0);
     return 0;
 }
-#else //__nvoc_kernel_gsp_h_disabled
-#define kgspGetFwHeapSize(pGpu, pKernelGsp, anteriorFbSize, posteriorFbSize) kgspGetFwHeapSize_IMPL(pGpu, pKernelGsp, anteriorFbSize, posteriorFbSize)
-#endif //__nvoc_kernel_gsp_h_disabled
 
-NvU64 kgspGetWprEndMargin_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
+static inline NvU64 kgspGetLogCount_895ae1(struct KernelGsp *pKernelGSp){
+    return LOG_IDX_LIBOS2_SIZE;
+}
 
-#ifdef __nvoc_kernel_gsp_h_disabled
-static inline NvU64 kgspGetWprEndMargin(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+static inline NvU64 kgspGetLogCount_520858(struct KernelGsp *pKernelGSp){
+    return LOG_IDX_LIBOS3_SIZE;
+}
+
+static inline NvU64 kgspGetMinWprHeapSizeMB_b2b553(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp){
     return 0;
 }
-#else //__nvoc_kernel_gsp_h_disabled
-#define kgspGetWprEndMargin(pGpu, pKernelGsp) kgspGetWprEndMargin_IMPL(pGpu, pKernelGsp)
-#endif //__nvoc_kernel_gsp_h_disabled
 
-void kgspSetupLibosInitArgs_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
-
-#ifdef __nvoc_kernel_gsp_h_disabled
-static inline void kgspSetupLibosInitArgs(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+static inline NvU64 kgspGetMinWprHeapSizeMB_6961d8(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp){
+    return (28U);
 }
-#else //__nvoc_kernel_gsp_h_disabled
-#define kgspSetupLibosInitArgs(pGpu, pKernelGsp) kgspSetupLibosInitArgs_IMPL(pGpu, pKernelGsp)
-#endif //__nvoc_kernel_gsp_h_disabled
 
-NV_STATUS kgspQueueAsyncInitRpcs_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
+static inline NvU64 kgspGetLibos3BaremetalMinWprHeapSizeMB_cb6d22(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp){
+    return (37U);
+}
 
-#ifdef __nvoc_kernel_gsp_h_disabled
-static inline NV_STATUS kgspQueueAsyncInitRpcs(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+static inline NvU64 kgspGetMaxWprHeapSizeMB_b2b553(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp){
+    return 0;
+}
+
+static inline NvU64 kgspGetMaxWprHeapSizeMB_ad4e6a(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp){
+    return (256U);
+}
+
+static inline NvU32 kgspGetFwHeapParamOsCarveoutSize_b2b553(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp){
+    return 0;
+}
+
+static inline NvU32 kgspGetFwHeapParamOsCarveoutSize_397f70(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp){
+    return (0 << 20);
+}
+
+static inline NvU32 kgspGetFwHeapParamOsCarveoutSize_4b5307(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp){
+    return pGpu->bVgpuGspPluginOffloadEnabled ? (36 << 20) : (7 << 20);
+}
+
+static inline NV_STATUS kgspInitVgpuPartitionLogging_395e98(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 gfid, NvU64 initTaskLogBUffOffset, NvU64 initTaskLogBUffSize, NvU64 vgpuTaskLogBUffOffset, NvU64 vgpuTaskLogBuffSize, NvU64 kernelLogBuffOffset, NvU64 kernelLogBuffSize){
     return NV_ERR_NOT_SUPPORTED;
 }
-#else //__nvoc_kernel_gsp_h_disabled
-#define kgspQueueAsyncInitRpcs(pGpu, pKernelGsp) kgspQueueAsyncInitRpcs_IMPL(pGpu, pKernelGsp)
-#endif //__nvoc_kernel_gsp_h_disabled
 
-void kgspRpcRecvEvents_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
-
-#ifdef __nvoc_kernel_gsp_h_disabled
-static inline void kgspRpcRecvEvents(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
-}
-#else //__nvoc_kernel_gsp_h_disabled
-#define kgspRpcRecvEvents(pGpu, pKernelGsp) kgspRpcRecvEvents_IMPL(pGpu, pKernelGsp)
-#endif //__nvoc_kernel_gsp_h_disabled
-
-NV_STATUS kgspWaitForRmInitDone_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
-
-#ifdef __nvoc_kernel_gsp_h_disabled
-static inline NV_STATUS kgspWaitForRmInitDone(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+static inline NV_STATUS kgspPreserveVgpuPartitionLogging_395e98(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 gfid){
     return NV_ERR_NOT_SUPPORTED;
 }
-#else //__nvoc_kernel_gsp_h_disabled
-#define kgspWaitForRmInitDone(pGpu, pKernelGsp) kgspWaitForRmInitDone_IMPL(pGpu, pKernelGsp)
-#endif //__nvoc_kernel_gsp_h_disabled
 
-NV_STATUS kgspStartLogPolling_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
-
-#ifdef __nvoc_kernel_gsp_h_disabled
-static inline NV_STATUS kgspStartLogPolling(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp) {
-    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+static inline NV_STATUS kgspFreeVgpuPartitionLogging_395e98(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 gfid){
     return NV_ERR_NOT_SUPPORTED;
 }
-#else //__nvoc_kernel_gsp_h_disabled
-#define kgspStartLogPolling(pGpu, pKernelGsp) kgspStartLogPolling_IMPL(pGpu, pKernelGsp)
-#endif //__nvoc_kernel_gsp_h_disabled
 
-void kgspDumpGspLogs_IMPL(struct KernelGsp *pKernelGsp, NvBool bSyncNvLog);
-
-#ifdef __nvoc_kernel_gsp_h_disabled
-static inline void kgspDumpGspLogs(struct KernelGsp *pKernelGsp, NvBool bSyncNvLog) {
-    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+static inline kgspLibosVersion kgspGetLibosVersion_25c6f4(struct KernelGsp *pKernelGsp){
+    return KGSP_LIBOS_VERSION_UNKNOWN;
 }
-#else //__nvoc_kernel_gsp_h_disabled
-#define kgspDumpGspLogs(pKernelGsp, bSyncNvLog) kgspDumpGspLogs_IMPL(pKernelGsp, bSyncNvLog)
-#endif //__nvoc_kernel_gsp_h_disabled
 
-NV_STATUS kgspExecuteSequencerBuffer_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, void *pRunCpuSeqParams);
-
-#ifdef __nvoc_kernel_gsp_h_disabled
-static inline NV_STATUS kgspExecuteSequencerBuffer(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, void *pRunCpuSeqParams) {
-    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
+static inline kgspLibosVersion kgspGetLibosVersion_5bf0ec(struct KernelGsp *pKernelGsp){
+    return KGSP_LIBOS_VERSION_2;
 }
-#else //__nvoc_kernel_gsp_h_disabled
-#define kgspExecuteSequencerBuffer(pGpu, pKernelGsp, pRunCpuSeqParams) kgspExecuteSequencerBuffer_IMPL(pGpu, pKernelGsp, pRunCpuSeqParams)
-#endif //__nvoc_kernel_gsp_h_disabled
 
-NV_STATUS kgspParseFwsecUcodeFromVbiosImg_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, const KernelGspVbiosImg *const pVbiosImg, KernelGspFlcnUcode **ppFwsecUcode, NvU64 *pVbiosVersionCombined);
-
-#ifdef __nvoc_kernel_gsp_h_disabled
-static inline NV_STATUS kgspParseFwsecUcodeFromVbiosImg(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, const KernelGspVbiosImg *const pVbiosImg, KernelGspFlcnUcode **ppFwsecUcode, NvU64 *pVbiosVersionCombined) {
-    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
+static inline kgspLibosVersion kgspGetLibosVersion_61db9f(struct KernelGsp *pKernelGsp){
+    return KGSP_LIBOS_VERSION_3;
 }
-#else //__nvoc_kernel_gsp_h_disabled
-#define kgspParseFwsecUcodeFromVbiosImg(pGpu, pKernelGsp, pVbiosImg, ppFwsecUcode, pVbiosVersionCombined) kgspParseFwsecUcodeFromVbiosImg_IMPL(pGpu, pKernelGsp, pVbiosImg, ppFwsecUcode, pVbiosVersionCombined)
-#endif //__nvoc_kernel_gsp_h_disabled
 
-NV_STATUS kgspAllocateScrubberUcodeImage_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspFlcnUcode **ppScrubberUcode);
-
-#ifdef __nvoc_kernel_gsp_h_disabled
-static inline NV_STATUS kgspAllocateScrubberUcodeImage(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspFlcnUcode **ppScrubberUcode) {
-    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
+static inline NvU64 kgspVgpuFwHeapSize_ff4276(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp){
+    return (353U << 20);
 }
-#else //__nvoc_kernel_gsp_h_disabled
-#define kgspAllocateScrubberUcodeImage(pGpu, pKernelGsp, ppScrubberUcode) kgspAllocateScrubberUcodeImage_IMPL(pGpu, pKernelGsp, ppScrubberUcode)
-#endif //__nvoc_kernel_gsp_h_disabled
 
-NV_STATUS kgspAllocateBooterLoadUcodeImage_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspFlcnUcode **ppBooterLoadUcode);
-
-#ifdef __nvoc_kernel_gsp_h_disabled
-static inline NV_STATUS kgspAllocateBooterLoadUcodeImage(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspFlcnUcode **ppBooterLoadUcode) {
-    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
+static inline NvU64 kgspVgpuFwHeapSize_70f978(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp){
+    return (581 << 20);
 }
-#else //__nvoc_kernel_gsp_h_disabled
-#define kgspAllocateBooterLoadUcodeImage(pGpu, pKernelGsp, ppBooterLoadUcode) kgspAllocateBooterLoadUcodeImage_IMPL(pGpu, pKernelGsp, ppBooterLoadUcode)
-#endif //__nvoc_kernel_gsp_h_disabled
 
-NV_STATUS kgspAllocateBooterUnloadUcodeImage_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspFlcnUcode **ppBooterUnloadUcode);
-
-#ifdef __nvoc_kernel_gsp_h_disabled
-static inline NV_STATUS kgspAllocateBooterUnloadUcodeImage(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, KernelGspFlcnUcode **ppBooterUnloadUcode) {
-    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
+static inline NvU64 kgspVgpuNumVgpuPartitions_9c861d(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp){
+    return (7);
 }
-#else //__nvoc_kernel_gsp_h_disabled
-#define kgspAllocateBooterUnloadUcodeImage(pGpu, pKernelGsp, ppBooterUnloadUcode) kgspAllocateBooterUnloadUcodeImage_IMPL(pGpu, pKernelGsp, ppBooterUnloadUcode)
-#endif //__nvoc_kernel_gsp_h_disabled
 
-void kgspRcAndNotifyAllChannels_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 exceptType, NvBool bSkipKernelChannels);
-
-#ifdef __nvoc_kernel_gsp_h_disabled
-static inline void kgspRcAndNotifyAllChannels(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU32 exceptType, NvBool bSkipKernelChannels) {
-    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
+static inline NvU64 kgspVgpuNumVgpuPartitions_c24270(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp){
+    return (32);
 }
-#else //__nvoc_kernel_gsp_h_disabled
-#define kgspRcAndNotifyAllChannels(pGpu, pKernelGsp, exceptType, bSkipKernelChannels) kgspRcAndNotifyAllChannels_IMPL(pGpu, pKernelGsp, exceptType, bSkipKernelChannels)
-#endif //__nvoc_kernel_gsp_h_disabled
 
-NV_STATUS kgspInitNocatData_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, GspNocatEvent gspNocatEvent);
-
-#ifdef __nvoc_kernel_gsp_h_disabled
-static inline NV_STATUS kgspInitNocatData(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, GspNocatEvent gspNocatEvent) {
-    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
+static inline const char * kgspGetSignatureSectionNamePrefix_789efb(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp){
+    return ".fwsignature_";
 }
-#else //__nvoc_kernel_gsp_h_disabled
-#define kgspInitNocatData(pGpu, pKernelGsp, gspNocatEvent) kgspInitNocatData_IMPL(pGpu, pKernelGsp, gspNocatEvent)
-#endif //__nvoc_kernel_gsp_h_disabled
 
-NV_STATUS kgspPostNocatData_IMPL(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU64 timestamp);
-
-#ifdef __nvoc_kernel_gsp_h_disabled
-static inline NV_STATUS kgspPostNocatData(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU64 timestamp) {
-    NV_ASSERT_FAILED_PRECOMP("KernelGsp was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
+static inline const char * kgspGetTdispSignatureSectionNamePrefix_80f438(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp){
+    NV_ASSERT_OR_RETURN_PRECOMP(0, ((void *)0));
 }
-#else //__nvoc_kernel_gsp_h_disabled
-#define kgspPostNocatData(pGpu, pKernelGsp, timestamp) kgspPostNocatData_IMPL(pGpu, pKernelGsp, timestamp)
-#endif //__nvoc_kernel_gsp_h_disabled
 
+static inline NvU64 kgspGetCrashcatSysmemBufferSize_3eaa85(struct KernelGsp *pKernelGsp){
+    return 4096;
+}
+
+static inline NvU64 kgspGetCrashcatSysmemBufferSize_b2b553(struct KernelGsp *pKernelGsp){
+    return 0;
+}
+
+// Static dispatch method declarations
+NvBool kgspIsHeartbeatSupported_STATIC_DISPATCH(struct OBJGPU *pGpu);
+
+NvBool kgspHasLibosKernelLogging_STATIC_DISPATCH(struct OBJGPU *pGpu);
+
+// Static inline method definitions
 #undef PRIVATE_FIELD
 
 
@@ -2007,13 +2247,20 @@ NV_STATUS rpcRmApiDupObject_GSP(RM_API *pRmApi, NvHandle hClient, NvHandle hPare
                                 NvHandle hClientSrc, NvHandle hObjectSrc, NvU32 flags);
 NV_STATUS rpcRmApiFree_GSP(RM_API *pRmApi, NvHandle hClient, NvHandle hObject);
 
-/* Free a KernelGspVbiosImg structure */
-void kgspFreeVbiosImg(KernelGspVbiosImg *pVbiosImg);
 /* Free a KernelGspFlcnUcode structure */
 void kgspFreeFlcnUcode(KernelGspFlcnUcode *pFlcnUcode);
 
-void kgspLogRpcDebugInfo(struct OBJGPU *pGpu, OBJRPC *pRpc, NvU32 errorNum, NvBool bPollingForRpcResponse);
+/*!
+ * Allocate the chip-agnostic boot-args buffers
+ */
+NV_STATUS kgspAllocBootArgsCommon(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp, NvU64 memdescFlags);
 
+/*!
+ * Free the buffers allocated by kgspAllocBootArgsCommon.
+ */
+void kgspFreeBootArgsCommon(struct OBJGPU *pGpu, struct KernelGsp *pKernelGsp);
+
+void kgspLogRpcDebugInfo(struct OBJGPU *pGpu, OBJRPC *pRpc, NvU32 errorNum, NvBool bPollingForRpcResponse);
 void kgspLogRpcDebugInfoToProtobuf(struct OBJGPU *pGpu, OBJRPC *pRpc, struct KernelGsp *pKernelGsp, PRB_ENCODER *pProtobufData);
 
 #endif // KERNEL_GSP_H

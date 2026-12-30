@@ -145,6 +145,8 @@ CliNotifyVgpuConfigEvent
     KernelVgpuMgr               *pKernelVgpuMgr = SYS_GET_KERNEL_VGPUMGR(pSys);
     NvU32                        pgpuIndex;
 
+    NV_CHECK_OR_RETURN_VOID(LEVEL_INFO, notifyIndex < NVA081_NOTIFIERS_MAXCOUNT);
+
     // Get pgpuIndex, for which we need to notify events
     if (kvgpumgrGetPgpuIndex(pKernelVgpuMgr, pGpu->gpuId, &pgpuIndex) != NV_OK)
         return;
@@ -165,7 +167,7 @@ CliNotifyVgpuConfigEvent
         {
             if (pEventNotification->NotifyIndex == notifyIndex)
             {
-                if (osNotifyEvent(pGpu, pEventNotification, 0, 0, 0) != NV_OK)
+                if (osNotifyEvent(pGpu, pEventNotification, 0, 0, 0, NV_TRUE) != NV_OK)
                 {
                     NV_PRINTF(LEVEL_ERROR,
                               "CliNotifyVgpuEvent: failed to deliver event 0x%x\n",
@@ -181,6 +183,51 @@ CliNotifyVgpuConfigEvent
             pVgpuConfigApi->notifyActions[notifyIndex] = NVA081_CTRL_EVENT_SET_NOTIFICATION_ACTION_DISABLE;
         }
     }
+}
+
+// This function checks the super profile config based on the regkey value.
+// In case of invalid combination, it returns NV_ERR_NOT_COMPATIBLE.
+// Otherwise, it returns NV_OK.
+
+static NV_STATUS
+vgpuCheckSuperProfileConfig
+(
+    OBJGPU *pGpu,
+    NVA081_CTRL_VGPU_INFO *pVgpuInfo
+)
+{
+    NvU32 singleVmModeData = 0;
+    NvBool bIsSuperProfile = (pVgpuInfo->isSuperProfile == 1);
+
+    // Super profile filtering is only meaningful on GSP-based (ADA+) GPUs.
+    // On pre-Ada GPUs, skip the regkey read entirely.
+    if (!IsADAorBetter(pGpu))
+        return NV_OK;
+
+    if (NV_OK == osReadRegistryDword(pGpu,
+                                     NV_REG_STR_RM_VGPU_GSP_SINGLE_VM_MODE,
+                                     &singleVmModeData))
+    {
+        if ((singleVmModeData == NV_REG_STR_RM_VGPU_GSP_SINGLE_VM_MODE_ENABLED) &&
+            (!bIsSuperProfile))
+        {
+            return NV_ERR_NOT_COMPATIBLE;
+        }
+        else if ((singleVmModeData != NV_REG_STR_RM_VGPU_GSP_SINGLE_VM_MODE_ENABLED) &&
+                 (bIsSuperProfile))
+        {
+            // Regkey disabled, set to unknown value, or any non-ENABLED state:
+            // reject super profiles (default behavior)
+            return NV_ERR_NOT_COMPATIBLE;
+        }
+    }
+    else if (bIsSuperProfile)
+    {
+        // Regkey not set: reject super profiles
+        return NV_ERR_NOT_COMPATIBLE;
+    }
+
+    return NV_OK;
 }
 
 NV_STATUS
@@ -211,6 +258,9 @@ vgpuconfigapiCtrlCmdVgpuConfigSetInfo_IMPL
         return NV_ERR_INVALID_STATE;
     else
         pPhysGpuInfo->vgpuConfigState = pParams->vgpuConfigState;
+
+    if (NV_OK != vgpuCheckSuperProfileConfig(pGpu, &pParams->vgpuInfo))
+        return NV_ERR_NOT_COMPATIBLE;
 
     rmStatus = kvgpumgrPgpuAddVgpuType(pGpu, pParams->discardVgpuTypes, &pParams->vgpuInfo);
     if (rmStatus != NV_OK)
@@ -363,6 +413,15 @@ vgpuconfigapiCtrlCmdVgpuConfigEnumerateVgpuPerPgpu_IMPL
         pVgpuGuest->guestVmInfo.licenseExpiryStatus         = pVgpuGuestGsp->guestVmInfo.licenseExpiryStatus;
         pVgpuGuest->guestVmInfo.frameRateLimit              = pVgpuGuestGsp->guestVmInfo.frameRateLimit;
 
+        if (pVgpuGuestGsp->guestVmInfo.licenseExpiryStr[0] != '\0'
+            && portStringLength(pVgpuGuestGsp->guestVmInfo.licenseExpiryStr) > 0)
+        {
+            portStringCopy((char *)pVgpuGuest->guestVmInfo.licenseExpiryStr,
+                           sizeof(pVgpuGuest->guestVmInfo.licenseExpiryStr),
+                           (char *)pVgpuGuestGsp->guestVmInfo.licenseExpiryStr,
+                           sizeof(pVgpuGuestGsp->guestVmInfo.licenseExpiryStr));
+        }
+
         portStringCopy((char *) pVgpuGuest->guestVmInfo.guestDriverVersion,
                        sizeof(pVgpuGuest->guestVmInfo.guestDriverVersion),
                        (char *) pVgpuGuestGsp->guestVmInfo.guestDriverVersion,
@@ -403,6 +462,7 @@ vgpuconfigapiCtrlCmdVgpuConfigEnumerateVgpuPerPgpu_IMPL
         portMemCopy(pVgpuGuest->vgpuDevice.vgpuUuid, VGPU_UUID_SIZE, pKernelHostVgpuDevice->vgpuUuid, VGPU_UUID_SIZE);
 
         pVgpuGuest->vgpuDevice.vgpuPciId = pVgpuGuestGsp->vgpuDevice.vgpuPciId;
+        pVgpuGuest->vgpuDevice.accountingPid = pVgpuGuestGsp->vgpuDevice.accountingPid;
     }
 
     pParams->numVgpu  = pPhysGpuInfo->numActiveVgpu;
@@ -522,9 +582,14 @@ vgpuconfigapiCtrlCmdVgpuConfigGetVgpuTypeInfo_IMPL
     pParams->vgpuTypeInfo.gpuDirectSupported = vgpuTypeInfo->gpuDirectSupported;
     pParams->vgpuTypeInfo.nvlinkP2PSupported = vgpuTypeInfo->nvlinkP2PSupported;
     pParams->vgpuTypeInfo.maxInstancePerGI   = vgpuTypeInfo->maxInstancePerGI;
+    pParams->vgpuTypeInfo.pvmrlSchedulingBaseWeightDivisor
+                                             = vgpuTypeInfo->pvmrlSchedulingBaseWeightDivisor;
+    pParams->vgpuTypeInfo.pvmrlSchedulingCap
+                                             = vgpuTypeInfo->pvmrlSchedulingCap;
     pParams->vgpuTypeInfo.multiVgpuExclusive = vgpuTypeInfo->multiVgpuExclusive;
     pParams->vgpuTypeInfo.frlEnable          = vgpuTypeInfo->frlEnable;
     pParams->vgpuTypeInfo.multiVgpuSupported = vgpuTypeInfo->multiVgpuSupported;
+    pParams->vgpuTypeInfo.vgpuSsvid          = vgpuMgrGetVgpuSsvid(pGpu);
 
     /* Represents vGPU type level support for heterogeneous timeslice profiles */
     pParams->vgpuTypeInfo.exclusiveType      = !kvgpumgrIsHeterogeneousVgpuTypeSupported();
@@ -584,6 +649,9 @@ vgpuconfigapiCtrlCmdVgpuConfigGetVgpuTypeInfo_IMPL
     {
         pParams->vgpuTypeInfo.gpuInstanceProfileId = PARTITIONID_INVALID;
     }
+
+    pParams->vgpuTypeInfo.nominalFbRegionSize =
+            vgpuMgrGetPlacementRegionSize(pGpu, &pPgpuInfo->vgpuNominalFbSize, vgpuTypeInfo);
 
     pVgpuTypeSupportedPlacementInfo = &vgpuTypeInfo->vgpuTypeSupportedPlacementInfo;
 
@@ -667,13 +735,14 @@ vgpuconfigapiCtrlCmdVgpuConfigGetSupportedVgpuTypes_IMPL
     for (i = 0; i < pPgpuInfo->numVgpuTypes; i++)
     {
         pVgpuTypeInfo = pPgpuInfo->vgpuTypes[i];
-        if (!kvgpumgrIsMigTimeslicingModeEnabled(pGpu))
+        if (pVgpuTypeInfo == NULL)
+        {
+            continue;
+        }
+        if ((!kvgpumgrIsMigTimeslicingModeEnabled(pGpu)) && (pVgpuTypeInfo->maxInstancePerGI > 1))
         {
             // If MIG-timeslicing mode is disabled on a timeslicing supported GPU, ignore timesliced vGPU types.
-            if (pVgpuTypeInfo->maxInstancePerGI > 1)
-            {
-                continue;
-            }
+            continue;
         }
         pParams->vgpuTypes[numVgpuTypes] = pVgpuTypeInfo->vgpuTypeId;
         numVgpuTypes++;
@@ -909,6 +978,14 @@ vgpuconfigapiCtrlCmdVgpuConfigSetCapability_IMPL
         {
             if (pGpu->getProperty(pGpu, PDB_PROP_GPU_MIG_TIMESLICING_SUPPORTED))
             {
+                NV2080_CTRL_VGPU_MGR_INTERNAL_SET_VGPU_MIG_TIMESLICE_MODE_PARAMS params = {0};
+                RM_API *pRmApi = GPU_GET_PHYSICAL_RMAPI(pGpu);
+
+                params.bMigTimeslicingModeEnabled = pSetCapabilityParams->state;
+                NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
+                    pRmApi->Control(pRmApi, pGpu->hInternalClient, pGpu->hInternalSubdevice,
+                                    NV2080_CTRL_CMD_VGPU_MGR_INTERNAL_SET_VGPU_MIG_TIMESLICE_MODE,
+                                    &params, sizeof(params)));
                 pPhysGpuInfo->migTimeslicingModeEnabled = pSetCapabilityParams->state;
             }
             else
@@ -969,7 +1046,14 @@ vgpuconfigapiCtrlCmdVgpuConfigGetCapability_IMPL
              * and hence we are turning true always without checking for input device.
              * If we decided not to support any GPU, this needs to be modified.
              */
-            pGetCapabilityParams->state = IS_MIG_ENABLED(pGpu) ? NV_FALSE : NV_TRUE;
+            if (pPhysGpuInfo->numVgpuTypes != 0)
+            {
+                pGetCapabilityParams->state = IS_MIG_ENABLED(pGpu) ? NV_FALSE : NV_TRUE;
+            }
+            else
+            {
+                pGetCapabilityParams->state = NV_FALSE;
+            }
             break;
         }
         case NVA081_CTRL_VGPU_CAPABILITY_DEVICE_STREAMING:
@@ -996,7 +1080,14 @@ vgpuconfigapiCtrlCmdVgpuConfigGetCapability_IMPL
             /* We are not currently limiting the feature based on the pgpu.
              * Return the system level value here.
              */
-            pGetCapabilityParams->state = kvgpumgrIsHeterogeneousVgpuTypeSupported();
+            if (pPhysGpuInfo->numVgpuTypes != 0)
+            {
+                pGetCapabilityParams->state = kvgpumgrIsHeterogeneousVgpuTypeSupported();
+            }
+            else
+            {
+                pGetCapabilityParams->state = NV_FALSE;
+            }
             break;
         }
         case NVA081_CTRL_VGPU_CAPABILITY_FRACTIONAL_MULTI_VGPU:
@@ -1011,12 +1102,38 @@ vgpuconfigapiCtrlCmdVgpuConfigGetCapability_IMPL
         }
         case NVA081_CTRL_VGPU_CAPABILITY_MIG_TIMESLICING_SUPPORTED:
         {
-            pGetCapabilityParams->state = pGpu->getProperty(pGpu, PDB_PROP_GPU_MIG_TIMESLICING_SUPPORTED);
+            if (pPhysGpuInfo->numVgpuTypes != 0)
+            {
+                pGetCapabilityParams->state = pGpu->getProperty(pGpu, PDB_PROP_GPU_MIG_TIMESLICING_SUPPORTED);
+            }
+            else
+            {
+                pGetCapabilityParams->state = NV_FALSE;
+            }
             break;
         }
         case NVA081_CTRL_VGPU_CAPABILITY_MIG_TIMESLICING_MODE_ENABLED:
         {
-            pGetCapabilityParams->state = kvgpumgrIsMigTimeslicingModeEnabled(pGpu);
+            if (pPhysGpuInfo->numVgpuTypes != 0)
+            {
+                pGetCapabilityParams->state = kvgpumgrIsMigTimeslicingModeEnabled(pGpu);
+            }
+            else
+            {
+                pGetCapabilityParams->state = NV_FALSE;
+            }
+            break;
+        }
+        case NVA081_CTRL_VGPU_CAPABILITY_UVM_STUN:
+        {
+            if (pPhysGpuInfo->numVgpuTypes != 0)
+            {
+                pGetCapabilityParams->state = IsADAorBetter(pGpu);
+            }
+            else
+            {
+                pGetCapabilityParams->state = NV_FALSE;
+            }
             break;
         }
         default:
@@ -1306,6 +1423,7 @@ vgpuconfigapiCtrlCmdVgpuConfigGetFreeSwizzId_IMPL
         NV_ASSERT_OK_OR_RETURN(
             kvgpumgrGetVgpuTypeInfo(pParams->vgpuTypeId, &vgpuTypeInfo));
 
+        pParams->swizzId = KMIGMGR_SWIZZID_INVALID;
         NV_ASSERT_OK_OR_RETURN(
             kvgpumgrGetSwizzId(pGpu, pPhysGpuInfo, partitionFlag, vgpuTypeInfo, &pParams->swizzId));
     }

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -29,10 +29,24 @@
 #include "gpu/rpc/objrpc.h"
 #include "gpu/bif/kernel_bif.h"
 #include "gpu/bus/kern_bus.h"
+#include "utils/nvrange.h"
 #include "platform/sli/sli.h"
 #include "nvrm_registry.h"
 #include "gpu/gsp/gsp_static_config.h"
 #include "ctrl/ctrl2080/ctrl2080pmgr.h" // NV2080_CTRL_PMGR_MODULE_INFO_NVSWITCH_SUPPORTED
+#include "gpu/tdisp/tdisp_mgr.h"
+
+static NvBool
+kmemsysIsAtsPeerConfigAllowed
+(
+    OBJGPU *pGpu
+)
+{
+    return IS_SILICON(pGpu) && !hypervisorIsVgxHyper() &&
+           pGpu->getProperty(pGpu, PDB_PROP_GPU_ATS_SUPPORTED) &&
+           GPU_GET_KERNEL_NVLINK(pGpu) != NULL &&
+           !GPU_IS_NVSWITCH_DETECTED(pGpu);
+}
 
 static void
 kmemsysInitRegistryOverrides
@@ -52,12 +66,29 @@ kmemsysInitRegistryOverrides
             pKernelMemorySystem->bL2CleanFbPull = NV_FALSE;
     }
 
-    if ((osReadRegistryDword(pGpu, NV_REG_STR_RM_OVERRIDE_TO_GMK, &data32) == NV_OK) && 
+    if ((osReadRegistryDword(pGpu, NV_REG_STR_RM_OVERRIDE_TO_GMK, &data32) == NV_OK) &&
         (data32 != NV_REG_STR_RM_OVERRIDE_TO_GMK_DISABLED))
     {
         pKernelMemorySystem->overrideToGMK = data32;
     }
 
+    if ((osReadRegistryDword(pGpu, NV_REG_STR_RM_OVERRIDE_COHERENT_CPU_FB_BASE, &data32)) == NV_OK)
+    {
+        pKernelMemorySystem->coherentCpuFbBaseOverride.bEnabled = NV_TRUE;
+        pKernelMemorySystem->coherentCpuFbBaseOverride.value = (NvU64)data32 << 32ULL;
+    }
+
+    if ((osReadRegistryDword(pGpu, NV_REG_STR_RM_OVERRIDE_NON_PASID_ATS_SUPPORT, &data32)) == NV_OK)
+    {
+        pKernelMemorySystem->nonPasIdAtsOverride.bEnabled = NV_TRUE;
+        pKernelMemorySystem->nonPasIdAtsOverride.bValue = !!data32;
+    }
+
+    if ((osReadRegistryDword(pGpu, NV_REG_STR_RM_ENABLE_LTC_PROBE_FILTER_CLEAN_ON_TEARDOWN, &data32)) == NV_OK)
+    {
+        pKernelMemorySystem->ltcProbeFilterCleanOnTeardown.bEnabled = NV_TRUE;
+        pKernelMemorySystem->ltcProbeFilterCleanOnTeardown.bValue = !!data32;
+    }
 }
 
 NV_STATUS
@@ -153,6 +184,8 @@ NV_STATUS kmemsysStateInitLocked_IMPL
     }
     portMemSet(pKernelMemorySystem->memPartitionNumaInfo, 0, sizeof(MEM_PARTITION_NUMA_INFO) * KMIGMGR_MAX_GPU_SWIZZID);
 
+    NV_ASSERT_OK_OR_GOTO(status, kmemsysInitializeSysLtcApertures_HAL(pGpu, pKernelMemorySystem), fail);
+
     if (gpuIsSelfHosted(pGpu) &&
         (pKernelBif != NULL) && pKernelBif->getProperty(pKernelBif, PDB_PROP_KBIF_IS_C2C_LINK_UP))
     {
@@ -175,7 +208,21 @@ NV_STATUS kmemsysStateInitLocked_IMPL
 
                 pGpu->setProperty(pGpu, PDB_PROP_GPU_ATS_SUPPORTED, NV_TRUE);
             }
+
+            if (pGSCI->bSysL2CacheCoherentMode)
+            {
+                NV_PRINTF(LEVEL_INFO, "SysL2 in Cache Coherent mode.\n");
+
+                pKernelMemorySystem->bIsSysl2CacheCoherent = NV_TRUE;
+            }
         }
+
+        if (IS_SILICON(pGpu) && osNumaOnliningEnabled(pGpu->pOsGpuInfo))
+        {
+            NV_ASSERT_OR_RETURN(pGpu->getProperty(pGpu, PDB_PROP_GPU_ATS_SUPPORTED),
+                                NV_ERR_INVALID_STATE);
+        }
+
         if (IS_GSP_CLIENT(pGpu) || IS_VIRTUAL_WITH_SRIOV(pGpu))
         {
             //
@@ -218,6 +265,8 @@ NV_STATUS kmemsysStateInitLocked_IMPL
             kgmmuCheckAndDecideBigPageSize_HAL(pGpu, pKernelGmmu));
     }
 
+    bitVectorSetAll(&pKernelMemorySystem->mcFlaOffsetTableFreeEntries);
+
 fail:
     return status;
 }
@@ -236,7 +285,7 @@ kmemsysStatePreLoad_IMPL
     // to ucode won't program the register itself but will assert that its contents are valid).
     //
     kmemsysProgramSysmemFlushBuffer_HAL(pGpu, pKernelMemorySystem);
-    kmemsysAssertSysmemFlushBufferValid_HAL(pGpu, pKernelMemorySystem);
+    NV_ASSERT_OK_OR_RETURN(kmemsysAssertSysmemFlushBufferValid_HAL(pGpu, pKernelMemorySystem));
 
     // Self Hosted GPUs should have its memory onlined by now.
     if (gpuIsSelfHosted(pGpu) &&
@@ -263,13 +312,6 @@ kmemsysStatePostLoad_IMPL
     NvU32 flags
 )
 {
-    if (IS_SILICON(pGpu) &&
-        osNumaOnliningEnabled(pGpu->pOsGpuInfo))
-    {
-        NV_ASSERT_OR_RETURN(pGpu->getProperty(pGpu, PDB_PROP_GPU_ATS_SUPPORTED),
-                            NV_ERR_INVALID_STATE);
-    }
-
     //
     // VBIOS programs the peer ATS range register in Nvswitch case.
     //
@@ -279,9 +321,7 @@ kmemsysStatePostLoad_IMPL
     // than the guest. So skip for vGPU host.
     //
 
-    if (IS_SILICON(pGpu) && !hypervisorIsVgxHyper() &&
-        pGpu->getProperty(pGpu, PDB_PROP_GPU_ATS_SUPPORTED) &&
-        !GPU_IS_NVSWITCH_DETECTED(pGpu))
+    if (kmemsysIsAtsPeerConfigAllowed(pGpu))
     {
         NV_STATUS status = kmemsysSetupAllAtsPeers_HAL(pGpu, pKernelMemorySystem);
 
@@ -289,6 +329,36 @@ kmemsysStatePostLoad_IMPL
         {
             NV_PRINTF(LEVEL_ERROR, "ATS peer setup failed.\n");
             return status;
+        }
+    }
+
+    //
+    // GB20Y iGPU family (GB20B...): After the ACR HW scrubber zeros the CBC
+    // backing store in DRAM, invalidate the L2 cache (including the CBC
+    // comptag cache) so the LTC discards any stale entries and re-reads
+    // from the clean backing store on first access.
+    //
+    // gpuRequiresCbcSrScrub_HAL returns NV_TRUE for GB20Y... chips on
+    // coldboot, FLR, hibernate-resume, and driver reload ??? exactly the
+    // scenarios where ACR scrubs the CBC SR region.  It returns NV_FALSE
+    // for sleep resume and GC6 exit (state preserved) and for all other
+    // chip families (default HAL returns NV_FALSE).
+    //
+    // Pure invalidate (FLAGS_ALL without FLAGS_CLEAN) so we discard L2
+    // entries rather than writing potentially stale data back to DRAM.
+    //
+    {
+        NvBool bCbcScrub = gpuRequiresCbcSrScrub_HAL(pGpu);
+        if (bCbcScrub)
+        {
+            NV_STATUS l2Status;
+            l2Status = kmemsysSendL2InvalidateEvict(pGpu, pKernelMemorySystem,
+                           NV2080_CTRL_INTERNAL_MEMSYS_L2_INVALIDATE_EVICT_FLAGS_ALL);
+            if (l2Status != NV_OK)
+            {
+                NV_PRINTF(LEVEL_WARNING,
+                          "L2 CBC cache invalidate failed: 0x%x\n", l2Status);
+            }
         }
     }
 
@@ -303,9 +373,7 @@ kmemsysStatePreUnload_IMPL
     NvU32 flags
 )
 {
-    if (IS_SILICON(pGpu) && !hypervisorIsVgxHyper() &&
-        pGpu->getProperty(pGpu, PDB_PROP_GPU_ATS_SUPPORTED) &&
-        !GPU_IS_NVSWITCH_DETECTED(pGpu))
+    if (kmemsysIsAtsPeerConfigAllowed(pGpu))
     {
         kmemsysRemoveAllAtsPeers_HAL(pGpu, pKernelMemorySystem);
     }
@@ -333,7 +401,11 @@ void kmemsysStateDestroy_IMPL
         kmemsysTeardownCoherentCpuLink(pGpu, GPU_GET_KERNEL_MEMORY_SYSTEM(pGpu), NV_FALSE);
     }
 
+    kmemsysDestroySysLtcApertures_HAL(pGpu, pKernelMemorySystem);
+
     portMemFree((void *)pKernelMemorySystem->pStaticConfig);
+
+    NV_ASSERT(bitVectorTestAllSet(&pKernelMemorySystem->mcFlaOffsetTableFreeEntries));
 }
 
 /*!
@@ -417,7 +489,7 @@ kmemsysAllocComprResources_KERNEL
     if (!memmgrIsScrubOnFreeEnabled(pMemoryManager))
     {
         if (!(IS_SIMULATION(pGpu) || IsDFPGA(pGpu) || (IS_EMULATION(pGpu) && RMCFG_FEATURE_PLATFORM_MODS)
-            ||(pGpu->getProperty(pGpu, PDB_PROP_GPU_ZERO_FB))
+            ||(pGpu->pGpuArch->bGpuArchIsZeroFb)
             ||(RMCFG_FEATURE_PLATFORM_WINDOWS && !pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_TCC_MODE))
             ||hypervisorIsVgxHyper()
             ||IS_GFID_VF(gfid)
@@ -541,7 +613,7 @@ kmemsysSwizzIdToMIGMemSize_IMPL
     }
 
     if ((*pSizeInBytes == 0) &&
-        !pGpu->getProperty(pGpu, PDB_PROP_GPU_ZERO_FB) &&
+        !pGpu->pGpuArch->bGpuArchIsZeroFb &&
         !pGpu->getProperty(pGpu, PDB_PROP_GPU_BROKEN_FB))
     {
         NV_PRINTF(LEVEL_ERROR, "Insufficient memory\n");
@@ -613,7 +685,7 @@ kmemsysGetMIGGPUInstanceMemInfo_IMPL
 
     // Not supported in vGPU or ZERO_FB configs
     NV_CHECK_OR_RETURN(LEVEL_SILENT,
-                       !(IS_VIRTUAL(pGpu) || (pGpu->getProperty(pGpu, PDB_PROP_GPU_ZERO_FB))),
+                       !(IS_VIRTUAL(pGpu) || (pGpu->pGpuArch->bGpuArchIsZeroFb)),
                        NV_OK);
 
     //
@@ -722,7 +794,7 @@ kmemsysPopulateMIGGPUInstanceMemConfig_KERNEL
 
     // Not needed in vGPU or zero_fb configs
     NV_CHECK_OR_RETURN(LEVEL_SILENT,
-                       !(IS_VIRTUAL(pGpu) || (pGpu->getProperty(pGpu, PDB_PROP_GPU_ZERO_FB))),
+                       !(IS_VIRTUAL(pGpu) || (pGpu->pGpuArch->bGpuArchIsZeroFb)),
                        NV_OK);
 
     // Nothing to do if MIG is not supported
@@ -731,6 +803,8 @@ kmemsysPopulateMIGGPUInstanceMemConfig_KERNEL
     // Get the VMMU segment size
     vmmuSegmentSize = gpuGetVmmuSegmentSize(pGpu);
     NV_ASSERT_OR_RETURN((vmmuSegmentSize != 0), NV_ERR_INVALID_STATE);
+
+    NV_PRINTF(LEVEL_INFO, "partitionableMemoryRange: [0x%llx, 0x%llx], vmmuSegmentSize = 0x%llx\n", partitionableMemoryRange.lo, partitionableMemoryRange.hi, vmmuSegmentSize);
 
     alignedStartAddr = partitionableMemoryRange.lo;
     alignedEndAddr = partitionableMemoryRange.hi;
@@ -765,13 +839,13 @@ kmemsysPopulateMIGGPUInstanceMemConfig_KERNEL
         }
 
         //
-        // In GH180 for all the swizzId's for a given memory profile (FULL, HALF, QUARTER 
+        // In GH180 for all the swizzId's for a given memory profile (FULL, HALF, QUARTER
         // and EIGHTH partitions) might not be same. Modify numaMigPartitionSize array
         // for the partition size to be constant for a given profile. BUG 4284299.
         //
         for (memSize = NV2080_CTRL_GPU_PARTITION_FLAG_MEMORY_SIZE_FULL; memSize < NV2080_CTRL_GPU_PARTITION_FLAG_MEMORY_SIZE__SIZE; memSize++)
         {
-            NV_RANGE swizzRange = kmigmgrMemSizeFlagToSwizzIdRange(pGpu, pKernelMIGManager, 
+            NV_RANGE swizzRange = kmigmgrMemSizeFlagToSwizzIdRange(pGpu, pKernelMIGManager,
                                       DRF_NUM(2080_CTRL_GPU, _PARTITION_FLAG, _MEMORY_SIZE, memSize));
             _kmemsysSetNumaMigPartitionSizeSubArrayToMinimumValue(pKernelMemorySystem, swizzRange.lo, swizzRange.hi);
         }
@@ -794,9 +868,12 @@ kmemsysGetMIGGPUInstanceMemConfigFromSwizzId_IMPL
 {
     NV_ASSERT_OR_RETURN(swizzId < KMIGMGR_MAX_GPU_SWIZZID, NV_ERR_INVALID_ARGUMENT);
 
-    if (IS_VIRTUAL(pGpu))
+    if (IS_VIRTUAL(pGpu) || pGpu->pGpuArch->bGpuArchIsZeroFb)
     {
+        //
         // VMMU Segment details are populated on Host and not Guest.
+        // Zero FB GPUs don't have VMMU Segments.
+        //
         return NV_ERR_NOT_SUPPORTED;
     }
 
@@ -882,15 +959,18 @@ kmemsysSetupCoherentCpuLink_IMPL
 {
     KernelBus     *pKernelBus     = GPU_GET_KERNEL_BUS(pGpu);
     MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
-    NvU64          numaOnlineSize = 0;
-    NvU64          fbSize         = (pMemoryManager->Ram.fbTotalMemSizeMb << 20);
+    NvU64          rmclientAvailableFbSize = 0;
+    NvU64          coherentCpuFbSize = 0;
     NvU32          data32;
     NvS32          numaNodeId     = NV0000_CTRL_NO_NUMA_NODE;
+    NvU64          fbSize         = pMemoryManager->Ram.fbTotalMemSizeMb << 20;
     NvU64          memblockSize   = 0;
     NvU64          rsvdFastSize   = 0;
     NvU64          rsvdSlowSize   = 0;
     NvU64          rsvdISOSize    = 0;
     NvU64          totalRsvdBytes = 0;
+    NvU64          wprTotalSize   = 0;
+    NV_RANGE       wprRegions[2]  = { NV_RANGE_EMPTY, NV_RANGE_EMPTY };
 
     // Parse regkey here
     if ((osReadRegistryDword(pGpu,
@@ -904,26 +984,27 @@ kmemsysSetupCoherentCpuLink_IMPL
 
     NV_ASSERT_OK_OR_RETURN(kmemsysGetFbNumaInfo_HAL(pGpu, pKernelMemorySystem,
                                                     &pKernelMemorySystem->coherentCpuFbBase,
+                                                    &coherentCpuFbSize,
                                                     &pKernelMemorySystem->coherentRsvdFbBase,
                                                     &numaNodeId));
 
-    if ((numaNodeId == NV0000_CTRL_NO_NUMA_NODE) && !hypervisorIsVgxHyper())
+    if (coherentCpuFbSize == 0)
     {
-        /*
-         * Do not fail for vGPU host as the device memory is not added to
-         * the kernel and it is expected for node id to not be set.
-         */
-        NV_PRINTF(LEVEL_ERROR, "Failed to get NUMA node id for GPU memory\n");
-        return NV_ERR_INVALID_STATE;
-    }
+        //
+        // For passthrough, OS layer may be unable to provide the CPU-coherent size of FB (as it
+        // won't be available in ACPI DSD), so try to determine it from VBIOS scratch.
+        //
+        if (IS_PASSTHRU(pGpu))
+        {
+            NV_ASSERT_OK_OR_RETURN(kmemsysReadHdmTopFromVbios_HAL(pGpu, pKernelMemorySystem, &coherentCpuFbSize));
+        }
 
-    if (pKernelMemorySystem->coherentCpuFbBase == 0)
-    {
-        NV_PRINTF(LEVEL_ERROR, "Failed to get coherent GPU memory base address\n");
-        return NV_ERR_INVALID_STATE;
+        // Otherwise, if we are still unable to determine the CPU-coherent size, assume whole FB is CPU-coherent
+        if (coherentCpuFbSize == 0)
+        {
+            coherentCpuFbSize = fbSize;
+        }
     }
-
-    pKernelMemorySystem->coherentCpuFbEnd = pKernelMemorySystem->coherentCpuFbBase + fbSize;
 
     if ((osReadRegistryDword(pGpu,
                              NV_REG_STR_OVERRIDE_GPU_NUMA_NODE_ID, &data32)) == NV_OK)
@@ -932,8 +1013,40 @@ kmemsysSetupCoherentCpuLink_IMPL
         NV_PRINTF(LEVEL_ERROR, "Override GPU NUMA node ID %d!\n", numaNodeId);
     }
 
+    //
+    // EnableNUMA is the NV_REG_ENABLE_NUMA is a unix-layer regkey
+    // If NUMA onlining is explicitly disabled by regkey, then don't check for valid node.
+    // The rest of the code for mapping over coherent links will use osNumaOnliningEnabled
+    // to check whether we should use the NUMA path, but in this spot, we need to check for
+    // the regkey itself because we still need to sanity check we have a valid node when
+    // osNumaOnliningEnabled is supposed to work.
+    //
+    if (!(osReadRegistryDword(pGpu, "EnableNUMA", &data32) == NV_OK && (data32 == 0)))
+    {
+        if ((IS_SILICON(pGpu) && (numaNodeId == NV0000_CTRL_NO_NUMA_NODE) && !hypervisorIsVgxHyper()))
+        {
+            //
+            // Do not fail for vGPU host as the device memory is not added to
+            // the kernel and it is expected for node id to not be set.
+            // Do not fail if NUMA onlining is explicitly disabled either
+            //
+            NV_PRINTF(LEVEL_ERROR, "Failed to get NUMA node id for GPU memory\n");
+            return NV_ERR_INVALID_STATE;
+        }
+    }
 
-    NV_ASSERT_OK_OR_RETURN(osNumaMemblockSize(&memblockSize));
+    if (pKernelMemorySystem->coherentCpuFbBase == 0)
+    {
+        NV_PRINTF(LEVEL_ERROR, "Failed to get coherent GPU memory base address\n");
+        return NV_ERR_INVALID_STATE;
+    }
+
+    pKernelMemorySystem->coherentCpuFbEnd = pKernelMemorySystem->coherentCpuFbBase + coherentCpuFbSize;
+
+    if (osNumaOnliningEnabled(pGpu->pOsGpuInfo))
+    {
+        NV_ASSERT_OK_OR_RETURN(osNumaMemblockSize(&memblockSize));
+    }
 
     memmgrCalcReservedFbSpaceHal_HAL(pGpu, pMemoryManager, &rsvdFastSize, &rsvdSlowSize, &rsvdISOSize);
 
@@ -942,30 +1055,54 @@ kmemsysSetupCoherentCpuLink_IMPL
     // kernel after accounting for different reserved memory requirements.
     //
     // Align rsvd memory to 64K granularity.
-    // TODO : rsvdMemorySize is not finalized at this point of time in 
+    // TODO : rsvdMemorySize is not finalized at this point of time in
     // GH180, currently rsvdMemorySize is not increasing after this
     // point. This needs to be fixed.
     //
     totalRsvdBytes += NV_ALIGN_UP(pMemoryManager->rsvdMemorySize, 0x10000);
     totalRsvdBytes += (rsvdFastSize + rsvdSlowSize + rsvdISOSize);
+
     totalRsvdBytes += pMemoryManager->Ram.reservedMemSize;
+
+    //
+    // coherentCpuFbSize (from platform firmware/ACPI) may already exclude
+    // WPR1 and WPR2 regions. Ram.reservedMemSize accounts for the entire
+    // GSP carveout (non-WPR heap + WPR1 + WPR2). Subtracting the full
+    // reservedMemSize would double-count the WPR portion that was already
+    // excluded from coherentCpuFbSize. Read the actual WPR extents from
+    // hardware registers and subtract only the non-WPR remainder.
+    //
+    if (!IS_VIRTUAL(pGpu))
+    {
+        kbusCarveoutWprs_HAL(pGpu, pKernelBus, wprRegions);
+
+        if (!rangeIsEmpty(wprRegions[0]))
+            wprTotalSize += rangeLength(wprRegions[0]);
+        if (!rangeIsEmpty(wprRegions[1]))
+            wprTotalSize += rangeLength(wprRegions[1]);
+
+        if (wprTotalSize != 0 && fbSize > coherentCpuFbSize && (fbSize - coherentCpuFbSize >= wprTotalSize))
+            totalRsvdBytes -= wprTotalSize;
+    }
 
     // For SRIOV guest, take into account FB tax paid on host side for each VF
     // This FB tax is non zero only for SRIOV guest RM environment.
     totalRsvdBytes += memmgrGetFbTaxSize_HAL(pGpu, pMemoryManager);
 
     //
+    // Memblock alignment is only required when onlining memory to the kernel
+    // as a NUMA node. Skip the align-down when NUMA onlining is disabled to
+    // avoid wasting memory unnecessarily.
+    //
     // TODO: make sure the onlineable memory is aligned to memblockSize
     // Currently, if we have leftover memory, it'll just be wasted because no
     // one can access it. If FB size itself is memblock size unaligned(because
     // of CBC and row remapper deductions), then the memory wastage is unavoidable.
     //
-    numaOnlineSize = KMEMSYS_FB_NUMA_ONLINE_SIZE(fbSize - totalRsvdBytes, memblockSize);
-
     if (IS_PASSTHRU(pGpu) && pKernelMemorySystem->bBug3656943WAR)
     {
         // For passthrough case, reserved memory size is fixed as 1GB
-        NvU64 rsvdSize = 1 * 1024 * 1024 * 1024;
+        NvU64 rsvdSize = 1ULL * 1024 * 1024 * 1024;
 
         NV_ASSERT_OR_RETURN(rsvdSize >= totalRsvdBytes, NV_ERR_INVALID_STATE);
         totalRsvdBytes = rsvdSize;
@@ -976,17 +1113,26 @@ kmemsysSetupCoherentCpuLink_IMPL
         // wasted being part of non onlined region which can't be avoided
         // per the design.
         //
-        numaOnlineSize = KMEMSYS_FB_NUMA_ONLINE_SIZE(fbSize - totalRsvdBytes, 512 * 1024 * 1024);
+        memblockSize = 512ULL * 1024 * 1024;
+    }
+
+    if (osNumaOnliningEnabled(pGpu->pOsGpuInfo))
+    {
+        rmclientAvailableFbSize = KMEMSYS_FB_NUMA_ONLINE_SIZE(coherentCpuFbSize - totalRsvdBytes, memblockSize);
+    }
+    else
+    {
+        rmclientAvailableFbSize = coherentCpuFbSize - totalRsvdBytes;
     }
 
     NV_PRINTF(LEVEL_INFO,
-              "fbSize: 0x%llx NUMA reserved memory size: 0x%llx online memory size: 0x%llx\n",
-              fbSize, totalRsvdBytes, numaOnlineSize);
+              "coherentCpuFbSize: 0x%llx NUMA reserved memory size: 0x%llx client available memory size: 0x%llx\n",
+              coherentCpuFbSize, totalRsvdBytes, rmclientAvailableFbSize);
 
     if (osNumaOnliningEnabled(pGpu->pOsGpuInfo))
     {
         pKernelMemorySystem->numaOnlineBase   = KMEMSYS_FB_NUMA_ONLINE_BASE;
-        pKernelMemorySystem->numaOnlineSize   = numaOnlineSize;
+        pKernelMemorySystem->numaOnlineSize   = rmclientAvailableFbSize;
         //
         // TODO: Bug 1945658: Soldier through on GPU memory add
         // failure(which is often possible because of missing auto online
@@ -1001,14 +1147,17 @@ kmemsysSetupCoherentCpuLink_IMPL
         // VMALLOC_START region when memory is not added.
         //
         NV_ASSERT_OK(kmemsysNumaAddMemory_HAL(pGpu, pKernelMemorySystem, 0, 0,
-                                              numaOnlineSize, &numaNodeId));
+                                              rmclientAvailableFbSize, &numaNodeId));
     }
     pGpu->numaNodeId = numaNodeId;
 
-    NV_ASSERT_OK_OR_RETURN(kbusCreateCoherentCpuMapping_HAL(pGpu, pKernelBus, numaOnlineSize, bFlush));
+    NV_ASSERT_OK_OR_RETURN(kbusCreateCoherentCpuMapping_HAL(pGpu, pKernelBus, rmclientAvailableFbSize, coherentCpuFbSize, bFlush));
 
     // Switch the toggle for coherent link mapping only if migration is successful
     pGpu->setProperty(pGpu, PDB_PROP_GPU_COHERENT_CPU_MAPPING, NV_TRUE);
+
+    // Enable SysL2 caching
+    kmemsysForceSetSysmemCaching_HAL(pGpu, pKernelMemorySystem, NV_TRUE);
 
     return NV_OK;
 }
@@ -1031,6 +1180,20 @@ kmemsysTeardownCoherentCpuLink_IMPL
 {
     kbusTeardownCoherentCpuMapping_HAL(pGpu, GPU_GET_KERNEL_BUS(pGpu), bFlush);
     pGpu->setProperty(pGpu, PDB_PROP_GPU_COHERENT_CPU_MAPPING, NV_FALSE);
+
+    // Flush and disable SysL2 caching
+    kmemsysForceSetSysmemCaching_HAL(pGpu, pKernelMemorySystem, NV_FALSE);
+
+    //
+    // Set LTC probe filter to CLEAN state if enabled via regkey.
+    // This evicts all checked-out lines from the probe filter.
+    // Only runs when regkey is explicitly set to 1.
+    //
+    if (pKernelMemorySystem->ltcProbeFilterCleanOnTeardown.bEnabled &&
+        pKernelMemorySystem->ltcProbeFilterCleanOnTeardown.bValue)
+    {
+        kmemsysCleanLTCProbeFilter(pGpu, pKernelMemorySystem);
+    }
 }
 
 NV_STATUS
@@ -1061,6 +1224,22 @@ kmemsysSendFlushL2AllRamsAndCaches_IMPL
 
     return pRmApi->Control(pRmApi, pGpu->hInternalClient, pGpu->hInternalSubdevice,
                            NV2080_CTRL_CMD_INTERNAL_MEMSYS_FLUSH_L2_ALL_RAMS_AND_CACHES,
+                           NULL, 0);
+}
+
+NV_STATUS
+kmemsysCleanLTCProbeFilter_IMPL
+(
+    OBJGPU             *pGpu,
+    KernelMemorySystem *pKernelMemorySystem
+)
+{
+    RM_API *pRmApi = GPU_GET_PHYSICAL_RMAPI(pGpu);
+
+    NV_PRINTF(LEVEL_INFO, "Setting LTC probe filter to CLEAN state\n");
+
+    return pRmApi->Control(pRmApi, pGpu->hInternalClient, pGpu->hInternalSubdevice,
+                           NV2080_CTRL_CMD_INTERNAL_MEMSYS_CLEAN_LTC_PROBE_FILTER,
                            NULL, 0);
 }
 
@@ -1125,7 +1304,7 @@ kmemsysStateUnload_IMPL(OBJGPU *pGpu, KernelMemorySystem *pKernelMemorySystem, N
 NV_STATUS
 kmemsysPostHeapCreate_KERNEL
 (
-    POBJGPU               pGpu,
+    OBJGPU               *pGpu,
     KernelMemorySystem   *pKernelMemorySystem
 )
 {
@@ -1137,4 +1316,37 @@ kmemsysPostHeapCreate_KERNEL
     return NV_OK;
 }
 
+NV_STATUS
+kmemsysGetCpuCoherentFbRange_IMPL
+(
+    OBJGPU *pGpu,
+    KernelMemorySystem *pKernelMemorySystem,
+    NvU64 *pCpuCoherentFbBase,
+    NvU64 *pCpuCoherentFbEnd
+)
+{
+    if ((pCpuCoherentFbBase == NULL) || (pCpuCoherentFbEnd == NULL))
+    {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+
+    // CPU-coherent FB memory only applicable to Self-Hosted platforms
+    if (!gpuIsSelfHosted(pGpu))
+    {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+
+    if (pKernelMemorySystem->coherentCpuFbBase != 0)
+    {
+        *pCpuCoherentFbBase = pKernelMemorySystem->coherentCpuFbBase;
+        *pCpuCoherentFbEnd = pKernelMemorySystem->coherentCpuFbEnd;
+    }
+    else
+    {
+        *pCpuCoherentFbBase = 0;
+        *pCpuCoherentFbEnd = 0;
+    }
+
+    return NV_OK;
+}
 

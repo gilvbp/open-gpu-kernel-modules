@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -26,15 +26,36 @@
  */
 
 #include "rmconfig.h"
+#include "gpu/falcon/kernel_falcon.h"
 #include "gpu/gsp/kernel_gsp.h"
+#include "gpu/rc/kernel_rc.h"
+#include "gpu/gpu_mods_error.h"
+
+#include "events/gpu/ras/ras_events.h"
+#include "nvoc/event_bus.h"
 
 #include "ctrl/ctrl2080/ctrl2080gpu.h"
 
 #include "published/blackwell/gb100/dev_gsp.h"
 
 /*!
+ * Check if there is a GSP ECC error pending
+ */
+NvBool
+kgspEccIsErrorPending_GB100
+(
+    OBJGPU    *pGpu,
+    KernelGsp *pKernelGsp,
+    NvU32      intrStatus
+)
+{
+    KernelFalcon *pKernelFalcon = staticCast(pKernelGsp, KernelFalcon);
+
+    return (intrStatus & kflcnGetEccInterruptMask_HAL(pGpu, pKernelFalcon) ) != 0;
+}
+
+/*!
  * GSP ECC error service routine
- *
  */
 void
 kgspEccServiceEvent_GB100
@@ -63,7 +84,6 @@ kgspEccServiceEvent_GB100
 
 /*!
  * GSP ECC uncorrected error service routine
- *
  */
 void
 kgspEccServiceUncorrError_GB100
@@ -72,8 +92,8 @@ kgspEccServiceUncorrError_GB100
     KernelGsp *pKernelGsp
 )
 {
-    NvU32 eccStatus = GPU_REG_RD32(pGpu, NV_PGSP_FALCON_ECC_STATUS);
-    NvU32 errorType = ROBUST_CHANNEL_GPU_ECC_DBE;
+    KernelRc *pKernelRc = GPU_GET_KERNEL_RC(pGpu);
+    NvU32     eccStatus = GPU_REG_RD32(pGpu, NV_PGSP_FALCON_ECC_STATUS);
 
     NV_ASSERT_OR_RETURN_VOID(eccStatus != 0);
 
@@ -81,42 +101,56 @@ kgspEccServiceUncorrError_GB100
     {
         NV_PRINTF(LEVEL_ERROR, "NV_PGSP_FALCON_ECC_STATUS_UNCORRECTED_ERR_IMEM PENDING\n");
         MODS_ARCH_ERROR_PRINTF("NV_PGSP_FALCON_ECC_STATUS_UNCORRECTED_ERR_IMEM\n");
+        MODS_REPORT_GSP_ERROR(pGpu, MODSDRV_ERROR_SEVERITY_FATAL,
+                              MODSDRV_FALCON_ERROR_CODE_ECC_IMEM, eccStatus);
     }
 
     if (FLD_TEST_DRF(_PGSP, _FALCON_ECC_STATUS, _UNCORRECTED_ERR_DMEM, _PENDING, eccStatus))
     {
         NV_PRINTF(LEVEL_ERROR, "NV_PGSP_FALCON_ECC_STATUS_UNCORRECTED_ERR_DMEM PENDING\n");
         MODS_ARCH_ERROR_PRINTF("NV_PGSP_FALCON_ECC_STATUS_UNCORRECTED_ERR_DMEM\n");
+        MODS_REPORT_GSP_ERROR(pGpu, MODSDRV_ERROR_SEVERITY_FATAL,
+                              MODSDRV_FALCON_ERROR_CODE_ECC_DMEM, eccStatus);
     }
 
     if (FLD_TEST_DRF(_PGSP, _FALCON_ECC_STATUS, _UNCORRECTED_ERR_ICACHE, _PENDING, eccStatus))
     {
         NV_PRINTF(LEVEL_ERROR, "NV_PGSP_FALCON_ECC_STATUS_UNCORRECTED_ERR_ICACHE PENDING\n");
         MODS_ARCH_ERROR_PRINTF("NV_PGSP_FALCON_ECC_STATUS_UNCORRECTED_ERR_ICACHE\n");
+        MODS_REPORT_GSP_ERROR(pGpu, MODSDRV_ERROR_SEVERITY_FATAL,
+                              MODSDRV_FALCON_ERROR_CODE_ECC_ICACHE, eccStatus);
     }
 
     if (FLD_TEST_DRF(_PGSP, _FALCON_ECC_STATUS, _UNCORRECTED_ERR_DCACHE, _PENDING, eccStatus))
     {
         NV_PRINTF(LEVEL_ERROR, "NV_PGSP_FALCON_ECC_STATUS_UNCORRECTED_ERR_DCACHE PENDING\n");
         MODS_ARCH_ERROR_PRINTF("NV_PGSP_FALCON_ECC_STATUS_UNCORRECTED_ERR_DCACHE\n");
+        MODS_REPORT_GSP_ERROR(pGpu, MODSDRV_ERROR_SEVERITY_FATAL,
+                              MODSDRV_FALCON_ERROR_CODE_ECC_DCACHE, eccStatus);
     }
 
     if (FLD_TEST_DRF(_PGSP, _FALCON_ECC_STATUS, _UNCORRECTED_ERR_MPU_RAM, _PENDING, eccStatus))
     {
         NV_PRINTF(LEVEL_ERROR, "NV_PGSP_FALCON_ECC_STATUS_UNCORRECTED_ERR_MPU_RAM PENDING\n");
         MODS_ARCH_ERROR_PRINTF("NV_PGSP_FALCON_ECC_STATUS_UNCORRECTED_ERR_MPU_RAM\n");
+        MODS_REPORT_GSP_ERROR(pGpu, MODSDRV_ERROR_SEVERITY_FATAL,
+                              MODSDRV_FALCON_ERROR_CODE_ECC_MPU_RAM, eccStatus);
     }
 
     if (FLD_TEST_DRF(_PGSP, _FALCON_ECC_STATUS, _UNCORRECTED_ERR_DCLS, _PENDING, eccStatus))
     {
         NV_PRINTF(LEVEL_ERROR, "NV_PGSP_FALCON_ECC_STATUS_UNCORRECTED_ERR_DCLS PENDING\n");
         MODS_ARCH_ERROR_PRINTF("NV_PGSP_FALCON_ECC_STATUS_UNCORRECTED_ERR_DCLS\n");
+        MODS_REPORT_GSP_ERROR(pGpu, MODSDRV_ERROR_SEVERITY_FATAL,
+                              MODSDRV_FALCON_ERROR_CODE_ECC_DCLS, eccStatus);
     }
 
     if (FLD_TEST_DRF(_PGSP, _FALCON_ECC_STATUS, _UNCORRECTED_ERR_REG, _PENDING, eccStatus))
     {
         NV_PRINTF(LEVEL_ERROR, "NV_PGSP_FALCON_ECC_STATUS_UNCORRECTED_ERR_REG PENDING\n");
         MODS_ARCH_ERROR_PRINTF("NV_PGSP_FALCON_ECC_STATUS_UNCORRECTED_ERR_REG\n");
+        MODS_REPORT_GSP_ERROR(pGpu, MODSDRV_ERROR_SEVERITY_FATAL,
+                              MODSDRV_FALCON_ERROR_CODE_ECC_REG, eccStatus);
     }
 
     if (FLD_TEST_DRF(_PGSP, _FALCON_ECC_STATUS, _UNCORRECTED_ERR_EMEM, _PENDING, eccStatus))
@@ -127,14 +161,21 @@ kgspEccServiceUncorrError_GB100
         //
         NV_PRINTF(LEVEL_ERROR, "NV_PGSP_FALCON_ECC_STATUS_UNCORRECTED_ERR_EMEM PENDING\n");
         MODS_ARCH_ERROR_PRINTF("NV_PGSP_FALCON_ECC_STATUS_UNCORRECTED_ERR_EMEM\n");
+        MODS_REPORT_GSP_ERROR(pGpu, MODSDRV_ERROR_SEVERITY_FATAL,
+                              MODSDRV_FALCON_ERROR_CODE_ECC_EMEM, eccStatus);
 
         pKernelGsp->bFatalError = NV_TRUE;
-        kgspRcAndNotifyAllChannels(pGpu, pKernelGsp, errorType, NV_TRUE);
+
+        if (pKernelRc != NULL)
+        {
+            krcRcAndNotifyAllChannels(pGpu, pKernelRc, ROBUST_CHANNEL_GPU_ECC_DBE, NV_TRUE);
+        }
+
         NV_ASSERT_OK(gpuMarkDeviceForReset(pGpu));
     }
 
     // Notify of and log the error
     gpuNotifySubDeviceEvent(pGpu, NV2080_NOTIFIERS_ECC_DBE, NULL, 0, 0,
                             (NvU16)NV2080_CTRL_GPU_ECC_UNIT_GSP);
-    nvErrorLog_va((void *)pGpu, errorType, "GSP-RISCV uncorrectable ECC error");
+    eventEmit(GspUncorrectableError, pGpu, NV_FALSE, 0);
 }

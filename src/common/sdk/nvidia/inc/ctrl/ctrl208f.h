@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2006-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2006-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -40,14 +40,16 @@
 
 #include "ctrl208f/ctrl208fbif.h"
 #include "ctrl208f/ctrl208fbus.h"
-#include "ctrl208f/ctrl208fevent.h"
 #include "ctrl208f/ctrl208fgpu.h"
 #include "ctrl208f/ctrl208fgr.h"
-#include "ctrl208f/ctrl208fclk.h"
 #include "ctrl208f/ctrl208fpmgr.h"
 #include "ctrl208f/ctrl208fdma.h"
 #include "ctrl208f/ctrl208fmmu.h"
-#include "ctrl208f/ctrl208fucodecoverage.h"
+#include "ctrl208f/ctrl208fucodeinstrumentation.h"
 #include "ctrl208f/ctrl208fnvlink.h"
 #include "ctrl208f/ctrl208fpmu.h"
+#include "ctrl208f/ctrl208fsec2.h"
+#include "ctrl208f/ctrl208flpsec.h"
 
+
+#include "ctrl208f/ctrl208fce.h"

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -33,7 +33,6 @@
 #include "kernel/gpu/mem_sys/kern_mem_sys.h"
 #include "platform/chipset/chipset.h"
 #include "rmapi/client.h"
-#include "platform/sli/sli.h"
 #include "nvdevid.h"
 #include "containers/eheap_old.h"
 #include "gpu/bus/p2p_api.h"
@@ -42,6 +41,8 @@
 #include "vgpu/rpc.h"
 
 #include "nvrm_registry.h"
+
+#include "kernel/gpu/fifo/kernel_fifo.h"
 
 static NV_STATUS kbusInitRegistryOverrides(OBJGPU *pGpu, KernelBus *pKernelBus);
 
@@ -81,6 +82,9 @@ kbusConstructEngine_IMPL(OBJGPU *pGpu, KernelBus *pKernelBus, ENGDESCRIPTOR engD
 
     NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
             kbusSetBarsApertureSize_HAL(pGpu, pKernelBus, GPU_GFID_PF));
+
+    NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
+            kbusConstructXalApertures_HAL(pGpu, pKernelBus));
 
     return NV_OK;
 }
@@ -191,7 +195,7 @@ kbusInitRegistryOverrides(OBJGPU *pGpu, KernelBus *pKernelBus)
     }
     else
     {
-        pKernelBus->staticBar1ForceType = NV_REG_STR_RM_FORCE_STATIC_BAR1_DEFAULT;
+        pKernelBus->staticBar1ForceType = NV_REG_STR_RM_FORCE_STATIC_BAR1_AUTO;
     }
 
     //
@@ -214,8 +218,7 @@ kbusInitRegistryOverrides(OBJGPU *pGpu, KernelBus *pKernelBus)
         // Aligns to unlinked SLI: Volta and up
         // Next: Plan for all GPUs after validation
         //
-        pKernelBus->bP2pMailboxClientAllocated =
-            pKernelBus->bP2pMailboxClientAllocatedBug3466714VoltaAndUp;
+        pKernelBus->bP2pMailboxClientAllocated = NV_TRUE;
     }
 
     if (osReadRegistryDword(pGpu, NV_REG_STR_P2P_MAILBOX_CLIENT_ALLOCATED, &data32) == NV_OK)
@@ -232,6 +235,12 @@ kbusInitRegistryOverrides(OBJGPU *pGpu, KernelBus *pKernelBus)
         data32 == NV_REG_STR_RM_FORCE_BAR_ACCESS_ON_HCC_YES  && gpuIsCCDevToolsModeEnabled(pGpu))
     {
         pKernelBus->bForceBarAccessOnHcc = NV_TRUE;
+    }
+
+    if (osReadRegistryDword(pGpu, NV_REG_STR_RM_BMSAI_ALLOW_RDMA, &data32) == NV_OK &&
+        data32 == NV_REG_STR_RM_BMSAI_ALLOW_RDMA_YES)
+    {
+        pKernelBus->bBmsaiAllowRdma = NV_TRUE;
     }
 
     return NV_OK;
@@ -350,6 +359,7 @@ NvU32 kbusGetFlushAperture_IMPL(KernelBus *pKernelBus, NV_ADDRESS_SPACE addrSpac
 void
 kbusDestruct_IMPL(KernelBus *pKernelBus)
 {
+    NvU32 i;
     OBJGPU *pGpu = ENG_GET_GPU(pKernelBus);
 
     memdescFree(pKernelBus->bar1[GPU_GFID_PF].pInstBlkMemDesc);
@@ -358,6 +368,13 @@ kbusDestruct_IMPL(KernelBus *pKernelBus)
     memdescFree(pKernelBus->bar2[GPU_GFID_PF].pInstBlkMemDesc);
     memdescDestroy(pKernelBus->bar2[GPU_GFID_PF].pInstBlkMemDesc);
     pKernelBus->bar2[GPU_GFID_PF].pInstBlkMemDesc = NULL;
+    for (i = 0; i < pKernelBus->xalApertureCount; i++)
+    {
+        objDelete(&pKernelBus->xalApertures[i]);
+    }
+    portMemFree(pKernelBus->xalApertures);
+    pKernelBus->xalApertures = NULL;
+    pKernelBus->xalApertureCount = 0;
 
     //
     // We need to clean-up the memory resources for BAR2 as late as possible,
@@ -397,14 +414,10 @@ kbusSendSysmembar_IMPL
     }
 
     // Wait for the flush to flow through
-    SLI_LOOP_START(SLI_LOOP_FLAGS_BC_ONLY | SLI_LOOP_FLAGS_IGNORE_REENTRANCY);
-        pKernelBus = GPU_GET_KERNEL_BUS(pGpu);
-        if (kbusSendSysmembarSingle_HAL(pGpu, pKernelBus) == NV_ERR_TIMEOUT)
-        {
-            status = NV_ERR_TIMEOUT;
-        }
-    SLI_LOOP_END;
-    pKernelBus = GPU_GET_KERNEL_BUS(pGpu);
+    if (kbusSendSysmembarSingle_HAL(pGpu, pKernelBus) == NV_ERR_TIMEOUT)
+    {
+        status = NV_ERR_TIMEOUT;
+    }
 
     return status;
 }
@@ -457,6 +470,7 @@ kbusCommitBar2_KERNEL
         // we will initialize bar2 to the default big page size of the system
         NV_ASSERT_OK_OR_RETURN(kbusInitVirtualBar2_HAL(pGpu, pKernelBus));
         NV_ASSERT_OK_OR_RETURN(kbusSetupCpuPointerForBusFlush_HAL(pGpu, pKernelBus));
+        NV_ASSERT_OK_OR_RETURN(kfifoMapVfPage(pGpu, GPU_GET_KERNEL_FIFO(pGpu)));
     }
     return NV_OK;
 }
@@ -768,6 +782,14 @@ kbusPatchBar1Pdb_GSPCLIENT
     MMU_WALK_USER_CTX    userCtx   = {0};
     GspStaticConfigInfo *pGSCI     = GPU_GET_GSP_STATIC_INFO(pGpu);
 
+    //
+    // Make sure the memdesc encompasses 2 extra entries if we are allocating the root memdesc.
+    // Required for WARing HW bug 5394264.
+    //
+    if (kgmmuIsBug5394264WarNeeded_HAL(pKernelGmmu))
+    {
+        rootSize += 2 * pRootFmt->entrySize;
+    }
     NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
          memdescCreate(&pMemDesc, pGpu, rootSize, RM_PAGE_SIZE, NV_TRUE, ADDR_FBMEM,
                        kgmmuGetPTEAttr(pKernelGmmu), MEMDESC_FLAGS_NONE));
@@ -885,62 +907,43 @@ kbusPatchBar2Pdb_GSPCLIENT
 //
 // kbusGetDeviceCaps
 //
-// This routine gets cap bits in unicast. If bCapsInitialized is passed as
-// NV_FALSE, the caps will be copied into pHostCaps without OR/ANDing. Otherwise,
-// the caps bits for the current GPU will be OR/ANDed together with pHostCaps to
-// create a single set of caps that accurately represents the functionality of
-// the device.
+// This routine returns the cap bits of the device in pHostCaps.
 //
 void
 kbusGetDeviceCaps_IMPL
 (
     OBJGPU    *pGpu,
     KernelBus *pKernelBus,
-    NvU8      *pHostCaps,
-    NvBool     bCapsInitialized
+    NvU8      *pHostCaps
 )
 {
     OBJSYS *pSys = SYS_GET_INSTANCE();
     OBJCL  *pCl  = SYS_GET_CL(pSys);
-    NvU8 tempCaps[NV0080_CTRL_HOST_CAPS_TBL_SIZE], temp;
     NvBool bExplicitCacheFlushRequired;
 
-    NV_ASSERT(!gpumgrGetBcEnabledStatus(pGpu));
-
-    portMemSet(tempCaps, 0, NV0080_CTRL_HOST_CAPS_TBL_SIZE);
+    portMemSet(pHostCaps, 0, NV0080_CTRL_HOST_CAPS_TBL_SIZE);
 
     /*! DMAs to/from cached memory need to have the cache flushed explicitly */
     bExplicitCacheFlushRequired = NVCPU_IS_ARM &&
                                   (RMCFG_FEATURE_PLATFORM_UNIX || RMCFG_FEATURE_PLATFORM_MODS_UNIX);
     if (bExplicitCacheFlushRequired ||
         (!pCl->getProperty(pCl, PDB_PROP_CL_IS_CHIPSET_IO_COHERENT)))
-        RMCTRL_SET_CAP(tempCaps, NV0080_CTRL_HOST_CAPS, _EXPLICIT_CACHE_FLUSH_REQD);
+        RMCTRL_SET_CAP(pHostCaps, NV0080_CTRL_HOST_CAPS, _EXPLICIT_CACHE_FLUSH_REQD);
 
     if ((pCl->FHBBusInfo.vendorID == PCI_VENDOR_ID_NVIDIA) &&
         ((pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_BR04_PRESENT)) ||
          ((pCl->FHBBusInfo.deviceID >= NVIDIA_C73_CPU_PCI_0_DEVICE_ID_SLI2) &&
           (pCl->FHBBusInfo.deviceID <= NVIDIA_C73_CPU_PCI_0_DEVICE_ID_RESERVED_3))))
     {
-        RMCTRL_SET_CAP(tempCaps, NV0080_CTRL_HOST_CAPS, _CPU_WRITE_WAR_BUG_420495);
+        RMCTRL_SET_CAP(pHostCaps, NV0080_CTRL_HOST_CAPS, _CPU_WRITE_WAR_BUG_420495);
     }
-
-    // If we don't have existing caps with which to reconcile, then just return
-    if (!bCapsInitialized)
-    {
-        portMemCopy(pHostCaps, NV0080_CTRL_HOST_CAPS_TBL_SIZE, tempCaps, NV0080_CTRL_HOST_CAPS_TBL_SIZE);
-        return;
-    }
-
-    RMCTRL_OR_CAP(pHostCaps, tempCaps, temp,
-                  NV0080_CTRL_HOST_CAPS, _CPU_WRITE_WAR_BUG_420495);
-
-    return;
 }
 
 NvU32
 kbusConvertBusMapFlagsToDmaFlags(KernelBus *pKernelBus, MEMORY_DESCRIPTOR *pMemDesc, NvU32 busMapFlags)
 {
     NvU32 dmaFlags = DRF_DEF(OS46, _FLAGS, _DMA_UNICAST_REUSE_ALLOC, _FALSE);
+    NvBool bPageSizeLocked = NV_FALSE;
 
     if (busMapFlags & BUS_MAP_FB_FLAGS_MAP_OFFSET_FIXED)
     {
@@ -973,6 +976,33 @@ kbusConvertBusMapFlagsToDmaFlags(KernelBus *pKernelBus, MEMORY_DESCRIPTOR *pMemD
     {
         dmaFlags = FLD_SET_DRF(OS46, _FLAGS, _ACCESS, _WRITE_ONLY, dmaFlags);
     }
+
+    // Resolve explicit map page size request. Required for fixed offset mapping at specific page size.
+    if (busMapFlags & BUS_MAP_FB_FLAGS_PAGE_SIZE_4K)
+    {
+        NV_ASSERT(!bPageSizeLocked);
+        dmaFlags = FLD_SET_DRF(OS46, _FLAGS, _PAGE_SIZE, _4KB, dmaFlags);
+        bPageSizeLocked = NV_TRUE;
+    }
+    if (!bPageSizeLocked && (busMapFlags & BUS_MAP_FB_FLAGS_PAGE_SIZE_64K))
+    {
+        NV_ASSERT(!bPageSizeLocked);
+        dmaFlags = FLD_SET_DRF(OS46, _FLAGS, _PAGE_SIZE, _BIG, dmaFlags);
+        bPageSizeLocked = NV_TRUE;
+    }
+    if (!bPageSizeLocked && (busMapFlags & BUS_MAP_FB_FLAGS_PAGE_SIZE_2M))
+    {
+        NV_ASSERT(!bPageSizeLocked);
+        dmaFlags = FLD_SET_DRF(OS46, _FLAGS, _PAGE_SIZE, _HUGE, dmaFlags);
+        bPageSizeLocked = NV_TRUE;
+    }
+    if (!bPageSizeLocked && (busMapFlags & BUS_MAP_FB_FLAGS_PAGE_SIZE_512M))
+    {
+        NV_ASSERT(!bPageSizeLocked);
+        dmaFlags = FLD_SET_DRF(OS46, _FLAGS, _PAGE_SIZE, _512M, dmaFlags);
+        bPageSizeLocked = NV_TRUE;
+    }
+
 
     return dmaFlags;
 }
@@ -1199,15 +1229,17 @@ kbusUpdateRusdStatistics_IMPL
     OBJVASPACE *pBar1VAS;
     OBJEHEAP *pVASHeap;
     RUSD_BAR1_MEMORY_INFO *pSharedData;
-    NvU64 bar1Size = 0;
-    NvU64 bar1AvailSize = 0;
+    NvU32 bar1Size = 0;
+    NvU32 bar1AvailSize = 0;
     NV_RANGE bar1VARange = NV_RANGE_EMPTY;
     NvBool bZeroRusd = kbusIsBar1Disabled(pKernelBus);
-    
-    if (kbusIsStaticBar1Enabled(pGpu, pKernelBus))
+    NvBool bStaticBar1Enabled = kbusIsStaticBar1Enabled(pGpu, pKernelBus);
+    NvU32 gfid = GPU_GFID_PF;
+
+    if (bStaticBar1Enabled)
     {
-        // PMA owns BAR1 info, so don't  update.
-        return NV_OK;
+        NV_ASSERT_OK(vgpuGetCallingContextGfid(pGpu, &gfid));
+        portSyncSpinlockAcquire(pKernelBus->bar1[gfid].pRusdBar1Lock);
     }
 
     bZeroRusd = bZeroRusd || IS_MIG_ENABLED(pGpu);
@@ -1227,6 +1259,26 @@ kbusUpdateRusdStatistics_IMPL
 
             pVASHeap->eheapInfoForRange(pVASHeap, bar1VARange, NULL, NULL, NULL, &freeSize);
             bar1AvailSize = (NvU32)(freeSize / 1024);
+
+            if (bStaticBar1Enabled)
+            {
+                RUSD_PMA_MEMORY_INFO *pPmaInfo;
+                NvU64 freeMem = 0;
+                NvU64 totalMem = 0;
+                NvU64 fbInUse;
+
+                // Cache off the vasFreeSize for PMA to use when it updates the memory
+                pKernelBus->bar1[gfid].vasFreeSize = freeSize;
+
+                pPmaInfo = gpushareddataWriteStart(pGpu, pmaMemoryInfo);
+                gpushareddataWriteFinish(pGpu, pmaMemoryInfo);
+                totalMem = MEM_RD64(&pPmaInfo->totalPmaMemory);
+                freeMem = MEM_RD64(&pPmaInfo->freePmaMemory);
+                fbInUse = totalMem - freeMem;
+
+                // Available size in KB
+                bar1AvailSize = (freeSize + pKernelBus->bar1[gfid].staticBar1.size - fbInUse) / 1024;
+            }
         }
     }
 
@@ -1235,6 +1287,11 @@ kbusUpdateRusdStatistics_IMPL
     MEM_WR32(&pSharedData->bar1Size, bar1Size);
     MEM_WR32(&pSharedData->bar1AvailSize, bar1AvailSize);
     gpushareddataWriteFinish(pGpu, bar1MemoryInfo);
+
+    if (bStaticBar1Enabled)
+    {
+        portSyncSpinlockRelease(pKernelBus->bar1[gfid].pRusdBar1Lock);
+    }
 
     return NV_OK;
 }
@@ -1278,4 +1335,50 @@ NV_STATUS kbusGetEffectiveAddressSpace_SOC(OBJGPU *pGpu, MEMORY_DESCRIPTOR *pMem
         *pAddrSpace = memdescGetAddressSpace(pMemDesc);
 
     return NV_OK;
+}
+
+NvBool kbusIsNvlinkPeerId_IMPL
+(
+    OBJGPU    *pGpu,
+    KernelBus *pKernelBus,
+    NvU32      remotePeerId,
+    OBJGPU    *pRemoteGpu
+)
+{
+    //
+    // busNvlinkPeerNumberMask is keyed by the remote GPU instance.
+    //
+    // Fast path: caller knows the exact remote GPU - check only its slot.
+    // Slow path: caller passes NULL (e.g. decode paths that only have a peer ID).
+    // The slow path resolves to two cases:
+    // 1. The system is a direct connect system in which case a single GPU matches a single peer ID.
+    // 2. The system is nvswitch connected in which case any GPU's nvlink peer mask will return a match
+    //    since multiple GPU's share the same peer ID.
+    //
+    // In both cases this code only looks to determine whether the peer ID points to NvLink and does
+    // not manipulate the remote GPU object in any way.
+    //
+    NvU32 gpuInst;
+    NvU32 peerMask;
+
+    if (pRemoteGpu != NULL)
+    {
+        peerMask = pKernelBus->p2p.busNvlinkPeerNumberMask[gpuGetInstance(pRemoteGpu)];
+        if ((peerMask & NVBIT(remotePeerId)) != 0)
+        {
+            return NV_TRUE;
+        }
+        return NV_FALSE;
+    }
+
+    for (gpuInst = 0; gpuInst < NV_MAX_DEVICES; gpuInst++)
+    {
+        peerMask = pKernelBus->p2p.busNvlinkPeerNumberMask[gpuInst];
+        if ((peerMask & NVBIT(remotePeerId)) != 0)
+        {
+            return NV_TRUE;
+        }
+    }
+
+    return NV_FALSE;
 }

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2017 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2017-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -53,7 +53,7 @@
 
 #include <class/cl2080.h> /* NV20_SUBDEVICE_0 */
 #include <class/cl902d.h> /* FERMI_TWOD_A */
-#include <class/cla06f.h> /* KEPLER_CHANNEL_GPFIFO_A */
+#include <class/clc46f.h> /* TURING_CHANNEL_GPFIFO */
 
 /*
  * Define constant buffer indices used by headSurface.
@@ -639,7 +639,8 @@ static ProgramName Hs3dGetFragmentProgram(
     const NvBool blend = pChannelConfig->pBlendTexSurface != NULL;
     const NvBool offset = pChannelConfig->pOffsetTexSurface != NULL;
     const NvBool blendAfterWarp = pChannelConfig->blendAfterWarp;
-    const NvBool yuv420 = pChannelConfig->yuv420;
+    const NvBool yuv420 =
+        (pChannelConfig->yuv420Mode == NV_YUV420_MODE_SW);
     const NvBool pixelShiftEnabled = pixelShift != NVKMS_PIXEL_SHIFT_NONE;
     const NvBool customSampling =
         HsIsCustomSampling(pChannelConfig->resamplingMethod);
@@ -678,7 +679,7 @@ static NvBool Hs3dGetSrcFiltering(
         return FALSE;
     }
 
-    if (pChannelConfig->yuv420) {
+    if (pChannelConfig->yuv420Mode == NV_YUV420_MODE_SW) {
         return FALSE;
     }
 
@@ -718,7 +719,6 @@ static void Hs3dSetup2d(NVHsChannelEvoPtr pHsChannel)
 {
     NvPushChannelPtr p = &pHsChannel->nvPush.channel;
 
-    nvAssert(!p->pDevice->clientSli || p->pDevice->numSubDevices == 1);
     nvPushSetObject(p, NVA06F_SUBCHANNEL_2D, pHsChannel->nv2d.handle);
 }
 
@@ -917,7 +917,7 @@ static void LoadFragmentProgramUniforms(
 
     const NvBool needsFragmentUniforms =
         pChannelConfig->blendAfterWarp ||
-        pChannelConfig->yuv420 ||
+        (pChannelConfig->yuv420Mode == NV_YUV420_MODE_SW) ||
         overlay ||
         pixelShiftEnabled ||
         customSampling;
@@ -970,7 +970,8 @@ static void LoadFragmentProgramUniforms(
     // The following uniforms are all necessary for the LUT and colorRange
     // to be applied in the headSurface shader for the overlay, YUV420, or
     // pixelshift mode.
-    if (pChannelConfig->yuv420 || overlay || pixelShiftEnabled) {
+    if ((pChannelConfig->yuv420Mode == NV_YUV420_MODE_SW) || overlay ||
+        pixelShiftEnabled) {
 
         const int nPaletteEntries = 0; /* XXX NVKMS HEADSURFACE TODO */
         const int depth = 24; /* XXX NVKMS HEADSURFACE TODO */
@@ -989,7 +990,7 @@ static void LoadFragmentProgramUniforms(
         }
     }
 
-    if (pChannelConfig->yuv420 || pixelShiftEnabled) {
+    if ((pChannelConfig->yuv420Mode == NV_YUV420_MODE_SW) || pixelShiftEnabled) {
         int i, j;
 
         // primaryTextureBias is used in the fragment shader as well in
@@ -1031,7 +1032,7 @@ static void LoadFragmentProgramUniforms(
         nvAssert(pixelShift == NVKMS_PIXEL_SHIFT_NONE);
     }
 
-    if (pChannelConfig->yuv420) {
+    if (pChannelConfig->yuv420Mode == NV_YUV420_MODE_SW) {
         // Since YUV 4:2:0 is only currently supported on 4K modes, hardcode
         // the ITU-R BT.709 colorspace conversion matrix.
         // The following 5 coefficients are copied from items 4.2 and 4.3 of
@@ -1257,7 +1258,7 @@ static inline NvGpuSemaphore *Hs3dGetSemaphore(
     return (NvGpuSemaphore *) pNotifier;
 }
 
-#if NVKMS_PROCFS_ENABLE
+#if NVKMS_HEADSURFACE_STATS
 /*!
  * Get the semaphore index (e.g., to be passed into
  * nvPushGetNotifierGpuAddress()) for an (eye, slot) pair.
@@ -1358,7 +1359,7 @@ static void Hs3dStatisticsComputeFps(
     }
 }
 
-#endif /* NVKMS_PROCFS_ENABLE */
+#endif /* NVKMS_HEADSURFACE_STATS */
 
 /*!
  * Collect statistics on headSurface rendering.
@@ -1380,7 +1381,7 @@ static void Hs3dStatisticsBefore(
     const NvU8 eye,
     const NvU8 slot)
 {
-#if NVKMS_PROCFS_ENABLE
+#if NVKMS_HEADSURFACE_STATS
     NVHsChannelStatisticsOneEyeRec *pPerEye =
         &pHsChannel->statistics.perEye[eye][slot];
 
@@ -1438,7 +1439,7 @@ done:
         semIndex + NVKMS_HEADSURFACE_STATS_SEMAPHORE_BEFORE,
         pPerEye->nFrames);
 
-#endif /* NVKMS_PROCFS_ENABLE */
+#endif /* NVKMS_HEADSURFACE_STATS */
 }
 
 static void Hs3dStatisticsAfter(
@@ -1446,7 +1447,7 @@ static void Hs3dStatisticsAfter(
     const NvU8 eye,
     const NvU8 slot)
 {
-#if NVKMS_PROCFS_ENABLE
+#if NVKMS_HEADSURFACE_STATS
     NVHsChannelStatisticsOneEyeRec *pPerEye =
         &pHsChannel->statistics.perEye[eye][slot];
     const NvU8 semIndex = Hs3dGetStatisticsSemaphoreIndex(eye, slot);
@@ -1458,7 +1459,7 @@ static void Hs3dStatisticsAfter(
 
     pPerEye->nFrames++;
 
-#endif /* NVKMS_PROCFS_ENABLE */
+#endif /* NVKMS_HEADSURFACE_STATS */
 }
 
 /*!
@@ -1488,20 +1489,20 @@ void nvHs3dPushPendingViewportFlip(NVHsChannelEvoPtr pHsChannel)
     const NvU64 gpuAddress = nvPushGetNotifierGpuAddress(p, semIndex, sd);
     const NvU32 payload = pHsChannel->nextOffset;
     const NvU32 semaphoreOperation =
-        DRF_DEF(A06F, _SEMAPHORED, _OPERATION, _RELEASE) |
-        DRF_DEF(A06F, _SEMAPHORED, _RELEASE_WFI, _DIS) |
-        DRF_DEF(A06F, _SEMAPHORED, _RELEASE_SIZE, _4BYTE);
+        DRF_DEF(C46F, _SEMAPHORED, _OPERATION, _RELEASE) |
+        DRF_DEF(C46F, _SEMAPHORED, _RELEASE_WFI, _DIS) |
+        DRF_DEF(C46F, _SEMAPHORED, _RELEASE_SIZE, _4BYTE);
 
     nvAssert(!pHsChannel->viewportFlipPending);
 
     pHsChannel->viewportFlipPending = TRUE;
 
-    nvPushMethod(p, 0, NVA06F_SEMAPHOREA, 4);
+    nvPushMethod(p, 0, NVC46F_SEMAPHOREA, 4);
     nvPushSetMethodDataU64(p, gpuAddress);
     nvPushSetMethodData(p, payload);
     nvPushSetMethodData(p, semaphoreOperation);
 
-    nvPushMethod(p, NVA06F_SUBCHANNEL_3D, NVA06F_NON_STALL_INTERRUPT, 1);
+    nvPushMethod(p, NVA06F_SUBCHANNEL_3D, NVC46F_NON_STALL_INTERRUPT, 1);
     nvPushSetMethodData(p, 0);
     nvPushKickoff(p);
 
@@ -1955,7 +1956,7 @@ NvBool nvHs3dRenderFrame(
                      pHsChannel->nv3d.texInfo,
                      ARRAY_LEN(pHsChannel->nv3d.texInfo));
 
-    nv3dBindTextures(p3d, fragmentProgram, textures);
+    nv3dBindTextures(p3d, textures);
 
     /*
      * Set up the destination.
@@ -1964,7 +1965,8 @@ NvBool nvHs3dRenderFrame(
      * surface clip.
      */
     nvHs3dClearSurface(pHsChannel, workArea.threeD.dst.pHsSurface,
-                       destRect, pHsChannel->config.yuv420);
+                       destRect,
+                       pHsChannel->config.yuv420Mode == NV_YUV420_MODE_SW);
 
     HsSetWindowOffset(pHsChannel, destRect.x, destRect.y);
 
@@ -2015,7 +2017,6 @@ NvBool nvHs3dRenderFrame(
  *
  * \param[in,out] pHsChannel    The channel to use for the release.
  * \param[in]     pSurfaceEvo   The semaphore surface.
- * \param[in]     nIsoFormat    The NISO format of the surface.
  * \param[in]     offsetInWords The offset to the semaphore within the surface.
  * \param[in]     payload       The payload to write to the semaphore.
  * \param[in]     allPreceedingReads  Whether to wait for preceding
@@ -2024,7 +2025,6 @@ NvBool nvHs3dRenderFrame(
 void nvHs3dReleaseSemaphore(
     NVHsChannelEvoPtr pHsChannel,
     const NVSurfaceEvoRec *pSurfaceEvo,
-    const enum NvKmsNIsoFormat nIsoFormat,
     const NvU16 offsetInWords,
     const NvU32 payload,
     const NvBool allPreceedingReads)
@@ -2032,7 +2032,7 @@ void nvHs3dReleaseSemaphore(
     NvPushChannelPtr p = &pHsChannel->nvPush.channel;
 
     const NvU32 payloadByteOffsetInSemaphore =
-        nvKmsSemaphorePayloadOffset(nIsoFormat) * 4;
+        nvKmsSemaphorePayloadOffset() * 4;
 
     const NvU64 gpuAddress =
         pSurfaceEvo->gpuAddress +

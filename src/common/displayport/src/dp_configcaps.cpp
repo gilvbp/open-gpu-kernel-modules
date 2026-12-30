@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -35,20 +35,55 @@
 #include "displayport.h"
 #include "dp_configcaps2x.h"
 
+// Source OUI is valid from 00300h - 0030Bh. Addresses starting from 0030Ch are reserved.
+// We have seen certain sinks behave unexpectedly when writing to 0030Ch onward.
+#define SOURCE_OUI_WRITE_BUFFER_SIZE 12
+
 using namespace DisplayPort;
 
 void DPCDHALImpl::updateDPCDOffline()
 {
-    NvU8 buffer[16];
+    NvU8 buffer;
     unsigned retries = 16;
-    // Burst read from 0x00 to 0x0F.
-    if (AuxRetry::ack != bus.read(NV_DPCD_REV, &buffer[0], sizeof buffer, retries))
+    // Read 0x0 (DPCD_REV) DPCD
+    if (AuxRetry::ack != bus.read(NV_DPCD_REV, &buffer, sizeof(buffer), retries))
     {
         dpcdOffline = true;
     }
     else
     {
         dpcdOffline = false;
+    }
+}
+
+void DPCDHALImpl::updateDPCDOfflineRetryOnNack()
+{
+    NvU8 buffer;
+    unsigned retries = 16;
+    unsigned i;
+    AuxRetry::status status;
+    for(i=0;i<retries;i++)
+    {
+        status = bus.read(NV_DPCD_REV, &buffer, 1, retries);
+        if (status == AuxRetry::ack)
+        {
+            dpcdOffline = false;
+            break;
+        }
+        else if (status == AuxRetry::nack && bus.isDevicePlugged())
+        {
+            continue;
+        }
+        else
+        {
+            dpcdOffline = true;
+            break;
+        }
+    }
+
+    if(i == retries)
+    {
+        dpcdOffline = true;
     }
 }
 
@@ -76,21 +111,13 @@ void DPCDHALImpl::configureDpTunnelBwAllocation()
 {
     NvU8 byte = 0;
 
-    // Client has not requested or it is not enabled due to regkey override
-    if (!this->bEnableDpTunnelBwAllocationSupport)
-    {
-        bIsDpTunnelBwAllocationEnabled = false;
-        return;
-    }
-
-    bIsDpTunnelBwAllocationEnabled = false;
-
+    // 0xE000D, DP Tunneling capabilities for DIA
     if (AuxRetry::ack ==
         bus.read(NV_DPCD20_DP_TUNNEL_CAPABILITIES, &byte, sizeof byte))
     {
         caps.dpInTunnelingCaps.bIsSupported =
-            FLD_TEST_DRF(_DPCD20, _DP_TUNNEL_CAPABILITIES,
-                            _DPTUNNELING_SUPPORT, _YES, byte);
+        FLD_TEST_DRF(_DPCD20, _DP_TUNNEL_CAPABILITIES,
+                    _DPTUNNELING_SUPPORT, _YES, byte);
 
         caps.dpInTunnelingCaps.bIsPanelReplayOptimizationSupported =
             FLD_TEST_DRF(_DPCD20, _DP_TUNNEL_CAPABILITIES,
@@ -102,7 +129,15 @@ void DPCDHALImpl::configureDpTunnelBwAllocation()
                             _DPIN_BW_ALLOCATION_MODE_SUPPORT,
                             _YES, byte);
     }
+    // Client has not requested or it is not enabled due to regkey override
+    if (!this->bEnableDpTunnelBwAllocationSupport)
+    {
+        bIsDpTunnelBwAllocationEnabled = false;
+        setDpTunnelBwAllocation(false);
+        return;
+    }
 
+    bIsDpTunnelBwAllocationEnabled = false;
 
     if (caps.dpInTunnelingCaps.bIsSupported)
     {
@@ -141,10 +176,11 @@ void DPCDHALImpl::parseAndReadCaps()
 {
     NvU8 buffer[16];
     NvU8 byte = 0;
-    AuxRetry::status status;
+    AuxRetry::status status = AuxRetry::ack;
     unsigned retries = 16;
 
     NvU8 lttprIdx = 0;
+    bool bDpTunDiaReportsDp11 = false;
 
     caps.phyRepeaterCount = 0;
 
@@ -159,6 +195,11 @@ void DPCDHALImpl::parseAndReadCaps()
     // register (DPCD Address 0000Eh, bit 7) to 1
     //
     caps.extendedRxCapsPresent = false;
+    //
+    // Reset before the burst read below so that a failed / offline caps read leaves
+    // Native DisplayID advertised as absent rather than stale from a previous sink.
+    //
+    caps.bLocalNativeDisplayIdPresent = false;
     if (AuxRetry::ack == bus.read(NV_DPCD_TRAINING_AUX_RD_INTERVAL, &byte, sizeof byte))
     {
         caps.extendedRxCapsPresent = DRF_VAL(_DPCD14, _TRAINING_AUX_RD_INTERVAL, _EXTENDED_RX_CAP, byte);
@@ -166,13 +207,50 @@ void DPCDHALImpl::parseAndReadCaps()
 
     configureDpTunnelBwAllocation();
 
-    if (caps.extendedRxCapsPresent)
+    if (isDpInTunnelingSupported() && bOverrideDpcdRevFromDia)
     {
-        status = bus.read(NV_DPCD14_EXTENDED_REV, &buffer[0], sizeof buffer, retries);
+        //
+        // Recomputed once the caps are read. Clear it so a failed read leaves no stale
+        // ESI path for the IRQ handler.
+        //
+        caps.supportsESI = false;
+
+        //
+        // This read re-latches the DIA register to the 00000h revision. If it fails,
+        // the DIA cannot be trusted, so fail the caps read and let the caller retry.
+        //
+        status = bus.read(NV_DPCD_REV, &byte, sizeof byte, retries);
+
+        if (AuxRetry::ack == status)
+        {
+            NvU32 diaDpcdRev = bus.getDirect()->getDpTunnelingDownstreamDpcdRev();
+
+            bDpTunDiaReportsDp11 =
+                (DRF_VAL(_DPCD, _REV, _MAJOR, diaDpcdRev) == NV_DPCD_REV_MAJOR_1) &&
+                (DRF_VAL(_DPCD, _REV, _MINOR, diaDpcdRev) == NV_DPCD_REV_MINOR_1);
+        }
+
+        if (bDpTunDiaReportsDp11)
+        {
+            DP_PRINTF(DP_NOTICE,
+                      "DPHAL> DP Tunneling DIA reports DPCD 1.1 sink, AUX reply was 0x%02x. "
+                      "Using 1.1 as policy rev, extendedRxCapsPresent %d -> 0.",
+                      byte, caps.extendedRxCapsPresent);
+
+            caps.extendedRxCapsPresent = false;
+        }
     }
-    else
+
+    if (AuxRetry::ack == status)
     {
-        status = bus.read(NV_DPCD_REV, &buffer[0], sizeof buffer, retries);
+        if (caps.extendedRxCapsPresent)
+        {
+            status = bus.read(NV_DPCD14_EXTENDED_REV, &buffer[0], sizeof buffer, retries);
+        }
+        else
+        {
+            status = bus.read(NV_DPCD_REV, &buffer[0], sizeof buffer, retries);
+        }
     }
 
     if (AuxRetry::ack != status)
@@ -182,6 +260,12 @@ void DPCDHALImpl::parseAndReadCaps()
         caps.revisionMajor = 0;
         dpcdOffline = true;
         return;
+    }
+
+    if (bDpTunDiaReportsDp11)
+    {
+        buffer[0] = (NvU8)(DRF_DEF(_DPCD, _REV, _MAJOR, _1) |
+                           DRF_DEF(_DPCD, _REV, _MINOR, _1));
     }
 
     // reset the faked dpcd flag since real LT should be possible now.
@@ -200,6 +284,7 @@ void DPCDHALImpl::parseAndReadCaps()
     {
         caps.revisionMajor = DRF_VAL(_DPCD, _REV, _MAJOR, buffer[0]);
         caps.revisionMinor = DRF_VAL(_DPCD, _REV, _MINOR, buffer[0]);
+
         if (isAtLeastVersion(1, 2))
         {
             //
@@ -355,6 +440,26 @@ void DPCDHALImpl::parseAndReadCaps()
         caps.downStreamPortCount = 1;
     }
 
+    //
+    // RECEIVE_PORT0_CAP_0 [0] - LOCAL_NATIVE_DISPLAYID_PRESENT (DPCD 00008h, or
+    // 02208h when the Extended Receiver Capability field is present). Added by the
+    // VESA SCR "DPCD Capability for Native DisplayID support at 0xA4/0xA5" so that a
+    // Source can positively detect Native DisplayID support instead of blindly
+    // probing I2C 0xA4/0xA5. buffer[] still holds the 16 byte burst read that started
+    // at NV_DPCD_REV / NV_DPCD14_EXTENDED_REV, so buffer[0x8] is the matching
+    // RECEIVE_PORT0_CAP_0 of whichever capability field we read.
+    //
+    if (caps.extendedRxCapsPresent)
+    {
+        caps.bLocalNativeDisplayIdPresent =
+            FLD_TEST_DRF(_DPCD14, _EXTENDED_RECEIVE_PORTX_CAP_0, _LOCAL_NATIVE_DISPLAYID, _YES, buffer[0x8]);
+    }
+    else
+    {
+        caps.bLocalNativeDisplayIdPresent =
+            FLD_TEST_DRF(_DPCD, _RECEIVE_PORTX_CAP_0, _LOCAL_NATIVE_DISPLAYID, _YES, buffer[0x8]);
+    }
+
     // Burst read from 0x20 to 0x22.
     bus.read(NV_DPCD_SINK_VIDEO_FALLBACK_FORMATS, &buffer[0], 0x22 - 0x20 + 1);
 
@@ -366,8 +471,34 @@ void DPCDHALImpl::parseAndReadCaps()
 
     if (bLttprSupported)
     {
-        // Burst read from 0xF0000 to 0xF0009
-        if (AuxRetry::ack == bus.read(NV_DPCD14_LT_TUNABLE_PHY_REPEATER_REV, &buffer[0], 10, retries))
+        bool bLttprCapsReadAck = true;
+
+        if (bChunkedLttprCapsReadForDpTunneling && caps.dpInTunnelingCaps.bIsSupported)
+        {
+            static const unsigned chunkSize[]   = { 3, 3, 3, 1 };
+            static const unsigned chunkOffset[] = { 0, 3, 6, 9 };
+            const unsigned        chunkCount    = 4U;
+
+            for (unsigned chunk = 0; chunk < chunkCount; chunk++)
+            {
+                if (AuxRetry::ack != bus.read(NV_DPCD14_LT_TUNABLE_PHY_REPEATER_REV + chunkOffset[chunk],
+                                              &buffer[chunkOffset[chunk]], chunkSize[chunk], retries))
+                {
+                    bLttprCapsReadAck = false;
+                    break;
+                }
+            }
+        }
+        else
+        {
+            // Burst read from 0xF0000 to 0xF0009
+            if (AuxRetry::ack != bus.read(NV_DPCD14_LT_TUNABLE_PHY_REPEATER_REV, &buffer[0], 10, retries))
+            {
+                bLttprCapsReadAck = false;
+            }
+        }
+
+        if (bLttprCapsReadAck)
         {
             caps.repeaterCaps.revisionMinor = DRF_VAL(_DPCD14, _LT_TUNABLE_PHY_REPEATER_REV, _MINOR, buffer[0x0]);
             caps.repeaterCaps.revisionMajor = DRF_VAL(_DPCD14, _LT_TUNABLE_PHY_REPEATER_REV, _MAJOR, buffer[0x0]);
@@ -423,23 +554,6 @@ void DPCDHALImpl::parseAndReadCaps()
                     }
                     caps.repeaterCaps.bAuxlessALPMSupported =
                         FLD_TEST_DRF(_DPCD20, _PHY_REPEATER_ALPM_CAPS, _AUX_LESS, _SUPPORTED, buffer[9]);
-
-                    if (lttprIsAtLeastVersion(2, 0))
-                    {
-                        // 0xE000D, DP Tunneling capabilities for DIA which acts as LTTPR.
-                        if (AuxRetry::ack ==
-                                bus.read(NV_DPCD20_DP_TUNNEL_CAPABILITIES, &byte, sizeof byte))
-                        {
-                            caps.repeaterCaps.bDpTunnelingSupported =
-                                                FLD_TEST_DRF(_DPCD20, _DP_TUNNEL_CAPABILITIES,
-                                                            _DPTUNNELING_SUPPORT, _YES, byte);
-
-                            caps.repeaterCaps.bDpTunnelingBwAllocModeSupported =
-                                                FLD_TEST_DRF(_DPCD20, _DP_TUNNEL_CAPABILITIES,
-                                                            _DPIN_BW_ALLOCATION_MODE_SUPPORT,
-                                                            _YES, byte);
-                        }
-                    }
                 }
                 else
                 {
@@ -465,6 +579,15 @@ void DPCDHALImpl::parseAndReadCaps()
         else
         {
             caps.extendedSleepWakeTimeoutRequestMs = buffer[0] * 20;
+        }
+
+        //
+        // Override extended wake caps for DP tunneling to default value when bOverrideExtendedWakeCapsForDpTunneling
+        // is set and DP tunneling is supported.
+        //
+        if (bOverrideExtendedWakeCapsForDpTunneling && caps.dpInTunnelingCaps.bIsSupported)
+        {
+            caps.extendedSleepWakeTimeoutRequestMs = DP_EXTENDED_DPRX_SLEEP_WAKE_TIMEOUT_DEFAULT_MS;
         }
     }
     else
@@ -684,7 +807,7 @@ AuxRetry::status DPCDHALImpl::setOuiSource
     NvU8 chipRevision
 )
 {
-    NvU8 ouiBuffer[16];
+    NvU8 ouiBuffer[SOURCE_OUI_WRITE_BUFFER_SIZE];
 
     //  The first 3 bytes are IEEE_OUI. 2 hex digits per register.
     ouiBuffer[0] = (ouiId >> 16) & 0xFF;
@@ -709,7 +832,8 @@ AuxRetry::status DPCDHALImpl::setOuiSource
     }
     ouiBuffer[9] = chipRevision;
 
-    for (int i = 0xA; i<=0xF; ++i)
+    // Default to 00h for Firmware Sofware Revision
+    for (int i = 0xA; i< SOURCE_OUI_WRITE_BUFFER_SIZE; ++i)
         ouiBuffer[i] = 0;
 
     return bus.write(NV_DPCD_SOURCE_IEEE_OUI, &ouiBuffer[0], sizeof ouiBuffer);
@@ -1015,6 +1139,8 @@ void DPCDHALImpl::populateFakeDpcd()
     caps.enhancedFraming = true;
     caps.downStreamPortPresent = true;
     caps.downStreamPortCount = 1;
+    // A faked DPCD advertises DP 1.1, which predates Native DisplayID entirely.
+    caps.bLocalNativeDisplayIdPresent = false;
 
     // populate the sinkcount interrupt
     interrupts.sinkCount = 1;
@@ -1333,6 +1459,13 @@ AuxRetry::status DPCDHALImpl::setMessagingEnable(bool _uprequestEnable, bool _up
     {
         bMultistream = false;
     }
+
+    if (isDpInTunnelingSupported())
+    {
+        if (!bMultistream)
+            return AuxRetry::ack;
+    }
+
     mstmCtrl = 0;
 
     if (bMultistream)
@@ -1547,28 +1680,31 @@ void DPCDHALImpl::refreshLinkStatus()
 {
     if (interrupts.laneStatusIntr.linkStatusDirtied)
     {
-        if (caps.supportsESI &&
-            (caps.eDpRevision != NV_DPCD_EDP_REV_VAL_1_4) &&
-            (caps.eDpRevision != NV_DPCD_EDP_REV_VAL_1_4A))
-        {
-            this->fetchLinkStatusESI();
-        }
-        else
-        {
-            this->fetchLinkStatusLegacy();
-        }
+        //
+        // Bug 5950993 We observe mismatch of link status between ESI and Legacy
+        // To ensure compatiblitly with cables and sinks on market, fecth from legacy for now
+        // to avoid unintended link loss false alarm
+        //
+        this->fetchLinkStatusLegacy();
     }
 }
 
 void DPCDHALImpl::parseAndReadInterruptsESI()
 {
     NvU8 buffer[16] = {0};
+    NvU8 legacySinkCount = 0;
     bool automatedTestRequest;
 
     if (AuxRetry::ack != bus.read(NV_DPCD_SINK_COUNT_ESI, &buffer[2], 0x2005 - 0x2002 + 1))
         return;
 
     interrupts.sinkCount = DRF_VAL(_DPCD, _SINK_COUNT_ESI, _SINK_COUNT, buffer[2]);
+
+    // If SINK_COUNT_ESI is zero, fall back to reading legacy SINK_COUNT (0x200h)
+    if ((interrupts.sinkCount == 0) && (AuxRetry::ack == bus.read(NV_DPCD_SINK_COUNT, &legacySinkCount, 1)))
+    {
+        interrupts.sinkCount = NV_DPCD_SINK_COUNT_VAL(legacySinkCount);
+    }
 
     // check if edp revision is v1.4 or v1.4a
     if ((caps.eDpRevision != NV_DPCD_EDP_REV_VAL_1_4) && (caps.eDpRevision != NV_DPCD_EDP_REV_VAL_1_4A))
@@ -1607,15 +1743,11 @@ void DPCDHALImpl::parseAndReadInterruptsESI()
     // Link status changed bit is not necessarily set at all times when the sink
     // loses the lane status. Refresh the lane status in any case on an IRQ
     //
-    if ((caps.eDpRevision != NV_DPCD_EDP_REV_VAL_1_4) &&
-        (caps.eDpRevision != NV_DPCD_EDP_REV_VAL_1_4A))
-    {
-        fetchLinkStatusESI();
-    }
-    else
-    {
-        fetchLinkStatusLegacy();
-    }
+    // Bug 5950993 we observe mismatch of link status between ESI and Legacy
+    // To ensure compatiblitly with cables and sinks on market, fecth from legacy for now
+    // to avoid unintended link loss false alarm
+    //
+    fetchLinkStatusLegacy();
 
     if (interrupts.linkStatusChanged)
     {
@@ -1688,7 +1820,7 @@ void DPCDHALImpl::fetchLinkStatusESI()
 {
     NvU8                    buffer[16]              = {0};
     NvS32                   rxIndex;
-    MainLinkChannelCoding   mainLinkChannelCoding   = getMainLinkChannelCoding();
+
     // LINK_STATUS_ESI from 0x200C to 0x200E
     int bytesToRead = 3;
 
@@ -1698,14 +1830,18 @@ void DPCDHALImpl::fetchLinkStatusESI()
     {
         if (rxIndex != NV0073_CTRL_DP_DATA_TARGET_SINK)
         {
-            // Ignore LTTPR Link Status for 128b/132b
-            if (mainLinkChannelCoding == ChannelCoding128B132B)
-                continue;
             readLTTPRLinkStatus(rxIndex, &buffer[0xC]);
         }
         else
         {
             bus.read(NV_DPCD_LANE0_1_STATUS_ESI, &buffer[0xC], bytesToRead);
+        }
+
+        if (isDpInTunnelingSupported() && bIsIgnoreDiaNonLttprCrDoneStatus &&
+            (caps.phyRepeaterCount == 0))
+        {
+            buffer[0xC] |= 0x11;  // Set CR_DONE for lanes 0 and 1
+            buffer[0xD] |= 0x11;  // Set CR_DONE for lanes 2 and 3
         }
 
         for (int lane = 0; lane < 4; lane++)
@@ -1716,6 +1852,13 @@ void DPCDHALImpl::fetchLinkStatusESI()
             interrupts.laneStatusIntr.laneStatus[lane].symbolLocked             &= !!(laneBits & 4);
         }
 
+        bool bIsLastRepeater = ((caps.phyRepeaterCount != 0) && (rxIndex == (NvS32)caps.phyRepeaterCount));
+        if (isDpInTunnelingSupported() && bIsIgnoreDiaLttprInterlaneAlignStatus &&
+            bIsLastRepeater)
+        {
+            // set BIT 0 of DIA's LTTPR[N] LANE_ALIGN_STATUS_UPDATED_PHY_REPEATER DPCD to 1, where N is the LTTPR Count
+            buffer[0xE] |= 1;
+        }
         interrupts.laneStatusIntr.interlaneAlignDone    &=
             FLD_TEST_DRF(_DPCD, _LANE_ALIGN_STATUS_UPDATED_ESI, _INTERLANE_ALIGN_DONE, _YES, buffer[0xE]);
         interrupts.laneStatusIntr.downstmPortChng       &=
@@ -1752,12 +1895,27 @@ void DPCDHALImpl::fetchLinkStatusLegacy()
             bus.read(NV_DPCD_LANE0_1_STATUS, &buffer[2], bytesToRead);
         }
 
+        if (isDpInTunnelingSupported() && bIsIgnoreDiaNonLttprCrDoneStatus &&
+            (caps.phyRepeaterCount == 0))
+        {
+            buffer[2] |= 0x11;  // Set CR_DONE for lanes 0 and 1
+            buffer[3] |= 0x11;  // Set CR_DONE for lanes 2 and 3
+        }
+
         for (int lane = 0; lane < 4; lane++)
         {
             unsigned laneBits = buffer[2+lane/2] >> (4*(lane & 1));
             interrupts.laneStatusIntr.laneStatus[lane].clockRecoveryDone        &= !!(laneBits & 1);
             interrupts.laneStatusIntr.laneStatus[lane].channelEqualizationDone  &= !!(laneBits & 2);
             interrupts.laneStatusIntr.laneStatus[lane].symbolLocked             &= !!(laneBits & 4);
+        }
+
+        bool bIsLastRepeater = ((caps.phyRepeaterCount != 0) && (rxIndex == (NvS32)caps.phyRepeaterCount));
+        if (isDpInTunnelingSupported() && bIsIgnoreDiaLttprInterlaneAlignStatus &&
+            bIsLastRepeater)
+        {
+            // set BIT 0 of DIA's LTTPR[N] LANE_ALIGN_STATUS_UPDATED_PHY_REPEATER DPCD to 1, where N is the LTTPR Count
+            buffer[4] |= 1;
         }
 
         interrupts.laneStatusIntr.interlaneAlignDone    &=
@@ -1898,7 +2056,14 @@ bool DPCDHALImpl::setPowerState(PowerState newState)
         }
         while (timeout.valid() || (retries < 40) /* some panels need up to 40 retries */);
 
-        DP_PRINTF(DP_ERROR, "DisplayPort: Failed to bring panel back to wake state");
+        if (newState == PowerStateD0)
+        {
+            DP_PRINTF(DP_ERROR, "DisplayPort: Failed to bring panel back to wake state (D0)");
+        }
+        else if (newState == PowerStateD3)
+        {
+            DP_PRINTF(DP_ERROR, "DisplayPort: Failed to put panel into sleep state (D3)");
+        }
     }
     else
     {
@@ -2147,17 +2312,12 @@ void DPCDHALImpl::payloadTableClearACT()
 
 bool DPCDHALImpl::payloadWaitForACTReceived()
 {
-    NvU8 byte = 0;
-    int retries = 0;
+    NvU8  byte               = 0;
+    NvU8  timeoutSeconds     = 1;
 
-    while (true)
+    Timeout timeout(timer, timeoutSeconds * 1000);
+    do
     {
-        if (++retries > 40)
-        {
-            DP_PRINTF(DP_ERROR, "DPHAL> ACT Not received by sink device!");
-            return false;
-        }
-
         if (AuxRetry::ack == bus.read(NV_DPCD_PAYLOAD_TABLE_UPDATE_STATUS, &byte, sizeof byte))
         {
             if (FLD_TEST_DRF(_DPCD, _PAYLOAD_TABLE_UPDATE_STATUS, _ACT_HANDLED, _YES, byte))
@@ -2166,7 +2326,19 @@ bool DPCDHALImpl::payloadWaitForACTReceived()
                 return true;
             }
         }
-    }
+        else
+        {
+            DP_PRINTF(DP_ERROR, "DPHAL> Read NV_DPCD_PAYLOAD_TABLE_UPDATE_STATUS failed.");
+            if (!auxAccessAvailable())
+            {
+                DP_PRINTF(DP_ERROR, "DPHAL> AUX access not available, cannot wait for ACT.");
+                return false;
+            }
+        }
+        timer->sleep(1); // 1ms
+    } while (timeout.valid());
+
+    return false;
 }
 
 bool DPCDHALImpl::payloadAllocate(unsigned streamId, unsigned begin, unsigned count)
@@ -2189,6 +2361,7 @@ bool DPCDHALImpl::payloadAllocate(unsigned streamId, unsigned begin, unsigned co
         //
         NvU8 payloadStatus;
         int retries = 0;
+        int auxFailures = 0;
 
         //
         // Bug 1385165 that Synaptics branch revision 1.0 found to spend more than 200ms before table updated.
@@ -2199,6 +2372,7 @@ bool DPCDHALImpl::payloadAllocate(unsigned streamId, unsigned begin, unsigned co
         {
             if ((bus.read(NV_DPCD_PAYLOAD_TABLE_UPDATE_STATUS, &payloadStatus, sizeof(payloadStatus)) == AuxRetry::ack))
             {
+                auxFailures = 0;
                 if (FLD_TEST_DRF(_DPCD, _PAYLOAD_TABLE_UPDATE_STATUS, _UPDATED, _YES, payloadStatus))
                 {
                     bResult = true;
@@ -2208,6 +2382,13 @@ bool DPCDHALImpl::payloadAllocate(unsigned streamId, unsigned begin, unsigned co
             else
             {
                 DP_PRINTF(DP_ERROR, "DPHAL> Read NV_DPCD_PAYLOAD_TABLE_UPDATE_STATUS failed.");
+                this->updateDPCDOffline();
+
+                if (++auxFailures >= PAYLOADIDTABLE_AUX_FAILURE_LIMIT || dpcdOffline)
+                {
+                    DP_PRINTF(DP_ERROR, "DPHAL> Aborting payload allocation - AUX link is down.");
+                    break;
+                }
             }
 
             timer->sleep(1);
@@ -2218,8 +2399,17 @@ bool DPCDHALImpl::payloadAllocate(unsigned streamId, unsigned begin, unsigned co
         DP_PRINTF(DP_ERROR, "DPHAL> Send NV_DPCD_PAYLOAD_ALLOC_SET failed.");
     }
 
-    DP_PRINTF(DP_NOTICE, "DPHAL> Requesting allocation Stream:%d | First Slot:%d | Count:%d  (%s)",
-              streamId, begin, count, bResult ? "OK" : "FAILED");
+    if (bResult)
+    {
+        DP_PRINTF(DP_NOTICE, "DPHAL> Requesting allocation Stream:%d | First Slot:%d | Count:%d (OK)",
+                  streamId, begin, count);
+    }
+    else
+    {
+        DP_PRINTF(DP_NOTICE, "DPHAL> Requesting allocation Stream:%d | First Slot:%d | Count:%d (FAILED)",
+                  streamId, begin, count);
+    }
+
     return bResult;
 }
 
@@ -2266,9 +2456,9 @@ bool DPCDHALImpl::clearPendingMsg()
             (AuxRetry::ack != bus.write(NV_DPCD_DEVICE_SERVICE_IRQ_VECTOR_ESI0,
                                         &data, sizeof(data))))
         {
-            DP_PRINTF(DP_ERROR, "DPCONN> %s(): No Pending Message or "
+            DP_PRINTF(DP_ERROR, "DPCONN> No Pending Message or "
                       "Failed to clear pending message: irqVector/data = 0x%08x/0x%08x",
-                      __FUNCTION__, irqVector, data);
+                      irqVector, data);
             return false;
         }
 
@@ -2281,6 +2471,95 @@ bool DPCDHALImpl::clearPendingMsg()
 
     return false;
 }
+
+
+bool DPCDHALImpl::clearPendingServiceIrqs()
+{
+    NvU8 irqVector[3] = {0};
+
+    if (caps.supportsESI)
+    {
+        if (AuxRetry::ack == bus.read(NV_DPCD_DEVICE_SERVICE_IRQ_VECTOR_ESI0,
+                                      &irqVector[0], sizeof(irqVector)))
+        {
+            if (irqVector[0])
+            {
+                bus.write(NV_DPCD_DEVICE_SERVICE_IRQ_VECTOR_ESI0, &irqVector[0], sizeof(irqVector[0]));
+            }
+
+            if (FLD_TEST_DRF(_DPCD, _DEVICE_SERVICE_IRQ_VECTOR_ESI1, _PANEL_REPLAY_ERROR_STATUS, _YES, irqVector[1]))
+            {
+                NvU8 panelReplayErrorStatus = 0U;
+                if (AuxRetry::ack == bus.read(NV_DPCD20_PANEL_REPLAY_ERROR_STATUS, &panelReplayErrorStatus, sizeof(panelReplayErrorStatus)))
+               {
+                   if (panelReplayErrorStatus)
+                   {
+                        bus.write(NV_DPCD20_PANEL_REPLAY_ERROR_STATUS, &panelReplayErrorStatus, sizeof(panelReplayErrorStatus));
+                   }
+               }
+            }
+            if (FLD_TEST_DRF(_DPCD, _DEVICE_SERVICE_IRQ_VECTOR_ESI1, _DSC_ERROR_STATUS, _YES, irqVector[1]))
+            {
+                NvU8 dscErrorStatus = 0U;
+                if (AuxRetry::ack == bus.read(NV_DPCD14_DSC_STATUS, &dscErrorStatus, sizeof(dscErrorStatus)))
+               {
+                   if (dscErrorStatus)
+                   {
+                        bus.write(NV_DPCD14_DSC_STATUS, &dscErrorStatus, sizeof(dscErrorStatus));
+                   }
+               }
+            }
+
+            if (irqVector[1])
+            {
+                bus.write(NV_DPCD_DEVICE_SERVICE_IRQ_VECTOR_ESI1, &irqVector[1], sizeof(irqVector[1]));
+            }
+
+            if (FLD_TEST_DRF(_DPCD20, _LINK_SERVICE_IRQ_VECTOR_ESI0, _DP_TUNNELING_IRQ, _YES, irqVector[2]))
+            {
+                NvU8 dpTunnelingStatus = 0U;
+                if (AuxRetry::ack == bus.read(NV_DPCD20_DP_TUNNELING_STATUS,
+                                              &dpTunnelingStatus, sizeof(dpTunnelingStatus)))
+               {
+                   if (dpTunnelingStatus)
+                   {
+                        bus.write(NV_DPCD20_DP_TUNNELING_STATUS, &dpTunnelingStatus, sizeof(dpTunnelingStatus));
+                   }
+               }
+            }
+
+            if (irqVector[2])
+            {
+                bus.write(NV_DPCD_LINK_SERVICE_IRQ_VECTOR_ESI0, &irqVector[2], sizeof(irqVector[2]));
+            }
+
+            return true;
+        }
+        else
+        {
+            DP_PRINTF(DP_ERROR, "DPCONN> Clear Pending Service IRQs: Failed to read ESI0/ES1 DPCDs");
+            return false;
+        }
+    }
+    else
+    {
+        if (AuxRetry::ack == bus.read(NV_DPCD_DEVICE_SERVICE_IRQ_VECTOR,
+                                      &irqVector[0], sizeof(irqVector[0])))
+        {
+            if (irqVector[0])
+            {
+                bus.write(NV_DPCD_DEVICE_SERVICE_IRQ_VECTOR, &irqVector[0], sizeof(irqVector[0]));
+            }
+            return true;
+        }
+        else
+        {
+            DP_PRINTF(DP_ERROR, "DPCONN> Clear Pending Service IRQs: Failed to read SERVICE_IRQ DPCD");
+            return false;
+        }
+    }
+}
+
 
 bool DPCDHALImpl::isMessagingEnabled()
 {
@@ -2960,10 +3239,14 @@ bool DPCDHALImpl::setDpTunnelBwAllocation(bool bEnable)
 
 bool DPCDHALImpl::getDpTunnelEstimatedBw(NvU8 &estimatedBw)
 {
-    if (AuxRetry::ack !=
-        bus.read(NV_DPCD20_DP_TUNNEL_ESTIMATED_BW, &estimatedBw, sizeof(estimatedBw)))
+    AuxRetry::status auxStatus =
+        bus.read(NV_DPCD20_DP_TUNNEL_ESTIMATED_BW, &estimatedBw, sizeof(estimatedBw));
+    if (AuxRetry::ack != auxStatus)
     {
-        DP_PRINTF(DP_ERROR, "Failed to read DP Tunnel estimated BW");
+        DP_PRINTF(DP_ERROR,
+                  "DP-TUN> getDpTunnelEstimatedBw: read DP_TUNNEL_ESTIMATED_BW failed "
+                  "(dpcdAddr=0x%05x auxStatus=%d)",
+                  (unsigned)NV_DPCD20_DP_TUNNEL_ESTIMATED_BW, (int)auxStatus);
         return false;
     }
 
@@ -2999,10 +3282,15 @@ bool DPCDHALImpl::hasDpTunnelBwAllocationCapabilityChanged()
 
 bool DPCDHALImpl::writeDpTunnelRequestedBw(NvU8 requestedBw)
 {
-    if (AuxRetry::ack !=
-        bus.write(NV_DPCD20_DP_TUNNEL_REQUESTED_BW, &requestedBw, sizeof(requestedBw)))
+    AuxRetry::status auxStatus =
+        bus.write(NV_DPCD20_DP_TUNNEL_REQUESTED_BW, &requestedBw, sizeof(requestedBw));
+    if (AuxRetry::ack != auxStatus)
     {
-        DP_PRINTF(DP_ERROR, "Failed to write requested BW");
+        DP_PRINTF(DP_ERROR,
+                  "DP-TUN> writeDpTunnelRequestedBw: write DP_TUNNEL_REQUESTED_BW failed "
+                  "(dpcdAddr=0x%05x requestedBw=0x%02x auxStatus=%d)",
+                  (unsigned)NV_DPCD20_DP_TUNNEL_REQUESTED_BW,
+                  requestedBw, (int)auxStatus);
         return false;
     }
 
@@ -3070,6 +3358,13 @@ bool DPCDHALImpl::clearDpTunnelingBwAllocationCapStatus()
     }
 
     return true;
+}
+
+AuxRetry::status DPCDHALImpl::readLegacyIrqBlock()
+{
+    NvU8 dummyBuf[9] = {0};
+
+    return bus.read(NV_DPCD_SINK_COUNT, dummyBuf, sizeof dummyBuf);
 }
 
 DPCDHAL * DisplayPort::MakeDPCDHAL(AuxBus *  bus, Timer * timer, MainLink * main)

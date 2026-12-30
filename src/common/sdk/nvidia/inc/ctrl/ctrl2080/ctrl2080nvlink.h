@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2014-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2014-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -30,7 +30,10 @@
 // Source file:      ctrl/ctrl2080/ctrl2080nvlink.finn
 //
 
+#include "nvlimits.h"
+#include "nvfixedtypes.h"
 #include "ctrl/ctrl2080/ctrl2080base.h"
+#include "ctrl/ctrl2080/ctrl2080nvlink_common.h"
 #include "nvcfg_sdk.h"
 
 /* NV20_SUBDEVICE_XX bus control commands and parameters */
@@ -41,7 +44,7 @@
  * This command returns the NVLink capabilities supported by the subdevice.
  *
  *   capsTbl
- *     This is bit field for getting different global caps. The individual bitfields are specified by NV2080_CTRL_NVLINK_CAPS_* 
+ *     This is bit field for getting different global caps. The individual bitfields are specified by NV2080_CTRL_NVLINK_CAPS_*
  *   lowestNvlinkVersion
  *     This field specifies the lowest supported NVLink version for this subdevice.
  *   highestNvlinkVersion
@@ -73,8 +76,8 @@ typedef struct NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS_PARAMS {
     NvU32 discoveredLinkMask;
     NvU32 enabledLinkMask;
 
-    NV_DECLARE_ALIGNED(NvU64 discoveredLinks, 8);
-    NV_DECLARE_ALIGNED(NvU64 enabledLinks, 8);
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK discoveredLinks, 8);
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK enabledLinks, 8);
 } NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS_PARAMS;
 
 /* extract cap bit setting from tbl */
@@ -146,6 +149,7 @@ typedef struct NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS_PARAMS {
 #define NV2080_CTRL_NVLINK_CAPS_NVLINK_VERSION_3_1     (0x00000006U)
 #define NV2080_CTRL_NVLINK_CAPS_NVLINK_VERSION_4_0     (0x00000007U)
 #define NV2080_CTRL_NVLINK_CAPS_NVLINK_VERSION_5_0     (0x00000008U)
+#define NV2080_CTRL_NVLINK_CAPS_NVLINK_VERSION_6_0     (0x00000009U)
 #define NV2080_CTRL_NVLINK_CAPS_NCI_VERSION_INVALID    (0x00000000U)
 #define NV2080_CTRL_NVLINK_CAPS_NCI_VERSION_1_0        (0x00000001U)
 #define NV2080_CTRL_NVLINK_CAPS_NCI_VERSION_2_0        (0x00000002U)
@@ -154,6 +158,7 @@ typedef struct NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS_PARAMS {
 #define NV2080_CTRL_NVLINK_CAPS_NCI_VERSION_3_1        (0x00000006U)
 #define NV2080_CTRL_NVLINK_CAPS_NCI_VERSION_4_0        (0x00000007U)
 #define NV2080_CTRL_NVLINK_CAPS_NCI_VERSION_5_0        (0x00000008U)
+#define NV2080_CTRL_NVLINK_CAPS_NCI_VERSION_6_0        (0x00000009U)
 /*
  * NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS
  *
@@ -165,7 +170,7 @@ typedef struct NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS_PARAMS {
 
 #define NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS         (0x20803001U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS_PARAMS_MESSAGE_ID" */
 
-/* 
+/*
  * NV2080_CTRL_NVLINK_DEVICE_INFO
  *
  * This structure stores information about the device to which this link is associated
@@ -206,7 +211,7 @@ typedef struct NV2080_CTRL_NVLINK_DEVICE_INFO {
     NvU32 fabricRecoveryStatusMask;
 } NV2080_CTRL_NVLINK_DEVICE_INFO;
 
-#define NV2080_CTRL_NVLINK_DEVICE_INFO_DEVICE_ID_FLAGS        31:0 
+#define NV2080_CTRL_NVLINK_DEVICE_INFO_DEVICE_ID_FLAGS        31:0
 #define NV2080_CTRL_NVLINK_DEVICE_INFO_DEVICE_ID_FLAGS_NONE                                            (0x00000000U)
 #define NV2080_CTRL_NVLINK_DEVICE_INFO_DEVICE_ID_FLAGS_PCI                                             (0x00000001U)
 #define NV2080_CTRL_NVLINK_DEVICE_INFO_DEVICE_ID_FLAGS_UUID                                            (0x00000002U)
@@ -257,7 +262,8 @@ typedef struct NV2080_CTRL_NVLINK_DEVICE_INFO {
  *   phyVersion
  *     This field specifies the version of PHY being used by the link.
  *   nvlinkLineRateMbps
- *      Bit rate at which bits toggle on wires in megabits per second.
+ *      Bit rate at which bits toggle on wires in megabits per second. This is on
+ *      a per Lane basis.
  *      NOTE: This value is the full speed line rate, not the instantaneous line rate of the link.
  *   nvlinkLinkClockMhz
  *      Clock corresponding to link logic in mega hertz
@@ -266,7 +272,8 @@ typedef struct NV2080_CTRL_NVLINK_DEVICE_INFO {
  *      or PEX refclk for the current GPU.
  *   nvlinkLinkDataRateKiBps
  *      Effective rate available for transactions after subtracting overhead,
- *      as seen at Data Layer in kibibytes (1024 bytes) per second.
+ *      as seen at Data Layer in kibibytes (1024 bytes) per second. This is on a
+ *      per Link basis.
  *      Only valid in GA100+, reported as 0 otherwise
  *      NOTE: Because minion calculates these values, it will only be valid if
  *            links are in ACTIVE state
@@ -277,7 +284,7 @@ typedef struct NV2080_CTRL_NVLINK_DEVICE_INFO {
  *   loopProperty
  *     This field specifies if the link is a loopback/loopout link. See NV2080_CTRL_NVLINK_STATUS_LOOP_PROPERTY_* for possible values.
  *   remoteDeviceLinkNumber
- *     This field specifies the link number on the remote end of the link 
+ *     This field specifies the link number on the remote end of the link
  *   remoteDeviceInfo
  *     This field stores the device information for the remote end of the link
  *   nvlinkMinL1Threshold
@@ -286,6 +293,8 @@ typedef struct NV2080_CTRL_NVLINK_DEVICE_INFO {
  *     This field stores the Max L1 Threshold of the link
  *   nvlinkL1ThresholdUnits
  *     This field stores the L1 Threshold Units of the link
+ *   nvlpwIdx
+ *     This field stores the nvlpw index in use
  *
  */
 typedef struct NV2080_CTRL_NVLINK_LINK_STATUS_INFO {
@@ -344,91 +353,93 @@ typedef struct NV2080_CTRL_NVLINK_LINK_STATUS_INFO {
 
     NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_DEVICE_INFO remoteDeviceInfo, 8);
     NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_DEVICE_INFO localDeviceInfo, 8);
+
+    NvU32  nvlpwIdx;
 } NV2080_CTRL_NVLINK_LINK_STATUS_INFO;
 
 // NVLink link states
-#define NV2080_CTRL_NVLINK_STATUS_LINK_STATE_INIT               (0x00000000U)
-#define NV2080_CTRL_NVLINK_STATUS_LINK_STATE_HWCFG              (0x00000001U)
-#define NV2080_CTRL_NVLINK_STATUS_LINK_STATE_SWCFG              (0x00000002U)
-#define NV2080_CTRL_NVLINK_STATUS_LINK_STATE_ACTIVE             (0x00000003U)
-#define NV2080_CTRL_NVLINK_STATUS_LINK_STATE_FAULT              (0x00000004U)
-#define NV2080_CTRL_NVLINK_STATUS_LINK_STATE_SLEEP              (0x00000005U)
-#define NV2080_CTRL_NVLINK_STATUS_LINK_STATE_RECOVERY           (0x00000006U)
-#define NV2080_CTRL_NVLINK_STATUS_LINK_STATE_RECOVERY_AC        (0x00000008U)
-#define NV2080_CTRL_NVLINK_STATUS_LINK_STATE_RECOVERY_RX        (0x0000000aU)
-#define NV2080_CTRL_NVLINK_STATUS_LINK_STATE_INVALID            (0xFFFFFFFFU)
+#define NV2080_CTRL_NVLINK_STATUS_LINK_STATE_INIT                   (0x00000000U)
+#define NV2080_CTRL_NVLINK_STATUS_LINK_STATE_HWCFG                  (0x00000001U)
+#define NV2080_CTRL_NVLINK_STATUS_LINK_STATE_SWCFG                  (0x00000002U)
+#define NV2080_CTRL_NVLINK_STATUS_LINK_STATE_ACTIVE                 (0x00000003U)
+#define NV2080_CTRL_NVLINK_STATUS_LINK_STATE_FAULT                  (0x00000004U)
+#define NV2080_CTRL_NVLINK_STATUS_LINK_STATE_SLEEP                  (0x00000005U)
+#define NV2080_CTRL_NVLINK_STATUS_LINK_STATE_RECOVERY               (0x00000006U)
+#define NV2080_CTRL_NVLINK_STATUS_LINK_STATE_RECOVERY_AC            (0x00000008U)
+#define NV2080_CTRL_NVLINK_STATUS_LINK_STATE_RECOVERY_RX            (0x0000000aU)
+#define NV2080_CTRL_NVLINK_STATUS_LINK_STATE_PHYSICAL_UP_NO_TRAFFIC (0x0000000bU)
+#define NV2080_CTRL_NVLINK_STATUS_LINK_STATE_INVALID                (0xFFFFFFFFU)
 
 // NVLink Rx sublink states
-#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_RX_STATE_HIGH_SPEED_1 (0x00000000U)
+#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_RX_STATE_HIGH_SPEED_1     (0x00000000U)
 // TODO: @achaudhry remove SINGLE_LANE define once references switch to LOW_POWER
-#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_RX_STATE_SINGLE_LANE  (0x00000004) // Deprecated
-#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_RX_STATE_LOW_POWER    (0x00000004)
-#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_RX_STATE_TRAINING     (0x00000005U)
-#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_RX_STATE_SAFE_MODE    (0x00000006U)
-#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_RX_STATE_OFF          (0x00000007U)
-#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_RX_STATE_TEST         (0x00000008U)
-#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_RX_STATE_FAULT        (0x0000000eU)
-#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_RX_STATE_INVALID      (0x000000FFU)
+#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_RX_STATE_SINGLE_LANE      (0x00000004) // Deprecated
+#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_RX_STATE_LOW_POWER        (0x00000004)
+#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_RX_STATE_TRAINING         (0x00000005U)
+#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_RX_STATE_SAFE_MODE        (0x00000006U)
+#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_RX_STATE_OFF              (0x00000007U)
+#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_RX_STATE_TEST             (0x00000008U)
+#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_RX_STATE_FAULT            (0x0000000eU)
+#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_RX_STATE_INVALID          (0x000000FFU)
 
 // NVLink Tx sublink states
-#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_TX_STATE_HIGH_SPEED_1 (0x00000000U)
+#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_TX_STATE_HIGH_SPEED_1     (0x00000000U)
 // TODO: @achaudhry remove SINGLE_LANE define once references switch to LOW_POWER
-#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_TX_STATE_SINGLE_LANE  (0x00000004) // Deprecated
-#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_TX_STATE_LOW_POWER    (0x00000004)
-#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_TX_STATE_TRAINING     (0x00000005U)
-#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_TX_STATE_SAFE_MODE    (0x00000006U)
-#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_TX_STATE_OFF          (0x00000007U)
-#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_TX_STATE_TEST         (0x00000008U)
-#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_TX_STATE_FAULT        (0x0000000eU)
-#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_TX_STATE_INVALID      (0x000000FFU)
+#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_TX_STATE_SINGLE_LANE      (0x00000004) // Deprecated
+#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_TX_STATE_LOW_POWER        (0x00000004)
+#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_TX_STATE_TRAINING         (0x00000005U)
+#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_TX_STATE_SAFE_MODE        (0x00000006U)
+#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_TX_STATE_OFF              (0x00000007U)
+#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_TX_STATE_TEST             (0x00000008U)
+#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_TX_STATE_FAULT            (0x0000000eU)
+#define NV2080_CTRL_NVLINK_STATUS_SUBLINK_TX_STATE_INVALID          (0x000000FFU)
 
-#define NV2080_CTRL_NVLINK_STATUS_PHY_NVHS                      (0x00000001U)
-#define NV2080_CTRL_NVLINK_STATUS_PHY_GRS                       (0x00000002U)
-#define NV2080_CTRL_NVLINK_STATUS_PHY_INVALID                   (0x000000FFU)
+#define NV2080_CTRL_NVLINK_STATUS_PHY_NVHS                          (0x00000001U)
+#define NV2080_CTRL_NVLINK_STATUS_PHY_GRS                           (0x00000002U)
+#define NV2080_CTRL_NVLINK_STATUS_PHY_INVALID                       (0x000000FFU)
 
 // Version information
-#define NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_1_0            (0x00000001U)
-#define NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_2_0            (0x00000002U)
-#define NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_2_2            (0x00000004U)
-#define NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_3_0            (0x00000005U)
-#define NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_3_1            (0x00000006U)
-#define NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_4_0            (0x00000007U)
-#define NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_5_0            (0x00000008U)
-#define NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_INVALID        (0x000000FFU)
+#define NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_1_0                (0x00000001U)
+#define NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_2_0                (0x00000002U)
+#define NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_2_2                (0x00000004U)
+#define NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_3_0                (0x00000005U)
+#define NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_3_1                (0x00000006U)
+#define NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_4_0                (0x00000007U)
+#define NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_5_0                (0x00000008U)
+#define NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_6_0                (0x00000009U)
+#define NV2080_CTRL_NVLINK_STATUS_NVLINK_VERSION_INVALID            (0x000000FFU)
 
-#define NV2080_CTRL_NVLINK_STATUS_NCI_VERSION_1_0               (0x00000001U)
-#define NV2080_CTRL_NVLINK_STATUS_NCI_VERSION_2_0               (0x00000002U)
-#define NV2080_CTRL_NVLINK_STATUS_NCI_VERSION_2_2               (0x00000004U)
-#define NV2080_CTRL_NVLINK_STATUS_NCI_VERSION_3_0               (0x00000005U)
-#define NV2080_CTRL_NVLINK_STATUS_NCI_VERSION_3_1               (0x00000006U)
-#define NV2080_CTRL_NVLINK_STATUS_NCI_VERSION_4_0               (0x00000007U)
-#define NV2080_CTRL_NVLINK_STATUS_NCI_VERSION_5_0               (0x00000008U)
-#define NV2080_CTRL_NVLINK_STATUS_NCI_VERSION_INVALID           (0x000000FFU)
+#define NV2080_CTRL_NVLINK_STATUS_NCI_VERSION_1_0                   (0x00000001U)
+#define NV2080_CTRL_NVLINK_STATUS_NCI_VERSION_2_0                   (0x00000002U)
+#define NV2080_CTRL_NVLINK_STATUS_NCI_VERSION_2_2                   (0x00000004U)
+#define NV2080_CTRL_NVLINK_STATUS_NCI_VERSION_3_0                   (0x00000005U)
+#define NV2080_CTRL_NVLINK_STATUS_NCI_VERSION_3_1                   (0x00000006U)
+#define NV2080_CTRL_NVLINK_STATUS_NCI_VERSION_4_0                   (0x00000007U)
+#define NV2080_CTRL_NVLINK_STATUS_NCI_VERSION_5_0                   (0x00000008U)
+#define NV2080_CTRL_NVLINK_STATUS_NCI_VERSION_6_0                   (0x00000009U)
+#define NV2080_CTRL_NVLINK_STATUS_NCI_VERSION_INVALID               (0x000000FFU)
 
-#define NV2080_CTRL_NVLINK_STATUS_NVHS_VERSION_1_0              (0x00000001U)
-#define NV2080_CTRL_NVLINK_STATUS_NVHS_VERSION_INVALID          (0x000000FFU)
+#define NV2080_CTRL_NVLINK_STATUS_NVHS_VERSION_1_0                  (0x00000001U)
+#define NV2080_CTRL_NVLINK_STATUS_NVHS_VERSION_INVALID              (0x000000FFU)
 
-#define NV2080_CTRL_NVLINK_STATUS_GRS_VERSION_1_0               (0x00000001U)
-#define NV2080_CTRL_NVLINK_STATUS_GRS_VERSION_INVALID           (0x000000FFU)
+#define NV2080_CTRL_NVLINK_STATUS_GRS_VERSION_1_0                   (0x00000001U)
+#define NV2080_CTRL_NVLINK_STATUS_GRS_VERSION_INVALID               (0x000000FFU)
 
 // Connection properties
-#define NV2080_CTRL_NVLINK_STATUS_CONNECTED_TRUE                (0x00000001U)
-#define NV2080_CTRL_NVLINK_STATUS_CONNECTED_FALSE               (0x00000000U)
+#define NV2080_CTRL_NVLINK_STATUS_CONNECTED_TRUE                    (0x00000001U)
+#define NV2080_CTRL_NVLINK_STATUS_CONNECTED_FALSE                   (0x00000000U)
 
-#define NV2080_CTRL_NVLINK_STATUS_LOOP_PROPERTY_LOOPBACK        (0x00000001U)
-#define NV2080_CTRL_NVLINK_STATUS_LOOP_PROPERTY_LOOPOUT         (0x00000002U)
-#define NV2080_CTRL_NVLINK_STATUS_LOOP_PROPERTY_NONE            (0x00000000U)
+#define NV2080_CTRL_NVLINK_STATUS_LOOP_PROPERTY_LOOPBACK            (0x00000001U)
+#define NV2080_CTRL_NVLINK_STATUS_LOOP_PROPERTY_LOOPOUT             (0x00000002U)
+#define NV2080_CTRL_NVLINK_STATUS_LOOP_PROPERTY_NONE                (0x00000000U)
 
-#define NV2080_CTRL_NVLINK_STATUS_REMOTE_LINK_NUMBER_INVALID    (0x000000FFU)
+#define NV2080_CTRL_NVLINK_STATUS_REMOTE_LINK_NUMBER_INVALID        (0x000000FFU)
 
 // L1 Threshold Units
 typedef enum NV2080_CTRL_NVLINK_STATUS_L1_THRESHOLD_UNIT {
     NV2080_CTRL_NVLINK_STATUS_L1_THRESHOLD_UNIT_100US = 0,
     NV2080_CTRL_NVLINK_STATUS_L1_THRESHOLD_UNIT_50US = 1,
 } NV2080_CTRL_NVLINK_STATUS_L1_THRESHOLD_UNIT;
-
-#define NV2080_CTRL_NVLINK_MAX_LINKS           32
-#define NV2080_CTRL_NVLINK_MAX_ARR_SIZE        64
 
 // NVLink REFCLK types
 #define NV2080_CTRL_NVLINK_REFCLK_TYPE_INVALID (0x00U)
@@ -438,9 +449,14 @@ typedef enum NV2080_CTRL_NVLINK_STATUS_L1_THRESHOLD_UNIT {
 #define NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS_MESSAGE_ID (0x2U)
 
 typedef struct NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS {
-    NvU32  enabledLinkMask;
-    NvBool bSublinkStateInst; // whether instantaneous sublink state is needed 
+    NvU32  enabledLinkMask; // (This field will be deprecated in the future, use enabledLinks)
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK enabledLinks, 8);
+    NvBool bSublinkStateInst; // whether instantaneous sublink state is needed
+    NvBool bNvleModeEnabled; // whether Nvlink Encryption is enabled or not
+    NvBool bNvleSelectiveEncryptionEnabled; // whether Nvlink Encryption Enable is selective or not
     NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_STATUS_INFO linkInfo[NV2080_CTRL_NVLINK_MAX_ARR_SIZE], 8);
+    NV_DECLARE_ALIGNED(NvU64 enabledNvlpwMask, 8);
+    NvBool bNvleModeReady; // whether Nvlink Encryption is ready for use
 } NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS;
 
 /*
@@ -448,8 +464,16 @@ typedef struct NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS {
  *
  *   enabledLinkMask
  *     This field specifies the mask of available links on this subdevice.
+ *   bNvleModeEnabled
+ *     This field indicates if Nvlink Encryption is enabled or not.
+ *   bNvleSelectiveEncryptionEnabled
+ *     This field indicates if Nvlink Encryption Enable is selective or not
  *   linkInfo
  *     This structure stores the per-link status of different NVLink parameters. The link is identified using an index.
+ *   enabledNvlpwMask
+ *     This field specifics mask of Nvlpw indices available
+ *   bNvleModeReady
+ *     This field indicates whether Nvlink Encryption is ready for use after initial setup.
  *
  * Possible status values returned are:
  *   NV_OK
@@ -689,7 +713,10 @@ typedef struct NV2080_CTRL_NVLINK_COMMON_ERR_INFO {
 /*
  *   NV2080_CTRL_NVLINK_GET_ERR_INFO_PARAMS
  *
- *   linkMask
+ *   linkMask (This field will be deprecated in the future, please use links)
+ *     Returns the mask of links enabled
+ *
+ *   links
  *     Returns the mask of links enabled
  *
  *   linkErrInfo
@@ -711,6 +738,7 @@ typedef struct NV2080_CTRL_NVLINK_COMMON_ERR_INFO {
 
 typedef struct NV2080_CTRL_NVLINK_GET_ERR_INFO_PARAMS {
     NvU32                              linkMask;
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK links, 8);
     NV2080_CTRL_NVLINK_ERR_INFO        linkErrInfo[NV2080_CTRL_NVLINK_MAX_ARR_SIZE];
     NvU32                              ioctrlMask;
     NV2080_CTRL_NVLINK_COMMON_ERR_INFO commonErrInfo[NV2080_CTRL_NVLINK_MAX_IOCTRLS];
@@ -784,7 +812,10 @@ typedef struct NV2080_CTRL_NVLINK_GET_ERR_INFO_PARAMS {
  *     Mask of counter types to be queried
  *     One of NV2080_CTRL_NVLINK_COUNTERS_TYPE_* macros
  *
- * [in] linkMask
+ * [in] linkMask (This field will be deprecated in the future, please use links)
+ *     Mask of links to be queried
+ *
+ * [in] links
  *     Mask of links to be queried
  *
  * [out] counters
@@ -802,7 +833,7 @@ typedef struct NV2080_CTRL_NVLINK_GET_ERR_INFO_PARAMS {
  * [out] bRx1TlCounterOverflow
  *  This boolean is set to NV_TRUE if RX Counter 1 has rolled over.
  *
- *     [out] value 
+ * [out] value
  *  This array contains the error counts for each error type as requested from
  *  the counterMask. The array indexes correspond to the mask bits one-to-one.
  */
@@ -819,6 +850,7 @@ typedef struct NV2080_CTRL_NVLINK_GET_COUNTERS_VALUES {
 typedef struct NV2080_CTRL_NVLINK_GET_COUNTERS_PARAMS {
     NvU32 counterMask;
     NV_DECLARE_ALIGNED(NvU64 linkMask, 8);
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK links, 8);
     NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_GET_COUNTERS_VALUES counters[NV2080_CTRL_NVLINK_MAX_ARR_SIZE], 8);
 } NV2080_CTRL_NVLINK_GET_COUNTERS_PARAMS;
 
@@ -829,8 +861,12 @@ typedef struct NV2080_CTRL_NVLINK_GET_COUNTERS_PARAMS {
  * NV2080_CTRL_CMD_NVLINK_CLEAR_COUNTERS
  *  This command clears/resets the counters for the specified types.
  *
- * [in] linkMask
- *  This parameter specifies for which links we want to clear the 
+ * [in] linkMask (This field will be deprecated in the future, please use links)
+ *  This parameter specifies for which links we want to clear the
+ *  counters.
+ *
+ * [in] links
+ *  This parameter specifies for which links we want to clear the
  *  counters.
  *
  * [in] counterMask
@@ -849,156 +885,200 @@ typedef struct NV2080_CTRL_NVLINK_GET_COUNTERS_PARAMS {
 typedef struct NV2080_CTRL_NVLINK_CLEAR_COUNTERS_PARAMS {
     NvU32 counterMask;
     NV_DECLARE_ALIGNED(NvU64 linkMask, 8);
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK links, 8);
 } NV2080_CTRL_NVLINK_CLEAR_COUNTERS_PARAMS;
 
 
-#define NV2080_CTRL_NVLINK_COUNTER_TP_TL_TX0                                0U
-#define NV2080_CTRL_NVLINK_COUNTER_TP_TL_TX1                                1U
-#define NV2080_CTRL_NVLINK_COUNTER_TP_TL_RX0                                2U
-#define NV2080_CTRL_NVLINK_COUNTER_TP_TL_RX1                                3U
+#define NV2080_CTRL_NVLINK_COUNTER_TP_TL_TX0                                       0U
+#define NV2080_CTRL_NVLINK_COUNTER_TP_TL_TX1                                       1U
+#define NV2080_CTRL_NVLINK_COUNTER_TP_TL_RX0                                       2U
+#define NV2080_CTRL_NVLINK_COUNTER_TP_TL_RX1                                       3U
 
-#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_ECC_LANE_SIZE              4U
-#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_ECC_LANE_L0                4U
-#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_ECC_LANE_L1                5U
-#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_ECC_LANE_L2                6U
-#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_ECC_LANE_L3                7U
+#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_ECC_LANE_SIZE                     4U
+#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_ECC_LANE_L0                       4U
+#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_ECC_LANE_L1                       5U
+#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_ECC_LANE_L2                       6U
+#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_ECC_LANE_L3                       7U
 
-#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_CRC_LANE_SIZE              8U
-#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_CRC_LANE_L0                8U
-#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_CRC_LANE_L1                9U
-#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_CRC_LANE_L2                10U
-#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_CRC_LANE_L3                11U
-#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_CRC_LANE_L4                12U
-#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_CRC_LANE_L5                13U
-#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_CRC_LANE_L6                14U
-#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_CRC_LANE_L7                15U
+#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_CRC_LANE_SIZE                     8U
+#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_CRC_LANE_L0                       8U
+#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_CRC_LANE_L1                       9U
+#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_CRC_LANE_L2                       10U
+#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_CRC_LANE_L3                       11U
+#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_CRC_LANE_L4                       12U
+#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_CRC_LANE_L5                       13U
+#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_CRC_LANE_L6                       14U
+#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_CRC_LANE_L7                       15U
 
-#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_TX_ERR_RECOVERY                   16U
+#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_TX_ERR_RECOVERY                          16U
 
-#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_TX_ERR_REPLAY                     17U
-#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_REPLAY                     18U
+#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_TX_ERR_REPLAY                            17U
+#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_REPLAY                            18U
 
-#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_CRC_MASKED                 19U
-#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_CRC_FLIT                   20U
+#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_CRC_MASKED                        19U
+#define NV2080_CTRL_NVLINK_COUNTER_ERR_DL_RX_ERR_CRC_FLIT                          20U
 
-#define NV2080_CTRL_NVLINK_COUNTER_LP_DL                                    21U
+#define NV2080_CTRL_NVLINK_COUNTER_LP_DL                                           21U
 
 #define NV2080_CTRL_NVLINK_COUNTER_V1_MAX_COUNTER NV2080_CTRL_NVLINK_COUNTER_LP_DL
 
 /* Transmit Counters */
-#define NV2080_CTRL_NVLINK_COUNTER_XMIT_PACKETS                             22U
-#define NV2080_CTRL_NVLINK_COUNTER_XMIT_BYTES                               23U
+#define NV2080_CTRL_NVLINK_COUNTER_XMIT_PACKETS                                    22U
+#define NV2080_CTRL_NVLINK_COUNTER_XMIT_BYTES                                      23U
 /* Received Counters */
-#define NV2080_CTRL_NVLINK_COUNTER_RCV_PACKETS                              24U
-#define NV2080_CTRL_NVLINK_COUNTER_RCV_BYTES                                25U
+#define NV2080_CTRL_NVLINK_COUNTER_RCV_PACKETS                                     24U
+#define NV2080_CTRL_NVLINK_COUNTER_RCV_BYTES                                       25U
 /* Link Events */
-#define NV2080_CTRL_NVLINK_COUNTER_LINK_ERROR_RECOVERY_COUNTER              26U
-#define NV2080_CTRL_NVLINK_COUNTER_LINK_DOWNED_COUNTER                      27U
-#define NV2080_CTRL_NVLINK_COUNTER_LINK_RECOVERY_SUCCESSFUL_COUNTER         28U
+#define NV2080_CTRL_NVLINK_COUNTER_LINK_ERROR_RECOVERY_COUNTER                     26U
+#define NV2080_CTRL_NVLINK_COUNTER_LINK_DOWNED_COUNTER                             27U
+#define NV2080_CTRL_NVLINK_COUNTER_LINK_RECOVERY_SUCCESSFUL_COUNTER                28U
 /* Link Receive Errors */
-#define NV2080_CTRL_NVLINK_COUNTER_RCV_ERRORS                               29U
-#define NV2080_CTRL_NVLINK_COUNTER_RCV_REMOTE_ERRORS                        30U
-#define NV2080_CTRL_NVLINK_COUNTER_RCV_GENERAL_ERRORS                       31U
+#define NV2080_CTRL_NVLINK_COUNTER_RCV_ERRORS                                      29U
+#define NV2080_CTRL_NVLINK_COUNTER_RCV_REMOTE_ERRORS                               30U
+#define NV2080_CTRL_NVLINK_COUNTER_RCV_GENERAL_ERRORS                              31U
 /* Link Receive Errors Detail */
-#define NV2080_CTRL_NVLINK_COUNTER_RCV_MALFORMED_PKT_ERROR                  32U
-#define NV2080_CTRL_NVLINK_COUNTER_RCV_BUFFER_OVERRUN_ERROR                 33U
-#define NV2080_CTRL_NVLINK_COUNTER_RCV_VL15DROPPED_ERROR                    34U
+#define NV2080_CTRL_NVLINK_COUNTER_RCV_MALFORMED_PKT_ERROR                         32U
+#define NV2080_CTRL_NVLINK_COUNTER_RCV_BUFFER_OVERRUN_ERROR                        33U
+#define NV2080_CTRL_NVLINK_COUNTER_RCV_VL15DROPPED_ERROR                           34U
 /* Link Other Errors Detail */
-#define NV2080_CTRL_NVLINK_COUNTER_LINK_INTEGRITY_ERRORS                    35U
-#define NV2080_CTRL_NVLINK_COUNTER_BUFFER_OVERRUN_ERRORS                    36U
+#define NV2080_CTRL_NVLINK_COUNTER_LINK_INTEGRITY_ERRORS                           35U
+#define NV2080_CTRL_NVLINK_COUNTER_BUFFER_OVERRUN_ERRORS                           36U
 /* Link Transmit Errors */
-#define NV2080_CTRL_NVLINK_COUNTER_XMIT_WAIT_TIME                           37U
-#define NV2080_CTRL_NVLINK_COUNTER_XMIT_ERRORS                              38U
+#define NV2080_CTRL_NVLINK_COUNTER_XMIT_WAIT_TIME                                  37U
+#define NV2080_CTRL_NVLINK_COUNTER_XMIT_ERRORS                                     38U
 /* FEC Block Counters */
-#define NV2080_CTRL_NVLINK_COUNTER_SINGLE_ERROR_BLOCKS                      39U
-#define NV2080_CTRL_NVLINK_COUNTER_CORRECTED_BLOCKS                         40U
-#define NV2080_CTRL_NVLINK_COUNTER_UNCORRECTED_BLOCKS                       41U
+#define NV2080_CTRL_NVLINK_COUNTER_SINGLE_ERROR_BLOCKS                             39U
+#define NV2080_CTRL_NVLINK_COUNTER_CORRECTED_BLOCKS                                40U
+#define NV2080_CTRL_NVLINK_COUNTER_UNCORRECTED_BLOCKS                              41U
 /* FEC Symbol Counters */
-#define NV2080_CTRL_NVLINK_COUNTER_CORRECTED_SYMBOLS_LANE_0                 42U
-#define NV2080_CTRL_NVLINK_COUNTER_CORRECTED_SYMBOLS_LANE_1                 43U
-#define NV2080_CTRL_NVLINK_COUNTER_CORRECTED_SYMBOLS_TOTAL                  44U
+#define NV2080_CTRL_NVLINK_COUNTER_CORRECTED_SYMBOLS_LANE_0                        42U
+#define NV2080_CTRL_NVLINK_COUNTER_CORRECTED_SYMBOLS_LANE_1                        43U
+#define NV2080_CTRL_NVLINK_COUNTER_CORRECTED_SYMBOLS_TOTAL                         44U
 /* FEC Raw Error Counters */
-#define NV2080_CTRL_NVLINK_COUNTER_RAW_ERRORS_LANE_0                        45U
-#define NV2080_CTRL_NVLINK_COUNTER_RAW_ERRORS_LANE_1                        46U
-#define NV2080_CTRL_NVLINK_COUNTER_CORRECTED_BITS                           47U
+#define NV2080_CTRL_NVLINK_COUNTER_RAW_ERRORS_LANE_0                               45U
+#define NV2080_CTRL_NVLINK_COUNTER_RAW_ERRORS_LANE_1                               46U
+#define NV2080_CTRL_NVLINK_COUNTER_CORRECTED_BITS                                  47U
 /* FEC Raw BER */
-#define NV2080_CTRL_NVLINK_COUNTER_RAW_BER_LANE_0                           48U
-#define NV2080_CTRL_NVLINK_COUNTER_RAW_BER_LANE_1                           49U
-#define NV2080_CTRL_NVLINK_COUNTER_RAW_BER_TOTAL                            50U
+#define NV2080_CTRL_NVLINK_COUNTER_RAW_BER_LANE_0                                  48U
+#define NV2080_CTRL_NVLINK_COUNTER_RAW_BER_LANE_1                                  49U
+#define NV2080_CTRL_NVLINK_COUNTER_RAW_BER_TOTAL                                   50U
 /* FEC Effective BER */
-#define NV2080_CTRL_NVLINK_COUNTER_NO_ERROR_BLOCKS                          51U
-#define NV2080_CTRL_NVLINK_COUNTER_EFFECTIVE_ERRORS                         52U
-#define NV2080_CTRL_NVLINK_COUNTER_EFFECTIVE_BER                            53U
+#define NV2080_CTRL_NVLINK_COUNTER_NO_ERROR_BLOCKS                                 51U
+#define NV2080_CTRL_NVLINK_COUNTER_EFFECTIVE_ERRORS                                52U
+#define NV2080_CTRL_NVLINK_COUNTER_EFFECTIVE_BER                                   53U
 /* Phy Symbol Errors Counters */
-#define NV2080_CTRL_NVLINK_COUNTER_SYMBOL_ERRORS                            54U
-#define NV2080_CTRL_NVLINK_COUNTER_SYMBOL_BER                               55U
-#define NV2080_CTRL_NVLINK_COUNTER_RECEIVED_BITS                            56U
+#define NV2080_CTRL_NVLINK_COUNTER_SYMBOL_ERRORS                                   54U
+#define NV2080_CTRL_NVLINK_COUNTER_SYMBOL_BER                                      55U
+#define NV2080_CTRL_NVLINK_COUNTER_RECEIVED_BITS                                   56U
 /* Phy Other Errors Counters */
-#define NV2080_CTRL_NVLINK_COUNTER_SYNC_HEADER_ERRORS                       57U
-#define NV2080_CTRL_NVLINK_COUNTER_TIME_SINCE_LAST_CLEAR                    58U
+#define NV2080_CTRL_NVLINK_COUNTER_SYNC_HEADER_ERRORS                              57U
+#define NV2080_CTRL_NVLINK_COUNTER_TIME_SINCE_LAST_CLEAR                           58U
 /* PLR Receive Counters */
-#define NV2080_CTRL_NVLINK_COUNTER_PLR_RCV_BLOCKS                           59U
-#define NV2080_CTRL_NVLINK_COUNTER_PLR_RCV_BLOCKS_WITH_UNCORRECTABLE_ERRORS 60U
-#define NV2080_CTRL_NVLINK_COUNTER_PLR_RCV_BLOCKS_WITH_ERRORS               61U
+#define NV2080_CTRL_NVLINK_COUNTER_PLR_RCV_BLOCKS                                  59U
+#define NV2080_CTRL_NVLINK_COUNTER_PLR_RCV_BLOCKS_WITH_UNCORRECTABLE_ERRORS        60U
+#define NV2080_CTRL_NVLINK_COUNTER_PLR_RCV_BLOCKS_WITH_ERRORS                      61U
 /* PLR Transmit Counters */
-#define NV2080_CTRL_NVLINK_COUNTER_PLR_XMIT_BLOCKS                          62U
-#define NV2080_CTRL_NVLINK_COUNTER_PLR_XMIT_RETRY_BLOCKS                    63U
-#define NV2080_CTRL_NVLINK_COUNTER_PLR_XMIT_RETRY_EVENTS                    64U
+#define NV2080_CTRL_NVLINK_COUNTER_PLR_XMIT_BLOCKS                                 62U
+#define NV2080_CTRL_NVLINK_COUNTER_PLR_XMIT_RETRY_BLOCKS                           63U
+#define NV2080_CTRL_NVLINK_COUNTER_PLR_XMIT_RETRY_EVENTS                           64U
 /* PLR BW Loss Counters */
-#define NV2080_CTRL_NVLINK_COUNTER_PLR_BW_LOSS                              65U
+#define NV2080_CTRL_NVLINK_COUNTER_PLR_BW_LOSS                                     65U
 /* NVLE Rx counters */
-#define NV2080_CTRL_NVLINK_COUNTER_NVLE_RX_GOOD                             66U
-#define NV2080_CTRL_NVLINK_COUNTER_NVLE_RX_ERROR                            67U
-#define NV2080_CTRL_NVLINK_COUNTER_NVLE_RX_AUTH                             68U
+#define NV2080_CTRL_NVLINK_COUNTER_NVLE_RX_GOOD                                    66U
+#define NV2080_CTRL_NVLINK_COUNTER_NVLE_RX_ERROR                                   67U
+#define NV2080_CTRL_NVLINK_COUNTER_NVLE_RX_AUTH                                    68U
 /* NVLE Tx Counters */
-#define NV2080_CTRL_NVLINK_COUNTER_NVLE_TX_GOOD                             69U
-#define NV2080_CTRL_NVLINK_COUNTER_NVLE_TX_ERROR                            70U
+#define NV2080_CTRL_NVLINK_COUNTER_NVLE_TX_GOOD                                    69U
+#define NV2080_CTRL_NVLINK_COUNTER_NVLE_TX_ERROR                                   70U
 /* FEC Histogram */
-#define NV2080_CTRL_NVLINK_COUNTER_HISTORY_0                                71U
-#define NV2080_CTRL_NVLINK_COUNTER_HISTORY_1                                72U
-#define NV2080_CTRL_NVLINK_COUNTER_HISTORY_2                                73U
-#define NV2080_CTRL_NVLINK_COUNTER_HISTORY_3                                74U
-#define NV2080_CTRL_NVLINK_COUNTER_HISTORY_4                                75U
-#define NV2080_CTRL_NVLINK_COUNTER_HISTORY_5                                76U
-#define NV2080_CTRL_NVLINK_COUNTER_HISTORY_6                                77U
-#define NV2080_CTRL_NVLINK_COUNTER_HISTORY_7                                78U
-#define NV2080_CTRL_NVLINK_COUNTER_HISTORY_8                                79U
-#define NV2080_CTRL_NVLINK_COUNTER_HISTORY_9                                80U
-#define NV2080_CTRL_NVLINK_COUNTER_HISTORY_10                               81U
-#define NV2080_CTRL_NVLINK_COUNTER_HISTORY_11                               82U
-#define NV2080_CTRL_NVLINK_COUNTER_HISTORY_12                               83U
-#define NV2080_CTRL_NVLINK_COUNTER_HISTORY_13                               84U
-#define NV2080_CTRL_NVLINK_COUNTER_HISTORY_14                               85U
-#define NV2080_CTRL_NVLINK_COUNTER_HISTORY_15                               86U
+#define NV2080_CTRL_NVLINK_COUNTER_HISTORY_0                                       71U
+#define NV2080_CTRL_NVLINK_COUNTER_HISTORY_1                                       72U
+#define NV2080_CTRL_NVLINK_COUNTER_HISTORY_2                                       73U
+#define NV2080_CTRL_NVLINK_COUNTER_HISTORY_3                                       74U
+#define NV2080_CTRL_NVLINK_COUNTER_HISTORY_4                                       75U
+#define NV2080_CTRL_NVLINK_COUNTER_HISTORY_5                                       76U
+#define NV2080_CTRL_NVLINK_COUNTER_HISTORY_6                                       77U
+#define NV2080_CTRL_NVLINK_COUNTER_HISTORY_7                                       78U
+#define NV2080_CTRL_NVLINK_COUNTER_HISTORY_8                                       79U
+#define NV2080_CTRL_NVLINK_COUNTER_HISTORY_9                                       80U
+#define NV2080_CTRL_NVLINK_COUNTER_HISTORY_10                                      81U
+#define NV2080_CTRL_NVLINK_COUNTER_HISTORY_11                                      82U
+#define NV2080_CTRL_NVLINK_COUNTER_HISTORY_12                                      83U
+#define NV2080_CTRL_NVLINK_COUNTER_HISTORY_13                                      84U
+#define NV2080_CTRL_NVLINK_COUNTER_HISTORY_14                                      85U
+#define NV2080_CTRL_NVLINK_COUNTER_HISTORY_15                                      86U
 
 /* Throughput counters */
-#define NV2080_CTRL_NVLINK_COUNTER_TP_RX_DATA                               87U
-#define NV2080_CTRL_NVLINK_COUNTER_TP_TX_DATA                               88U
-#define NV2080_CTRL_NVLINK_COUNTER_TP_RX_RAW                                89U
-#define NV2080_CTRL_NVLINK_COUNTER_TP_TX_RAW                                90U
+#define NV2080_CTRL_NVLINK_COUNTER_TP_RX_DATA                                      87U
+#define NV2080_CTRL_NVLINK_COUNTER_TP_TX_DATA                                      88U
+#define NV2080_CTRL_NVLINK_COUNTER_TP_RX_RAW                                       89U
+#define NV2080_CTRL_NVLINK_COUNTER_TP_TX_RAW                                       90U
 
 /* Low power counters */
-#define NV2080_CTRL_NVLINK_COUNTER_L1_ENTRY                                 91U
-#define NV2080_CTRL_NVLINK_COUNTER_L1_ENTRY_FORCE                           92U
-#define NV2080_CTRL_NVLINK_COUNTER_L1_EXIT                                  93U
-#define NV2080_CTRL_NVLINK_COUNTER_L1_EXIT_RECAL                            94U
-#define NV2080_CTRL_NVLINK_COUNTER_L1_EXIT_REMOTE                           95U
-#define NV2080_CTRL_NVLINK_COUNTER_L1_LP_STEADY_STATE_TIME                  96U
-#define NV2080_CTRL_NVLINK_COUNTER_L1_HIGH_SPEED_STEADY_STATE_TIME          97U
-#define NV2080_CTRL_NVLINK_COUNTER_L1_OTHER_STATE_TIME                      98U
-#define NV2080_CTRL_NVLINK_COUNTER_LP_LOCAL_ENTRY_TIME                      99U
-#define NV2080_CTRL_NVLINK_COUNTER_LP_LOCAL_EXIT_TIME                       100U
-#define NV2080_CTRL_NVLINK_COUNTER_LP_LOCAL_FULL_BW_ENTRY_TIME              101U
-#define NV2080_CTRL_NVLINK_COUNTER_LP_LOCAL_FULL_BW_EXIT_TIME               102U
-#define NV2080_CTRL_NVLINK_COUNTER_LP_REMOTE_ENTRY_TIME                     103U
-#define NV2080_CTRL_NVLINK_COUNTER_LP_REMOTE_EXIT_TIME                      104U
-#define NV2080_CTRL_NVLINK_COUNTER_LP_REMOTE_FULL_BW_ENTRY_TIME             105U
-#define NV2080_CTRL_NVLINK_COUNTER_LP_REMOTE_FULL_BW_EXIT_TIME              106U
+#define NV2080_CTRL_NVLINK_COUNTER_L1_ENTRY                                        91U
+#define NV2080_CTRL_NVLINK_COUNTER_L1_ENTRY_FORCE                                  92U
+#define NV2080_CTRL_NVLINK_COUNTER_L1_EXIT                                         93U
+#define NV2080_CTRL_NVLINK_COUNTER_L1_EXIT_RECAL                                   94U
+#define NV2080_CTRL_NVLINK_COUNTER_L1_EXIT_REMOTE                                  95U
+#define NV2080_CTRL_NVLINK_COUNTER_L1_LP_STEADY_STATE_TIME                         96U
+#define NV2080_CTRL_NVLINK_COUNTER_L1_HIGH_SPEED_STEADY_STATE_TIME                 97U
+#define NV2080_CTRL_NVLINK_COUNTER_L1_OTHER_STATE_TIME                             98U
+#define NV2080_CTRL_NVLINK_COUNTER_LP_LOCAL_ENTRY_TIME                             99U
+#define NV2080_CTRL_NVLINK_COUNTER_LP_LOCAL_EXIT_TIME                              100U
+#define NV2080_CTRL_NVLINK_COUNTER_LP_LOCAL_FULL_BW_ENTRY_TIME                     101U
+#define NV2080_CTRL_NVLINK_COUNTER_LP_LOCAL_FULL_BW_EXIT_TIME                      102U
+#define NV2080_CTRL_NVLINK_COUNTER_LP_REMOTE_ENTRY_TIME                            103U
+#define NV2080_CTRL_NVLINK_COUNTER_LP_REMOTE_EXIT_TIME                             104U
+#define NV2080_CTRL_NVLINK_COUNTER_LP_REMOTE_FULL_BW_ENTRY_TIME                    105U
+#define NV2080_CTRL_NVLINK_COUNTER_LP_REMOTE_FULL_BW_EXIT_TIME                     106U
 
-#define NV2080_CTRL_NVLINK_COUNTERS_MAX                                     107U
+#define NV2080_CTRL_NVLINK_COUNTER_PLR_LAST_RAW_BER                                107U
+#define NV2080_CTRL_NVLINK_COUNTER_PLR_XMIT_RETRY_EVENTS_WITHIN_T_SEC_MAX_LOW      108U
+#define NV2080_CTRL_NVLINK_COUNTER_L0_TX_IDLE_ENTRY                                109U
+#define NV2080_CTRL_NVLINK_COUNTER_L0_TX_IDLE_ENTRY_DUE_TO_L1                      110U
+#define NV2080_CTRL_NVLINK_COUNTER_L0_TX_IDLE_REQ_NOT_YET_ACTIVE                   111U
+#define NV2080_CTRL_NVLINK_COUNTER_L0_TX_IDLE_ACTIVE_DUE_TO_L1_REQ                 112U
+#define NV2080_CTRL_NVLINK_COUNTER_L0_TX_IDLE_ACTIVE                               113U
 
-#define NV2080_CTRL_NVLINK_COUNTER_MAX_GROUPS                               2U
-#define NV2080_CTRL_NVLINK_COUNTER_MAX_COUNTERS_PER_LINK_IN_REQ             28
+/* Physical Recovery Counters */
+#define NV2080_CTRL_NVLINK_COUNTER_TOTAL_SUCCESSFUL_RECOVERY_EVENTS                114U
+#define NV2080_CTRL_NVLINK_COUNTER_UNINTENTIONAL_LINK_DOWN_EVENTS_PHY_REC          115U
+#define NV2080_CTRL_NVLINK_COUNTER_INTENTIONAL_LINK_DOWN_EVENTS_PHY_REC            116U
+#define NV2080_CTRL_NVLINK_COUNTER_TIME_IN_LAST_HOST_SERDES_FEQ_RECOVERY           117U
+#define NV2080_CTRL_NVLINK_COUNTER_TOTAL_TIME_IN_HOST_SERDES_FEQ_RECOVERY          118U
+#define NV2080_CTRL_NVLINK_COUNTER_TOTAL_HOST_SERDES_FEQ_RECOVERY_COUNT            119U
+#define NV2080_CTRL_NVLINK_COUNTER_TOTAL_HOST_SERDES_FEQ_SUCCESSFUL_RECOVERY_COUNT 120U
+#define NV2080_CTRL_NVLINK_COUNTER_LAST_HOST_SERDES_FEQ_ATTEMPTS_COUNT             121U
+#define NV2080_CTRL_NVLINK_COUNTER_TIME_SINCE_LAST_RECOVERY                        122U
+#define NV2080_CTRL_NVLINK_COUNTER_TIME_BETWEEN_LAST_2_RECOVERIES                  123U
+
+/* PHY Monitors Counters */
+#define NV2080_CTRL_NVLINK_COUNTER_LAST_EFF_BER_LF_COEF                            124U
+#define NV2080_CTRL_NVLINK_COUNTER_LAST_EFF_BER_LF_MAGNITUDE                       125U
+#define NV2080_CTRL_NVLINK_COUNTER_MEAN_EFF_BER_LF_COEF                            126U
+#define NV2080_CTRL_NVLINK_COUNTER_MEAN_EFF_BER_LF_MAGNITUDE                       127U
+#define NV2080_CTRL_NVLINK_COUNTER_MAX_EFF_BER_LF_COEF                             128U
+#define NV2080_CTRL_NVLINK_COUNTER_MAX_EFF_BER_LF_MAGNITUDE                        129U
+#define NV2080_CTRL_NVLINK_COUNTER_CONS_BELOW_EFF_BER_LF_THR                       130U
+#define NV2080_CTRL_NVLINK_COUNTER_NUM_OF_EFF_BER_LF_WARNINGS                      131U
+#define NV2080_CTRL_NVLINK_COUNTER_NUM_OF_EFF_BER_LF_ALARMS                        132U
+#define NV2080_CTRL_NVLINK_COUNTER_LAST_RECOVERY_BW_LOSS_LF                        133U
+#define NV2080_CTRL_NVLINK_COUNTER_MEAN_RECOVERY_BW_LOSS_LF                        134U
+#define NV2080_CTRL_NVLINK_COUNTER_MAX_RECOVERY_BW_LOSS_LF                         135U
+#define NV2080_CTRL_NVLINK_COUNTER_CONS_BELOW_RECOVERY_BW_LOSS_LF_THR              136U
+#define NV2080_CTRL_NVLINK_COUNTER_NUM_OF_RECOVERY_BW_LOSS_LF_WARNINGS             137U
+#define NV2080_CTRL_NVLINK_COUNTER_NUM_OF_RECOVERY_BW_LOSS_LF_ALARMS               138U
+#define NV2080_CTRL_NVLINK_COUNTER_LAST_PLR_TX_BW_LOSS_LF                          139U
+#define NV2080_CTRL_NVLINK_COUNTER_MEAN_PLR_TX_BW_LOSS_LF                          140U
+#define NV2080_CTRL_NVLINK_COUNTER_MAX_PLR_TX_BW_LOSS_LF                           141U
+#define NV2080_CTRL_NVLINK_COUNTER_CONS_BELOW_PLR_TX_BW_LOSS_LF_THR                142U
+#define NV2080_CTRL_NVLINK_COUNTER_NUM_OF_PLR_TX_BW_LOSS_LF_WARNINGS               143U
+#define NV2080_CTRL_NVLINK_COUNTER_NUM_OF_PLR_TX_BW_LOSS_LF_ALARMS                 144U
+
+#define NV2080_CTRL_NVLINK_COUNTERS_MAX                                            145U
+
+#define NV2080_CTRL_NVLINK_COUNTER_MAX_GROUPS                                      3U
+#define NV2080_CTRL_NVLINK_COUNTER_MAX_COUNTERS_PER_LINK_IN_REQ                    28
 #define NV2080_CTRL_NVLINK_COUNTER_V2_GROUP(i)  ((i) / 64)
 #define NV2080_CTRL_NVLINK_COUNTER_V2_COUNTER_MASK(i) ((NvU64)1 << ((i) % 64))
 
@@ -1006,7 +1086,10 @@ typedef struct NV2080_CTRL_NVLINK_CLEAR_COUNTERS_PARAMS {
  * NV2080_CTRL_CMD_NVLINK_GET_COUNTERS_V2
  *  This command gets the counts for different counter types.
  *
- * [in] linkMask
+ * [in] linkMask (This field will be deprecated in the future, please use links)
+ *     Mask of links to be queried
+ *
+ * [in] links
  *     Mask of links to be queried
  *
  * [in] counterMask
@@ -1027,6 +1110,7 @@ typedef struct NV2080_CTRL_NVLINK_COUNTERS_V2_VALUES {
 
 typedef struct NV2080_CTRL_NVLINK_GET_COUNTERS_V2_PARAMS {
     NV_DECLARE_ALIGNED(NvU64 linkMask, 8);
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK links, 8);
     NV_DECLARE_ALIGNED(NvU64 counterMask[NV2080_CTRL_NVLINK_COUNTER_MAX_GROUPS], 8);
     NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_COUNTERS_V2_VALUES counter[NV2080_CTRL_NVLINK_MAX_ARR_SIZE][NV2080_CTRL_NVLINK_COUNTER_MAX_COUNTERS_PER_LINK_IN_REQ], 8);
 } NV2080_CTRL_NVLINK_GET_COUNTERS_V2_PARAMS;
@@ -1036,7 +1120,11 @@ typedef struct NV2080_CTRL_NVLINK_GET_COUNTERS_V2_PARAMS {
  * NV2080_CTRL_CMD_NVLINK_CLEAR_COUNTERS_V2
  *  This command clears/resets the counters for the specified types.
  *
- * [in] linkMask
+ * [in] linkMask (This field will be deprecated in the future, please use links)
+ *  This parameter specifies for which links we want to clear the
+ *  counters.
+ *
+ * [in] links
  *  This parameter specifies for which links we want to clear the
  *  counters.
  *
@@ -1049,6 +1137,7 @@ typedef struct NV2080_CTRL_NVLINK_GET_COUNTERS_V2_PARAMS {
 
 typedef struct NV2080_CTRL_NVLINK_CLEAR_COUNTERS_V2_PARAMS {
     NV_DECLARE_ALIGNED(NvU64 linkMask, 8);
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK links, 8);
     NV_DECLARE_ALIGNED(NvU64 counterMask[NV2080_CTRL_NVLINK_COUNTER_MAX_GROUPS], 8);
 } NV2080_CTRL_NVLINK_CLEAR_COUNTERS_V2_PARAMS;
 #define NV2080_CTRL_CMD_NVLINK_CLEAR_COUNTERS_V2 (0x20803051U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8 | NV2080_CTRL_NVLINK_CLEAR_COUNTERS_V2_PARAMS_MESSAGE_ID)" */
@@ -1058,8 +1147,12 @@ typedef struct NV2080_CTRL_NVLINK_CLEAR_COUNTERS_V2_PARAMS {
  *  This command causes all the same actions to occur as if the related
  *  error were to occur, either fatal or recoverable.
  *
- * [in] linkMask        size: 32 bits
+ * [in] linkMask (This field will be deprecated in the future, please use links)
  *  Controls which links to apply error injection to.
+ *
+ * [in] links
+ *  Controls which links to apply error injection to.
+ *
  * [in] bFatal
  *  This parameter specifies that the error should be fatal.
  *
@@ -1070,6 +1163,7 @@ typedef struct NV2080_CTRL_NVLINK_CLEAR_COUNTERS_V2_PARAMS {
 
 typedef struct NV2080_CTRL_NVLINK_INJECT_ERROR_PARAMS {
     NvU32  linkMask;
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK links, 8);
     NvBool bFatalError;
 } NV2080_CTRL_NVLINK_INJECT_ERROR_PARAMS;
 
@@ -1148,8 +1242,12 @@ typedef struct NV2080_CTRL_NVLINK_HW_ERROR_INJECT_CFG {
  *  This command causes all the same actions to occur as if the related
  *  error were to occur, either fatal or recoverable.
  *
- * [in] linkMask        size: 64 bits
+ * [in] linkMask        size: 64 bits (This field will be deprecated in the future, please use links)
  *  Mask of the links to be configured.
+ *
+ * [in] links
+ *  Mask of the links to be configured.
+ *
  * [in] errCfg
  *  This parameter specifies that the error configurations.
  */
@@ -1158,6 +1256,7 @@ typedef struct NV2080_CTRL_NVLINK_HW_ERROR_INJECT_CFG {
 
 typedef struct NV2080_CTRL_NVLINK_SET_HW_ERROR_INJECT_PARAMS {
     NV_DECLARE_ALIGNED(NvU64 linkMask, 8);
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK links, 8);
     NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_HW_ERROR_INJECT_CFG errCfg[NV2080_CTRL_NVLINK_MAX_ARR_SIZE], 8);
 } NV2080_CTRL_NVLINK_SET_HW_ERROR_INJECT_PARAMS;
 
@@ -1199,8 +1298,12 @@ typedef struct NV2080_CTRL_NVLINK_HW_ERROR_INJECT_INFO {
  * NV2080_CTRL_CMD_NVLINK_GET_HW_ERROR_INJECT
  *  This command get all the current nvlink error config
  *
- * [in] linkMask        size: 64 bits
+ * [in] linkMask        size: 64 bits (This field will be deprecated in the future, please use links)
  *  Mask of the links to be configured.
+ *
+ * [in] links
+ *  Mask of the links to be configured.
+ *
  * [in] errCfg
  *  This parameter specifies that the error configurations.
  */
@@ -1209,6 +1312,7 @@ typedef struct NV2080_CTRL_NVLINK_HW_ERROR_INJECT_INFO {
 
 typedef struct NV2080_CTRL_NVLINK_GET_HW_ERROR_INJECT_PARAMS {
     NV_DECLARE_ALIGNED(NvU64 linkMask, 8);
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK links, 8);
     NV2080_CTRL_NVLINK_HW_ERROR_INJECT_INFO errInfo[NV2080_CTRL_NVLINK_MAX_ARR_SIZE];
 } NV2080_CTRL_NVLINK_GET_HW_ERROR_INJECT_PARAMS;
 
@@ -1218,8 +1322,12 @@ typedef struct NV2080_CTRL_NVLINK_GET_HW_ERROR_INJECT_PARAMS {
  * NV2080_CTRL_CMD_NVLINK_GET_ERROR_RECOVERIES
  *  This command gets the number of successful error recoveries
  *
- * [in]  linkMask        size: 32 bits
+ * [in]  linkMask        size: 32 bits (This field will be deprecated in the future, please use links)
  *    This parameter controls which links to get recoveries for.
+ *
+ * [in]  links
+ *    This parameter controls which links to get recoveries for.
+ *
  * [out] numRecoveries
  *    This parameter specifies the number of successful per link error recoveries
  */
@@ -1229,6 +1337,7 @@ typedef struct NV2080_CTRL_NVLINK_GET_HW_ERROR_INJECT_PARAMS {
 
 typedef struct NV2080_CTRL_CMD_NVLINK_GET_ERROR_RECOVERIES_PARAMS {
     NvU32 linkMask;
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK links, 8);
     NvU32 numRecoveries[NV2080_CTRL_NVLINK_MAX_ARR_SIZE];
 } NV2080_CTRL_CMD_NVLINK_GET_ERROR_RECOVERIES_PARAMS;
 
@@ -1620,7 +1729,7 @@ typedef struct NV2080_CTRL_NVLINK_SET_ERROR_INJECTION_MODE_PARAMS {
  * NV2080_CTRL_CMD_NVLINK_SETUP_EOM
  *
  * This command passes a packed 32bit params value to NV_PMINION_MISC_0_SCRATCH_SWRW_0
- * and then issues an EOM DLCMD to minion for the desired link. Only one DLCMD 
+ * and then issues an EOM DLCMD to minion for the desired link. Only one DLCMD
  * at a time can be issued to any given link.
  *
  * Params Packing is specified in Minion IAS
@@ -1640,9 +1749,14 @@ typedef struct NV2080_CTRL_CMD_NVLINK_SETUP_EOM_PARAMS {
  * This command sets the mask of links associated with the GPU
  * to a target power state
  *
- * [in] linkMask
+ * [in] linkMask (This field will be deprecated in the future, please use links)
  *     Mask of links that will be put to desired power state
  *     Note: In Turing RM supports only tansitions into/out of L2
+ *
+ * [in] links
+ *     Mask of links that will be put to desired power state
+ *     Note: In Turing RM supports only tansitions into/out of L2
+ *
  * [in] powerState
  *     Target power state to which the links will transition
  *     This can be any one of NV2080_CTRL_NVLINK_POWER_STATE_* states
@@ -1669,6 +1783,7 @@ typedef struct NV2080_CTRL_CMD_NVLINK_SETUP_EOM_PARAMS {
 
 typedef struct NV2080_CTRL_NVLINK_SET_POWER_STATE_PARAMS {
     NvU32 linkMask;
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK links, 8);
     NvU32 powerState;
 } NV2080_CTRL_NVLINK_SET_POWER_STATE_PARAMS;
 
@@ -1826,9 +1941,9 @@ typedef struct NV2080_CTRL_NVLINK_SET_NVLINK_PEER_PARAMS {
  * NV2080_CTRL_CMD_NVLINK_READ_UPHY_PAD_LANE_REG
  *
  * This command packs the lane and addr values into NV_PMINION_MISC_0_SCRATCH_SWRW_0
- * and then issues a READPADLANEREG DLCMD to minion for the desired link. Only one DLCMD 
+ * and then issues a READPADLANEREG DLCMD to minion for the desired link. Only one DLCMD
  * at a time can be issued to any given link.
- * 
+ *
  * After this command completes it is necessary to read the appropriate
  * NV_PNVL_BR0_PAD_CTL_7_CFG_RDATA register to retrieve the results of the read
  * Only GV100 should read NV_PNVL_BR0_PAD_CTL_7_CFG_RDATA.
@@ -1898,19 +2013,24 @@ typedef struct NV2080_CTRL_NVLINK_LINK_ECC_ERROR {
  * Control to get the values of ECC ERRORS
  *
  * Parameters:
- *    linkMask [IN]
+ *    linkMask [IN] (This field will be deprecated in the future, please use links)
+ *      Links on which the ECC error data requested
+ *      A valid link/port mask returned by the port masks returned by
+ *      NVSWITCH_GET_INFO
+ *    links [IN]
  *      Links on which the ECC error data requested
  *      A valid link/port mask returned by the port masks returned by
  *      NVSWITCH_GET_INFO
  *    errorLink[] [OUT]
  *      Stores the ECC error related information for each link.
- *      errorLink array index corresponds to the link Number.   
+ *      errorLink array index corresponds to the link Number.
  */
 
 #define NV2080_CTRL_NVLINK_GET_NVLINK_ECC_ERRORS_PARAMS_MESSAGE_ID (0x14U)
 
 typedef struct NV2080_CTRL_NVLINK_GET_NVLINK_ECC_ERRORS_PARAMS {
     NvU32                             linkMask;
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK links, 8);
     NV2080_CTRL_NVLINK_LINK_ECC_ERROR errorLink[NV2080_CTRL_NVLINK_MAX_ARR_SIZE];
 } NV2080_CTRL_NVLINK_GET_NVLINK_ECC_ERRORS_PARAMS;
 
@@ -1939,7 +2059,9 @@ typedef struct NV2080_CTRL_NVLINK_GET_NVLINK_ECC_ERRORS_PARAMS {
  * [in] counterMask
  *     Mask of counter types to be queried
  *     One of NV2080_CTRL_NVLINK_READ_TP_COUNTERS_TYPE_* macros
- * [in] linkMask
+ * [in] linkMask (This field will be deprecated in the future, please use links)
+ *     Mask of links to be queried
+ * [in] links
  *     Mask of links to be queried
  * [out] value
  *     Throughput counter value returned
@@ -1980,6 +2102,7 @@ typedef struct NV2080_CTRL_NVLINK_READ_TP_COUNTERS_VALUES {
 typedef struct NV2080_CTRL_NVLINK_READ_TP_COUNTERS_PARAMS {
     NvU16 counterMask;
     NV_DECLARE_ALIGNED(NvU64 linkMask, 8);
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK links, 8);
     NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_READ_TP_COUNTERS_VALUES counters[NV2080_CTRL_NVLINK_MAX_ARR_SIZE], 8);
 } NV2080_CTRL_NVLINK_READ_TP_COUNTERS_PARAMS;
 
@@ -2105,7 +2228,9 @@ typedef struct NV2080_CTRL_NVLINK_PHY_REFRESH_STATUS_INFO {
  * NV2080_CTRL_CMD_NVLINK_GET_REFRESH_COUNTERS
  *
  *
- * [In] linkMask
+ * [In] linkMask (This field will be deprecated in the future, please use links)
+ *     Specifies for which links we want to read the counters
+ * [In] links
  *     Specifies for which links we want to read the counters
  * [Out] refreshCountPass
  *     Count of number of times PHY refresh pass
@@ -2116,6 +2241,7 @@ typedef struct NV2080_CTRL_NVLINK_PHY_REFRESH_STATUS_INFO {
 
 typedef struct NV2080_CTRL_NVLINK_GET_REFRESH_COUNTERS_PARAMS {
     NvU32                                      linkMask;
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK links, 8);
     NV2080_CTRL_NVLINK_PHY_REFRESH_STATUS_INFO refreshCount[NV2080_CTRL_NVLINK_MAX_LINK_COUNT];
 } NV2080_CTRL_NVLINK_GET_REFRESH_COUNTERS_PARAMS;
 
@@ -2129,13 +2255,16 @@ typedef struct NV2080_CTRL_NVLINK_GET_REFRESH_COUNTERS_PARAMS {
  * NV2080_CTRL_CMD_NVLINK_CLEAR_REFRESH_COUNTERS
  *
  *
- * [In] linkMask
+ * [In] linkMask (This field will be deprecated in the future, please use links)
+ *     Specifies for which links we want to clear the counters
+ * [In] links
  *     Specifies for which links we want to clear the counters
  */
 #define NV2080_CTRL_NVLINK_CLEAR_REFRESH_COUNTERS_PARAMS_MESSAGE_ID (0x29U)
 
 typedef struct NV2080_CTRL_NVLINK_CLEAR_REFRESH_COUNTERS_PARAMS {
     NvU32 linkMask;
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK links, 8);
 } NV2080_CTRL_NVLINK_CLEAR_REFRESH_COUNTERS_PARAMS;
 
 #define NV2080_CTRL_CMD_NVLINK_CLEAR_REFRESH_COUNTERS (0x20803029U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_CLEAR_REFRESH_COUNTERS_PARAMS_MESSAGE_ID" */
@@ -2164,28 +2293,51 @@ typedef struct NV2080_CTRL_NVLINK_GET_SET_NVSWITCH_FLA_ADDR_PARAMS {
  *
  * Syncs the different link masks and vbios defined values between CPU-RM and GSP-RM
  *
- * [in]  discoveredLinks
+ * [in]  discoveredLinks (This field will be deprecated in the future, please use discoveredLinkMask)
  *     Mask of links discovered from IOCTRLs
  *
- * [in]  connectedLinksMask
+ * [in]  discoveredLinkMask
+ *     Mask of links discovered from IOCTRLs
+ *
+ * [in]  connectedLinksMask (This field will be deprecated in the future, please use connectedLinks)
  *     Mask of links which are connected (remote present)
  *
- * [in]  bridgeSensableLinks
+ * [in]  connectedLinks
+ *     Mask of links which are connected (remote present)
+ *
+ * [in]  bridgeSensableLinks (This field will be deprecated in the future, please use bridgeSensableLinkMask)
  *     Mask of links whose remote endpoint presence can be sensed
  *
- * [in]  bridgedLinks
+ * [in]  bridgeSensableLinkMask
+ *     Mask of links whose remote endpoint presence can be sensed
+ *
+ * [in]  bridgedLinks (This field will be deprecated in the future, please use bridgedLinkMask)
  *    Mask of links which are connected (remote present)
  *    Same as connectedLinksMask, but also tracks the case where link
  *    is connected but marginal and could not initialize
  *
- * [out] initDisabledLinksMask
+ * [in]  bridgedLinkMask
+ *    Mask of links which are connected (remote present)
+ *    Same as connectedLinks, but also tracks the case where link
+ *    is connected but marginal and could not initialize
+ *
+ * [out] initDisabledLinksMask (This field will be deprecated in the future, please use initDisabledLinks)
  *      Mask of links for which initialization is disabled
  *
- * [out] vbiosDisabledLinkMask
+ * [out] initDisabledLinks
+ *      Mask of links for which initialization is disabled
+ *
+ * [out] vbiosDisabledLinkMask (This field will be deprecated in the future, please use vbiosDisabledLinks)
+ *      Mask of links disabled in the VBIOS
+ *
+ * [out] vbiosDisabledLinks
  *      Mask of links disabled in the VBIOS
  *
  * [out] initializedLinks
  *      Mask of initialized links
+ *
+ * [out] initializedLinkMasks
+ *      Mask of initialized links (duplicate, kept for backward compatibility)
  *
  * [out] bEnableTrainingAtLoad
  *      Whether the links should be trained to active during driver load
@@ -2198,12 +2350,19 @@ typedef struct NV2080_CTRL_NVLINK_GET_SET_NVSWITCH_FLA_ADDR_PARAMS {
 
 typedef struct NV2080_CTRL_NVLINK_SYNC_LINK_MASKS_AND_VBIOS_INFO_PARAMS {
     NV_DECLARE_ALIGNED(NvU64 discoveredLinks, 8);
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK discoveredLinkMasks, 8);
     NvU32  connectedLinksMask;
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK connectedLinks, 8);
     NV_DECLARE_ALIGNED(NvU64 bridgeSensableLinks, 8);
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK bridgeSensableLinkMasks, 8);
     NvU32  bridgedLinks;
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK bridgedLinkMasks, 8);
     NvU32  initDisabledLinksMask;
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK initDisabledLinks, 8);
     NV_DECLARE_ALIGNED(NvU64 vbiosDisabledLinkMask, 8);
-    NvU32  initializedLinks;
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK vbiosDisabledLinks, 8);
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK initializedLinks, 8);
+    NvU32  initializedLinkMasks;
     NvBool bEnableTrainingAtLoad;
     NvBool bEnableSafeModeAtLoad;
 } NV2080_CTRL_NVLINK_SYNC_LINK_MASKS_AND_VBIOS_INFO_PARAMS;
@@ -2222,20 +2381,21 @@ typedef struct NV2080_CTRL_NVLINK_SYNC_LINK_MASKS_AND_VBIOS_INFO_PARAMS {
 /*
  * NV2080_CTRL_CMD_NVLINK_PROCESS_INIT_DISABLED_LINKS
  *
- * Process the init disabled NVLinks and filter those out
+ * Process the HW-detected init disabled NVLinks and
+ * filter those out from discovered links.
  *
- * [in/out]  initDisabledLinksMask
- *     Mask of links initdisabled on a given GPU
+ * [out]  initDisabledLinksMask
+ *     Mask of HW-detected init disabled links on a GPU
  *
- * [in] bSkipHwNvlinkDisable
- *     Whether to consider skipping the HW initdisable links
+ * [out]  initDisabledLinks
+ *     Mask of HW-detected init disabled links on a GPU
  */
 
 #define NV2080_CTRL_NVLINK_PROCESS_INIT_DISABLED_LINKS_PARAMS_MESSAGE_ID (0x3bU)
 
 typedef struct NV2080_CTRL_NVLINK_PROCESS_INIT_DISABLED_LINKS_PARAMS {
-    NvU32  initDisabledLinksMask;
-    NvBool bSkipHwNvlinkDisable;
+    NvU32 initDisabledLinksMask;
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK initDisabledLinks, 8);
 } NV2080_CTRL_NVLINK_PROCESS_INIT_DISABLED_LINKS_PARAMS;
 
 #define NV2080_CTRL_CMD_NVLINK_PROCESS_INIT_DISABLED_LINKS (0x2080303bU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PROCESS_INIT_DISABLED_LINKS_PARAMS_MESSAGE_ID" */
@@ -2327,8 +2487,10 @@ typedef struct NV2080_CTRL_NVLINK_SET_L1_THRESHOLD_PARAMS {
 #define NV2080_CTRL_NVLINK_GET_L1_THRESHOLD_PARAMS_MESSAGE_ID (0x3fU)
 
 typedef struct NV2080_CTRL_NVLINK_GET_L1_THRESHOLD_PARAMS {
-    NvU32 l1Threshold;
-    NvU32 l1ExitThreshold;
+    NvU32  l1Threshold;
+    NvU32  l1ExitThreshold;
+    NvBool bL1Enabled;
+    NvBool bL1ThermThrottlingEnabled;
 } NV2080_CTRL_NVLINK_GET_L1_THRESHOLD_PARAMS;
 
 #define NV2080_CTRL_CMD_NVLINK_GET_L1_THRESHOLD (0x2080303fU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_GET_L1_THRESHOLD_PARAMS_MESSAGE_ID" */
@@ -2426,12 +2588,16 @@ typedef struct NV2080_CTRL_NVLINK_POST_FAULT_UP_PARAMS {
 *
 *   time
 *       Platform time (nsec) when event occurred
+*
+*   timeToLinkUpMs - NVL6+
+*       Time it look for link to train to up in ms
 */
 typedef struct NV2080_CTRL_NVLINK_PORT_EVENT {
     NvU32 portEventType;
     NvU32 gpuId;
     NvU32 linkId;
     NV_DECLARE_ALIGNED(NvU64 time, 8);
+    NvU32 timeToLinkUpMs;
 } NV2080_CTRL_NVLINK_PORT_EVENT;
 
 /*
@@ -2441,28 +2607,43 @@ typedef struct NV2080_CTRL_NVLINK_PORT_EVENT {
 *
 * Parameters:
 *
-*   portEventIndex [IN/OUT]
+*   portEventIndex [IN/OUT] - deprecated for NVL6+
 *      On input: The index of the first port event at which to start reading out of the driver.
 *
 *      On output: The index of the first port event that wasn't reported through the 'port event' array
-*                 in this call to NV2080_CTRL_CMD_NVLINK_GET_PORT_EVENTS. 
+*                 in this call to NV2080_CTRL_CMD_NVLINK_GET_PORT_EVENTS.
 *
-*   nextPortEventIndex[OUT]
+*   nextPortEventIndex[OUT] - deprecated for NVL6+
 *      The index that will be assigned to the next port event that occurs.
 *      Users of the GET_PORT_EVENTS control call may set 'portEventIndex' to this field on initialization
 *      to bypass port events that have already occurred without making multiple control calls.
 *
 *   portEventCount [OUT]
-*      Number of port events returned by the call. Currently, portEventCount is limited
-*      by NV2080_CTRL_NVLINK_PORT_EVENT_COUNT_SIZE. In order to query all the port events, a
-*      client needs to keep calling the control till portEventCount is zero.
+*     NVL5 and earlier
+*           Number of port events returned by the call. Currently, portEventCount is limited
+*           by NV2080_CTRL_NVLINK_PORT_EVENT_COUNT_SIZE. In order to query all the port events, a
+*           client needs to keep calling the control till portEventCount is zero.
+*     NVL6+
+*           Total number of port events recorded. Note that RM stores the last 16 port events per a link,
+*           so once the max number of port events is reached, this value will not change. 
+*           Max number port events = 16 * (max number of enabled links)
 *
-*   bOverflow [OUT]
+*   bOverflow [OUT] - deprecated for NVL6+
 *       True when the port event log is overflowed and no longer contains all the port
 *       events that have occurred, false otherwise.
 *
 *   portEvent [OUT]
-*      The port event entires.
+*       NVL5 and earlier
+*           The port event entires.
+*       NVL6+
+*           Array of port events for the given linkId
+*
+*   linkPortEventCount [OUT] NVL6+ only
+*       The number of port events in portEvent array
+*
+*   linkId NVL6+ only
+*       link id to designate the port event log user is requesting
+*
 */
 #define NV2080_CTRL_NVLINK_GET_PORT_EVENTS_PARAMS_MESSAGE_ID (0x44U)
 
@@ -2472,6 +2653,8 @@ typedef struct NV2080_CTRL_NVLINK_GET_PORT_EVENTS_PARAMS {
     NvU32  portEventCount;
     NvBool bOverflow;
     NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_PORT_EVENT portEvent[NV2080_CTRL_NVLINK_PORT_EVENT_COUNT_SIZE], 8);
+    NvU8   linkPortEventCount;
+    NvU32  linkId;
 } NV2080_CTRL_NVLINK_GET_PORT_EVENTS_PARAMS;
 
 #define NV2080_CTRL_CMD_NVLINK_GET_PORT_EVENTS (0x20803044U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_GET_PORT_EVENTS_PARAMS_MESSAGE_ID" */
@@ -2517,448 +2700,23 @@ typedef struct NV2080_CTRL_NVLINK_PRM_DATA {
     NvU8 data[NV2080_CTRL_NVLINK_PRM_ACCESS_MAX_LENGTH];
 } NV2080_CTRL_NVLINK_PRM_DATA;
 
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_PAOS (0x20803047U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_PAOS_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_PAOS_PARAMS_MESSAGE_ID (0x47U)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_PAOS_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvU8                        plane_ind;
-    NvU8                        admin_status;
-    NvU8                        lp_msb;
-    NvU8                        local_port;
-    NvU8                        swid;
-    NvU8                        e;
-    NvU8                        fd;
-    NvU8                        ps_e;
-    NvU8                        ls_e;
-    NvU8                        ee_ps;
-    NvU8                        ee_ls;
-    NvU8                        ee;
-    NvU8                        ase;
-    NvBool                      ee_nmxas;
-    NvU8                        nmxas_e;
-    NvU8                        ps_e_ext;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_PAOS_PARAMS;
-
-
-/*!
+/*
+ * NV2080_CTRL_CMD_NVLINK_GET_SUPPORTED_COUNTERS
  *
- * NV2080_CTRL_CMD_NVLINK_ENABLE_LINKS
  *
- * Nvlink Fatal Error Recovery
- * This command accepts no parameters.
+ *  This command retrieves the supported counters.
  *
+ * [out] counterMask
+ *     Mask of counters that are supported
+ *
+ * Possible status values returned are:
+ *   NV_OK
+ *     If getting the supported completed successfully
+ *   NV_ERR_NOT_SUPPORTED
+ *     If NVLINK is not supported on the chip
+ *   NV_ERR_NOT_READY
+ *     If the links are not ready for counter queries
  */
-
-#define NV2080_CTRL_CMD_NVLINK_FATAL_ERROR_RECOVERY (0x20803048U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | 0x48" */
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_PLTC      (0x20803053U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_PLTC_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_PLTC_PARAMS_MESSAGE_ID (0x53U)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_PLTC_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvU8                        lane_mask;
-    NvU8                        lp_msb;
-    NvU8                        pnat;
-    NvU8                        local_port;
-    NvU8                        local_tx_precoding_admin;
-    NvU8                        local_rx_precoding_admin;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_PLTC_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_PPLM (0x20803054U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_PPLM_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_PPLM_PARAMS_MESSAGE_ID (0x54U)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_PPLM_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvBool                      test_mode;
-    NvBool                      plr_vld;
-    NvU8                        plane_ind;
-    NvU8                        port_type;
-    NvU8                        lp_msb;
-    NvU8                        pnat;
-    NvU8                        local_port;
-    NvBool                      plr_reject_mode_vld;
-    NvBool                      plr_margin_th_override_to_default;
-    NvU8                        plr_reject_mode;
-    NvU8                        tx_crc_plr;
-    NvU8                        plr_margin_th;
-    NvU8                        fec_override_admin_10g_40g;
-    NvU8                        fec_override_admin_25g;
-    NvU8                        fec_override_admin_50g;
-    NvU8                        fec_override_admin_100g;
-    NvU8                        fec_override_admin_56g;
-    NvU8                        rs_fec_correction_bypass_admin;
-    NvU16                       fec_override_admin_200g_4x;
-    NvU16                       fec_override_admin_400g_8x;
-    NvU16                       fec_override_admin_50g_1x;
-    NvU16                       fec_override_admin_100g_2x;
-    NvU16                       fec_override_admin_400g_4x;
-    NvU16                       fec_override_admin_800g_8x;
-    NvU16                       fec_override_admin_100g_1x;
-    NvU16                       fec_override_admin_200g_2x;
-    NvBool                      tx_crc_plr_vld;
-    NvBool                      tx_crc_plr_override_to_default;
-    NvBool                      plr_reject_mode_override_to_default;
-    NvU16                       nvlink_fec_override_admin_nvl_phy6;
-    NvU16                       fec_override_admin_800g_4x;
-    NvU16                       fec_override_admin_1600g_8x;
-    NvU16                       fec_override_admin_200g_1x;
-    NvU16                       fec_override_admin_400g_2x;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_PPLM_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_PPSLC (0x20803055U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_PPSLC_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_PPSLC_PARAMS_MESSAGE_ID (0x55U)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_PPSLC_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvU8                        lp_msb;
-    NvU8                        local_port;
-    NvBool                      l1_req_en;
-    NvBool                      l1_fw_req_en;
-    NvBool                      l1_cap_adv;
-    NvBool                      l1_fw_cap_adv;
-    NvU32                       hp_queues_bitmap;
-    NvU16                       l1_hw_active_time;
-    NvU16                       l1_hw_inactive_time;
-    NvU8                        qem[8];
-    NvBool                      l0_rx_cap_adv;
-    NvBool                      l0_rx_req_en;
-    NvBool                      l0_tx_cap_adv;
-    NvBool                      l0_tx_req_en;
-    NvBool                      l0_all_queues_are_import;
-    NvU16                       l0_hw_inactive_time;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_PPSLC_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_MCAM (0x20803056U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_MCAM_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_MCAM_PARAMS_MESSAGE_ID (0x56U)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_MCAM_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvU8                        access_reg_group;
-    NvU8                        feature_group;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_MCAM_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_MTECR (0x2080305cU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_MTECR_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_MTECR_PARAMS_MESSAGE_ID (0x5cU)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_MTECR_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvU8                        slot_index;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_MTECR_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_MTEWE (0x2080305eU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_MTEWE_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_MTEWE_PARAMS_MESSAGE_ID (0x5eU)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_MTEWE_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvU8                        slot_index;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_MTEWE_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_MTSDE (0x2080305fU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_MTSDE_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_MTSDE_PARAMS_MESSAGE_ID (0x5fU)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_MTSDE_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvU8                        slot_index;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_MTSDE_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_MTCAP (0x20803061U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_MTCAP_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_MTCAP_PARAMS_MESSAGE_ID (0x61U)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_MTCAP_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvU8                        slot_index;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_MTCAP_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_PMTU (0x20803062U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_PMTU_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_PMTU_PARAMS_MESSAGE_ID (0x62U)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_PMTU_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvBool                      itre;
-    NvU8                        i_e;
-    NvU8                        lp_msb;
-    NvU8                        local_port;
-    NvU8                        protocol;
-    NvU16                       admin_mtu;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_PMTU_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_PMLP (0x20803064U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_PMLP_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_PMLP_PARAMS_MESSAGE_ID (0x64U)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_PMLP_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvU8                        width;
-    NvU8                        plane_ind;
-    NvU8                        lp_msb;
-    NvU8                        local_port;
-    NvBool                      m_lane_m;
-    NvBool                      rxtx;
-    NvBool                      mod_lab_map;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_PMLP_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_GHPKT (0x20803065U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_GHPKT_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_GHPKT_PARAMS_MESSAGE_ID (0x65U)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_GHPKT_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvU16                       trap_id;
-    NvU8                        action;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_GHPKT_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_PDDR (0x20803066U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_PDDR_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_PDDR_PARAMS_MESSAGE_ID (0x66U)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_PDDR_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvU8                        port_type;
-    NvU8                        plane_ind;
-    NvU8                        lp_msb;
-    NvU8                        pnat;
-    NvU8                        local_port;
-    NvU8                        page_select;
-    NvU8                        module_info_ext;
-    NvU8                        module_ind_type;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_PDDR_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_PPTT (0x20803068U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_PPTT_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_PPTT_PARAMS_MESSAGE_ID (0x68U)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_PPTT_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvBool                      le;
-    NvU8                        port_type;
-    NvU8                        lane;
-    NvU8                        lp_msb;
-    NvU8                        pnat;
-    NvU8                        local_port;
-    NvBool                      sw;
-    NvBool                      dm_ig;
-    NvBool                      p;
-    NvBool                      e;
-    NvU8                        modulation;
-    NvU8                        prbs_mode_admin;
-    NvBool                      prbs_fec_admin;
-    NvU16                       lane_rate_admin;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_PPTT_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_PPCNT (0x20803069U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_PPCNT_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_PPCNT_PARAMS_MESSAGE_ID (0x69U)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_PPCNT_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvU8                        grp;
-    NvU8                        port_type;
-    NvU8                        lp_msb;
-    NvU8                        pnat;
-    NvU8                        local_port;
-    NvU8                        swid;
-    NvU8                        prio_tc;
-    NvU8                        grp_profile;
-    NvU8                        plane_ind;
-    NvBool                      counters_cap;
-    NvBool                      lp_gl;
-    NvBool                      clr;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_PPCNT_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_MGIR (0x2080306aU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_MGIR_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_MGIR_PARAMS_MESSAGE_ID (0x6aU)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_MGIR_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_MGIR_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_PPAOS (0x2080306bU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_PPAOS_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_PPAOS_PARAMS_MESSAGE_ID (0x6bU)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_PPAOS_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvU8                        port_type;
-    NvU8                        phy_test_mode_admin;
-    NvU8                        lp_msb;
-    NvU8                        local_port;
-    NvU8                        swid;
-    NvU8                        plane_ind;
-    NvU8                        phy_status_admin;
-    NvBool                      ee_nmxas;
-    NvU8                        nmxas_e;
-    NvU8                        ps_e_ext;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_PPAOS_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_PPHCR (0x2080306cU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_PPHCR_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_PPHCR_PARAMS_MESSAGE_ID (0x6cU)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_PPHCR_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvU8                        plane_ind;
-    NvU8                        port_type;
-    NvU8                        lp_msb;
-    NvU8                        pnat;
-    NvU8                        local_port;
-    NvU8                        hist_type;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_PPHCR_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_SLTP (0x2080306dU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_SLTP_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_SLTP_PARAMS_MESSAGE_ID (0x6dU)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_SLTP_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvBool                      c_db;
-    NvU8                        port_type;
-    NvU8                        lane_speed;
-    NvU8                        lane;
-    NvBool                      tx_policy;
-    NvU8                        pnat;
-    NvU8                        local_port;
-    NvU8                        lp_msb;
-    NvBool                      conf_mod;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_SLTP_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_PGUID (0x2080306eU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_PGUID_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_PGUID_PARAMS_MESSAGE_ID (0x6eU)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_PGUID_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvU8                        lp_msb;
-    NvU8                        pnat;
-    NvU8                        local_port;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_PGUID_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_PPRT (0x2080306fU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_PPRT_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_PPRT_PARAMS_MESSAGE_ID (0x6fU)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_PPRT_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvBool                      le;
-    NvU8                        port_type;
-    NvU8                        lane;
-    NvU8                        lp_msb;
-    NvU8                        pnat;
-    NvU8                        local_port;
-    NvBool                      sw;
-    NvBool                      dm_ig;
-    NvBool                      p;
-    NvBool                      s;
-    NvBool                      e;
-    NvU8                        modulation;
-    NvU8                        prbs_mode_admin;
-    NvU16                       lane_rate_oper;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_PPRT_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_PTYS (0x20803070U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_PTYS_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_PTYS_PARAMS_MESSAGE_ID (0x70U)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_PTYS_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvU8                        proto_mask;
-    NvBool                      transmit_allowed;
-    NvU8                        plane_ind;
-    NvU8                        port_type;
-    NvU8                        lp_msb;
-    NvU8                        local_port;
-    NvU8                        tx_ready_e;
-    NvBool                      ee_tx_ready;
-    NvBool                      an_disable_admin;
-    NvU32                       ext_eth_proto_admin;
-    NvU32                       eth_proto_admin;
-    NvU16                       ib_proto_admin;
-    NvU16                       ib_link_width_admin;
-    NvBool                      xdr_2x_slow_admin;
-    NvU8                        force_lt_frames_admin;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_PTYS_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_SLRG (0x20803071U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_SLRG_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_SLRG_PARAMS_MESSAGE_ID (0x71U)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_SLRG_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvU8                        port_type;
-    NvU8                        lane;
-    NvU8                        lp_msb;
-    NvU8                        pnat;
-    NvU8                        local_port;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_SLRG_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_PMAOS (0x20803072U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_PMAOS_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_PMAOS_PARAMS_MESSAGE_ID (0x72U)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_PMAOS_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvU8                        admin_status;
-    NvU8                        module;
-    NvU8                        slot_index;
-    NvBool                      rst;
-    NvU8                        e;
-    NvBool                      ee;
-    NvBool                      ase;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_PMAOS_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_PPLR (0x20803073U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_PPLR_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_PPLR_PARAMS_MESSAGE_ID (0x73U)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_PPLR_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvU8                        plane_ind;
-    NvU8                        port_type;
-    NvBool                      op_mod;
-    NvBool                      apply_im;
-    NvU8                        lp_msb;
-    NvU8                        local_port;
-    NvU16                       lb_en;
-    NvBool                      lb_cap_mode_idx;
-    NvBool                      lb_link_mode_idx;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_PPLR_PARAMS;
-
 #define NV2080_CTRL_CMD_NVLINK_GET_SUPPORTED_COUNTERS (0x20803074U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_GET_SUPPORTED_COUNTERS_PARAMS_MESSAGE_ID" */
 #define NV2080_CTRL_NVLINK_GET_SUPPORTED_COUNTERS_PARAMS_MESSAGE_ID (0x74U)
 
@@ -2966,159 +2724,28 @@ typedef struct NV2080_CTRL_NVLINK_GET_SUPPORTED_COUNTERS_PARAMS {
     NV_DECLARE_ALIGNED(NvU64 counterMask[NV2080_CTRL_NVLINK_COUNTER_MAX_GROUPS], 8);
 } NV2080_CTRL_NVLINK_GET_SUPPORTED_COUNTERS_PARAMS;
 
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_MORD (0x20803075U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_MORD_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_MORD_PARAMS_MESSAGE_ID (0x75U)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_MORD_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvU16                       segment_type;
-    NvU8                        seq_num;
-    NvBool                      vhca_id_valid;
-    NvBool                      inline_dump;
-    NvU16                       vhca_id;
-    NvU32                       index1;
-    NvU32                       index2;
-    NvU16                       num_of_obj2;
-    NvU16                       num_of_obj1;
-    NV_DECLARE_ALIGNED(NvU64 device_opaque, 8);
-    NvU32                       mkey;
-    NV_DECLARE_ALIGNED(NvU64 address, 8);
-} NV2080_CTRL_NVLINK_PRM_ACCESS_MORD_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_MTRC_CAP (0x20803076U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_MTRC_CAP_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_MTRC_CAP_PARAMS_MESSAGE_ID (0x76U)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_MTRC_CAP_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvBool                      trace_owner;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_MTRC_CAP_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_MTRC_CONF (0x20803077U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_MTRC_CONF_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_MTRC_CONF_PARAMS_MESSAGE_ID (0x77U)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_MTRC_CONF_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvU8                        trace_mode;
-    NvU8                        log_trace_buffer_size;
-    NvU8                        trace_mkey;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_MTRC_CONF_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_MTRC_CTRL (0x20803078U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_MTRC_CTRL_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_MTRC_CTRL_PARAMS_MESSAGE_ID (0x78U)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_MTRC_CTRL_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvU16                       modify_field_select;
-    NvBool                      arm_event;
-    NvU8                        trace_status;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_MTRC_CTRL_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_MTEIM (0x20803079U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_MTEIM_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_MTEIM_PARAMS_MESSAGE_ID (0x79U)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_MTEIM_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_MTEIM_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_MTIE (0x2080307aU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_MTIE_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_MTIE_PARAMS_MESSAGE_ID (0x7aU)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_MTIE_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvU8                        enable_all;
-    NvU8                        log_delay;
-    NvU32                       source_id_bitmask[8];
-} NV2080_CTRL_NVLINK_PRM_ACCESS_MTIE_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_MTIM (0x2080307bU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_MTIM_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_MTIM_PARAMS_MESSAGE_ID (0x7bU)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_MTIM_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvU8                        log_level;
-    NvU32                       log_bit_mask;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_MTIM_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_MPSCR (0x2080307cU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_MPSCR_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_MPSCR_PARAMS_MESSAGE_ID (0x7cU)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_MPSCR_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvU8                        warning_inactive_time;
-    NvU8                        warning_active_time;
-    NvU8                        critical_inactive_time;
-    NvU8                        critical_active_time;
-    NvBool                      cc;
-    NvBool                      l0_all_queues_are_import;
-    NvBool                      ge;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_MPSCR_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_MTSR (0x2080307dU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_MTSR_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_MTSR_PARAMS_MESSAGE_ID (0x7dU)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_MTSR_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_MTSR_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_PPSLS (0x2080307eU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_PPSLS_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_PPSLS_PARAMS_MESSAGE_ID (0x7eU)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_PPSLS_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvU8                        lp_msb;
-    NvU8                        local_port;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_PPSLS_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_MLPC (0x2080307fU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_MLPC_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_MLPC_PARAMS_MESSAGE_ID (0x7fU)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_MLPC_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvU8                        lp_msb;
-    NvU8                        local_port;
-    NvU8                        cnt_64bit;
-    NvBool                      stop_at_ff;
-    NvBool                      counter_rst;
-    NvBool                      counter_en;
-    NvU8                        force_count_mask;
-    NvU8                        cnt_type[8];
-    NvU8                        cnt_val[8];
-} NV2080_CTRL_NVLINK_PRM_ACCESS_MLPC_PARAMS;
-
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_PLIB (0x20803080U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_PLIB_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_PLIB_PARAMS_MESSAGE_ID (0x80U)
-
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_PLIB_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvU16                       ib_port;
-    NvU8                        lp_msb;
-    NvU8                        local_port;
-    NvU8                        split_num;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_PLIB_PARAMS;
+/*
+ * NV2080_CTRL_NVLINK_GET_PLATFORM_INFO_PARAMS
+ *
+ * This command returns platform-specific information related to the GPU's NVLink setup.
+ *
+ *   ibGuid
+ *     Infiniband GUID reported by platform (for Blackwell, ibGuid is 8 bytes so indices 8-15 are zero)
+ *   rackGuid
+ *     GUID of the rack containing this GPU (for Blackwell rackGuid is 13 bytes so indices 13-15 are zero)
+ *   chassisPhysicalSlotNumber
+ *     The slot number in the rack containing this GPU (includes switches)
+ *   computeSlotIndex
+ *     The index within the compute slots in the rack containing this GPU (does not include switches)
+ *   nodeIndex
+ *     Index of the node within the slot containing this GPU
+ *   peerType
+ *     Platform indicated NVLink-peer type (e.g. switch present or not)
+ *   moduleId
+ *     ID of this GPU within the node
+ *   nvlinkSignalingProtocol  // Deprecated
+ *     signaling protocol used for this platform
+ */
 
 #define NV2080_CTRL_CMD_NVLINK_GET_PLATFORM_INFO (0x20803083U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_GET_PLATFORM_INFO_PARAMS_MESSAGE_ID" */
 
@@ -3132,6 +2759,9 @@ typedef struct NV2080_CTRL_NVLINK_GET_PLATFORM_INFO_PARAMS {
     NvU8 nodeIndex;
     NvU8 peerType;
     NvU8 moduleId;
+    NvU8 nvlinkSignalingProtocol;
+    NvU8 linksPerSpigot;
+    NvU8 flags;
 } NV2080_CTRL_NVLINK_GET_PLATFORM_INFO_PARAMS;
 
 /*
@@ -3146,18 +2776,18 @@ typedef struct NV2080_CTRL_NVLINK_UPHY_CLN_CMD {
     NvU16 address;
 } NV2080_CTRL_NVLINK_UPHY_CLN_CMD;
 
-#define NV2080_CTRL_NVLINK_BLACKWELL_MAX_LINKS 18U
-
 /*
  * NV2080_CTRL_CMD_NVLINK_READ_UPHY_CLN
  *
  *
  *  This command retrieves the land id cln select, lane id, and pll index.
  *
- * [in] linkMask
+ * [in] linkMask (This field will be deprecated in the future, please use links)
+ *     Mask of links whose uphy should be read
+ * [in] links
  *     Mask of links whose uphy should be read
  * [in] uphyCmd
- *     Array of input data (pll index and address) for each link, 
+ *     Array of input data (pll index and address) for each link,
  *      where index 0 represents link 0's pll index
  *      and index 16 represents link 16's pll index.
  * [out] data
@@ -3174,14 +2804,15 @@ typedef struct NV2080_CTRL_NVLINK_UPHY_CLN_CMD {
  *   NV_ERR_TIMEOUT
  *     If a timeout occurred waiting for minion response
  */
-#define NV2080_CTRL_CMD_NVLINK_READ_UPHY_CLN   (0x20803084U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_READ_UPHY_CLN_REG_PARAMS_MESSAGE_ID" */
+#define NV2080_CTRL_CMD_NVLINK_READ_UPHY_CLN (0x20803084U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_READ_UPHY_CLN_REG_PARAMS_MESSAGE_ID" */
 
 #define NV2080_CTRL_NVLINK_READ_UPHY_CLN_REG_PARAMS_MESSAGE_ID (0x84U)
 
 typedef struct NV2080_CTRL_NVLINK_READ_UPHY_CLN_REG_PARAMS {
     NvU32                           linkMask;
-    NV2080_CTRL_NVLINK_UPHY_CLN_CMD uphyCmd[NV2080_CTRL_NVLINK_BLACKWELL_MAX_LINKS];
-    NvU32                           data[NV2080_CTRL_NVLINK_BLACKWELL_MAX_LINKS];
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK links, 8);
+    NV2080_CTRL_NVLINK_UPHY_CLN_CMD uphyCmd[NV2080_CTRL_NVLINK_MAX_LINKS];
+    NvU32                           data[NV2080_CTRL_NVLINK_MAX_LINKS];
 } NV2080_CTRL_NVLINK_READ_UPHY_CLN_REG_PARAMS;
 
 #define NV2080_CTRL_NVLINK_SUPPORTED_MAX_BW_MODE_COUNT 23U
@@ -3210,17 +2841,33 @@ typedef struct NV2080_CTRL_NVLINK_READ_UPHY_CLN_REG_PARAMS {
 #define NV2080_CTRL_NVLINK_GET_SUPPORTED_BW_MODE_PARAMS_MESSAGE_ID (0x85U)
 
 typedef struct NV2080_CTRL_NVLINK_GET_SUPPORTED_BW_MODE_PARAMS {
-    NvU8 rbmModesList[NV2080_CTRL_NVLINK_SUPPORTED_MAX_BW_MODE_COUNT];
-    NvU8 rbmTotalModes;
+    NvU16 rbmModesList[NV2080_CTRL_NVLINK_SUPPORTED_MAX_BW_MODE_COUNT];
+    NvU8  rbmTotalModes;
 } NV2080_CTRL_NVLINK_GET_SUPPORTED_BW_MODE_PARAMS;
+
+#define NV2080_CTRL_CMD_NVLINK_SET_BW_MODE_POLL_TIMEOUT_MS_INVALID 0
 
 /*
  * NV2080_CTRL_CMD_NVLINK_SET_BW_MODE
  *
  * This command sets the requested RBM of the GPU
+ * GB100  -- Control call is synchronous and will try to set the RBM mode within the control handling
  *
  * [in] rbmMode
- *     Requested RBM mode
+ *      Possible Legacy values that can be set in bits 2:0:
+ *        NV0000_CTRL_CMD_GPU_NVLINK_BW_MODE_FULL
+ *        NV0000_CTRL_CMD_GPU_NVLINK_BW_MODE_OFF
+ *        NV0000_CTRL_CMD_GPU_NVLINK_BW_MODE_MIN
+ *        NV0000_CTRL_CMD_GPU_NVLINK_BW_MODE_HALF
+ *        NV0000_CTRL_CMD_GPU_NVLINK_BW_MODE_3QUARTER
+ *      Blackwell bits 3:7 can be used to specify link count
+ *                 bits 8:15 are reserved
+ * [in] bForceSync
+ *     Force synchronous behavior
+ * [out] rbmSetPollTimeoutMs
+ *     timeout value for client to poll for RBM  to complete.
+ *     This will be set to NV2080_CTRL_CMD_NVLINK_SET_BW_MODE_POLL_TIMEOUT_MS_INVALID if
+ *     synchronous behavior is applied
  *
  * Possible status values returned are: TODO: Update this
  *   NV_OK
@@ -3232,13 +2879,52 @@ typedef struct NV2080_CTRL_NVLINK_GET_SUPPORTED_BW_MODE_PARAMS {
  *   NV_ERR_INVALID_STATE
  *     If the link is in an invalid state
  */
-#define NV2080_CTRL_CMD_NVLINK_SET_BW_MODE (0x20803086U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_SET_BW_MODE_PARAMS_MESSAGE_ID" */
+#define NV2080_CTRL_CMD_NVLINK_SET_BW_MODE                         (0x20803086U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_SET_BW_MODE_PARAMS_MESSAGE_ID" */
 
 #define NV2080_CTRL_NVLINK_SET_BW_MODE_PARAMS_MESSAGE_ID (0x86U)
 
 typedef struct NV2080_CTRL_NVLINK_SET_BW_MODE_PARAMS {
-    NvU8 rbmMode;
+    NvU16 rbmMode;
 } NV2080_CTRL_NVLINK_SET_BW_MODE_PARAMS;
+
+/*
+ * NV2080_CTRL_CMD_NVLINK_SET_BW_MODE_ASYNC
+ *
+ * This command sets the requested RBM of the GPU
+ *
+ * [in] rbmMode
+ *      Possible Legacy values that can be set in bits 2:0:
+ *        NV0000_CTRL_CMD_GPU_NVLINK_BW_MODE_FULL
+ *        NV0000_CTRL_CMD_GPU_NVLINK_BW_MODE_OFF
+ *        NV0000_CTRL_CMD_GPU_NVLINK_BW_MODE_MIN
+ *        NV0000_CTRL_CMD_GPU_NVLINK_BW_MODE_HALF
+ *        NV0000_CTRL_CMD_GPU_NVLINK_BW_MODE_3QUARTER
+ *      Blackwell bits 3:7 can be used to specify link count
+ *                 bits 8:15 are reserved
+
+ * [out] rbmSetPollTimeoutMs
+ *     timeout value for client to poll for RBM  to complete.
+ *     This will be set to NV2080_CTRL_CMD_NVLINK_SET_BW_MODE_POLL_TIMEOUT_MS_INVALID if
+ *     synchronous behavior is applied
+ *
+ * Possible status values returned are: TODO: Update this
+ *   NV_OK
+ *     If the BW mode is set successfully
+ *   NV_ERR_NOT_SUPPORTED
+ *     If NVLINK is not supported on the chip
+ *   NV_ERR_INVALID_ARGUMENT
+ *     If the link is not enabled on the GPU
+ *   NV_ERR_INVALID_STATE
+ *     If the link is in an invalid state
+ */
+#define NV2080_CTRL_CMD_NVLINK_SET_BW_MODE_ASYNC (0x208030a1U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_SET_BW_MODE_ASYNC_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_NVLINK_SET_BW_MODE_ASYNC_PARAMS_MESSAGE_ID (0xA1U)
+
+typedef struct NV2080_CTRL_NVLINK_SET_BW_MODE_ASYNC_PARAMS {
+    NvU16 rbmMode;
+    NvU32 rbmSetPollTimeoutMs;
+} NV2080_CTRL_NVLINK_SET_BW_MODE_ASYNC_PARAMS;
 
 /*
  * NV2080_CTRL_CMD_NVLINK_GET_BW_MODE
@@ -3262,7 +2948,7 @@ typedef struct NV2080_CTRL_NVLINK_SET_BW_MODE_PARAMS {
 #define NV2080_CTRL_NVLINK_GET_BW_MODE_PARAMS_MESSAGE_ID (0x87U)
 
 typedef struct NV2080_CTRL_NVLINK_GET_BW_MODE_PARAMS {
-    NvU8 rbmMode;
+    NvU16 rbmMode;
 } NV2080_CTRL_NVLINK_GET_BW_MODE_PARAMS;
 
 /*
@@ -3285,6 +2971,8 @@ typedef struct NV2080_CTRL_NVLINK_GET_LOCAL_DEVICE_INFO_PARAMS {
  *
  * This command is used to inject NVL5 ERROR_INJECT_V2 commands
  *
+ * [in] links
+ *          link mask of which links to inject the error on
  * [out]
  *     Error Types to be injected
  *
@@ -3323,12 +3011,17 @@ typedef enum NV2080_CTRL_NVLINK_INJECT_SW_ERROR_SEVERITY {
     NV2080_CTRL_NVLINK_INJECT_SW_ERROR_SEVERITY_MSE_ECC_INJECT_TLW_FATAL = 20,
     NV2080_CTRL_NVLINK_INJECT_SW_ERROR_SEVERITY_MSE_GIN_SAW_MVB_FATAL = 21,
     NV2080_CTRL_NVLINK_INJECT_SW_ERROR_SEVERITY_MAX = 22,
+    NV2080_CTRL_NVLINK_INJECT_SW_ERROR_SEVERITY_MSE_GIN_MVB_NON_FATAL = 23,
+    NV2080_CTRL_NVLINK_INJECT_SW_ERROR_SEVERITY_MSE_GIN_MVB_FATAL = 24,
+    NV2080_CTRL_NVLINK_INJECT_SW_ERROR_SEVERITY_MSE_ECC_INJECT_MVB_NON_FATAL = 25,
+    NV2080_CTRL_NVLINK_INJECT_SW_ERROR_SEVERITY_MSE_ECC_INJECT_MVB_FATAL = 26,
 } NV2080_CTRL_NVLINK_INJECT_SW_ERROR_SEVERITY;
 
 #define NV2080_CTRL_NVLINK_INJECT_SW_ERROR_PARAMS_MESSAGE_ID (0x89U)
 
 typedef struct NV2080_CTRL_NVLINK_INJECT_SW_ERROR_PARAMS {
     NvU32                                       linkMask;
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK links, 8);
     NV2080_CTRL_NVLINK_INJECT_SW_ERROR_SEVERITY severity;
 } NV2080_CTRL_NVLINK_INJECT_SW_ERROR_PARAMS;
 
@@ -3345,37 +3038,100 @@ typedef struct NV2080_CTRL_NVLINK_INJECT_SW_ERROR_PARAMS {
  *      ALID of remote GPU in P2P object
  *  [in] remoteGpuClid
  *      CLID of remote GPU in P2P object
+ *  [in] bNvleQualMode
+ *      Implies NVLE Qual mode, which would be using hardcoded keys
+ *  [in] localGpuPlatformInfo
+ *      Platform information for the local GPU
+ *  [in] remoteGpuPlatformInfo
+ *      Platform information for the remote GPU
  */
 #define NV2080_CTRL_NVLINK_UPDATE_NVLE_TOPOLOGY (0x2080308cU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_UPDATE_NVLE_TOPOLOGY_PARAMS_MESSAGE_ID" */
 #define NV2080_CTRL_NVLINK_UPDATE_NVLE_TOPOLOGY_PARAMS_MESSAGE_ID (0x8cU)
 
 typedef struct NV2080_CTRL_NVLINK_UPDATE_NVLE_TOPOLOGY_PARAMS {
-    NvU32 localGpuAlid;
-    NvU32 localGpuClid;
-    NvU32 remoteGpuAlid;
-    NvU32 remoteGpuClid;
+    NvU32                                       localGpuAlid;
+    NvU32                                       localGpuClid;
+    NvU32                                       remoteGpuAlid;
+    NvU32                                       remoteGpuClid;
+    NvBool                                      bNvleQualMode;
+    NV2080_CTRL_NVLINK_GET_PLATFORM_INFO_PARAMS localGpuPlatformInfo;
+    NV2080_CTRL_NVLINK_GET_PLATFORM_INFO_PARAMS remoteGpuPlatformInfo;
 } NV2080_CTRL_NVLINK_UPDATE_NVLE_TOPOLOGY_PARAMS;
 
 /*
- * NV2080_CTRL_NVLINK_GET_NVLE_LIDS
+ * Structure to store the NVLE ALID and the corresponding mapped CLID
  *
- *  This command is used to get the alid and clid of a GPU from the remap table.
- *
- *  [in] probeClid
- *      CLID from probe response
- *  [out] clid
- *      CLID of GPU from remap table
- *  [out] alid
- *      ALID of gpu
+ *  [in] alid
+ *      Represents the ALID
+ *  [in] clid
+ *      Represents the corresponding CLID
  */
-#define NV2080_CTRL_NVLINK_GET_NVLE_LIDS (0x2080308dU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_GET_NVLE_LIDS_PARAMS_MESSAGE_ID" */
-#define NV2080_CTRL_NVLINK_GET_NVLE_LIDS_PARAMS_MESSAGE_ID (0x8dU)
-
-typedef struct NV2080_CTRL_NVLINK_GET_NVLE_LIDS_PARAMS {
-    NvU32 probeClid;
-    NvU32 clid;
+typedef struct NV2080_CTRL_NVLINK_NVLE_ALID_CLID_MAP {
     NvU32 alid;
-} NV2080_CTRL_NVLINK_GET_NVLE_LIDS_PARAMS;
+    NvU32 clid;
+} NV2080_CTRL_NVLINK_NVLE_ALID_CLID_MAP;
+
+#define NV2080_CTRL_NVLINK_MAX_REMAP_TABLE_ENTRIES     32U
+
+#define NV2080_CTRL_NVLINK_MAX_REMAP_TABLE_ENTRIES_V2  4096U
+#define NV2080_CTRL_NVLINK_REMAP_TABLE_ENTRIES_CHUNK   128U
+#define NV2080_CTRL_NVLINK_MAX_ALID_CLID_TABLE_ENTRIES 128U
+
+/*
+ * Structure to store the NVLE ALID-CLID maps
+ *
+ *  [in] alidClidMap
+ *      Array of NV2080_CTRL_NVLINK_NVLE_ALID_CLID_MAP
+ *  [in] numEntries
+ *      Represents the number of entries in the ALID-CLID table
+ */
+typedef struct NV2080_CTRL_NVLINK_NVLE_ALID_CLID_TABLE {
+    NV2080_CTRL_NVLINK_NVLE_ALID_CLID_MAP alidClidMap[NV2080_CTRL_NVLINK_MAX_REMAP_TABLE_ENTRIES];
+    NvU32                                 numEntries;
+} NV2080_CTRL_NVLINK_NVLE_ALID_CLID_TABLE;
+
+/*
+ * Structure to store the NVLE ALID-CLID maps - version 2 to handle more ALID-CLID mappings
+ *
+ *  [in] alidClidMap
+ *      Array of NV2080_CTRL_NVLINK_NVLE_ALID_CLID_MAP
+ *  [in] numEntries
+ *      Represents the number of entries in the ALID-CLID table
+ */
+typedef struct NV2080_CTRL_NVLINK_NVLE_ALID_CLID_TABLE_V2 {
+    NV2080_CTRL_NVLINK_NVLE_ALID_CLID_MAP alidClidMap[NV2080_CTRL_NVLINK_MAX_ALID_CLID_TABLE_ENTRIES];
+    NvU32                                 numEntries;
+} NV2080_CTRL_NVLINK_NVLE_ALID_CLID_TABLE_V2;
+
+/*
+ * NV2080_CTRL_NVLINK_GET_UPDATE_NVLE_LIDS
+ *
+ *  This command is used for the following operations.
+ *    If getting the LID information, the command gets the ALID and CLID of the GPU.
+ *    If setting the LID information, the command passes the complete ALID-CLID map.
+ *    The also command returns the status of whether the CLIDs are updated in the remap tables.
+ *
+ *  [in] bGet
+ *      Whether to get the ALIDs or set the CLIDs in the remap table or update the LIDs in the remap tables
+ *  [out] alid
+ *      ALID of the given GPU
+ *  [out] clid
+ *      CLID of the given GPU
+ *  [in] alidClidTable
+ *      Table with the ALIDs and corresponding mapped CLIDs
+ *  [out] bClidUpdated
+ *      Whether CLIDs have been updated in the FLA and GPA remap tables
+ */
+#define NV2080_CTRL_NVLINK_GET_UPDATE_NVLE_LIDS (0x2080308dU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_GET_UPDATE_NVLE_LIDS_PARAMS_MESSAGE_ID" */
+#define NV2080_CTRL_NVLINK_GET_UPDATE_NVLE_LIDS_PARAMS_MESSAGE_ID (0x8dU)
+
+typedef struct NV2080_CTRL_NVLINK_GET_UPDATE_NVLE_LIDS_PARAMS {
+    NvBool                                  bGet;
+    NvU32                                   alid;
+    NvU32                                   clid;
+    NV2080_CTRL_NVLINK_NVLE_ALID_CLID_TABLE alidClidTable;
+    NvBool                                  bClidUpdated;
+} NV2080_CTRL_NVLINK_GET_UPDATE_NVLE_LIDS_PARAMS;
 
 /*
  * NV2080_CTRL_CMD_NVLINK_POST_LAZY_ERROR_RECOVERY
@@ -3420,6 +3176,7 @@ typedef struct NV2080_CTRL_NVLINK_L1_FORCE_CONFIG {
 
 typedef struct NV2080_CTRL_NVLINK_CONFIGURE_L1_TOGGLE_PARAMS {
     NvU32                              linkMask;
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK links, 8);
     NV2080_CTRL_NVLINK_L1_FORCE_CONFIG config;
 } NV2080_CTRL_NVLINK_CONFIGURE_L1_TOGGLE_PARAMS;
 
@@ -3429,6 +3186,7 @@ typedef struct NV2080_CTRL_NVLINK_CONFIGURE_L1_TOGGLE_PARAMS {
 
 typedef struct NV2080_CTRL_NVLINK_GET_L1_TOGGLE_PARAMS {
     NvU32                              linkMask;
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK links, 8);
     NV2080_CTRL_NVLINK_L1_FORCE_CONFIG config[NV2080_CTRL_NVLINK_MAX_LINKS];
 } NV2080_CTRL_NVLINK_GET_L1_TOGGLE_PARAMS;
 
@@ -3437,8 +3195,12 @@ typedef struct NV2080_CTRL_NVLINK_GET_L1_TOGGLE_PARAMS {
  *
  *  This command is used to get the ENCRYPT_EN register info
  *
- *  [out] bEncyptEnSet
- *      Boolean that shows if ENCRYPT_EN is enabled or not.
+ *  [out] bMmuNvlinkEncryptEn
+ *      Boolean that shows if ENCRYPTION_ENABLED bit in MMU is enabled or not.
+ *  [out] bNvlinkTlwEncryptEn
+ *      Boolean that shows if ENCRYPT_EN bit in NVLPLW TLW is enabled or not.
+ *  [out] bNvlinkTlwSelectiveEncryptionEn
+ *      Boolean that shows if ENCRYPT_EN_MODE bit in NVLPLW TLW is set to SELECTIVE_ENCRYPTED.
  */
 
 #define NV2080_CTRL_CMD_NVLINK_GET_NVLE_ENCRYPT_EN_INFO (0x2080308bU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_GET_NVLE_ENCRYPT_EN_INFO_PARAMS_MESSAGE_ID" */
@@ -3446,83 +3208,503 @@ typedef struct NV2080_CTRL_NVLINK_GET_L1_TOGGLE_PARAMS {
 #define NV2080_CTRL_NVLINK_GET_NVLE_ENCRYPT_EN_INFO_PARAMS_MESSAGE_ID (0x8bU)
 
 typedef struct NV2080_CTRL_NVLINK_GET_NVLE_ENCRYPT_EN_INFO_PARAMS {
-    NvBool bEncryptEnSet;
+    NvBool bMmuNvlinkEncryptEn;
+    NvBool bNvlinkTlwEncryptEn;
+    NvBool bNvlinkTlwSelectiveEncryptionEn;
 } NV2080_CTRL_NVLINK_GET_NVLE_ENCRYPT_EN_INFO_PARAMS;
 
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_PTASV2 (0x20803093U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_PTASV2_PARAMS_MESSAGE_ID" */
+/*
+ * NV2080_CTRL_NVLINK_GET_FIRMWARE_VERSION_INFO
+ *
+ *  This command is used to get the firmware version info
+ *
+ *  [out] firmwareVersion
+ *      Array of firmware versions specifying their ucode type, and major/minor/subminor version
+ *  [out] chipTypeArch
+ *      Chip type arch
+ *  [out] numValidEntries
+ *      Number of valid entries in firmwareVersion array
+ */
 
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_PTASV2_PARAMS_MESSAGE_ID (0x93U)
+#define NV2080_CTRL_NVLINK_FIRMWARE_VERSION_LENGTH                (0x10U)
+#define NV2080_CTRL_NVLINK_SEMANTIC_VERSION_UCODE_TYPE_MSE        (0x01U)
+#define NV2080_CTRL_NVLINK_SEMANTIC_VERSION_UCODE_TYPE_NETIR      (0x02U)
+#define NV2080_CTRL_NVLINK_SEMANTIC_VERSION_UCODE_TYPE_NETIR_UPHY (0x03U)
+#define NV2080_CTRL_NVLINK_SEMANTIC_VERSION_UCODE_TYPE_NETIR_CLN  (0x04U)
+#define NV2080_CTRL_NVLINK_SEMANTIC_VERSION_UCODE_TYPE_NETIR_DLN  (0x05U)
 
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_PTASV2_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvU8                        lp_msb;
-    NvU8                        pnat;
-    NvU8                        local_port;
-    NvU8                        xdr_lt_c2c_en;
-    NvU8                        xdr_lt_c2m_en;
-    NvU8                        kr_ext_req;
-    NvU8                        lt_ext_neg_type;
-    NvU8                        lt_ext_timeout_admin;
-    NvU8                        prbs_type_admin;
-    NvBool                      ber_cnt_mlsd_dis;
-    NvU8                        num_of_iter_admin;
-    NvU16                       iter_time_admin;
-    NvU8                        ber_target_coef_admin;
-    NvU8                        ber_target_magnitude_admin;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_PTASV2_PARAMS;
+typedef struct NV2080_CTRL_NVLINK_SEMANTIC_VERSION {
+    NvU8  ucodeType;
+    NvU32 major;
+    NvU32 minor;
+    NvU32 subMinor;
+} NV2080_CTRL_NVLINK_SEMANTIC_VERSION;
 
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_SLLM_5NM (0x20803094U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_SLLM_5NM_PARAMS_MESSAGE_ID" */
+#define NV2080_CTRL_NVLINK_GET_FIRMWARE_VERSION_INFO (0x20803091U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_GET_FIRMWARE_VERSION_INFO_PARAMS_MESSAGE_ID" */
 
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_SLLM_5NM_PARAMS_MESSAGE_ID (0x94U)
+#define NV2080_CTRL_NVLINK_GET_FIRMWARE_VERSION_INFO_PARAMS_MESSAGE_ID (0x91U)
 
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_SLLM_5NM_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvBool                      c_db;
-    NvBool                      br_lanes;
-    NvU8                        port_type;
-    NvU8                        lane;
-    NvU8                        lp_msb;
-    NvU8                        pnat;
-    NvU8                        local_port;
-    NvBool                      peq_cap;
-    NvU16                       peq_interval_period;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_SLLM_5NM_PARAMS;
+typedef struct NV2080_CTRL_NVLINK_GET_FIRMWARE_VERSION_INFO_PARAMS {
+    NV2080_CTRL_NVLINK_SEMANTIC_VERSION firmwareVersion[NV2080_CTRL_NVLINK_FIRMWARE_VERSION_LENGTH];
+    NvU8                                chipTypeArch;
+    NvU32                               numValidEntries;
+} NV2080_CTRL_NVLINK_GET_FIRMWARE_VERSION_INFO_PARAMS;
 
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS (0x20803090U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_PARAMS_MESSAGE_ID" */
+/*
+ * NV2080_CTRL_CMD_NVLINK_SET_NVLE_ENABLED_STATE
+ *
+ * This command is used to set the NVLE enablement status in GSP-RM
+ *
+ * [Out] bIsNvleEnabled
+ *     Boolean to determine if Nvlink Encryption is enabled or not
+ */
 
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_PARAMS_MESSAGE_ID (0x90U)
+#define NV2080_CTRL_CMD_NVLINK_SET_NVLE_ENABLED_STATE (0x20803092U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_SET_NVLE_ENABLED_STATE_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_NVLINK_SET_NVLE_ENABLED_STATE_PARAMS_MESSAGE_ID (0x92U)
+
+typedef struct NV2080_CTRL_NVLINK_SET_NVLE_ENABLED_STATE_PARAMS {
+    NvBool bIsNvleEnabled;
+} NV2080_CTRL_NVLINK_SET_NVLE_ENABLED_STATE_PARAMS;
+
+#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS (0x20803095U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_NVLINK_PRM_ACCESS_PARAMS_MESSAGE_ID (0x95U)
 
 typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_PARAMS {
     NV2080_CTRL_NVLINK_PRM_DATA prm;
 } NV2080_CTRL_NVLINK_PRM_ACCESS_PARAMS;
 
-#define NV2080_CTRL_CMD_NVLINK_PRM_ACCESS_PPRM (0x20803091U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_PRM_ACCESS_PPRM_PARAMS_MESSAGE_ID" */
+#define NV2080_CTRL_NVLINK_FIXED_POINT_HISTOGRAM_MAX_SIZE 32U
 
-#define NV2080_CTRL_NVLINK_PRM_ACCESS_PPRM_PARAMS_MESSAGE_ID (0x91U)
+typedef struct NV2080_CTRL_NVLINK_FIXED_POINT_HISTOGRAM {
+    NvUFXP0_8 data[NV2080_CTRL_NVLINK_FIXED_POINT_HISTOGRAM_MAX_SIZE];
+    NvU32     size;
+} NV2080_CTRL_NVLINK_FIXED_POINT_HISTOGRAM;
 
-typedef struct NV2080_CTRL_NVLINK_PRM_ACCESS_PPRM_PARAMS {
-    NvBool                      bWrite;
-    NV2080_CTRL_NVLINK_PRM_DATA prm;
-    NvU8                        ovrd_no_neg_bhvr;
-    NvU8                        plane_ind;
-    NvU8                        lp_msb;
-    NvU8                        pnat;
-    NvU8                        local_port;
-    NvU8                        no_neg_bhvr;
-    NvU8                        wd_logic_re_lock_res;
-    NvU8                        module_datapath_full_toggle;
-    NvU8                        module_tx_disable;
-    NvU8                        host_serdes_feq;
-    NvU8                        host_logic_re_lock;
-    NvU16                       link_down_timeout;
-    NvU8                        draining_timeout;
-    NvU8                        wd_module_full_toggle;
-    NvU8                        wd_module_tx_disable;
-    NvU8                        wd_host_serdes_feq;
-    NvU8                        wd_host_logic_re_lock;
-} NV2080_CTRL_NVLINK_PRM_ACCESS_PPRM_PARAMS;
+typedef struct NV2080_CTRL_NVLINK_PLR_TX_BW_LOSS_LOW_FREQUENCY {
+    NvU16 lastPlrTxBwLossLf;
+    NvU16 meanPlrTxBwLossLf;
+    NvU16 maxPlrTxBwLossLf;
+    NvU16 consBelowPlrTxBwLossLfThreshold;
+    NvU16 numOfPlrTxBwLossLfWarnings;
+    NvU16 numOfPlrTxBwLossLfAlarms;
+} NV2080_CTRL_NVLINK_PLR_TX_BW_LOSS_LOW_FREQUENCY;
+
+typedef struct NV2080_CTRL_NVLINK_RECOVERY_BW_LOSS_LOW_FREQUENCY {
+    NvU16 lastRecoveryBwLossLf;
+    NvU16 meanRecoveryBwLossLf;
+    NvU16 maxRecoveryBwLossLf;
+    NvU16 consBelowRecoveryBwLossLfThreshold;
+    NvU16 numOfRecoveryBwLossLfWarnings;
+    NvU16 numOfRecoveryBwLossLfAlarms;
+} NV2080_CTRL_NVLINK_RECOVERY_BW_LOSS_LOW_FREQUENCY;
+
+typedef struct NV2080_CTRL_NVLINK_EFFECTIVE_BER_LOW_FREQUENCY {
+    NvU16 consBelowEffBerLfThreshold;
+    NvU16 numOfEffBerLfWarnings;
+    NvU16 numOfEffBerLfAlarms;
+    NvU8  meanEffBerLfMagnitude;
+    NvU8  lastEffBerLfMagnitude;
+    NvU8  maxEffBerLfMagnitude;
+    NvU8  maxEffBerLfCoef;
+} NV2080_CTRL_NVLINK_EFFECTIVE_BER_LOW_FREQUENCY;
+
+/*
+ * NV2080_CTRL_NVLINK_GET_LINK_ACCUMULATIVE_METRIC_DATA
+ *
+ *  This command is used to retrieve persistent per-link metrics from beginning of life.
+ *    This command is supported for NVL IP version 5.0
+ *
+ *  [in]  linkId
+ *      link ID to query
+ *  [out] globalMaxRawBERExp // Blackwell Only
+ *      Largest lifetime RAW BER (exponent only)
+ *  [out] globalMaxEffBERExp // Blackwell Only
+ *      Largest lifetime EFF BER (exponent only)
+ *  [out] linkDownCount
+ *      Lifetime count of link down events (saturates)
+ *  [out] downReasonHistogram
+ *      Fixed-point histogram of unintentional link down reason codes with
+ *      recency bias
+ *  [out] linkXidHistogram
+  *      Fixed-point histogram of link xid codes with
+ *       recency bias
+ */
+
+#define NV2080_CTRL_CMD_NVLINK_GET_LINK_ACCUMULATIVE_METRIC_DATA (0x20803097U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_GET_LINK_ACCUMULATIVE_METRIC_DATA_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_NVLINK_GET_LINK_ACCUMULATIVE_METRIC_DATA_PARAMS_MESSAGE_ID (0x97U)
+
+typedef struct NV2080_CTRL_NVLINK_GET_LINK_ACCUMULATIVE_METRIC_DATA_PARAMS {
+    NvU32                                    linkId;
+    NvU8                                     globalMaxRawBERExp;
+    NvU8                                     globalMaxEffBERExp;
+    NvU32                                    linkDownCount;
+    NV2080_CTRL_NVLINK_FIXED_POINT_HISTOGRAM downReasonHistogram;
+    NV2080_CTRL_NVLINK_FIXED_POINT_HISTOGRAM linkXidHistogram;
+} NV2080_CTRL_NVLINK_GET_LINK_ACCUMULATIVE_METRIC_DATA_PARAMS;
+
+/*
+ * NV2080_CTRL_NVLINK_GET_LINK_RECORD_METRIC_DATA
+ *
+ *  This command is used to retrieve most recent persistent per-link metrics.
+ *    This command is supported for NVL IP version 5.0
+ *
+ *  [in]  linkId
+ *      link ID to query
+ *  [out] initialRawBERExp
+ *      Raw BER from most recent linkup (exponent only)
+ *  [out] initialEffBERExp
+ *      Eff BER from most recent linkup (exponent only)
+ *  [out] lastDownReason
+ *      Port down reason code from most recent linkdown
+ *  [out] uptime
+ *      Total time port has been up since most recent linkup (floating point msec)
+ *  [out] localMaxRawBERExp // Blackwell Only
+ *      Largest Raw BER reading since most recent linkup (exponent only)
+ *  [out] localMaxEffBERExp // Blackwell Only
+ *      Largest Eff BER reading since most recent linkup (exponent only)
+ *  [out] currEffBERMonitor
+ *      Current Eff BER monitor from most recent linkup
+ *  [out] plrXmitRetryWithinTSecMaxLo // Deprecated
+ *      PLR retransmissions in time window
+ *  [out] totalSuccessfulRecoveryEvents
+ *      Total number of times the Port Training state machine has
+ *        successfully completed the link error recovery process
+ * [out] plrTxBwLossLf
+ *       Link health statistics - PLR Tx BW loss low frequency
+ * [out] recoveryBwLossLf
+ *       Link health statistics - Recovery BW loss low frequency
+ * [out] effBerLf
+ *       Link health statistics - effective BER low frequency
+ * [out] lastDownAdvancedReason
+ *        More detailed reason code for the link going down
+ */
+#define NV2080_CTRL_CMD_NVLINK_GET_LINK_RECORD_METRIC_DATA (0x20803098U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_GET_LINK_RECORD_METRIC_DATA_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_NVLINK_GET_LINK_RECORD_METRIC_DATA_PARAMS_MESSAGE_ID (0x98U)
+
+typedef struct NV2080_CTRL_NVLINK_GET_LINK_RECORD_METRIC_DATA_PARAMS {
+    NvU32                                             linkId;
+    NvU8                                              initialRawBERExp;
+    NvU8                                              initialEffBERExp;
+    NvU8                                              lastDownReason;
+    NvU32                                             uptime;
+    NvU8                                              localMaxRawBERExp;
+    NvU8                                              localMaxEffBERExp;
+    NvU16                                             currEffBERMonitor;
+    NvU32                                             plrXmitRetryWithinTSecMaxLo;
+    NvU32                                             totalSuccessfulRecoveryEvents;
+    NV2080_CTRL_NVLINK_PLR_TX_BW_LOSS_LOW_FREQUENCY   plrTxBwLossLf;
+    NV2080_CTRL_NVLINK_RECOVERY_BW_LOSS_LOW_FREQUENCY recoveryBwLossLf;
+    NV2080_CTRL_NVLINK_EFFECTIVE_BER_LOW_FREQUENCY    effBerLf;
+    NvU16                                             lastDownAdvancedReason;
+} NV2080_CTRL_NVLINK_GET_LINK_RECORD_METRIC_DATA_PARAMS;
+
+/*
+ * NV2080_CTRL_NVLINK_GET_DEVICE_RECORD_METRIC_DATA
+ *
+ *  This command is used to retrieve most recent persistent per-device metrics.
+ *    This command is supported for NVL IP version 5.0
+ *
+ *  [out] MFDE
+ *      PRM payload of most recent NETIR_MFDE_EVENT error
+ */
+
+#define NV2080_CTRL_CMD_NVLINK_GET_DEVICE_RECORD_METRIC_DATA (0x20803099U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_GET_DEVICE_RECORD_METRIC_DATA_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_NVLINK_GET_DEVICE_RECORD_METRIC_DATA_PARAMS_MESSAGE_ID (0x99U)
+
+typedef struct NV2080_CTRL_NVLINK_GET_DEVICE_RECORD_METRIC_DATA_PARAMS {
+    NV2080_CTRL_NVLINK_PRM_DATA MFDE;
+} NV2080_CTRL_NVLINK_GET_DEVICE_RECORD_METRIC_DATA_PARAMS;
+
+/*
+ * NV2080_CTRL_NVLINK_SAVE_NODE_HOSTNAME
+ * NV2080_CTRL_NVLINK_GET_SAVED_NODE_HOSTNAME
+ *
+ * These commands store/retrieve a 64 char null-terminated ASCII string which is
+ * treated by the NVLINK firmware as the node's hostname for fabric reporting
+ * purposes.
+ */
+typedef struct NV2080_CTRL_NVLINK_NODE_HOSTNAME {
+    NvU8 name[64];
+} NV2080_CTRL_NVLINK_NODE_HOSTNAME;
+
+#define NV2080_CTRL_NVLINK_SAVE_NODE_HOSTNAME_PARAMS_MESSAGE_ID (0x9AU)
+
+typedef struct NV2080_CTRL_NVLINK_SAVE_NODE_HOSTNAME_PARAMS {
+    NV2080_CTRL_NVLINK_NODE_HOSTNAME hostname;
+} NV2080_CTRL_NVLINK_SAVE_NODE_HOSTNAME_PARAMS;
+#define NV2080_CTRL_CMD_NVLINK_SAVE_NODE_HOSTNAME (0x2080309aU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_SAVE_NODE_HOSTNAME_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_NVLINK_GET_SAVED_NODE_HOSTNAME_PARAMS_MESSAGE_ID (0x9BU)
+
+typedef struct NV2080_CTRL_NVLINK_GET_SAVED_NODE_HOSTNAME_PARAMS {
+    NV2080_CTRL_NVLINK_NODE_HOSTNAME hostname;
+} NV2080_CTRL_NVLINK_GET_SAVED_NODE_HOSTNAME_PARAMS;
+#define NV2080_CTRL_CMD_NVLINK_GET_SAVED_NODE_HOSTNAME (0x2080309bU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_GET_SAVED_NODE_HOSTNAME_PARAMS_MESSAGE_ID" */
+
+/*
+ * NV2080_CTRL_CMD_NVLINK_UPDATE_CLID
+ *
+ * Update the NVLE CLID
+ */
+#define NV2080_CTRL_NVLINK_UPDATE_CLID_PARAMS_MESSAGE_ID (0x9CU)
+
+typedef struct NV2080_CTRL_NVLINK_UPDATE_CLID_PARAMS {
+    NvU32 clid;
+} NV2080_CTRL_NVLINK_UPDATE_CLID_PARAMS;
+
+#define NV2080_CTRL_CMD_NVLINK_UPDATE_CLID (0x2080309cU) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_UPDATE_CLID_PARAMS_MESSAGE_ID" */
+
+/*
+ * NV2080_CTRL_CMD_NVLINK_LOCK_REMAP_TABLE_AND_MSE
+ *
+ * Request to lock the remap table to prevent MSE from making any further updates to the remap table for the given links
+ *
+ *  linkMask [IN]
+ *      NVLINK mask
+ *
+ *  bRemapTableMseLocked [OUT]
+ *      Whether remap table of the GPU is locked
+ *
+ *  bRemapTableLockDisabled [OUT]
+ *      Whether locking of remap table is disabled
+ */
+#define NV2080_CTRL_NVLINK_LOCK_REMAP_TABLE_AND_MSE_PARAMS_MESSAGE_ID (0x9DU)
+
+typedef struct NV2080_CTRL_NVLINK_LOCK_REMAP_TABLE_AND_MSE_PARAMS {
+    NV_DECLARE_ALIGNED(NvU64 linkMask, 8);
+    NvBool bRemapTableMseLocked;
+    NvBool bRemapTableLockDisabled;
+} NV2080_CTRL_NVLINK_LOCK_REMAP_TABLE_AND_MSE_PARAMS;
+
+#define NV2080_CTRL_CMD_NVLINK_LOCK_REMAP_TABLE_AND_MSE (0x2080309d) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_LOCK_REMAP_TABLE_AND_MSE_PARAMS_MESSAGE_ID" */
+
+/*
+ * NV2080_CTRL_CMD_NVLINK_GET_REMAP_TABLE_INFO
+ *
+ * Return the remap table addrs for all the entries in the FLA and SPA/GPA rempa tables
+ *
+ *  [out] flaRemapTabAddr
+ *      FLA remap table addrs for all the remap table entries
+ *  [out] gpaRemapTabAddr
+ *      SPA/GPA remap table addrs for all the remap table entries
+ *  [out] remapTabSize
+ *      Number of entries in the remap tables
+ */
+#define NV2080_CTRL_NVLINK_GET_REMAP_TABLE_INFO_PARAMS_MESSAGE_ID (0x9EU)
+
+typedef struct NV2080_CTRL_NVLINK_GET_REMAP_TABLE_INFO_PARAMS {
+    NvU32 flaRemapTabAddr[NV_MAX_DEVICES];
+    NvU32 gpaRemapTabAddr[NV_MAX_DEVICES];
+    NvU32 remapTabSize;
+} NV2080_CTRL_NVLINK_GET_REMAP_TABLE_INFO_PARAMS;
+
+#define NV2080_CTRL_CMD_NVLINK_GET_REMAP_TABLE_INFO (0x2080309e) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_GET_REMAP_TABLE_INFO_PARAMS_MESSAGE_ID" */
+
+/*
+ * NV2080_CTRL_NVLINK_NVLE_PKT_CNTRS
+ *
+ * This structure stores the NVLE acket counter information for both pipes of Tx and Rx link
+ *
+ * txPipe0Cntr
+ *    64 bit counter for Tx pipe0
+ * txPipe1Cntr
+ *    64 bit counter for Tx pipe1
+ * rxPipe0Cntr
+ *    64 bit counter for Rx pipe0
+ * rxPipe1Cntr
+ *    64 bit counter for Rx pipe1
+ */
+typedef struct NV2080_CTRL_NVLINK_NVLE_PKT_CNTRS {
+    NV_DECLARE_ALIGNED(NvU64 txPipe0Cntr, 8);
+    NV_DECLARE_ALIGNED(NvU64 txPipe1Cntr, 8);
+    NV_DECLARE_ALIGNED(NvU64 rxPipe0Cntr, 8);
+    NV_DECLARE_ALIGNED(NvU64 rxPipe1Cntr, 8);
+} NV2080_CTRL_NVLINK_NVLE_PKT_CNTRS;
+
+/*
+ * NV2080_CTRL_CMD_NVLINK_GET_NVLE_PKT_COUNTERS
+ *
+ * Get the Tx and Rx pipe0/1 NVLE packet counters for the mask of links passed
+ *
+ * [in] linkMask
+ *     Mask of links for which NVLE packet counters are queried
+ * [out] nvleCounters
+ *     The count of Tx and Rx pipe0/1 NVLE packet counters to be retrieved
+ */
+#define NV2080_CTRL_NVLINK_GET_NVLE_PKT_COUNTERS_PARAMS_MESSAGE_ID (0x9FU)
+
+typedef struct NV2080_CTRL_NVLINK_GET_NVLE_PKT_COUNTERS_PARAMS {
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_LINK_MASK linkMask, 8);
+    NV_DECLARE_ALIGNED(NV2080_CTRL_NVLINK_NVLE_PKT_CNTRS nvleCounters[NV2080_CTRL_NVLINK_MAX_LINKS], 8);
+} NV2080_CTRL_NVLINK_GET_NVLE_PKT_COUNTERS_PARAMS;
+
+#define NV2080_CTRL_CMD_NVLINK_GET_NVLE_PKT_COUNTERS       (0x2080309f) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_GET_NVLE_PKT_COUNTERS_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_NVLINK_NVLE_AES_256_GCM_KEY_SIZE_BYTES 32U
+
+/*
+ * NV2080_CTRL_CMD_NVLINK_SETUP_NVLE_ENCRYPTION_KEY
+ *
+ * Sets the NVLE encryption key between GPUs with the given ALIDs
+ *
+ * [in] nvleKey
+ *     Key secret from which keyMgr will derive the key
+ * [in] localGpuAlid
+ *     ALID of the local GPU
+ * [in] remoteGpuAlid
+ *     ALID of the remote GPU
+ * [in] localGpuPlatformInfo
+ *     Platform information for the local GPU
+ * [in] remoteGpuPlatformInfo
+ *     Platform information for the remote GPU
+ */
+#define NV2080_CTRL_NVLINK_SETUP_NVLE_ENCRYPTION_KEY_PARAMS_MESSAGE_ID (0xA0U)
+
+typedef struct NV2080_CTRL_NVLINK_SETUP_NVLE_ENCRYPTION_KEY_PARAMS {
+    NvU8                                        nvleKey[NV2080_CTRL_NVLINK_NVLE_AES_256_GCM_KEY_SIZE_BYTES];
+    NvU32                                       localGpuAlid;
+    NvU32                                       remoteGpuAlid;
+    NV2080_CTRL_NVLINK_GET_PLATFORM_INFO_PARAMS localGpuPlatformInfo;
+    NV2080_CTRL_NVLINK_GET_PLATFORM_INFO_PARAMS remoteGpuPlatformInfo;
+} NV2080_CTRL_NVLINK_SETUP_NVLE_ENCRYPTION_KEY_PARAMS;
+
+#define NV2080_CTRL_CMD_NVLINK_SETUP_NVLE_ENCRYPTION_KEY (0x208030a0) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_SETUP_NVLE_ENCRYPTION_KEY_PARAMS_MESSAGE_ID" */
+
+/*
+ * NV2080_CTRL_CMD_NVLINK_SET_NVLE_READY
+ *
+ * Sets NVLE ready state for the GPU.
+ *
+ *  [in] bNvleReady
+ *      NV_TRUE marks NVLE setup complete for the GPU.
+ *      NV_FALSE clears the NVLE ready state.
+ */
+#define NV2080_CTRL_NVLINK_SET_NVLE_READY_PARAMS_MESSAGE_ID (0xA5U)
+
+typedef struct NV2080_CTRL_NVLINK_SET_NVLE_READY_PARAMS {
+    NvBool bNvleReady;
+} NV2080_CTRL_NVLINK_SET_NVLE_READY_PARAMS;
+
+#define NV2080_CTRL_CMD_NVLINK_SET_NVLE_READY (0x208030a5U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_SET_NVLE_READY_PARAMS_MESSAGE_ID" */
+
+/*
+ * NV2080_CTRL_CMD_NVLINK_GET_REMAP_TABLE_INFO_V2
+ *
+ * Return the remap table addrs for a given set of entries in the FLA and SPA/GPA rempa tables
+ *
+ *  [out] alid
+ *      ALID of the given GPU
+ *  [out] flaRemapTabAddr
+ *      FLA remap table addrs for the given set of remap table entries
+ *  [out] gpaRemapTabAddr
+ *      SPA/GPA remap table addrs for the given set of remap table entries
+ *  [out] remapTabSize
+ *      Number of entries in the remap tables
+ *  [in] remapEntryStart
+ *      Entry to start parsing from
+ *  [in] remapEntryEnd
+ *      Entry to end parsing at
+ */
+#define NV2080_CTRL_NVLINK_GET_REMAP_TABLE_INFO_V2_PARAMS_MESSAGE_ID (0xA2U)
+
+typedef struct NV2080_CTRL_NVLINK_GET_REMAP_TABLE_INFO_V2_PARAMS {
+    NvU32 alid;
+    NvU32 flaRemapTabAddr[NV2080_CTRL_NVLINK_REMAP_TABLE_ENTRIES_CHUNK];
+    NvU32 gpaRemapTabAddr[NV2080_CTRL_NVLINK_REMAP_TABLE_ENTRIES_CHUNK];
+    NvU32 remapTabSize;
+    NvU32 remapEntryStart;
+    NvU32 remapEntryEnd;
+} NV2080_CTRL_NVLINK_GET_REMAP_TABLE_INFO_V2_PARAMS;
+
+#define NV2080_CTRL_CMD_NVLINK_GET_REMAP_TABLE_INFO_V2           (0x208030a2) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_GET_REMAP_TABLE_INFO_V2_PARAMS_MESSAGE_ID" */
+
+/*
+ * NV2080_CTRL_CMD_NVLINK_LOCK_REMAP_TABLE_AND_MSE_PHYSICAL
+ *
+ * Physical RM half of NV2080_CTRL_CMD_NVLINK_LOCK_REMAP_TABLE_AND_MSE. Kernel RM
+ * owns the public command so that it can validate the caller's
+ * NV_RM_CAP_SYS_MNCC_MGMT capability, then issues this command to physical RM,
+ * which does the actual work.
+ *
+ * The parameters are identical to those of the public command.
+ */
+#define NV2080_CTRL_CMD_NVLINK_LOCK_REMAP_TABLE_AND_MSE_PHYSICAL (0x208030a6) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_LOCK_REMAP_TABLE_AND_MSE_PHYSICAL_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_NVLINK_LOCK_REMAP_TABLE_AND_MSE_PHYSICAL_PARAMS_MESSAGE_ID (0xa6U)
+
+typedef NV2080_CTRL_NVLINK_LOCK_REMAP_TABLE_AND_MSE_PARAMS NV2080_CTRL_NVLINK_LOCK_REMAP_TABLE_AND_MSE_PHYSICAL_PARAMS;
+
+/*
+ * NV2080_CTRL_CMD_NVLINK_GET_REMAP_TABLE_INFO_V2_PHYSICAL
+ *
+ * Physical RM half of NV2080_CTRL_CMD_NVLINK_GET_REMAP_TABLE_INFO_V2. Kernel RM
+ * owns the public command so that it can validate the caller's
+ * NV_RM_CAP_SYS_MNCC_MGMT capability, then issues this command to physical RM,
+ * which does the actual work.
+ *
+ * The parameters are identical to those of the public command.
+ */
+#define NV2080_CTRL_CMD_NVLINK_GET_REMAP_TABLE_INFO_V2_PHYSICAL (0x208030a7) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_GET_REMAP_TABLE_INFO_V2_PHYSICAL_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_NVLINK_GET_REMAP_TABLE_INFO_V2_PHYSICAL_PARAMS_MESSAGE_ID (0xa7U)
+
+typedef NV2080_CTRL_NVLINK_GET_REMAP_TABLE_INFO_V2_PARAMS NV2080_CTRL_NVLINK_GET_REMAP_TABLE_INFO_V2_PHYSICAL_PARAMS;
+
+/*
+ * NV2080_CTRL_NVLINK_GET_UPDATE_NVLE_LIDS_V2
+ *
+ *  This command is used for the following operations.
+ *    If getting the LID information, the command gets the ALID and CLID of the GPU.
+ *    If setting the LID information, the command passes the complete ALID-CLID map.
+ *    The also command returns the status of whether the CLIDs are updated in the remap tables.
+ *
+ *  [in] bGet
+ *      Whether to get the ALIDs or set the CLIDs in the remap table or update the LIDs in the remap tables
+ *  [out] alid
+ *      ALID of the given GPU
+ *  [out] clid
+ *      CLID of the given GPU
+ *  [in] alidClidTable
+ *      Table with the ALIDs and corresponding mapped CLIDs - new version supporting more ALID-CLID mappings
+ *  [out] bClidUpdated
+ *      Whether CLIDs have been updated in the FLA and GPA remap tables
+ */
+#define NV2080_CTRL_NVLINK_GET_UPDATE_NVLE_LIDS_V2_PARAMS_MESSAGE_ID (0xA3U)
+
+typedef struct NV2080_CTRL_NVLINK_GET_UPDATE_NVLE_LIDS_V2_PARAMS {
+    NvBool                                     bGet;
+    NvU32                                      alid;
+    NvU32                                      clid;
+    NV2080_CTRL_NVLINK_NVLE_ALID_CLID_TABLE_V2 alidClidTable;
+    NvBool                                     bClidUpdated;
+} NV2080_CTRL_NVLINK_GET_UPDATE_NVLE_LIDS_V2_PARAMS;
+
+#define NV2080_CTRL_NVLINK_GET_UPDATE_NVLE_LIDS_V2 (0x208030a3U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_GET_UPDATE_NVLE_LIDS_V2_PARAMS_MESSAGE_ID" */
+
+/*!
+ * NV2080_CTRL_CMD_NVLINK_GET_LINK_TRAINING_TIME_PARAMS
+ *
+ * Lightweight control to retrieve NVLink link training / link-up timing
+ * for use by clients (e.g. CUDA) to size Phase A of the fabric init timeout.
+ *
+ *  linkStateChangeTimeMs[OUT]
+ *      - Maximum time (ms) for NVLink links to transition states (training/wake).
+ *        Sourced from RM per-arch HAL.
+ *        Returns NV2080_CTRL_INTERNAL_NVLINK_GET_NVLINK_DEVICE_INFO_INVALID_TIME_MS
+ *        on architectures that do not report this value.
+ */
+#define NV2080_CTRL_NVLINK_GET_LINK_TRAINING_TIME_PARAMS_MESSAGE_ID (0xA4U)
+
+typedef struct NV2080_CTRL_NVLINK_GET_LINK_TRAINING_TIME_PARAMS {
+    NvU32 linkStateChangeTimeMs;
+} NV2080_CTRL_NVLINK_GET_LINK_TRAINING_TIME_PARAMS;
+
+#define NV2080_CTRL_CMD_NVLINK_GET_LINK_TRAINING_TIME (0x208030a4U) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_NVLINK_INTERFACE_ID << 8) | NV2080_CTRL_NVLINK_GET_LINK_TRAINING_TIME_PARAMS_MESSAGE_ID" */
 
 
 /* _ctrl2080nvlink_h_ */

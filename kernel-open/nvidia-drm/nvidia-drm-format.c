@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019-2022, NVIDIA CORPORATION. All rights reserved.
+ * Copyright (c) 2019-2026, NVIDIA CORPORATION. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -20,9 +20,9 @@
  * DEALINGS IN THE SOFTWARE.
  */
 
-#include "nvidia-drm-conftest.h" /* NV_DRM_ATOMIC_MODESET_AVAILABLE */
+#include "nvidia-drm-conftest.h" /* NV_DRM_AVAILABLE */
 
-#if defined(NV_DRM_ATOMIC_MODESET_AVAILABLE)
+#if defined(NV_DRM_AVAILABLE)
 
 #if defined(NV_DRM_DRMP_H_PRESENT)
 #include <drm/drmP.h>
@@ -35,15 +35,22 @@
 
 static const u32  nvkms_to_drm_format[] = {
     /* RGB formats */
-    [NvKmsSurfaceMemoryFormatA1R5G5B5]    = DRM_FORMAT_ARGB1555,
-    [NvKmsSurfaceMemoryFormatX1R5G5B5]    = DRM_FORMAT_XRGB1555,
-    [NvKmsSurfaceMemoryFormatR5G6B5]      = DRM_FORMAT_RGB565,
-    [NvKmsSurfaceMemoryFormatA8R8G8B8]    = DRM_FORMAT_ARGB8888,
-    [NvKmsSurfaceMemoryFormatX8R8G8B8]    = DRM_FORMAT_XRGB8888,
-    [NvKmsSurfaceMemoryFormatX8B8G8R8]    = DRM_FORMAT_XBGR8888,
-    [NvKmsSurfaceMemoryFormatA2B10G10R10] = DRM_FORMAT_ABGR2101010,
-    [NvKmsSurfaceMemoryFormatX2B10G10R10] = DRM_FORMAT_XBGR2101010,
-    [NvKmsSurfaceMemoryFormatA8B8G8R8]    = DRM_FORMAT_ABGR8888,
+    [NvKmsSurfaceMemoryFormatA1R5G5B5]     = DRM_FORMAT_ARGB1555,
+    [NvKmsSurfaceMemoryFormatX1R5G5B5]     = DRM_FORMAT_XRGB1555,
+    [NvKmsSurfaceMemoryFormatR5G6B5]       = DRM_FORMAT_RGB565,
+    [NvKmsSurfaceMemoryFormatA8R8G8B8]     = DRM_FORMAT_ARGB8888,
+    [NvKmsSurfaceMemoryFormatX8R8G8B8]     = DRM_FORMAT_XRGB8888,
+    [NvKmsSurfaceMemoryFormatX8B8G8R8]     = DRM_FORMAT_XBGR8888,
+    [NvKmsSurfaceMemoryFormatA2B10G10R10]  = DRM_FORMAT_ABGR2101010,
+    [NvKmsSurfaceMemoryFormatX2B10G10R10]  = DRM_FORMAT_XBGR2101010,
+    [NvKmsSurfaceMemoryFormatA8B8G8R8]     = DRM_FORMAT_ABGR8888,
+#if defined(DRM_FORMAT_ABGR16161616)
+    /*
+     * DRM_FORMAT_ABGR16161616 was introduced by Linux kernel commit
+     * ff92ecf575a92 (v5.14).
+     */
+    [NvKmsSurfaceMemoryFormatR16G16B16A16] = DRM_FORMAT_ABGR16161616,
+#endif
 #if defined(DRM_FORMAT_ABGR16161616F)
     [NvKmsSurfaceMemoryFormatRF16GF16BF16AF16] = DRM_FORMAT_ABGR16161616F,
 #endif
@@ -63,6 +70,7 @@ static const u32  nvkms_to_drm_format[] = {
 
     /*
      * 2 plane YCbCr
+     *
      * index 0 = Y plane, [7:0] Y
      * index 1 = Cr:Cb plane, [15:0] Cr:Cb little endian
      * or
@@ -75,38 +83,19 @@ static const u32  nvkms_to_drm_format[] = {
     [NvKmsSurfaceMemoryFormatY8___V8U8_N420]    = DRM_FORMAT_NV12, /* 2x2 subsampled Cr:Cb plane */
     [NvKmsSurfaceMemoryFormatY8___U8V8_N420]    = DRM_FORMAT_NV21, /* 2x2 subsampled Cb:Cr plane */
 
-#if defined(DRM_FORMAT_P210)
     /*
-     * 2 plane YCbCr MSB aligned
-     * index 0 = Y plane, [15:0] Y:x [10:6] little endian
-     * index 1 = Cr:Cb plane, [31:0] Cr:x:Cb:x [10:6:10:6] little endian
-     *
-     * 2x1 subsampled Cr:Cb plane, 10 bit per channel
-     */
-    [NvKmsSurfaceMemoryFormatY10___V10U10_N422] = DRM_FORMAT_P210,
-#endif
-
-#if defined(DRM_FORMAT_P010)
-    /*
-     * 2 plane YCbCr MSB aligned
-     * index 0 = Y plane, [15:0] Y:x [10:6] little endian
-     * index 1 = Cr:Cb plane, [31:0] Cr:x:Cb:x [10:6:10:6] little endian
-     *
-     * 2x2 subsampled Cr:Cb plane 10 bits per channel
+     * index 0 = Y plane, [15:0] Y:x little endian
+     *           10 bpc: [10:6], 12 bpc: [12:4]
+     * index 1 = Cr:Cb plane, [31:0] Cr:x:Cb:x little endian
+     *           10 bpc: [10:6:10:6], 12 bpc: [12:4:12:4]
+     * Subsampling: 4:2:0 (P01x), 4:2:2 (P21x), 4:4:4 (P41x)
      */
     [NvKmsSurfaceMemoryFormatY10___V10U10_N420] = DRM_FORMAT_P010,
-#endif
-
-#if defined(DRM_FORMAT_P012)
-    /*
-     * 2 plane YCbCr MSB aligned
-     * index 0 = Y plane, [15:0] Y:x [12:4] little endian
-     * index 1 = Cr:Cb plane, [31:0] Cr:x:Cb:x [12:4:12:4] little endian
-     *
-     * 2x2 subsampled Cr:Cb plane 12 bits per channel
-     */
     [NvKmsSurfaceMemoryFormatY12___V12U12_N420] = DRM_FORMAT_P012,
-#endif
+    [NvKmsSurfaceMemoryFormatY10___V10U10_N422] = DRM_FORMAT_P210,
+    [NvKmsSurfaceMemoryFormatY12___V12U12_N422] = DRM_FORMAT_P212,
+    [NvKmsSurfaceMemoryFormatY10___V10U10_N444] = DRM_FORMAT_P410,
+    [NvKmsSurfaceMemoryFormatY12___V12U12_N444] = DRM_FORMAT_P412,
 };
 
 bool nv_drm_format_to_nvkms_format(u32 format,
@@ -183,15 +172,12 @@ bool nv_drm_format_is_yuv(u32 format)
         case DRM_FORMAT_NV12:
         case DRM_FORMAT_NV21:
 
-#if defined(DRM_FORMAT_P210)
-        case DRM_FORMAT_P210:
-#endif
-#if defined(DRM_FORMAT_P010)
         case DRM_FORMAT_P010:
-#endif
-#if defined(DRM_FORMAT_P012)
         case DRM_FORMAT_P012:
-#endif
+        case DRM_FORMAT_P210:
+        case DRM_FORMAT_P212:
+        case DRM_FORMAT_P410:
+        case DRM_FORMAT_P412:
             return true;
         default:
             return false;

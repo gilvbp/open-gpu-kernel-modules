@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2013-2015 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2013-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -89,7 +89,8 @@ NvBool nvValidateHwModeTimingsViewPort(const NVDevEvoRec *pDevEvo,
                                        NVHwModeTimingsEvoPtr pTimings,
                                        NVEvoInfoStringPtr pInfoString);
 void nvAssignDefaultUsageBounds(const NVDispEvoRec *pDispEvo,
-                                NVHwModeViewPortEvo *pViewPort);
+                                NVHwModeViewPortEvo *pViewPort,
+                                const struct NvKmsModeValidationParams *pModeValidationParams);
 void nvUnionUsageBounds(const struct NvKmsUsageBounds *a,
                         const struct NvKmsUsageBounds *b,
                         struct NvKmsUsageBounds *ret);
@@ -118,7 +119,6 @@ NvBool nvSetUsageBoundsEvo(
     const struct NvKmsUsageBounds *pUsage,
     NVEvoUpdateState *updateState);
 void nvEnableMidFrameAndDWCFWatermark(NVDevEvoPtr pDevEvo,
-                                      NvU32 sd,
                                       NvU32 head,
                                       NvBool enable,
                                       NVEvoUpdateState *pUpdateState);
@@ -154,15 +154,12 @@ NvBool nvGetStereoEvo(const NVDispEvoRec *pDispEvo, const NvU32 head);
 struct NvKmsCompositionParams nvDefaultCursorCompositionParams(const NVDevEvoRec *pDevEvo);
 NvBool nvAllocCoreChannelEvo(NVDevEvoPtr pDevEvo);
 void nvFreeCoreChannelEvo(NVDevEvoPtr pDevEvo);
-
-void nvEvoUpdateSliVideoBridge(NVDevEvoPtr pDevEvo);
+void nvUpdateCoreFid(NVDispEvoPtr pDispEvo, const NvU32 apiHead, NVEvoUpdateState *pUpdateState);
 
 void nvSetDVCEvo(NVDispEvoPtr pDispEvo,
                  const NvU32 head,
                  NvS32 dvc,
                  NVEvoUpdateState *updateState);
-void nvSetImageSharpeningEvo(NVDispEvoRec *pDispEvo, const NvU32 head,
-                             const NvU32 value, NVEvoUpdateState *updateState);
 
 NvBool nvLayerSetPositionEvo(
     NVDevEvoPtr pDevEvo,
@@ -170,8 +167,12 @@ NvBool nvLayerSetPositionEvo(
 
 NvBool nvConstructHwModeTimingsEvo(const NVDpyEvoRec *pDpyEvo,
                                    const struct NvKmsMode *pKmsMode,
+                                   const enum NvYuv420Mode yuv420Mode,
                                    const struct NvKmsSize *pViewPortSizeIn,
                                    const struct NvKmsRect *pViewPortOut,
+                                   const NvBool dscPassThrough,
+                                   const NvBool colorFormatSpecified,
+                                   const NvBool colorBpcSpecified,
                                    NVDpyAttributeColor *pDpyColor,
                                    NVHwModeTimingsEvoPtr pTimings,
                                    const struct NvKmsModeValidationParams
@@ -189,17 +190,17 @@ NvBool nvConstructHwModeTimingsImpCheckEvo(
     NvU32                                  *pNumHeads,
     NVEvoInfoStringPtr                      pInfoString);
 
-NvBool nvDowngradeColorBpc(
-    const NvKmsDpyOutputColorFormatInfo *pSupportedColorFormats,
-    NVDpyAttributeColor *pDpyColor);
-
-NvBool nvDowngradeColorSpaceAndBpc(
+NvBool nvDowngradeColorFormatAndBpc(
     const NVDpyEvoRec *pDpyEvo,
     const NvKmsDpyOutputColorFormatInfo *pSupportedColorFormats,
+    const NvBool colorFormatSpecified,
+    const NvBool colorBpcSpecified,
     NVDpyAttributeColor *pDpyColor);
 
 NvBool nvDPValidateModeEvo(NVDpyEvoPtr pDpyEvo,
                            NVHwModeTimingsEvoPtr pTimings,
+                           const NvBool colorFormatSpecified,
+                           const NvBool colorBpcSpecified,
                            NVDpyAttributeColor *pDpyColor,
                            const NvBool b2Heads1Or,
                            NVDscInfoEvoRec *pDscInfo,
@@ -263,24 +264,24 @@ NvBool nvValidateSetLutCommonParams(
     const NVDevEvoRec *pDevEvo,
     const struct NvKmsSetLutCommonParams *pParams);
 
-NvBool nvChooseColorRangeEvo(
+void nvChooseColorRangeEvo(
     const enum NvKmsDpyAttributeColorRangeValue requestedColorRange,
-    const enum NvKmsDpyAttributeCurrentColorSpaceValue colorSpace,
+    const enum NvKmsDpyAttributeCurrentColorFormatValue colorFormat,
     const enum NvKmsDpyAttributeColorBpcValue colorBpc,
     enum NvKmsDpyAttributeColorRangeValue *pColorRange);
 
-NvBool nvChooseCurrentColorSpaceAndRangeEvo(
+NvBool nvChooseCurrentColorFormatAndRangeEvo(
     const NVDpyEvoRec *pDpyEvo,
     const enum NvYuv420Mode yuv420Mode,
     enum NvKmsOutputColorimetry colorimetry,
-    const enum NvKmsDpyAttributeRequestedColorSpaceValue requestedColorSpace,
+    const enum NvKmsDpyAttributeRequestedColorFormatValue requestedColorFormat,
     const enum NvKmsDpyAttributeColorBpcValue requestedColorBpc,
     const enum NvKmsDpyAttributeColorRangeValue requestedColorRange,
-    enum NvKmsDpyAttributeCurrentColorSpaceValue *pCurrentColorSpace,
+    enum NvKmsDpyAttributeCurrentColorFormatValue *pCurrentColorFormat,
     enum NvKmsDpyAttributeColorBpcValue *pCurrentColorBpc,
     enum NvKmsDpyAttributeColorRangeValue *pCurrentColorRange);
 
-void nvUpdateCurrentHardwareColorSpaceAndRangeEvo(
+void nvUpdateCurrentHardwareColorFormatAndRangeEvo(
     NVDispEvoPtr pDispEvo,
     const NvU32 head,
     const NVDpyAttributeColor *pDpyColor,
@@ -362,10 +363,32 @@ enum nvKmsPixelDepth nvEvoDpyColorToPixelDepth(
 
 void nvSuspendDevEvo(NVDevEvoRec *pDevEvo);
 NvBool nvResumeDevEvo(NVDevEvoRec *pDevEvo);
+void nvUpdateGpuCpuTimeDiff(NVDevEvoPtr pDevEvo);
+void nvStartGpuCpuTimeDiffRefreshTimer(NVDevEvoPtr pDevEvo);
+void nvStopGpuCpuTimeDiffRefreshTimer(NVDevEvoPtr pDevEvo);
 
 NvBool nvGetDefaultDpyColor(
     const NvKmsDpyOutputColorFormatInfo *pColorFormatsInfo,
     NVDpyAttributeColor *pDpyColor);
+
+static inline enum NvKmsDpyAttributeCurrentColorFormatValue
+nvGetCurrentColorFormatFromRequested(
+    const enum NvKmsDpyAttributeRequestedColorFormatValue requested
+)
+{
+    switch (requested) {
+        case NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB:
+            return NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB;
+        case NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_YCbCr444:
+            return NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr444;
+        case NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_YCbCr422:
+            break;
+        case NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN:
+            nvAssert(!"Invalid requested to current color format conversion");
+    }
+
+    return NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr422;
+}
 
 static inline void nvEvoSetFlipOccurredEvent(const NVDispEvoRec *pDispEvo,
                                              const NvU32 head,
@@ -415,7 +438,7 @@ NvBool nvEvoUse2Heads1OR(const NVDpyEvoRec *pDpyEvo,
                          const NVHwModeTimingsEvo *pTimings,
                          const struct NvKmsModeValidationParams *pParams);
 
-NvU32 nvGetRefreshRate10kHz(const NVHwModeTimingsEvo *pTimings);
+NvU32 nvGetRefreshRatex10K(const NVHwModeTimingsEvo *pTimings);
 
 NvBool nvIsLockGroupFlipLocked(const NVLockGroup *pLockGroup);
 

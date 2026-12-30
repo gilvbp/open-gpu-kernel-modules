@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -29,10 +29,12 @@
 #include "core/thread_state.h"
 #include "nvdevid.h"
 #include "nvrm_registry.h"
+#include "gpu/conf_compute/conf_compute.h"
 
 #include "virtualization/hypervisor/hypervisor.h"
 
 static void _gpuInitGlobalSurfaceOverride(OBJGPU *pGpu);
+static void _gpuHackSetDefaultNvlinkSwitchSystemTypeRegkey(OBJGPU *pGpu);
 
 /*!
  * @brief Read out any overrides and settings from the registry
@@ -57,7 +59,7 @@ gpuInitRegistryOverrides_KERNEL
     }
 
     // for 0FB set as though FB memory is broken to cover all the tests
-    if (pGpu->getProperty(pGpu, PDB_PROP_GPU_ZERO_FB))
+    if (pGpu->pGpuArch->bGpuArchIsZeroFb)
     {
         data32 = FLD_SET_DRF(_REG_STR_GPU, _BROKEN_FB, _MEMORY, _BROKEN, data32);
     }
@@ -79,25 +81,37 @@ gpuInitRegistryOverrides_KERNEL
     // client had enabled compute mode earlier, we would have
     // recorded this in the registry.
     //
-    pGpu->computeModeRules = NV2080_CTRL_GPU_COMPUTE_MODE_RULES_NONE;
+    pGpu->computeModeState.computeModeRules = NV2080_CTRL_GPU_COMPUTE_MODE_RULES_NONE;
     if (NV_OK == osReadRegistryDword(pGpu,
                 NV_REG_STR_RM_COMPUTE_MODE_RULES, &data32))
     {
-        pGpu->computeModeRules = data32;
+        pGpu->computeModeState.computeModeRules = data32;
     }
 
     // Check to see if we have any ThreadState registry overrides
     threadStateInitRegistryOverrides(pGpu);
 
-    // Check to see if we enable surprise removal support
-    // Enable SR support by default, disable if the regkey is set to 0
-    pGpu->bSurpriseRemovalSupported = NV_TRUE;
+    _gpuHackSetDefaultNvlinkSwitchSystemTypeRegkey(pGpu);
+
+    // Check whether surprise removal support is enabled
+    // Surprise removal support is enabled by default
+    // Disable if the regkey is set to NV_REG_STR_RM_GPU_SURPRISE_REMOVAL_DISABLE
+    pGpu->bSurpriseRemovalSupported = NV_REG_STR_RM_GPU_SURPRISE_REMOVAL_DEFAULT;
     if (osReadRegistryDword(pGpu,
                             NV_REG_STR_RM_GPU_SURPRISE_REMOVAL, &data32) == NV_OK)
     {
-        if (data32 == 0)
+        pGpu->bSurpriseRemovalSupported = (data32 == NV_REG_STR_RM_GPU_SURPRISE_REMOVAL_ENABLE);
+    }
+
+    if (osReadRegistryDword(pGpu, NV_REG_STR_RM_SEC2_SPDM_HEARTBEAT_FORCE_DISABLE, &data32) == NV_OK)
+    {
+        if (data32 == NV_REG_STR_RM_SEC2_SPDM_HEARTBEAT_FORCE_DISABLE_YES)
         {
-            pGpu->bSurpriseRemovalSupported = NV_FALSE;
+            pGpu->setProperty(pGpu, PDB_PROP_GPU_SPDM_HEARTBEAT_FORCE_DISABLED, NV_TRUE);
+        }
+        else if (data32 == NV_REG_STR_RM_SEC2_SPDM_HEARTBEAT_FORCE_DISABLE_NO)
+        {
+            pGpu->setProperty(pGpu, PDB_PROP_GPU_SPDM_HEARTBEAT_FORCE_DISABLED, NV_FALSE);
         }
     }
 
@@ -154,7 +168,7 @@ gpuInitRegistryOverrides_KERNEL
     {
         pGpu->bClientRmAllocatedCtxBuffer = NV_TRUE;
     }
-    else if (pGpu->getProperty(pGpu, PDB_PROP_GPU_ZERO_FB) &&
+    else if (pGpu->pGpuArch->bGpuArchIsZeroFb &&
         (pGpu->bSriovEnabled || IS_VIRTUAL_WITH_SRIOV(pGpu)))
     {
         // For zero-FB config + SRIOV
@@ -217,19 +231,29 @@ gpuInitRegistryOverrides_KERNEL
             data32 = NV_REG_STR_RM_RUSD_POLLING_INTERVAL_MIN;
         if (data32 > NV_REG_STR_RM_RUSD_POLLING_INTERVAL_MAX)
             data32 = NV_REG_STR_RM_RUSD_POLLING_INTERVAL_MAX;
-        pGpu->userSharedData.pollingFrequencyMs = data32;
-        pGpu->userSharedData.bPollFrequencyOverridden = NV_TRUE;
+        pGpu->userSharedData.pollingIntervalMs = data32;
+        pGpu->userSharedData.bPollIntervalOverridden = NV_TRUE;
     }
     else
     {
-        pGpu->userSharedData.pollingFrequencyMs = NV_REG_STR_RM_RUSD_POLLING_INTERVAL_DEFAULT;
-        pGpu->userSharedData.bPollFrequencyOverridden = NV_FALSE;
+        pGpu->userSharedData.pollingIntervalMs = NV_REG_STR_RM_RUSD_POLLING_INTERVAL_DEFAULT;
+        pGpu->userSharedData.bPollIntervalOverridden = NV_FALSE;
     }
-    
+
     if ((osReadRegistryDword(pGpu, NV_REG_STR_RM_INIT_MEM_REUSE, &data32) == NV_OK) &&
         (data32 == NV_REG_STR_RM_INIT_MEM_REUSE_DISABLE))
     {
         pGpu->setProperty(pGpu, PDB_PROP_GPU_REUSE_INIT_CONTING_MEM, NV_FALSE);
+    }
+
+    if (osReadRegistryDword(pGpu, NV_REG_STR_RM_MEMORY_SUBSYSTEM_ERROR_DETECTION, &data32) == NV_OK)
+    {
+        pGpu->bMemsubsysErrDetectionEnabled = (data32 == NV_REG_STR_RM_MEMORY_SUBSYSTEM_ERROR_DETECTION_ENABLE);
+    }
+
+    if (osReadRegistryDword(pGpu, NV_REG_STR_RM_CPER_EMIT_TO_SYSTEM_LOG, &data32) == NV_OK)
+    {
+        pGpu->bCperDumpEnabled = (data32 == NV_REG_STR_RM_CPER_EMIT_TO_SYSTEM_LOG_ENABLED_TRUE);
     }
 
     return NV_OK;
@@ -245,20 +269,29 @@ gpuInitInstLocOverrides_IMPL
 )
 {
     NvU32 data32 = 0;
-    //
-    // If Hopper CC mode or protected pcie is enabled, move all except few buffers to FB
-    //
-    if (((osReadRegistryDword(pGpu, NV_REG_STR_RM_CONFIDENTIAL_COMPUTE, &data32) == NV_OK) &&
-         FLD_TEST_DRF(_REG_STR, _RM_CONFIDENTIAL_COMPUTE, _ENABLED, _YES, data32) &&
-         pGpu->getProperty(pGpu, PDB_PROP_GPU_CC_FEATURE_CAPABLE)) ||
-        gpuIsCCEnabledInHw_HAL(pGpu) ||
-        gpuIsMultiGpuNvleEnabledInHw_HAL(pGpu))
-    {
+    NvBool bRegKeyCCEnabled =
+        ((osReadRegistryDword(pGpu, NV_REG_STR_RM_CONFIDENTIAL_COMPUTE, &data32) == NV_OK) &&
+          FLD_TEST_DRF(_REG_STR, _RM_CONFIDENTIAL_COMPUTE, _ENABLED, _YES, data32));
 
+    NvBool bTdispEnabled = osTdispIsEnabled(pGpu);
+
+    //
+    // If Hopper CC mode or protected pcie or CC-NVLE mode is enabled, move all except few buffers to FB
+    // Exception: when TDISP or BMSAI is enabled.
+    // Detecting HW states because CC PDB properties aren't available yet.
+    //
+    if ((bRegKeyCCEnabled ||
+         gpuIsCCEnabledInHw_HAL(pGpu) ||
+         gpuIsCCMultiGpuNvleModeEnabled(pGpu))
+        && !bTdispEnabled
+        && !gpuIsBmsaiEnabledInHw_HAL(pGpu)
+        )
+    {
         pGpu->instLocOverrides  = NV_REG_STR_RM_INST_LOC_ALL_VID;
         pGpu->instLocOverrides2 = NV_REG_STR_RM_INST_LOC_ALL_VID;
         pGpu->instLocOverrides3 = NV_REG_STR_RM_INST_LOC_ALL_VID;
         pGpu->instLocOverrides4 = NV_REG_STR_RM_INST_LOC_ALL_VID;
+        pGpu->instLocOverrides5 = NV_REG_STR_RM_INST_LOC_ALL_VID;
 
         // Only FW_SEC_LIC & FLCN UCODE buffers are required to be in NCOH now. These will be moved to VIDMEM eventually.
         pGpu->instLocOverrides4 = FLD_SET_DRF(_REG_STR, _RM_INST_LOC_4, _FW_SEC_LIC_COMMAND, _NCOH, pGpu->instLocOverrides4);
@@ -274,6 +307,7 @@ gpuInitInstLocOverrides_IMPL
         osReadRegistryDword(pGpu, NV_REG_STR_RM_INST_LOC_2, &pGpu->instLocOverrides2);
         osReadRegistryDword(pGpu, NV_REG_STR_RM_INST_LOC_3, &pGpu->instLocOverrides3);
         osReadRegistryDword(pGpu, NV_REG_STR_RM_INST_LOC_4, &pGpu->instLocOverrides4);
+        osReadRegistryDword(pGpu, NV_REG_STR_RM_INST_LOC_5, &pGpu->instLocOverrides5);
 
         //
         // Currently only InstLoc uses the global registry override
@@ -295,11 +329,13 @@ gpuInitInstLocOverrides_IMPL
         ((pGpu->instLocOverrides == 0) || (pGpu->instLocOverrides == 0x10000000)) &&
         pGpu->instLocOverrides2 == 0 &&
         pGpu->instLocOverrides3 == 0 &&
-        pGpu->instLocOverrides4 == 0)
+        pGpu->instLocOverrides4 == 0 &&
+        pGpu->instLocOverrides5 == 0)
     {
         pGpu->instLocOverrides  = NV_REG_STR_RM_INST_LOC_ALL_COH;
         pGpu->instLocOverrides2 = NV_REG_STR_RM_INST_LOC_ALL_COH;
         pGpu->instLocOverrides3 = NV_REG_STR_RM_INST_LOC_ALL_COH;
+        pGpu->instLocOverrides5 = NV_REG_STR_RM_INST_LOC_ALL_COH;
         // Leave instLocOverrides4 as _DEFAULT until all flavors are tested.
     }
 
@@ -320,6 +356,7 @@ gpuInitInstLocOverrides_IMPL
         pGpu->instLocOverrides4 = FLD_SET_DRF(_REG_STR, _RM_INST_LOC_4, _BAR, _NCOH, pGpu->instLocOverrides4);
         pGpu->setProperty(pGpu, PDB_PROP_GPU_IS_ALL_INST_IN_SYSMEM, NV_TRUE);
         pGpu->instCacheOverride = NV_MEMORY_UNCACHED;
+
     }
     else if (((pGpu->instLocOverrides == NV_REG_STR_RM_INST_LOC_ALL_COH) ||
               (pGpu->instLocOverrides == 0x95555555)) &&
@@ -331,6 +368,7 @@ gpuInitInstLocOverrides_IMPL
         pGpu->instLocOverrides4 = FLD_SET_DRF(_REG_STR, _RM_INST_LOC_4, _BAR, _COH, pGpu->instLocOverrides4);
         pGpu->setProperty(pGpu, PDB_PROP_GPU_IS_ALL_INST_IN_SYSMEM, NV_TRUE);
         pGpu->instCacheOverride = NV_MEMORY_CACHED;
+
     }
 
     //
@@ -359,6 +397,35 @@ gpuInitInstLocOverrides_IMPL
     return NV_OK;
 }
 
+static void
+_gpuHackSetDefaultNvlinkSwitchSystemTypeRegkey
+(
+    OBJGPU *pGpu
+)
+{
+    NvU32 data32;
+
+    if (!pGpu->getProperty(pGpu, PDB_PROP_GPU_NEEDS_NVLINK_SWITCH_SYSTEM_TYPE_REGKEY_HACK))
+    {
+        return;
+    }
+
+    if (osReadRegistryDword(pGpu, NV_REG_STR_RM_NVLINK_FORCE_SWITCH_SYSTEM_TYPE, &data32) == NV_OK)
+    {
+        return;
+    }
+
+#if NVCPU_IS_X86_64
+    data32 = NV_REG_STR_RM_NVLINK_FORCE_SWITCH_SYSTEM_TYPE_FRACTAL;
+#elif NVCPU_IS_AARCH64
+    data32 = NV_REG_STR_RM_NVLINK_FORCE_SWITCH_SYSTEM_TYPE_STRATA;
+#else
+    return;
+#endif
+
+    osWriteRegistryDword(pGpu, NV_REG_STR_RM_NVLINK_FORCE_SWITCH_SYSTEM_TYPE, data32);
+}
+
 #define GP100_BYPASS_47BIT_PA_WAR 4
 
 /*!
@@ -372,7 +439,7 @@ _gpuInitGlobalSurfaceOverride
     OBJGPU *pGpu
 )
 {
-    NvU32 globalOverride;
+    NvU32 globalOverride = 0;
 
     //
     // Precedence of global overrides.
@@ -387,7 +454,7 @@ _gpuInitGlobalSurfaceOverride
             (pGpu->instLocOverrides3 != 0) ||
             (pGpu->instLocOverrides4 != 0))
         {
-            NV_PRINTF(LEVEL_ERROR,
+            NV_PRINTF(LEVEL_INFO,
                 "INSTLOC overrides may not work with large mem systems on GP100+\n");
         }
         else
@@ -423,6 +490,7 @@ _gpuInitGlobalSurfaceOverride
             pGpu->instLocOverrides2 = 0;
             pGpu->instLocOverrides3 = FLD_SET_DRF(_REG_STR_RM, _INST_LOC_3, _FLCNINST, _VID, pGpu->instLocOverrides3);
             pGpu->instLocOverrides4 = 0;
+            pGpu->instLocOverrides5 = 0;
         }
         else
         {
@@ -440,6 +508,7 @@ _gpuInitGlobalSurfaceOverride
             pGpu->instLocOverrides2 = pGpu->instLocOverrides;
             pGpu->instLocOverrides3 = pGpu->instLocOverrides;
             pGpu->instLocOverrides4 = pGpu->instLocOverrides;
+            pGpu->instLocOverrides5 = pGpu->instLocOverrides;
         }
     }
 }

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -36,6 +36,7 @@
 #include "ctrl/ctrl0073/ctrl0073dp.h"
 #include "dp_printf.h"
 
+
 #define LOGICAL_LANES          4U
 #define EFF_BPP_NON_DSC_SCALER 256U
 #define EFF_BPP_DSC_SCALER     16U
@@ -55,6 +56,47 @@ using namespace DisplayPort;
 //
 NvU32 bSupportInternalUhbrOnFpga;
 
+unsigned int ConnectorImpl2x::WatermarkCacheElement::hash() const
+{
+    // Hash the parameters used in DP IMP calculation
+    unsigned int hash =
+        (m_linkConfig.lanes ^ static_cast<unsigned int>(m_linkConfig.peakRate) ^
+         static_cast<unsigned int>(m_linkConfig.bIs128b132bChannelCoding) ^
+         static_cast<unsigned int>(m_linkConfig.bEnableFEC) ^
+         static_cast<unsigned int>(m_linkConfig.multistream)) ^
+        (m_modesetInfo.twoChannelAudioHz ^ m_modesetInfo.eightChannelAudioHz ^
+         static_cast<unsigned int>(m_modesetInfo.pixelClockHz) ^ m_modesetInfo.rasterWidth ^
+         m_modesetInfo.surfaceWidth ^ m_modesetInfo.surfaceHeight ^ m_modesetInfo.depth ^
+         m_modesetInfo.rasterBlankStartX ^ m_modesetInfo.rasterBlankEndX ^
+         m_modesetInfo.bitsPerComponent ^ static_cast<unsigned int>(m_modesetInfo.colorFormat) ^
+         static_cast<unsigned int>(m_modesetInfo.bEnableDsc));
+    if (m_forcedDscParamsValid)
+    {
+        hash ^= (m_forcedDscParams.sliceCount ^ m_forcedDscParams.sliceWidth ^
+                 m_forcedDscParams.sliceHeight ^ m_forcedDscParams.dscRevision.versionMajor ^
+                 m_forcedDscParams.dscRevision.versionMinor);
+    }
+
+    return hash;
+}
+
+bool ConnectorImpl2x::WatermarkCacheElement::isEqual(const HashMapElement *other) const
+{
+    const auto *pOther = (const WatermarkCacheElement *)other;
+    if (pOther == NULL)
+        return false;
+
+    // Equality is based on the parameters used in DP IMP calculation
+    return (m_linkConfig == pOther->m_linkConfig && m_modesetInfo == pOther->m_modesetInfo) &&
+        ((m_forcedDscParamsValid == false && pOther->m_forcedDscParamsValid == false) ||
+         (m_forcedDscParamsValid == true && pOther->m_forcedDscParamsValid == true &&
+          m_forcedDscParams.sliceCount == pOther->m_forcedDscParams.sliceCount &&
+          m_forcedDscParams.sliceWidth == pOther->m_forcedDscParams.sliceWidth &&
+          m_forcedDscParams.sliceHeight == pOther->m_forcedDscParams.sliceHeight &&
+          m_forcedDscParams.dscRevision.versionMajor == pOther->m_forcedDscParams.dscRevision.versionMajor &&
+          m_forcedDscParams.dscRevision.versionMinor == pOther->m_forcedDscParams.dscRevision.versionMinor));
+}
+
 /*!
  * @brief Convert data rate to link rate
  *
@@ -71,6 +113,7 @@ void ConnectorImpl2x::applyDP2xRegkeyOverrides()
     this->bSupportUHBR5_00      = dpRegkeyDatabase.supportInternalUhbrOnFpga & NV_DP2X_REGKEY_FPGA_UHBR_SUPPORT_5_0G;
     this->maxLinkRateFromRegkey = dpRegkeyDatabase.applyMaxLinkRateOverrides;
     bSupportInternalUhbrOnFpga  = dpRegkeyDatabase.supportInternalUhbrOnFpga;
+    this->bDisableWatermarkCaching = dpRegkeyDatabase.bDisableWatermarkCaching;
     if (dpRegkeyDatabase.bIgnoreCableIdCaps)
     {
         hal->setIgnoreCableIdCaps(true);
@@ -107,10 +150,17 @@ bool ConnectorImpl2x::getValidLowestLinkConfig
         if ((this->allPossibleLinkCfgs[i].lanes     != highestAssessedLC.lanes) ||
             (this->allPossibleLinkCfgs[i].peakRate  != highestAssessedLC.peakRate))
         {
-            // Get next entry.
-            lowestSelected = this->allPossibleLinkCfgs[i+1];
-            lowestSelected.enableFEC(lConfig.bEnableFEC);
+            if (i + 1 < numPossibleLnkCfg)
+            {
+                // Get next entry.
+                lowestSelected = this->allPossibleLinkCfgs[i+1];
+                // Update enhancedFraming/bDisableDownspread/bEnableFEC for target config
+                lowestSelected.enhancedFraming = lConfig.enhancedFraming;
+                lowestSelected.bDisableDownspread = lConfig.bDisableDownspread;
+                lowestSelected.enableFEC(lConfig.bEnableFEC);
+            }
         }
+        break;
     }
     return bIsModeSupported;
 }
@@ -125,6 +175,17 @@ bool ConnectorImpl2x::willLinkSupportModeSST
     LinkConfiguration lc = linkConfig;
     if (!main->isSupportedDPLinkConfig(lc))
         return false;
+
+    if (linkConfig.bIs128b132bChannelCoding)
+    {
+        unsigned base_pbn, slots, slots_pbn;
+        lc.pbnRequired(modesetInfo, base_pbn, slots, slots_pbn);
+        if (slots_pbn > lc.pbnTotal())
+        {
+            return false;
+        }
+    }
+
     // no headIndex (default 0) for mode enumeration.
     return willLinkSupportMode(linkConfig, modesetInfo, 0, NULL, pDscParams);
 }
@@ -149,8 +210,80 @@ bool ConnectorImpl2x::willLinkSupportMode
     if (linkConfig.lanes == 0 || linkConfig.peakRate == 0)
         return false;
 
+    //
+    // Guard against depth=0 reaching RM IMP (NV0073_CTRL_CMD_CALCULATE_DP_IMP).
+    // Legitimate modes always carry a non-zero depth; landing here with 0
+    // indicates a caller bug (see bug 6112174). Reject before marshaling.
+    //
+    if (modesetInfo.depth == 0)
+    {
+        DP_ASSERT(!"DP2xCONN> willLinkSupportMode called with depth=0");
+        return false;
+    }
+
     DP_ASSERT(this->isFECSupported());
 
+    // SST 8b/10b config
+    if (!linkUseMultistream() && !linkConfig.bIs128b132bChannelCoding)
+    {
+        if (modesetInfo.bEnableDsc && hal->isDpInTunnelingSupported() && main->isDpTunnelingHwBugWarEnabled())
+        {
+            NvU64 bwRestriction = 0U;
+            NvU64 laneDataRate = linkConfig.convertMinRateToDataRate();
+            unsigned DSC_FACTOR = 16U;
+
+            if (linkConfig.lanes == 4U)
+            {
+                bwRestriction = 8823U;
+            }
+            else if (linkConfig.lanes == 2U)
+            {
+                bwRestriction = 8134U;
+            }
+            else if (linkConfig.lanes == 1U)
+            {
+                bwRestriction = 6860U;
+            }
+            else
+            {
+                DP_PRINTF(DP_ERROR, "Invalid lane count %u", linkConfig.lanes);
+                return false;
+            }
+
+            if (bwRestriction != 0U)
+            {
+                laneDataRate = (laneDataRate * bwRestriction) / 10000ULL;
+            }
+
+            if ((modesetInfo.pixelClockHz * modesetInfo.depth) >= (8 * laneDataRate * linkConfig.lanes * DSC_FACTOR))
+            {
+                return false;
+            }
+        }
+    }
+
+    if (!this->bDisableWatermarkCaching)
+    {
+        // Check if the watermark is already cached
+        WatermarkCacheElement query{linkConfig, modesetInfo, pDscParams};
+        auto *pCachedWatermark = (WatermarkCacheElement *)m_watermarkCache.get(&query);
+        if (pCachedWatermark != NULL)
+        {
+            if (watermark != NULL)
+            {
+                // If there's a cache hit, return the cached watermark
+                watermark->waterMark    = pCachedWatermark->m_watermark.waterMark;
+                watermark->tuSize       = pCachedWatermark->m_watermark.tuSize;
+                watermark->hBlankSym    = pCachedWatermark->m_watermark.hBlankSym;
+                watermark->vBlankSym    = pCachedWatermark->m_watermark.vBlankSym;
+                watermark->effectiveBpp = pCachedWatermark->m_watermark.effectiveBpp;
+            }
+
+            return pCachedWatermark->m_watermark.bIsModePossible;
+        }
+    }
+
+    // If there's no cache hit, calculate the watermark and add it to the cache
     EvoInterface   *provider        = ((EvoMainLink *)main)->getProvider();
     NvU32           nvosStatus      = NVOS_STATUS_SUCCESS;
 
@@ -194,13 +327,20 @@ bool ConnectorImpl2x::willLinkSupportMode
     nvosStatus = provider->rmControl0073(NV0073_CTRL_CMD_CALCULATE_DP_IMP,
                                          &impParams, sizeof impParams);
 
-    if ((nvosStatus == NVOS_STATUS_SUCCESS) && (watermark != NULL))
+    if (nvosStatus == NVOS_STATUS_SUCCESS)
     {
-        watermark->waterMark    = impParams.watermark.waterMark;
-        watermark->tuSize       = impParams.watermark.tuSize;
-        watermark->hBlankSym    = impParams.watermark.hBlankSym;
-        watermark->vBlankSym    = impParams.watermark.vBlankSym;
-        watermark->effectiveBpp = impParams.watermark.effectiveBpp;
+        if (watermark != NULL)
+        {
+            watermark->waterMark    = impParams.watermark.waterMark;
+            watermark->tuSize       = impParams.watermark.tuSize;
+            watermark->hBlankSym    = impParams.watermark.hBlankSym;
+            watermark->vBlankSym    = impParams.watermark.vBlankSym;
+            watermark->effectiveBpp = impParams.watermark.effectiveBpp;
+        }
+
+        if (!this->bDisableWatermarkCaching)
+            m_watermarkCache.add(new WatermarkCacheElement(
+                    linkConfig, modesetInfo, pDscParams, impParams.watermark));
     }
 
     return impParams.watermark.bIsModePossible;
@@ -234,13 +374,13 @@ bool ConnectorImpl2x::validateLinkConfiguration(const LinkConfiguration &lConfig
     {
         if (!IS_VALID_DP2_X_LINKBW(linkRate10M))
         {
-            DP_PRINTF(DP_ERROR, "DP2xCONN> Requested link rate=%d is not valid", linkRate10M);
+            DP_PRINTF(DP_ERROR, "DP2xCONN> Requested link rate=%" NvU64_fmtu " is not valid", linkRate10M);
             return false;
         }
 
         if (lConfig.peakRate > hal->getMaxLinkRate())
         {
-            DP_PRINTF(DP_ERROR, "DP2xCONN> Requested link rate=%d is larger than sinkMaxLinkRate=%d",
+            DP_PRINTF(DP_ERROR, "DP2xCONN> Requested link rate=%" NvU64_fmtu " is larger than sinkMaxLinkRate=%" LinkRate_fmtu,
                       linkRate10M, hal->getMaxLinkRate());
             return false;
         }
@@ -251,7 +391,7 @@ bool ConnectorImpl2x::validateLinkConfiguration(const LinkConfiguration &lConfig
             NvU32 i;
             if (!hal->isIndexedLinkrateEnabled())
             {
-                DP_PRINTF(DP_ERROR, "DP2xCONN> Indexed Link Rate=%d is Not Enabled in Sink", linkRate10M);
+                DP_PRINTF(DP_ERROR, "DP2xCONN> Indexed Link Rate=%" NvU64_fmtu " is Not Enabled in Sink", linkRate10M);
                 return false;
             }
 
@@ -266,13 +406,13 @@ bool ConnectorImpl2x::validateLinkConfiguration(const LinkConfiguration &lConfig
                     break;
                 if (ilrTable[i] == 0)
                 {
-                    DP_PRINTF(DP_ERROR, "DP2xCONN> Indexed Link Rate=%d is Not Found", linkRate10M);
+                    DP_PRINTF(DP_ERROR, "DP2xCONN> Indexed Link Rate=%" NvU64_fmtu " is Not Found", linkRate10M);
                     return false;
                 }
             }
             if (i == NV0073_CTRL_DP_MAX_INDEXED_LINK_RATES)
             {
-                DP_PRINTF(DP_ERROR, "DP2xCONN> Indexed Link Rate=%d is Not Found", linkRate10M);
+                DP_PRINTF(DP_ERROR, "DP2xCONN> Indexed Link Rate=%" NvU64_fmtu " is Not Found", linkRate10M);
                 return false;
             }
         }
@@ -477,6 +617,12 @@ LinkConfiguration ConnectorImpl2x::getMaxLinkConfig()
  */
 bool ConnectorImpl2x::checkIsModePossibleMST(GroupImpl * targetGroup)
 {
+    if(!connectorActive || (bIsDiscoveryDetectActive || !isDiscoveryDetectComplete))
+    {
+        DP_ASSERT(0 && "DPCONN> checkIsModePossibleMST called when connector is not active or when detection is in progress!");
+        return false;
+    }
+
     if (!willLinkSupportMode(activeLinkConfig, targetGroup->lastModesetInfo, targetGroup->headIndex,
                              &targetGroup->timeslot.watermarks))
     {
@@ -489,17 +635,70 @@ bool ConnectorImpl2x::checkIsModePossibleMST(GroupImpl * targetGroup)
     return true;
 }
 
+void ConnectorImpl2x::beginCompoundQuery(const bool bForceEnableFEC)
+{
+    // Base class initialization (link assessment, flags, counters)
+    if (linkGuessed && (main->getSorIndex() != DP_INVALID_SOR_INDEX))
+    {
+        assessLink();
+    }
+
+    DP_ASSERT(!compoundQueryActive && "Previous compoundQuery was not ended.");
+    compoundQueryActive = true;
+    compoundQueryCount = 0;
+    compoundQueryResult = true;
+    compoundQueryLocalLinkPBN = 0;
+    compoundQueryUsedTunnelingBw = 0;
+    compoundQueryForceEnableFEC = bForceEnableFEC;
+
+    for (Device * i = enumDevices(0); i; i = enumDevices(i))
+    {
+        DeviceImpl * dev = (DeviceImpl *)i;
+
+        if (i->getTopologyAddress().size() <= 1)
+        {
+            dev->bandwidth.lastHopLinkConfig = highestAssessedLC;
+            dev->bandwidth.compound_query_state.totalTimeSlots = 63;
+            dev->bandwidth.compound_query_state.timeslots_used_by_query = 0;
+            continue;
+        }
+
+        if (!this->linkUseMultistream())
+            continue;
+
+        // For 2x: skip per-device EPR here.
+        // EPR will be sent as a path message in compoundQueryAttachMSTGeneric
+        // to get the bottleneck PBN for the entire path.
+        dev->bandwidth.compound_query_state.timeslots_used_by_query = 0;
+        dev->bandwidth.compound_query_state.bandwidthAllocatedForIndex = 0;
+    }
+}
+
 bool ConnectorImpl2x::compoundQueryAttachMSTGeneric(Group * target,
                                                     const DpModesetParams &modesetParams,         // Modeset info
                                                     CompoundQueryAttachMSTInfo * localInfo,
                                                     DscParams *pDscParams,                        // DSC parameters
                                                     DP_IMP_ERROR *pErrorCode)
 {
+    if(!connectorActive || (bIsDiscoveryDetectActive || !isDiscoveryDetectComplete))
+    {
+        DP_ASSERT(0 && "DPCONN> compoundQueryAttachMSTGeneric called when connector is not active or when detection is in progress!");
+        return false;
+    }
+
     if (!pDscParams || (pDscParams && !pDscParams->bEnableDsc))
     {
         NvU32 symbolSize = GET_SYMBOL_SIZE(activeLinkConfig.bIs128b132bChannelCoding);
         NvU32 hActive = localInfo->localModesetInfo.surfaceWidth;
         NvU32 bpp = localInfo->localModesetInfo.depth;
+
+        //
+        // bpp/hActive should never be zero here. compoundQueryAttachMST
+        // validates input; if depth lands on 0 in this branch it means a
+        // prior MSTGeneric scaling leaked into a retry path (bug 6112174).
+        //
+        DP_ASSERT(bpp != 0 && "DP2xCONN> MSTGeneric non-DSC branch entered with depth=0");
+        DP_ASSERT(hActive != 0 && "DP2xCONN> MSTGeneric non-DSC branch entered with surfaceWidth=0");
 
         NvU32 bitsPerLane                   = (NvU32)NV_CEIL(hActive, LOGICAL_LANES) * bpp;
         NvU32 totalSymbolsPerLane           = (NvU32)NV_CEIL(bitsPerLane, symbolSize);
@@ -509,20 +708,31 @@ bool ConnectorImpl2x::compoundQueryAttachMSTGeneric(Group * target,
     else
     {
         //
-        // If DSC is enabled bpp will already be multiplied by 16, we need to mulitply by another 16 
-        // to match scalar of 256 which is used in non-DSC case. 
+        // If DSC is enabled bpp will already be multiplied by 16, we need to mulitply by another 16
+        // to match scalar of 256 which is used in non-DSC case.
         //
         localInfo->localModesetInfo.depth = localInfo->localModesetInfo.depth * EFF_BPP_DSC_SCALER;
     }
 
     // I. Evaluate use of local link bandwidth
 
-    //      Calculate the PBN required
+    // Calculate the PBN required.
     unsigned base_pbn, slots, slots_pbn;
     localInfo->lc.pbnRequired(localInfo->localModesetInfo, base_pbn, slots, slots_pbn);
 
-    //      Accumulate the amount of PBN rounded up to nearest timeslot
+    // Accumulate the amount of PBN rounded up to nearest timeslot.
     compoundQueryLocalLinkPBN += slots_pbn;
+    //
+    // If NO_VCPF WAR is enabled, then the DP Branch Device adds +1 time-slot per DP stream due to the 0.3% overhead.
+    // To limit the available time-slots at DPTX to prevent the system from enumerating modes that would exceed the 63 time-slot limit
+    // at the DP_MST Branch Device, add +1 time-slot per DP stream to the compoundQueryLocalLinkPBN.
+    // Refer Bug 5795004.
+    //
+    if (hal->isDpInTunnelingSupported() && (!this->bDisableDpMstTunnelingNoVcpfWar) && (localInfo->lc.lanes == 4U) && main->isDpTunnelingHwBugWarEnabled())
+    {
+        compoundQueryLocalLinkPBN += localInfo->lc.PBNForSlots(1U);
+    }
+
     if (compoundQueryLocalLinkPBN > localInfo->lc.pbnTotal())
     {
         compoundQueryResult = false;
@@ -530,56 +740,13 @@ bool ConnectorImpl2x::compoundQueryAttachMSTGeneric(Group * target,
         return false;
     }
 
-    //      Verify the min blanking, etc. No headIndex (default 0) for mode enumeration.
+    // Verify the min blanking, etc. No headIndex (default 0) for mode enumeration.
     if (!willLinkSupportMode(localInfo->lc, localInfo->localModesetInfo))
     {
         compoundQueryResult = false;
         SET_DP_IMP_ERROR(pErrorCode, DP_IMP_ERROR_WATERMARK_BLANKING)
         return false;
     }
-
-    if (!hal->isDp2xChannelCodingCapable())
-    {
-        for(Device * d = target->enumDevices(0); d; d = target->enumDevices(d))
-        {
-            DeviceImpl * i = (DeviceImpl *)d;
-
-            // Allocate bandwidth for the entire path to the root
-            //   NOTE: Above we're already handle the local link
-            DeviceImpl * tail = i;
-            while (tail && tail->getParent())
-            {
-                // Have we already accounted for this stream?
-                if (!(tail->bandwidth.compound_query_state.bandwidthAllocatedForIndex & (1 << compoundQueryCount)))
-                {
-                    tail->bandwidth.compound_query_state.bandwidthAllocatedForIndex |= (1 << compoundQueryCount);
-
-                    LinkConfiguration * linkConfig = tail->inferLeafLink(NULL);
-                    tail->bandwidth.compound_query_state.timeslots_used_by_query += linkConfig->slotsForPBN(base_pbn);
-
-                    if (tail->bandwidth.compound_query_state.timeslots_used_by_query >
-                        tail->bandwidth.compound_query_state.totalTimeSlots)
-                    {
-                        compoundQueryResult = false;
-                        if(this->bEnableLowerBppCheckForDsc)
-                        {
-                            tail->bandwidth.compound_query_state.timeslots_used_by_query -= linkConfig->slotsForPBN(base_pbn);
-                            tail->bandwidth.compound_query_state.bandwidthAllocatedForIndex &= ~(1 << compoundQueryCount);
-                        }
-                        SET_DP_IMP_ERROR(pErrorCode, DP_IMP_ERROR_INSUFFICIENT_BANDWIDTH)
-                    }
-                }
-                tail = (DeviceImpl*)tail->getParent();
-            }
-        }
-        // If the compoundQueryResult is false, we need to reset the compoundQueryLocalLinkPBN
-        if (!compoundQueryResult && this->bEnableLowerBppCheckForDsc)
-        {
-            compoundQueryLocalLinkPBN -= slots_pbn;
-        }
-    }
-    else
-    {
         for(Device * d = target->enumDevices(0); d; d = target->enumDevices(d))
         {
             DeviceImpl * tail = (DeviceImpl *)d;
@@ -594,6 +761,16 @@ bool ConnectorImpl2x::compoundQueryAttachMSTGeneric(Group * target,
                     SET_DP_IMP_ERROR(pErrorCode, DP_IMP_ERROR_INSUFFICIENT_BANDWIDTH)
                 }
             }
+        }
+
+    // If the compoundQueryResult is false, we need to reset the compoundQueryLocalLinkPBN
+    if (!compoundQueryResult)
+    {
+        compoundQueryLocalLinkPBN -= slots_pbn;
+        // Subtract 1 PBN from compoundQueryLocalLinkPBN which was added for DP_MST Tunneling NO_VCPF WAR.
+        if (hal->isDpInTunnelingSupported() && (!this->bDisableDpMstTunnelingNoVcpfWar) && (localInfo->lc.lanes == 4U) && main->isDpTunnelingHwBugWarEnabled())
+        {
+            compoundQueryLocalLinkPBN -= localInfo->lc.PBNForSlots(1U);
         }
     }
 
@@ -618,20 +795,41 @@ bool ConnectorImpl2x::compoundQueryAttachMSTGeneric(Group * target,
  */
 bool ConnectorImpl2x::notifyAttachBegin(Group *target, const DpModesetParams &modesetParams)
 {
-    unsigned   twoChannelAudioHz         = modesetParams.modesetInfo.twoChannelAudioHz;
-    unsigned   eightChannelAudioHz       = modesetParams.modesetInfo.eightChannelAudioHz;
-    NvU64      pixelClockHz              = modesetParams.modesetInfo.pixelClockHz;
-    unsigned   rasterWidth               = modesetParams.modesetInfo.rasterWidth;
-    unsigned   rasterHeight              = modesetParams.modesetInfo.rasterHeight;
-    unsigned   rasterBlankStartX         = modesetParams.modesetInfo.rasterBlankStartX;
-    unsigned   rasterBlankEndX           = modesetParams.modesetInfo.rasterBlankEndX;
-    unsigned   depth                     = modesetParams.modesetInfo.depth;
-    bool       bLinkTrainingStatus       = true;
-    bool       bEnableFEC                = true;
-    bool       bEnableDsc                = modesetParams.modesetInfo.bEnableDsc;
-    bool       bEnablePassThroughForPCON = modesetParams.modesetInfo.bEnablePassThroughForPCON;
-    Device     *newDev                   = target->enumDevices(0);
-    DeviceImpl *dev                      = (DeviceImpl *)newDev;
+    unsigned   twoChannelAudioHz             = modesetParams.modesetInfo.twoChannelAudioHz;
+    unsigned   eightChannelAudioHz           = modesetParams.modesetInfo.eightChannelAudioHz;
+    NvU64      pixelClockHz                  = modesetParams.modesetInfo.pixelClockHz;
+    unsigned   rasterWidth                   = modesetParams.modesetInfo.rasterWidth;
+    unsigned   rasterHeight                  = modesetParams.modesetInfo.rasterHeight;
+    unsigned   rasterBlankStartX             = modesetParams.modesetInfo.rasterBlankStartX;
+    unsigned   rasterBlankEndX               = modesetParams.modesetInfo.rasterBlankEndX;
+    unsigned   depth                         = modesetParams.modesetInfo.depth;
+    bool       bLinkTrainingStatus           = true;
+    bool       bEnableFEC                    = true;
+    bool       bEnableDsc                    = modesetParams.modesetInfo.bEnableDsc;
+    bool       bEnablePassThroughForPCON     = modesetParams.modesetInfo.bEnablePassThroughForPCON;
+    Device     *newDev                       = target->enumDevices(0);
+    DeviceImpl *dev                          = (DeviceImpl *)newDev;
+    bool       bApplyStuffDummySymbolsWAR    = this->bApplyStuffDummySymbolsWAR;
+    bool       bStuffDummySymbolsFor128b132b = this->bStuffDummySymbolsFor128b132b;
+    bool       bStuffDummySymbolsFor8b10b    = this->bStuffDummySymbolsFor8b10b;
+    Address    devAddress;
+
+    if(!connectorActive || (bIsDiscoveryDetectActive || !isDiscoveryDetectComplete))
+    {
+        DP_ASSERT(0 && "DPCONN> notifyAttachBegin called when connector is not active or when detection is in progress!");
+        return false;
+    }
+
+    if(!previousPlugged && !bClientForcedConnected && !main->isInternalPanelDynamicMuxCapable())
+    {
+        DP_PRINTF(DP_ERROR, "DP2xCONN> notifyAttachBegin called when Plugged State is false!");
+        return false;
+    }
+
+    if (isDpTunnelSinkOfflineForNab())
+    {
+        return false;
+    }
 
     if(preferredLinkConfig.isValid())
     {
@@ -651,10 +849,17 @@ bool ConnectorImpl2x::notifyAttachBegin(Group *target, const DpModesetParams &mo
         }
     }
 
-    DP_PRINTF(DP_NOTICE, "DP2xCONN> Notify Attach Begin (Head %d, pclk %d (KHz) raster %d x %d  %d bpp)",
-              modesetParams.headIndex, (pixelClockHz/1000), rasterWidth, rasterHeight, depth);
+    DP_PRINTF(DP_NOTICE, "DP2xCONN> Notify Attach Begin (Head %d, pclk %" NvU64_fmtu " (KHz) raster %d x %d  %d bpp, DSC %d, FEC %d)",
+              modesetParams.headIndex, (pixelClockHz/1000), rasterWidth, rasterHeight, depth, bEnableDsc, bEnableFEC);
     NV_DPTRACE_INFO(NOTIFY_ATTACH_BEGIN, modesetParams.headIndex, pixelClockHz, rasterWidth, rasterHeight,
                     depth, bEnableDsc, bEnableFEC);
+
+    if (linkUseMultistream() && hal->isDpInTunnelingSupported() && this->bDisableDpMstTunnelingFec)
+    {
+        // Disable FEC for DP_MST Tunneling.
+        DP_PRINTF(DP_NOTICE, "DP2xCONN> Forcing FEC disable for DP_MST Tunneling");
+        bEnableFEC = false;
+    }
 
     if (!depth || !pixelClockHz)
     {
@@ -662,12 +867,25 @@ bool ConnectorImpl2x::notifyAttachBegin(Group *target, const DpModesetParams &mo
         return false;
     }
 
+    ensureMstNodesPoweredUp(target);
+
     for (Device * dev = target->enumDevices(0); dev; dev = target->enumDevices(dev))
     {
-        Address::StringBuffer buffer;
-        DP_USED(buffer);
-        DP_PRINTF(DP_NOTICE, "DP2xCONN>   | %s (%s) |", dev->getTopologyAddress().toString(buffer),
-                  dev->isVideoSink() ? "VIDEO" : "BRANCH");
+        devAddress = dev->getTopologyAddress();
+        NvU64 packedAddr = (devAddress).pack();
+        DP_USED(packedAddr);
+        if (dev->isVideoSink())
+            DP_PRINTF(DP_NOTICE, "DP2xCONN>   | " DP_ADDR_FMT " (VIDEO) |", DP_ADDR_ARGS(packedAddr));
+        else
+            DP_PRINTF(DP_NOTICE, "DP2xCONN>   | " DP_ADDR_FMT " (BRANCH) |", DP_ADDR_ARGS(packedAddr));
+
+        //
+        // Note: This makes an assumption that all devices in the group have the same values for
+        //       bApplyStuffDummySymbolsWAR, bStuffDummySymbolsFor8b10b and bStuffDummySymbolsFor128b132b
+        //
+        bApplyStuffDummySymbolsWAR |= ((DeviceImpl *)dev)->getApplyStuffDummySymbolsWAR();
+        bStuffDummySymbolsFor128b132b |= ((DeviceImpl *)dev)->getStuffDummySymbolsFor128b132b();
+        bStuffDummySymbolsFor8b10b |= ((DeviceImpl *)dev)->getStuffDummySymbolsFor8b10b();
     }
 
     if (firmwareGroup && ((GroupImpl *)firmwareGroup)->headInFirmware)
@@ -679,7 +897,10 @@ bool ConnectorImpl2x::notifyAttachBegin(Group *target, const DpModesetParams &mo
 
     if (bEnableDsc)
     {
-        DP_PRINTF(DP_NOTICE, "DP2xCONN> DSC Mode = %s", (modesetParams.modesetInfo.mode == DSC_SINGLE) ? "SINGLE" : "DUAL");
+        if (modesetParams.modesetInfo.mode == DSC_SINGLE)
+            DP_PRINTF(DP_NOTICE, "DP2xCONN> DSC Mode = SINGLE");
+        else
+            DP_PRINTF(DP_NOTICE, "DP2xCONN> DSC Mode = DUAL");
         targetImpl->dscModeRequest = modesetParams.modesetInfo.mode;
     }
 
@@ -721,14 +942,15 @@ bool ConnectorImpl2x::notifyAttachBegin(Group *target, const DpModesetParams &mo
                                       pixelClockHz, rasterWidth, rasterHeight,
                                       (rasterBlankStartX - rasterBlankEndX), modesetParams.modesetInfo.surfaceHeight,
                                       depth, rasterBlankStartX, rasterBlankEndX, bEnableDsc, modesetParams.modesetInfo.mode,
-                                      false, modesetParams.colorFormat);
+                                      false, dpColorFormat_YCbCr422_Native);
     }
     else
     {
         targetImpl->lastModesetInfo = ModesetInfo(twoChannelAudioHz, eightChannelAudioHz,
                                       pixelClockHz, rasterWidth, rasterHeight,
                                       (rasterBlankStartX - rasterBlankEndX), modesetParams.modesetInfo.surfaceHeight,
-                                      depth, rasterBlankStartX, rasterBlankEndX, bEnableDsc, modesetParams.modesetInfo.mode);
+                                      depth, rasterBlankStartX, rasterBlankEndX, bEnableDsc, modesetParams.modesetInfo.mode,
+                                      false, modesetParams.colorFormat);
     }
 
     targetImpl->headIndex = modesetParams.headIndex;
@@ -787,6 +1009,13 @@ bool ConnectorImpl2x::notifyAttachBegin(Group *target, const DpModesetParams &mo
         }
     }
 
+    // Clean up: Clearing ECF
+    if (linkUseMultistream() || (activeLinkConfig.bIs128b132bChannelCoding))
+    {
+        targetImpl->hdcpSetEncrypted(false, NV0073_CTRL_SPECIFIC_HDCP_CTRL_HDCP22_TYPE_0,  NV_TRUE, NV_FALSE);
+        targetImpl->hdcpEnabled = false;
+    }
+
     if (linkUseMultistream())
     {
         unsigned symbolSize = GET_SYMBOL_SIZE(activeLinkConfig.bIs128b132bChannelCoding);
@@ -800,7 +1029,7 @@ bool ConnectorImpl2x::notifyAttachBegin(Group *target, const DpModesetParams &mo
             NvU32 bitsPerLane                   = (NvU32)NV_CEIL(modesetParams.modesetInfo.surfaceWidth, LOGICAL_LANES) * depth;
             NvU32 totalSymbolsPerLane           = (NvU32)NV_CEIL(bitsPerLane, symbolSize);
             NvU32 totalSymbols                  = totalSymbolsPerLane * LOGICAL_LANES;
-            targetImpl->lastModesetInfo.depth   = (NvU32)NV_CEIL((totalSymbols * symbolSize * EFF_BPP_NON_DSC_SCALER), 
+            targetImpl->lastModesetInfo.depth   = (NvU32)NV_CEIL((totalSymbols * symbolSize * EFF_BPP_NON_DSC_SCALER),
                                                                   modesetParams.modesetInfo.surfaceWidth);
         }
     }
@@ -835,6 +1064,14 @@ bool ConnectorImpl2x::notifyAttachBegin(Group *target, const DpModesetParams &mo
         main->setDpStereoMSAParameters(!enableInbandStereoSignaling, modesetParams.msaparams);
         main->setDpMSAParameters(!enableInbandStereoSignaling, modesetParams.msaparams);
     }
+    else
+    {
+        // CLear MSA parameters for MST topology
+        NV0073_CTRL_CMD_DP_SET_MSA_PROPERTIES_PARAMS msaParams = modesetParams.msaparams;
+        msaParams.bEnableMSA        = false;
+        main->setDpStereoMSAParameters(false, msaParams);
+        main->setDpMSAParameters(false, msaParams);
+    }
 
     NV_DPTRACE_INFO(NOTIFY_ATTACH_BEGIN_STATUS, bLinkTrainingStatus);
 
@@ -855,6 +1092,16 @@ bool ConnectorImpl2x::notifyAttachBegin(Group *target, const DpModesetParams &mo
         }
     }
     bFromResumeToNAB = false;
+
+    // Apply dummy symbol WAR if link training succeeded and device requires dummy symbols
+    // for the channel coding mode as per the device's WAR flags
+    if (bLinkTrainingStatus &&
+        bApplyStuffDummySymbolsWAR &&
+        ((activeLinkConfig.bIs128b132bChannelCoding && bStuffDummySymbolsFor128b132b) ||
+         ((!activeLinkConfig.bIs128b132bChannelCoding) && bStuffDummySymbolsFor8b10b)))
+    {
+        main->applyStuffDummySymbolWAR(targetImpl->headIndex, true);
+    }
     return bLinkTrainingStatus;
 }
 
@@ -874,6 +1121,18 @@ bool ConnectorImpl2x::notifyAttachBegin(Group *target, const DpModesetParams &mo
 */
 void ConnectorImpl2x::notifyAttachEnd(bool modesetCancelled)
 {
+    if(!connectorActive || (bIsDiscoveryDetectActive || !isDiscoveryDetectComplete))
+    {
+        DP_ASSERT(0 && "DPCONN> notifyAttachEnd called when connector is not active or when detection is in progress!");
+        return;
+    }
+
+    if(!previousPlugged && !bClientForcedConnected && !main->isInternalPanelDynamicMuxCapable())
+    {
+        DP_PRINTF(DP_ERROR, "DP2xCONN> notifyAttachEnd called when Plugged State is false!");
+        return;
+    }
+
     if (!activeLinkConfig.bIs128b132bChannelCoding)
         return ConnectorImpl::notifyAttachEnd(modesetCancelled);
 
@@ -891,9 +1150,72 @@ void ConnectorImpl2x::notifyAttachEnd(bool modesetCancelled)
 
     currentModesetDeviceGroup = intransitionGroups.pop();
 
-    if (modesetCancelled)
+    //
+    // modesetCancelled: DD aborted the modeset after NAB failure.
+    // Undo NAB side-effects, and leave status quo so the next HPD/assessLink
+    // can train. Do not run the attach-success path (setHeadAttached(true),
+    // afterAddStream, HDCP re-auth).
+    // Unwind only when the head is already down. NAB can fail while the
+    // panel is still scanning out, since DD skips disableHead() whenever
+    // isHeadShutDownNeeded() returned false. Detaching a live head would
+    // strand it with no active stream, so fall through and keep it attached.
+    //
+    if (modesetCancelled && !currentModesetDeviceGroup->isHeadAttached())
     {
+        DP_PRINTF(DP_NOTICE, "DP2xCONN> Notify Attach End - modeset cancelled, restoring status quo");
+
+        //
+        // Always undo timeslot/payload state here. Unlike 1x (MST-only),
+        // allocateTimeslice sets timeslotAllocated for 128b/132b SST too
+        // (all 64 slots). Non-128b paths already returned to ConnectorImpl
+        // above, so this block only runs for 128b/132b.
+        //
+        if (addStreamMSTIntransitionGroups.contains(currentModesetDeviceGroup))
+        {
+            addStreamMSTIntransitionGroups.remove(currentModesetDeviceGroup);
+        }
+        if (currentModesetDeviceGroup->timeslot.count)
+        {
+            freeTimeslice(currentModesetDeviceGroup);
+        }
+        currentModesetDeviceGroup->bDeferredPayloadAlloc = false;
+        currentModesetDeviceGroup->setTimeslotAllocated(false);
+        currentModesetDeviceGroup->bWaitForDeAllocACT = false;
+
+        if (!(bHdcpStrmEncrEnblOnlyOnDemand) &&
+            hdcpEnableTransitionGroups.contains(currentModesetDeviceGroup))
+        {
+            hdcpEnableTransitionGroups.remove(currentModesetDeviceGroup);
+        }
+
+        currentModesetDeviceGroup->dscModeRequest = DSC_MODE_NONE;
+        currentModesetDeviceGroup->dscModeActive = DSC_MODE_NONE;
+        dpMemZero(&currentModesetDeviceGroup->lastModesetInfo, sizeof(ModesetInfo));
         currentModesetDeviceGroup->setHeadAttached(false);
+        currentModesetDeviceGroup->headInFirmware = false;
+        currentModesetDeviceGroup->bIsHeadShutdownNeeded = false;
+        currentModesetDeviceGroup->cancelHdcpCallbacks();
+
+        if (activeGroups.contains(currentModesetDeviceGroup))
+        {
+            activeGroups.remove(currentModesetDeviceGroup);
+        }
+        if (!inactiveGroups.contains(currentModesetDeviceGroup))
+        {
+            inactiveGroups.insertBack(currentModesetDeviceGroup);
+        }
+
+        //
+        // Head is detached, so isZombie() is false. Clear force-zombie flag and
+        // flush pending events (lost/new/cableOk/HDCPCapDone/unzombie) now that
+        // intransitionGroups is empty. fireEventsInternal handles unzombie via
+        // isPendingZombie() (respects plugged / policyModesetOrderMitigation /
+        // complianceDeviceEdidReadTest).
+        //
+        bMitigateZombie = false;
+        fireEvents();
+
+        return;
     }
 
     // set dscModeActive to what was requested in NAB and clear dscModeRequest
@@ -928,18 +1250,44 @@ void ConnectorImpl2x::notifyAttachEnd(bool modesetCancelled)
     // For DP1.1, let the upstream to turn it back.
     // For DP1.2, we should turn the modeset back if it was on.
     // The authentication will be called off during the modeset.
+    // see Bug 5633477
     //
     HDCPState hdcpState = {0};
     main->configureHDCPGetHDCPState(hdcpState);
-    if ((!hdcpState.HDCP_State_Authenticated) && (isHDCPAuthOn == true)
-        && (currentModesetDeviceGroup->hdcpEnabled))
+    if ((!hdcpState.HDCP_State_Authenticated)
+        && (currentModesetDeviceGroup->hdcpPreviousStatus))
     {
         if (!this->linkUseMultistream())
         {
             currentModesetDeviceGroup->hdcpEnabled = isHDCPAuthOn = false;
         }
+        else if (bMstRestoreHdcpStateAtAttach)
+        {
+            currentModesetDeviceGroup->cancelHdcpCallbacks();
+
+            if (isDP12AuthCap && !isHopLimitExceeded && !isHDCPReAuthPending)
+            {
+                isHDCPReAuthPending = true;
+                timer->queueCallback(this, &tagHDCPReauthentication, HDCP_AUTHENTICATION_COOLDOWN_HPD,
+                                     false /* not allowed in sleep */);
+            }
+        }
     }
 
+    //
+    // RM has the requirement of Head being ARMed to do authentication.
+    // Postpone the authentication until the NAE to do the authentication for DP1.2 as solution.
+    //
+    if (isDP12AuthCap && !isHopLimitExceeded && !isHDCPReAuthPending &&
+        !bHdcpAuthOnlyOnDemand)
+    {
+        isHDCPReAuthPending = true;
+        timer->queueCallback(this, &tagHDCPReauthentication, HDCP_AUTHENTICATION_COOLDOWN_HPD,
+                             false /* not allowed in sleep */);
+    }
+
+    hdcpCapsRetries = 0U;
+    timer->queueCallback(this, &tagDelayedHdcpCapRead, 2000);
     fireEvents();
 }
 
@@ -1199,7 +1547,6 @@ void ConnectorImpl2x::beforeDeleteStream(GroupImpl * group, bool forFlushMode)
         // Delete the stream
         hal->payloadTableClearACT();
         hal->payloadAllocate(group->streamIndex, group->timeslot.begin, 0);
-        main->triggerACT();
     }
 }
 
@@ -1215,7 +1562,7 @@ void ConnectorImpl2x::afterDeleteStream(GroupImpl * group)
         return ConnectorImpl::afterDeleteStream(group);
 
     DP_ASSERT(!group->isTimeslotAllocated());
-
+    main->triggerACT();
     if (group->isHeadAttached() && group->bWaitForDeAllocACT)
     {
         if (!hal->payloadWaitForACTReceived())
@@ -1235,9 +1582,10 @@ void ConnectorImpl2x::afterDeleteStream(GroupImpl * group)
  *
  * @return      If link training is done and result is the same as requested.
  */
-bool ConnectorImpl2x::train(const LinkConfiguration &lConfig, bool force, LinkTrainingType trainType)
+bool ConnectorImpl2x::train(const LinkConfiguration &lConfig, bool force, LinkTrainingType trainType,
+                            bool bAllowFullFallback)
 {
-    bool trainResult = ConnectorImpl::train(lConfig, force, trainType);
+    bool trainResult = ConnectorImpl::train(lConfig, force, trainType, bAllowFullFallback);
     if (activeLinkConfig.lanes != 0 &&
         activeLinkConfig.bIs128b132bChannelCoding)
     {
@@ -1251,10 +1599,12 @@ bool ConnectorImpl2x::train(const LinkConfiguration &lConfig, bool force, LinkTr
     // and VCONN source is unknown.
     if (!trainResult && main->isConnectorUSBTypeC() &&
         lConfig.bIs128b132bChannelCoding && lConfig.peakRate > dp2LinkRate_10_0Gbps &&
-        main->isCableVconnSourceUnknown())
+        main->isCableVconnSourceUnknown() &&
+        !hal->isCableIdHandshakeCompleted())
     {
         hal->overrideCableIdCap(lConfig.peakRate, false);
     }
+
     return trainResult;
 }
 
@@ -1266,12 +1616,30 @@ bool ConnectorImpl2x::train(const LinkConfiguration &lConfig, bool force, LinkTr
  */
 void ConnectorImpl2x::notifyDetachBegin(Group *target)
 {
+    if(!connectorActive || (bIsDiscoveryDetectActive || !isDiscoveryDetectComplete))
+    {
+        DP_ASSERT(0 && "DPCONN> notifyDetachBegin called when connector is not active or when detection is in progress!");
+        return;
+    }
+
+    bool bApplyStuffDummySymbolsWAR = this->bApplyStuffDummySymbolsWAR;
     if (!target)
         target = firmwareGroup;
 
     Device     *newDev  = target->enumDevices(0);
     DeviceImpl *dev     = (DeviceImpl *)newDev;
     GroupImpl  *group   = (GroupImpl*)target;
+
+    for (Device * d = target->enumDevices(0); d; d = target->enumDevices(d))
+    {
+        DeviceImpl * dev = (DeviceImpl *)d;
+        bApplyStuffDummySymbolsWAR |= dev->getApplyStuffDummySymbolsWAR();
+    }
+
+    if (bApplyStuffDummySymbolsWAR)
+    {
+        main->applyStuffDummySymbolWAR(group->headIndex, false);
+    }
 
     if (dev != NULL && dev->bApplyPclkWarBug4949066 == true)
     {
@@ -1287,13 +1655,25 @@ void ConnectorImpl2x::notifyDetachBegin(Group *target)
             DP_PRINTF(DP_ERROR, "Failed to Disable the WAR for bug4949066!");
         }
     }
+    if(!linkUseMultistream() && activeLinkConfig.bIs128b132bChannelCoding)
+    {
+        group->hdcpPreviousStatus = group->hdcpEnabled;
+        group->hdcpSetEncrypted(false, NV0073_CTRL_SPECIFIC_HDCP_CTRL_HDCP22_TYPE_0, NV_TRUE, NV_FALSE);
+        group->hdcpEnabled = false;
+    }
     return ConnectorImpl::notifyDetachBegin(target);
 }
 
-void ConnectorImpl2x::notifyDetachEnd(bool bKeepOdAlive)
+void ConnectorImpl2x::notifyDetachEnd(bool bKeepOdAlive, bool bKeepLinkOn)
 {
+    if(!connectorActive || (bIsDiscoveryDetectActive || !isDiscoveryDetectComplete))
+    {
+        DP_ASSERT(0 && "DPCONN> notifyDetachEnd called when connector is not active or when detection is in progress!");
+        return;
+    }
+
     if (!activeLinkConfig.bIs128b132bChannelCoding)
-        return ConnectorImpl::notifyDetachEnd(bKeepOdAlive);
+        return ConnectorImpl::notifyDetachEnd(bKeepOdAlive, bKeepLinkOn);
 
     GroupImpl* currentModesetDeviceGroup = NULL;
     DP_PRINTF(DP_NOTICE, "DP2xCONN> Notify detach end");
@@ -1368,6 +1748,9 @@ void ConnectorImpl2x::notifyDetachEnd(bool bKeepOdAlive)
     {
         cancelHdcpCallbacks();
 
+        // Only clear no more auth triggered when empty group.
+        isHDCPAuthTriggered = false;
+
         // We disconnected a panel, try to clear the transition
         if (linkAwaitingTransition)
         {
@@ -1379,6 +1762,20 @@ void ConnectorImpl2x::notifyDetachEnd(bool bKeepOdAlive)
         //
         else
         {
+            //
+            // - if EDP; disable ASSR after switching off the stream from head
+            //   to prevent corruption (bug 926360)
+            // - disable ASSR before power down link (bug 1641174)
+            //
+            if (main->isEDP())
+            {
+                bool bPanelPowerOn;
+                // if eDP's power has been shutdown here, don't disable ASSR, else it will be turned on by LT.
+                if (main->getEdpPowerData(&bPanelPowerOn, NULL) && bPanelPowerOn)
+                {
+                    main->disableAlternateScramblerReset();
+                }
+            }
             //
             // Power down the links as we have switched away from the monitor.
             // For shared SOR case, we need this to keep SW stats in DP instances in sync.
@@ -1430,7 +1827,9 @@ bool ConnectorImpl2x::enableFlush()
 
         if (activeGroup && !activeGroup->isHeadAttached() && intransitionGroups.isEmpty())
         {
-            DP_PRINTF(DP_ERROR, "DP2xCONN> SST-Flush mode should not be called when head is not attached. Returning early without enabling flush");
+            DP_PRINTF(DP_NOTICE,
+                      "DP2xCONN> SST flush skipped: no head attached (head=%u stream=%u); returning without enabling flush",
+                      activeGroup->headIndex, activeGroup->streamIndex);
             bFlushSkipped = true;
             return true;
         }
@@ -1449,7 +1848,8 @@ bool ConnectorImpl2x::enableFlush()
 
         if (!bHeadAttached)
         {
-            DP_PRINTF(DP_ERROR, "DP2xCONN> MST-Flush mode should not be called when head is not attached. Returning early without enabling flush");
+            DP_PRINTF(DP_NOTICE,
+                      "DP2xCONN> MST flush skipped: no head attached on any active group; returning without enabling flush");
             bFlushSkipped = true;
             return true;
         }
@@ -1727,7 +2127,7 @@ bool ConnectorImpl2x::handleTestLinkTrainRequest()
                 DP_ASSERT(0 && "Compliance: no group attached");
             }
 
-            DP_PRINTF(DP_NOTICE, "DP> Compliance: LT on IRQ request: 0x%x, %d.", requestedRate, requestedLanes);
+            DP_PRINTF(DP_NOTICE, "DP> Compliance: LT on IRQ request: 0x%" LinkRate_fmtx ", %d.", requestedRate, requestedLanes);
             // now see whether the current resolution is supported on the requested link config
             LinkConfiguration lc(&linkPolicy, requestedLanes, requestedRate, hal->getEnhancedFraming(),
                                  false, // MST
@@ -1740,7 +2140,7 @@ bool ConnectorImpl2x::handleTestLinkTrainRequest()
             {
                 if (willLinkSupportMode(lc, groupAttached->lastModesetInfo, groupAttached->headIndex, NULL, NULL))
                 {
-                    DP_PRINTF(DP_NOTICE, "DP> Compliance: Executing LT on IRQ: 0x%x, %d.", requestedRate, requestedLanes);
+                    DP_PRINTF(DP_NOTICE, "DP> Compliance: Executing LT on IRQ: 0x%" LinkRate_fmtx ", %d.", requestedRate, requestedLanes);
                     // we need to force the requirement irrespective of whether is supported or not.
                     if (!enableFlush())
                     {
@@ -1765,7 +2165,7 @@ bool ConnectorImpl2x::handleTestLinkTrainRequest()
                 }
                 else // linkconfig is not supporting bandwidth. Simply return NACK
                 {
-                    DP_PRINTF(DP_ERROR, "DP> Compliance: IMP failed with requested link configuration: 0x%x, %d.",
+                    DP_PRINTF(DP_ERROR, "DP> Compliance: IMP failed with requested link configuration: 0x%" LinkRate_fmtx ", %d.",
                               requestedRate, requestedLanes);
                     hal->setTestResponse(false);
                     return false;
@@ -1788,7 +2188,92 @@ ConnectorImpl2x::ConnectorImpl2x(MainLink * main, AuxBus * auxBus, Timer * timer
 {
     bFlushSkipped = false;
     bDisableDownspread  = false;
+    displayId2MSTPolicy = DISPLAYID2_MST_POLICY_DID2X_THEN_EDID;
     applyDP2xRegkeyOverrides();
+}
+
+void ConnectorImpl2x::discoveryNewDevice(const DiscoveryManager::Device & device)
+{
+    //
+    //  We're guaranteed that there isn't already a device on the list with the same
+    //  address.  If we receive the same device announce again - it is considered
+    //  a notification that the device underlying may have seen an HPD.
+    //
+    //  We're going to queue a DID2x read, and remember which device we did it on.
+    //  If the DID2x comes back different we'll have mark the old device object
+    //  as disconnected - and create a new one.  This is required because
+    //  DID2x is one of the fields considered to be immutable.
+    //
+    NvBool bReadDID2x = false;
+    if (!device.branch)
+    {
+        if (!device.videoSink)
+        {
+            // Don't read DID2x and EDID on a device having no videoSink
+            processNewDevice({device, Edid(), DisplayID2x(), false, DISPLAY_PORT, RESERVED});
+            return;
+        }
+        //
+        // Only read DID2x if the device is version 1.4 or higher, native DisplayID2x
+        // support is enabled, and the Receiver advertises the interface through
+        // LOCAL_NATIVE_DISPLAYID_PRESENT - which the VESA SCR "DPCD Capability for
+        // Native DisplayID support at 0xA4/0xA5" requires a Source to consume before
+        // touching DDC A4h/A5h. DiscoveryManager::readNativeDisplayIdCap() has already
+        // fetched it into the Device by the time we get here. Skipping the DDC probe
+        // for Receivers that do not advertise it is what avoids the 4 second sideband
+        // timeout per link partner that a blind REMOTE_I2C_READ of 0xA4 leaves wedged.
+        //
+        bReadDID2x = !bDisableNativeDisplayId2xSupport &&
+                     (device.dpcdRevisionMajor > 1 || device.dpcdRevisionMinor >= 4) &&
+                     (device.bLocalNativeDisplayIdPresent || bForceNativeDisplayId2xRead);
+        if (bReadDID2x)
+        {
+            pendingDid2Reads.insertBack(new DevicePendingDID2Read(this, messageManager, device));
+        }
+        else
+        {
+            pendingEdidReads.insertBack(new DevicePendingEDIDRead(this, messageManager, device));
+        }
+    }
+    else
+    {
+        // Don't try to read the DID2x and EDID on a branch device
+        processNewDevice({device, Edid(), DisplayID2x(), true, DISPLAY_PORT, RESERVED});
+    }
+}
+
+void DisplayPort::DevicePendingDID2Read::mstDid2Completed(DID2ReadMultistream * from)
+{
+    NvU64 packedAddr = (from->topologyAddress).pack();
+    DP_PRINTF(DP_NOTICE, "DP-CONN> DID2 read complete: " DP_ADDR_FMT,
+              DP_ADDR_ARGS(packedAddr));
+    DP_USED(packedAddr);
+
+    ConnectorImpl2x * connector = parent;
+    if (connector->displayId2MSTPolicy == DISPLAYID2_MST_POLICY_DID2X_ONLY)
+    {
+        parent->processNewDevice({device, Edid(), from->displayId2x, true, DISPLAY_PORT, RESERVED});
+        delete this;
+        connector->discoveryDetectComplete();
+    }
+    else
+    {
+        device.displayId2x = from->displayId2x;
+        connector->pendingEdidReads.insertBack(new DevicePendingEDIDRead(connector, connector->messageManager, device));
+        delete this;
+    }
+}
+
+void DisplayPort::DevicePendingDID2Read::mstDid2ReadFailed(DID2ReadMultistream * from)
+{
+    NvU64 packedAddr = (from->topologyAddress).pack();
+    DP_PRINTF(DP_ERROR, "DP-CONN> DID2 read failed: " DP_ADDR_FMT " - read EDID instead",
+              DP_ADDR_ARGS(packedAddr));
+    DP_USED(packedAddr);
+    ConnectorImpl2x * connector = parent;
+
+    connector->pendingEdidReads.insertBack(new DevicePendingEDIDRead(connector, connector->messageManager, device));
+    delete this;
 }
 
 bool ConnectorImpl2x::getDp2xLaneConfig(NvU32 *numLanes, NvU32 *data)
@@ -1807,6 +2292,9 @@ void ConnectorImpl2x::configInit()
     bMstTimeslotBug4968411 = false;
     bApplyManualTimeslotBug4968411 = false;
     bDisableDownspread              = false;
+    bApplyStuffDummySymbolsWAR      = false;
+    bStuffDummySymbolsFor128b132b   = false;
+    bStuffDummySymbolsFor8b10b      = false;
 
     applyDP2xRegkeyOverrides();
 }
@@ -1842,14 +2330,14 @@ void ConnectorImpl2x::handleEdidWARs(Edid & edid, DiscoveryManager::Device & dev
         }
     }
 
-    if (edid.WARFlags.bDP2XPreferNonDSCForLowPClk)
-    {
-        bDP2XPreferNonDSCForLowPClk = true;
-    }
-
     if (edid.WARFlags.bDisableDscMaxBppLimit)
     {
         bDisableDscMaxBppLimit = true;
+    }
+
+    if (edid.WARFlags.bDP2XPreferNonDSCForLowPClk)
+    {
+        bDP2XPreferNonDSCForLowPClk = true;
     }
 
     if (edid.WARFlags.bForceHeadShutdownOnModeTransition)
@@ -1861,3 +2349,29 @@ void ConnectorImpl2x::handleEdidWARs(Edid & edid, DiscoveryManager::Device & dev
         setDisableDownspread(true);
     }
 }
+
+bool ConnectorImpl2x::avoidHeadShutdownForLinkConfig(const LinkConfiguration &targetLc)
+{
+    bool bAvoidShutdown = false;
+    if (bUseLegacyHeadShutdownPolicy)
+    {
+        // Regkey override: fall back to the DP1.x-style data-rate >= policy.
+        return ConnectorImpl::avoidHeadShutdownForLinkConfig(targetLc);
+    }
+
+    //
+    // Force head shutdown on platform where internal DP tunneling is supported and DP tunnel topology is detected.
+    // isDpInTunnelingSupported()        - runtime: DP tunneling detected
+    // isInternalDpTunnelingSupported()  - set by RM only on T25x/N1x+ platforms where internal DP tunneling is supported on SoC
+    //
+    bool bInternalDpTunneling = main->isInternalDpTunnelingSupported() && hal->isDpInTunnelingSupported();
+    if (!bInternalDpTunneling)
+    {
+        bAvoidShutdown = (targetLc == activeLinkConfig);
+    }
+    DP_PRINTF(DP_NOTICE, "DP2.x avoidHeadShutdown: target=%llu active=%llu bInternalDpTunneling=%d result=%d",
+              targetLc.getTotalDataRate(), activeLinkConfig.getTotalDataRate(),
+              bInternalDpTunneling, bAvoidShutdown);
+    return bAvoidShutdown;
+}
+

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -90,7 +90,7 @@ knvlinkGetUniquePeerIdMask_GP100
 
     for (i = 0; i < NV_ARRAY_ELEMENTS(pKernelNvlink->peerLinkMasks); i++)
     {
-        NvU32 peerLinkMask = KNVLINK_GET_MASK(pKernelNvlink, peerLinkMasks[i], 32);
+        NvU32 peerLinkMask = KNVLINK_BITVECTOR_TO_MASK(pKernelNvlink, peerLinkMasks[i], 32);
         if (peerLinkMask != 0)
         {
             uniqueIdMask |= LOWESTBIT(peerLinkMask);
@@ -125,7 +125,7 @@ knvlinkGetUniquePeerId_GP100
 {
     NvU32 peerLinkMask;
 
-    peerLinkMask = KNVLINK_GET_MASK(pKernelNvlink, peerLinkMasks[gpuGetInstance(pRemoteGpu)], 32);
+    peerLinkMask = KNVLINK_BITVECTOR_TO_MASK(pKernelNvlink, peerLinkMasks[gpuGetInstance(pRemoteGpu)], 32);
     if (peerLinkMask == 0)
     {
         return BUS_INVALID_PEER;
@@ -259,7 +259,7 @@ knvlinkSetupPeerMapping_GP100
 )
 {
     NV_STATUS status = NV_OK;
-    NvU64     peerLinkMask;
+    NVLINK_BIT_VECTOR peerLinkMaskVec;
 
     NV2080_CTRL_INTERNAL_NVLINK_PRE_SETUP_NVLINK_PEER_PARAMS  preSetupNvlinkPeerParams;
     NV2080_CTRL_INTERNAL_NVLINK_POST_SETUP_NVLINK_PEER_PARAMS postSetupNvlinkPeerParams;
@@ -276,14 +276,16 @@ knvlinkSetupPeerMapping_GP100
             return;
         }
 
-        peerLinkMask = KNVLINK_GET_MASK(pKernelNvlink, peerLinkMasks[gpuGetInstance(pRemoteGpu)], 64);
-        knvlinkGetEffectivePeerLinkMask_HAL(pGpu, pKernelNvlink, pRemoteGpu, &peerLinkMask);
+        bitVectorCopy(&peerLinkMaskVec, &pKernelNvlink->peerLinkMasks[gpuGetInstance(pRemoteGpu)]);
+        knvlinkGetEffectivePeerLinkMask_HAL(pGpu, pKernelNvlink, pRemoteGpu, &peerLinkMaskVec);
 
-        if (peerLinkMask != 0)
+        if (!bitVectorTestAllCleared(&peerLinkMaskVec))
         {
             portMemSet(&preSetupNvlinkPeerParams, 0, sizeof(preSetupNvlinkPeerParams));
             preSetupNvlinkPeerParams.peerId        = peerId;
-            preSetupNvlinkPeerParams.peerLinkMask  = peerLinkMask;
+            NV_CHECK_OK_OR_ELSE(status, LEVEL_ERROR,
+                convertBitVectorToLinkMasks(&peerLinkMaskVec, NULL, 0,
+                                    &preSetupNvlinkPeerParams.peerLinkMask), return; );
             preSetupNvlinkPeerParams.bEgmPeer      = GPU_GET_KERNEL_BUS(pGpu)->p2p.bEgmPeer[peerId];
             preSetupNvlinkPeerParams.bNvswitchConn = knvlinkIsGpuConnectedToNvswitch(pGpu, pKernelNvlink);
 
@@ -314,7 +316,7 @@ knvlinkSetupPeerMapping_GP100
  * @param[in] pGpu           OBJGPU ptr
  * @param[in] pKernelNvlink  KernelNvlink ptr
  */
-NvU32
+NVLINK_BIT_VECTOR *
 knvlinkGetConnectedLinksMask_GP100
 (
     OBJGPU       *pGpu,
@@ -389,3 +391,16 @@ knvlinkCoreGetDevicePciInfo_GP100
     devInfo->pciInfo.function = 0;
 }
 #endif
+
+/*!
+ * @brief Get supported core link states for this device
+ */
+NvU32
+knvlinkGetSupportedCoreLinkStateMask_GP100
+(
+    OBJGPU *pGpu,
+    KernelNvlink *pKernelNvlink
+)
+{
+    return 0xFFFFFFFF;
+}

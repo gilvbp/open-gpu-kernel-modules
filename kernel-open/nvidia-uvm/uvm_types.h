@@ -1,5 +1,5 @@
 /*******************************************************************************
-    Copyright (c) 2013-2024 NVidia Corporation
+    Copyright (c) 2013-2025 NVidia Corporation
 
     Permission is hereby granted, free of charge, to any person obtaining a copy
     of this software and associated documentation files (the "Software"), to
@@ -33,18 +33,12 @@
 #include "nvtypes.h"
 #include "nvstatus.h"
 #include "nvCpuUuid.h"
+#include "nv_uvm_user_types.h"
 
 
 /*******************************************************************************
     UVM stream types
 *******************************************************************************/
-
-typedef enum
-{
-    UvmStreamTypeRegular = 0,
-    UvmStreamTypeAll = 1,
-    UvmStreamTypeNone = 2
-} UvmStreamType;
 
 #define UVM_STREAM_INVALID  ((UvmStream)0ULL)
 #define UVM_STREAM_ALL      ((UvmStream)2ULL)
@@ -65,100 +59,29 @@ typedef unsigned long long UvmStream;
 
 #define UVM_PROCESSOR_MASK_SIZE ((UVM_MAX_PROCESSORS + (sizeof(NvU64) * 8) - 1) / (sizeof(NvU64) * 8))
 
+// TODO: Remove after CUDA driver is updated to use
+// UVM_INIT_FLAGS_DISABLE_PAGEABLE_MIGRATIONS
 #define UVM_INIT_FLAGS_DISABLE_HMM                       ((NvU64)0x1)
-#define UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE        ((NvU64)0x2)
-#define UVM_INIT_FLAGS_MASK                              ((NvU64)0x3)
 
+#define UVM_INIT_FLAGS_DISABLE_PAGEABLE_MIGRATIONS       ((NvU64)0x1)
+#define UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE        ((NvU64)0x2)
+#define UVM_INIT_FLAGS_DISABLE_PAGEABLE_ACCESS           ((NvU64)0x4)
+#define UVM_INIT_FLAGS_MASK                              ((NvU64)0x7)
+
+// Although range groups are deprecated, the UvmEventMigrationInfo structure
+// still has a rangeGroupId field which will always report
+// UVM_RANGE_GROUP_ID_NONE.
+// It's not worth the effort to version the event structure just for this.
 #define UVM_RANGE_GROUP_ID_NONE        ((NvU64)0)
 
-//------------------------------------------------------------------------------
-// UVM GPU mapping types
+//-----------------------------------------------------------------------------
+// UVM Discard flags
 //
-// These types indicate the kinds of accesses allowed from a given GPU at the
-// specified virtual address range. There are 3 basic kinds of accesses: read,
-// write and atomics. Each type indicates what kinds of accesses are allowed.
-// Accesses of any disallowed kind are fatal. The "Default" type specifies that
-// the UVM driver should decide on the types of accesses allowed.
-//------------------------------------------------------------------------------
-typedef enum
-{
-    UvmGpuMappingTypeDefault = 0,
-    UvmGpuMappingTypeReadWriteAtomic = 1,
-    UvmGpuMappingTypeReadWrite = 2,
-    UvmGpuMappingTypeReadOnly = 3,
-    UvmGpuMappingTypeCount = 4
-} UvmGpuMappingType;
-
-//------------------------------------------------------------------------------
-// UVM GPU caching types
-//
-// These types indicate the cacheability of the specified virtual address range
-// from a given GPU. The "Default" type specifies that the UVM driver should
-// set caching on or off as required to follow the UVM coherence model. The
-// "ForceUncached" and "ForceCached" types will always turn caching off or on
-// respectively. These two types override the cacheability specified by the UVM
-// coherence model.
-//------------------------------------------------------------------------------
-typedef enum
-{
-    UvmGpuCachingTypeDefault = 0,
-    UvmGpuCachingTypeForceUncached = 1,
-    UvmGpuCachingTypeForceCached = 2,
-    UvmGpuCachingTypeCount = 3
-} UvmGpuCachingType;
-
-//------------------------------------------------------------------------------
-// UVM GPU format types
-//
-// These types indicate the memory format of the specified virtual address
-// range for a given GPU. The "Default" type specifies that the UVM driver will
-// detect the format based on the allocation and is mutually inclusive with
-// UvmGpuFormatElementBitsDefault.
-//------------------------------------------------------------------------------
-typedef enum {
-   UvmGpuFormatTypeDefault = 0,
-   UvmGpuFormatTypeBlockLinear = 1,
-   UvmGpuFormatTypeCount = 2
-} UvmGpuFormatType;
-
-//------------------------------------------------------------------------------
-// UVM GPU Element bits types
-//
-// These types indicate the element size of the specified virtual address range
-// for a given GPU. The "Default" type specifies that the UVM driver will
-// detect the element size based on the allocation and is mutually inclusive
-// with UvmGpuFormatTypeDefault. The element size is specified in bits:
-// UvmGpuFormatElementBits8 uses the 8-bits format.
-//------------------------------------------------------------------------------
-typedef enum {
-   UvmGpuFormatElementBitsDefault = 0,
-   UvmGpuFormatElementBits8 = 1,
-   UvmGpuFormatElementBits16 = 2,
-   // Cuda does not support 24-bit width
-   UvmGpuFormatElementBits32 = 4,
-   UvmGpuFormatElementBits64 = 5,
-   UvmGpuFormatElementBits128 = 6,
-   UvmGpuFormatElementBitsCount = 7
-} UvmGpuFormatElementBits;
-
-//------------------------------------------------------------------------------
-// UVM GPU Compression types
-//
-// These types indicate the compression type of the specified virtual address
-// range for a given GPU. The "Default" type specifies that the UVM driver will
-// detect the compression attributes based on the allocation. Any type other
-// than the default will override the compression behavior of the physical
-// allocation. UvmGpuCompressionTypeEnabledNoPlc will disable PLC but enables
-// generic compression. UvmGpuCompressionTypeEnabledNoPlc type is only supported
-// on Turing plus GPUs. Since UvmGpuCompressionTypeEnabledNoPlc type enables
-// generic compression, it can only be used when the compression attribute of
-// the underlying physical allocation is enabled.
-//------------------------------------------------------------------------------
-typedef enum {
-    UvmGpuCompressionTypeDefault = 0,
-    UvmGpuCompressionTypeEnabledNoPlc = 1,
-    UvmGpuCompressionTypeCount = 2
-} UvmGpuCompressionType;
+// These flags indicate the behavior of discard operations:
+// UVM_DISCARD_FLAGS_UNMAP: The discarded pages will be unmapped. This allows
+//      future writes to remove the discard status.
+//-----------------------------------------------------------------------------
+#define UVM_DISCARD_FLAGS_UNMAP ((NvU64)1)
 
 typedef struct
 {
@@ -173,7 +96,7 @@ typedef struct
 } UvmGpuMappingAttributes;
 
 // forward declaration of OS-dependent structure
-struct UvmGlobalState_tag;
+typedef struct UvmGlobalState_tag UvmGlobalState;
 
 // Platform specific parameters for UvmRegisterGpu*
 typedef union
@@ -249,8 +172,6 @@ typedef union
 //------------------------------------------------------------------------------
 //    Tools API types
 //------------------------------------------------------------------------------
-
-#define UVM_DEBUG_V1    0x00000001
 
 typedef NvUPtr UvmDebugSession;
 
@@ -337,10 +258,10 @@ typedef enum
 //------------------------------------------------------------------------------
 typedef struct
 {
-    NvU32           scope; //UVM_DEBUG_V1 (UvmCounterScope)
-    NvU32           name;  //UVM_DEBUG_V1 (UvmCounterName)
-    NvProcessorUuid gpuid; //UVM_DEBUG_V1
-    NvU32           state; //UVM_DEBUG_V1
+    NvU32           scope; // UvmCounterScope
+    NvU32           name;  // UvmCounterName
+    NvProcessorUuid gpuid;
+    NvU32           state;
 } UvmCounterConfig;
 
 #define UVM_COUNTER_CONFIG_STATE_DISABLE_REQUESTED  0
@@ -521,8 +442,6 @@ typedef enum
     UvmEventFatalReasonInternalError      = 5,
 
     // This value is reported when a fault is triggered in an invalid context
-    // Example: CPU fault on a managed allocation while a kernel is running on a
-    // pre-Pascal GPU
     UvmEventFatalReasonInvalidOperation   = 6,
     // ---- Add new values above this line
     UvmEventNumFatalReasons
@@ -691,7 +610,7 @@ typedef struct
                           // - Issuing a replay for replayable faults
                           // - Re-scheduling the channel for non-replayable
                           //   faults.
-    NvU8 clientType;      // Volta+ GPUs can fault on clients other than GR.
+    NvU8 clientType;      // Turing+ GPUs can fault on clients other than GR.
                           // UvmEventFaultClientTypeGpc indicates replayable
                           // fault, while UvmEventFaultClientTypeHub indicates
                           // non-replayable fault.
@@ -742,7 +661,7 @@ typedef struct
                           // - Issuing a replay for replayable faults
                           // - Re-scheduling the channel for non-replayable
                           //   faults.
-    NvU8 clientType;      // Volta+ GPUs can fault on clients other than GR.
+    NvU8 clientType;      // Turing+ GPUs can fault on clients other than GR.
                           // UvmEventFaultClientTypeGpc indicates replayable
                           // fault, while UvmEventFaultClientTypeHub indicates
                           // non-replayable fault.
@@ -1470,12 +1389,6 @@ typedef enum
 // An opaque queue handle is returned to the user when a queue is created.
 //------------------------------------------------------------------------------
 typedef NvUPtr UvmEventQueueHandle;
-
-typedef enum
-{
-    UvmDebugAccessTypeRead = 0,
-    UvmDebugAccessTypeWrite = 1,
-} UvmDebugAccessType;
 
 typedef struct UvmEventControlData_tag {
     // entries between get_ahead and get_behind are currently being read

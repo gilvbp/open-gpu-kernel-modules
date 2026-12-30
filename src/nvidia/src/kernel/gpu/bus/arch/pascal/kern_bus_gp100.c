@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2014-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2014-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -30,7 +30,6 @@
 #include "gpu/mem_mgr/fermi_dma.h"
 #include "kernel/gpu/nvlink/kernel_nvlink.h"
 #include "vgpu/vgpu_events.h"
-#include "platform/sli/sli.h"
 
 #include "published/pascal/gp100/dev_ram.h"
 
@@ -85,10 +84,8 @@ _kbusExecGspRmRpcForNvlink
     NvU32         paramSize
 )
 {
-    NvU32     gpuMaskRelease = 0;
-    NvU32     gpuMaskInitial = rmGpuLocksGetOwnedMask();
-    NvU32     gpuMask        = gpuMaskInitial | NVBIT(pGpu->gpuInstance);
-    NV_STATUS status         = NV_OK;
+    NvU32     gpuMask = NVBIT(pGpu->gpuInstance);
+    NV_STATUS status  = NV_OK;
 
     //
     // XXX Bug 1795328: Fix P2P path to acquire locks for the GPU
@@ -96,26 +93,27 @@ _kbusExecGspRmRpcForNvlink
     //  consistently held at this point in the call stack. This function
     //  requires exclusive access to RM/PMU data structures to update HSHUB,
     //  and therefore requires the GPU lock to be held at this point.
-    //  This check should be removed once the P2P paths have been updated to
+    //  This temporary acquisition should be removed once the P2P paths
     //  acquire the GPU locks consistently for all platforms.
     //
     if (IS_GSP_CLIENT(pGpu))
     {
-        if (!rmGpuGroupLockIsOwner(pGpu->gpuInstance, GPU_LOCK_GRP_MASK, &gpuMask))
+        // SAFE_LOCK_UPGRADE preserves held locks and returns only newly acquired locks.
+        status = rmGpuGroupLockAcquire(pGpu->gpuInstance,
+                                       GPU_LOCK_GRP_MASK,
+                                       GPU_LOCK_FLAGS_SAFE_LOCK_UPGRADE,
+                                       RM_LOCK_MODULES_NVLINK,
+                                       &gpuMask);
+        if (status != NV_OK)
         {
-            status = rmGpuGroupLockAcquire(pGpu->gpuInstance,
-                                           GPU_LOCK_GRP_MASK,
-                                           GPU_LOCK_FLAGS_SAFE_LOCK_UPGRADE,
-                                           RM_LOCK_MODULES_NVLINK,
-                                           &gpuMask);
-            if (status != NV_OK)
-            {
-                NV_PRINTF(LEVEL_ERROR, "Failed to acquire locks for gpumask 0x%x\n", gpuMask);
-                return status;
-            }
-
-            gpuMaskRelease = (gpuMask & (~gpuMaskInitial));
+            NV_PRINTF(LEVEL_ERROR, "Failed to acquire locks for gpumask 0x%x\n", gpuMask);
+            return status;
         }
+    }
+    else
+    {
+        // No locks were acquired by this call.
+        gpuMask = 0;
     }
 
     RM_API *pRmApi = GPU_GET_PHYSICAL_RMAPI(pGpu);
@@ -123,9 +121,9 @@ _kbusExecGspRmRpcForNvlink
                              pGpu->hInternalClient,
                              pGpu->hInternalSubdevice,
                              cmd, paramAddr, paramSize);
-    if (gpuMaskRelease)
+    if (gpuMask != 0)
     {
-        rmGpuGroupLockRelease(gpuMaskRelease, GPUS_LOCK_FLAGS_NONE);
+        rmGpuGroupLockRelease(gpuMask, GPUS_LOCK_FLAGS_NONE);
     }
 
     return status;
@@ -488,9 +486,20 @@ _kbusRemoveNvlinkPeerMapping
     //    reach 0 until both the peer ids are removed. In this case,
     //    busNvlinkMappingRefcountPerPeerId[peerId] == 0 check is required to
     //    remove the peer id from busNvlinkPeerNumberMask[peerGpuInst].
+    //    Similarly, when busNvlinkMappingRefcountPerGpu[peerGpuInst] does reach 0,
+    //    we must remove both/all peers from busNvlinkPeerNumberMask[peerGpuInst].
+    //    See bug 6088482 for more details of this sequence.
     //
-    if (pKernelBus0->p2p.busNvlinkMappingRefcountPerGpu[peerGpuInst] == 0 ||
-        pKernelBus0->p2p.busNvlinkMappingRefcountPerPeerId[peerId] == 0)
+
+    if (pKernelBus0->p2p.busNvlinkMappingRefcountPerGpu[peerGpuInst] == 0)
+    {
+        NV_PRINTF(LEVEL_INFO,
+                  "Removing all remaining peer mappings for GPU%u to GPU%u (0x%x)\n",
+                  gpuGetInstance(pGpu0), peerGpuInst, pKernelBus0->p2p.busNvlinkPeerNumberMask[peerGpuInst]);
+
+        pKernelBus0->p2p.busNvlinkPeerNumberMask[peerGpuInst] = 0;
+    }
+    else if (pKernelBus0->p2p.busNvlinkMappingRefcountPerPeerId[peerId] == 0)
     {
         NV_PRINTF(LEVEL_INFO,
                   "Removing mapping for GPU%u peer %u (GPU%u)\n",
@@ -589,7 +598,12 @@ _kbusRemoveNvlinkPeerMapping
                 return status;
             }
 
-            bBufferReady = ((knvlinkGetInitializedLinkMask(pGpu0, pKernelNvlink0) & knvlinkGetPeerLinkMask(pGpu0, pKernelNvlink0, peerId)) != 0) ? NV_TRUE : NV_FALSE;
+            {
+                NVLINK_BIT_VECTOR tempAndResult;
+                bitVectorAnd(&tempAndResult, knvlinkGetInitializedLinkMask(pGpu0, pKernelNvlink0),
+                             knvlinkGetPeerLinkMask(pGpu0, pKernelNvlink0, peerId));
+                bBufferReady = !bitVectorTestAllCleared(&tempAndResult) ? NV_TRUE : NV_FALSE;
+            }
             if (!pKernelNvlink0->getProperty(pKernelNvlink0, PDB_PROP_KNVLINK_CONFIG_REQUIRE_INITIALIZED_LINKS_CHECK) ||
                 !bBufferReady)
             {
@@ -816,6 +830,22 @@ kbusGetNvlinkP2PPeerId_GP100
     *nvlinkPeer = BUS_INVALID_PEER;
 
     //
+    // If running in forced-config use pre-determined
+    // PeerIDs from the static table
+    //
+    if (knvlinkIsForcedConfig(pGpu0, pKernelNvlink0) ||
+        knvlinkAreLinksRegistryOverriden(pGpu0, pKernelNvlink0))
+    {
+        *nvlinkPeer = kbusGetPeerIdFromTable_HAL(pGpu0, pKernelBus0,
+                                                 pGpu0->gpuInstance,
+                                                 pGpu1->gpuInstance);
+
+        if (*nvlinkPeer == BUS_INVALID_PEER)
+        {
+            return NV_ERR_INVALID_REQUEST;
+        }
+    }
+    //
     // Use the NVLINK-specific unique ID of the GPU (related to link ID) for
     // the peer ID. We expect that this will remain the same across multiple
     // runs, so the peer ID should be consistent.
@@ -825,50 +855,35 @@ kbusGetNvlinkP2PPeerId_GP100
     // no PCIe P2P will be used.
     //
     if ((pKernelNvlink0 != NULL) &&
-        (knvlinkGetPeersNvlinkMaskFromHshub(pGpu0, pKernelNvlink0) != 0))
+        (knvlinkGetNumLinksToPeer(pGpu0, pKernelNvlink0, pGpu1) != 0))
     {
-        if (knvlinkIsForcedConfig(pGpu0, pKernelNvlink0) ||
-            knvlinkAreLinksRegistryOverriden(pGpu0, pKernelNvlink0))
+        *nvlinkPeer = kbusGetPeerId_HAL(pGpu0, pKernelBus0, pGpu1);
+        if (*nvlinkPeer != BUS_INVALID_PEER)
         {
-            *nvlinkPeer = kbusGetPeerIdFromTable_HAL(pGpu0, pKernelBus0,
-                                                     pGpu0->gpuInstance,
-                                                     pGpu1->gpuInstance);
-
-            if (*nvlinkPeer == BUS_INVALID_PEER)
-            {
-                return NV_ERR_INVALID_REQUEST;
-            }
+            return NV_OK;
         }
-        else
+
+        // Reserve GPU0 peer IDs for NVLINK use
+        if (!pKernelBus0->p2p.bNvlinkPeerIdsReserved)
         {
-            *nvlinkPeer = kbusGetPeerId_HAL(pGpu0, pKernelBus0, pGpu1);
-            if (*nvlinkPeer != BUS_INVALID_PEER)
-            {
-                return NV_OK;
-            }
+            NvU32 idMask = knvlinkGetUniquePeerIdMask_HAL(pGpu0, pKernelNvlink0);
 
-            // Reserve GPU0 peer IDs for NVLINK use
-            if (!pKernelBus0->p2p.bNvlinkPeerIdsReserved)
+            //
+            // If NVLINK is topology is not forced, idMask will be non-zero
+            // if nvlinks are detected during topology discovery in core lib
+            //
+            if (idMask != 0)
             {
-                NvU32 idMask = knvlinkGetUniquePeerIdMask_HAL(pGpu0, pKernelNvlink0);
-
-                //
-                // If NVLINK is topology is not forced, idMask will be non-zero
-                // if nvlinks are detected during topology discovery in core lib
-                //
-                if (idMask != 0)
+                // Reserve GPU0 peer IDs for NVLINK use
+                status = kbusReserveP2PPeerIds_HAL(pGpu0, pKernelBus0, idMask);
+                if (status != NV_OK)
                 {
-                    // Reserve GPU0 peer IDs for NVLINK use
-                    status = kbusReserveP2PPeerIds_HAL(pGpu0, pKernelBus0, idMask);
-                    if (status != NV_OK)
-                    {
-                        return status;
-                    }
-                    pKernelBus0->p2p.bNvlinkPeerIdsReserved = NV_TRUE;
+                    return status;
                 }
+                pKernelBus0->p2p.bNvlinkPeerIdsReserved = NV_TRUE;
             }
-            *nvlinkPeer = knvlinkGetUniquePeerId_HAL(pGpu0, pKernelNvlink0, pGpu1);
         }
+        *nvlinkPeer = knvlinkGetUniquePeerId_HAL(pGpu0, pKernelNvlink0, pGpu1);
     }
 
     return status;
@@ -1076,15 +1091,14 @@ kbusInitInstBlk_GP100
                                sizeof(NvU32),
                                NV_FALSE,
                                pKernelBus->InstBlkAperture));
+		kbusFlush_HAL(pGpu, pKernelBus, BUS_FLUSH_VIDEO_MEMORY_VIA_PRAMIN_WINDOW);
     }
     else
     {
-        SLI_LOOP_START(SLI_LOOP_FLAGS_BC_ONLY)
-        pKernelBus = GPU_GET_KERNEL_BUS(pGpu);
         pMap = kbusMapRmAperture_HAL(pGpu, pInstBlkMemDesc);
         if (pMap == NULL)
         {
-            SLI_LOOP_RETURN(NV_ERR_INSUFFICIENT_RESOURCES);
+            return NV_ERR_INSUFFICIENT_RESOURCES;
         }
         kbusBar2InstBlkWrite_HAL(pGpu, pKernelBus, pMap, pPDB, vaLimit, bigPageSize);
         kbusUnmapRmAperture_HAL(pGpu, pInstBlkMemDesc, &pMap, NV_TRUE);
@@ -1097,8 +1111,6 @@ kbusInitInstBlk_GP100
             //
             kbusReleaseRmAperture_HAL(pGpu, pKernelBus, pInstBlkMemDesc);
         }
-        SLI_LOOP_END
-        pKernelBus = GPU_GET_KERNEL_BUS(pGpu);
     }
     return NV_OK;
 }

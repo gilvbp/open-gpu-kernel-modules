@@ -16,7 +16,7 @@
 
 
 #ifdef DEBUG
-char __nvoc_class_id_uniqueness_check__0x2271cc = 1;
+char __nvoc_class_id_uniqueness_check__2271cc = 1;
 #endif
 
 extern const struct NVOC_CLASS_DEF __nvoc_class_def_IntrService;
@@ -26,7 +26,7 @@ void __nvoc_init__IntrService(IntrService*);
 void __nvoc_init_funcTable_IntrService(IntrService*);
 NV_STATUS __nvoc_ctor_IntrService(IntrService*);
 void __nvoc_init_dataField_IntrService(IntrService*);
-void __nvoc_dtor_IntrService(IntrService*);
+void __nvoc_dtor_IntrService(Dynamic*);
 
 // Structures used within RTTI (run-time type information)
 extern const struct NVOC_CASTINFO __nvoc_castinfo__IntrService;
@@ -36,27 +36,27 @@ extern const struct NVOC_EXPORT_INFO __nvoc_export_info__IntrService;
 
 // Up-thunk(s) to bridge IntrService methods to ancestors (if any)
 
+// Class-specific details for IntrService
 // Not instantiable because it's not derived from class "Object"
 const struct NVOC_CLASS_DEF __nvoc_class_def_IntrService = 
 {
-    /*classInfo=*/ {
-        /*size=*/               sizeof(IntrService),
-        /*classId=*/            classId(IntrService),
-        /*providerId=*/         &__nvoc_rtti_provider,
+    .classInfo.size =               sizeof(IntrService),
+    .classInfo.classId =            classId(IntrService),
+    .classInfo.visibility =         NVOC_EVENT_VISIBILITY_NONEVENT,
+    .classInfo.providerId =         &__nvoc_rtti_provider,
 #if NV_PRINTF_STRINGS_ALLOWED
-        /*name=*/               "IntrService",
+    .classInfo.name =               "IntrService",
 #endif
-    },
-    /*objCreatefn=*/        (NVOC_DYNAMIC_OBJ_CREATE) NULL,
-    /*pCastInfo=*/          &__nvoc_castinfo__IntrService,
-    /*pExportInfo=*/        &__nvoc_export_info__IntrService
+    .objCreatefn =        NULL,
+    .pCastInfo =          &__nvoc_castinfo__IntrService,
+    .pExportInfo =        &__nvoc_export_info__IntrService
 };
 
 
 // Metadata with per-class RTTI and vtable
 static const struct NVOC_METADATA__IntrService __nvoc_metadata__IntrService = {
     .rtti.pClassDef = &__nvoc_class_def_IntrService,    // (intrserv) this
-    .rtti.dtor      = (NVOC_DYNAMIC_DTOR) &__nvoc_dtor_IntrService,
+    .rtti.dtor      = &__nvoc_dtor_IntrService,
     .rtti.offset    = 0,
 
     .vtable.__intrservRegisterIntrService__ = &intrservRegisterIntrService_IMPL,    // virtual
@@ -76,25 +76,32 @@ const struct NVOC_CASTINFO __nvoc_castinfo__IntrService = {
 
 const struct NVOC_EXPORT_INFO __nvoc_export_info__IntrService = 
 {
-    /*numEntries=*/     0,
-    /*pExportEntries=*/  0
+    .numEntries=     0,
+    .pExportEntries= 0
 };
 
-void __nvoc_dtor_IntrService(IntrService *pThis) {
-    PORT_UNREFERENCED_VARIABLE(pThis);
-}
 
+// Destruct IntrService object.
+void __nvoc_dtor_IntrService(Dynamic* pThis) {
+
+    IntrService *__nvoc_this = (IntrService *) pThis;
+    PORT_UNREFERENCED_VARIABLE(__nvoc_this);
+}
 void __nvoc_init_dataField_IntrService(IntrService *pThis) {
     PORT_UNREFERENCED_VARIABLE(pThis);
 }
 
+
+// Construct IntrService object.
 NV_STATUS __nvoc_ctor_IntrService(IntrService *pThis) {
     NV_STATUS status = NV_OK;
+
+    // Initialize data fields.
     __nvoc_init_dataField_IntrService(pThis);
     goto __nvoc_ctor_IntrService_exit; // Success
 
+    // Unwind on error.
 __nvoc_ctor_IntrService_exit:
-
     return status;
 }
 

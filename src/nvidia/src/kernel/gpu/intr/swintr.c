@@ -41,10 +41,6 @@ swintrRegisterIntrService_IMPL
     NvU32 engineIdx = MC_ENGINE_IDX_CPU_DOORBELL;
     NV_ASSERT(pRecords[engineIdx].pInterruptService == NULL);
     pRecords[engineIdx].pInterruptService = staticCast(pSwIntr, IntrService);
-
-    engineIdx = MC_ENGINE_IDX_PRIV_DOORBELL;
-    NV_ASSERT(pRecords[engineIdx].pInterruptService == NULL);
-    pRecords[engineIdx].pInterruptService = staticCast(pSwIntr, IntrService);
 }
 
 /**
@@ -75,14 +71,7 @@ swintrServiceInterrupt_IMPL
             //
             return 0;
         }
-        case MC_ENGINE_IDX_PRIV_DOORBELL:
-        {
-            MODS_ARCH_REPORT(NV_ARCH_EVENT_PRIV_DOORBELL, "%s", "processing PRIV doorbell interrupt\n");
 
-            // Then service all virtual interrupts that may be pending
-            intrServiceVirtual_HAL(pGpu, GPU_GET_INTR(pGpu));
-            return 0;
-        }
         default:
         {
             NV_ASSERT_FAILED("Invalid engineIdx");

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2020-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2020-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -23,6 +23,7 @@
 
 #define NVOC_KERNEL_CHANNEL_H_PRIVATE_ACCESS_ALLOWED
 
+
 #include "kernel/gpu/fifo/kernel_channel.h"
 
 #include "kernel/core/locks.h"
@@ -35,21 +36,25 @@
 #include "kernel/gpu/gr/kernel_graphics.h"
 #include "kernel/gpu/mem_mgr/context_dma.h"
 #include "kernel/gpu/mem_mgr/heap.h"
+#include "gpu/mem_mgr/phys_mem_allocator/phys_mem_allocator.h"
 #include "kernel/gpu/mem_mgr/mem_mgr.h"
+#include "kernel/mem_mgr/os_desc_mem.h"
 #include "kernel/gpu/mig_mgr/kernel_mig_manager.h"
 #include "kernel/gpu/rc/kernel_rc.h"
 #include "kernel/mem_mgr/ctx_buf_pool.h"
 #include "kernel/mem_mgr/gpu_vaspace.h"
-#include "kernel/rmapi/event.h"
+#include "kernel/rmapi/event_api.h"
 #include "kernel/rmapi/rmapi.h"
 #include "kernel/rmapi/rs_utils.h"
 #include "kernel/rmapi/mapping_list.h"
 #include "kernel/virtualization/hypervisor/hypervisor.h"
+#include "kernel/gpu/ce/kernel_ce.h"
 #include "gpu/bus/kern_bus.h"
 #include "gpu/mem_mgr/virt_mem_allocator.h"
 #include "gpu/timer/objtmr.h"
 #include "platform/sli/sli.h"
 
+#include "class/cla06f.h"   // NVA06F_DMA_SUBDEVICE_MASK
 #include "class/cl0090.h"   // KERNEL_GRAPHICS_CONTEXT
 #include "class/cl906fsw.h" // GF100_GPFIFO
 #include "class/cla06c.h"   // KEPLER_CHANNEL_GROUP_A
@@ -78,21 +83,17 @@
 #include "class/clca6fsw.h" // BLACKWELL_CHANNEL_GPFIFO_B
 
 #include "ctrl/ctrl906f.h"
-#include "ctrl/ctrlc46f.h"
-#include "ctrl/ctrlc86f.h"
 
-#include "ctrl/ctrlc96f.h"
-
-#include "ctrl/ctrlca6f.h"
-
-#include "Nvcm.h"
 #include "libraries/resserv/resserv.h"
 #include "libraries/resserv/rs_client.h"
 #include "libraries/resserv/rs_resource.h"
 #include "libraries/resserv/rs_server.h"
-#include "nvRmReg.h"
+#include "libraries/containers/eheap_old.h"
+#include "nvrm_registry.h"
 #include "nvstatuscodes.h"
 #include "vgpu/rpc.h"
+
+#include "gpu/gpu_user_shared_data.h"
 
 // Instmem static functions
 static NV_STATUS _kchannelAllocHalData(OBJGPU *pGpu, KernelChannel *pKernelChannel);
@@ -113,15 +114,6 @@ static NV_STATUS _kchannelSendChannelAllocRpc(
 
 static NV_STATUS _kchannelNotifyOfChid(OBJGPU *pGpu, KernelChannel *pKernelChannel, RsClient *pRsClient);
 static NV_STATUS _kchannelGetUserMemDesc(OBJGPU *pGpu, KernelChannel *pKernelChannel, PMEMORY_DESCRIPTOR *ppMemDesc);
-static void _kchannelUpdateFifoMapping(KernelChannel    *pKernelChannel,
-                                       OBJGPU           *pGpu,
-                                       NvBool            bKernel,
-                                       NvP64             cpuAddress,
-                                       NvP64             priv,
-                                       NvU64             cpuMapLength,
-                                       NvU32             flags,
-                                       NvHandle          hSubdevice,
-                                       RsCpuMapping     *pMapping);
 static NvNotification*
 _kchannelGetKeyRotationNotifier(KernelChannel *pKernelChannel);
 
@@ -150,7 +142,10 @@ kchannelConstruct_IMPL
     RmClient               *pRmClient        = NULL;
     RsResourceRef          *pResourceRef     = pCallContext->pResourceRef;
     RsResourceRef          *pKernelCtxShareRef = NULL;
+    RsResourceRef          *pErrorContextRef = NULL;
+    RsResourceRef          *pEccErrorContextRef = NULL;
     NV_STATUS               status;
+    NV_STATUS               notifierStatus;
     RM_API                 *pRmApi           = NULL;
     NvHandle                hClient          = pRsClient->hClient;
     NvHandle                hParent          = pResourceRef->pParentRef->hResource;
@@ -176,9 +171,22 @@ kchannelConstruct_IMPL
     NvBool                  bRpcAllocated    = NV_FALSE;
     NvBool                  bFullSriov       = IS_VIRTUAL_WITH_SRIOV(pGpu) && !gpuIsWarBug200577889SriovHeavyEnabled(pGpu);
     NvBool                  bAddedToGroup    = NV_FALSE;
+    NvBool                  bErrorContextDepAdded = NV_FALSE;
+    NvBool                  bEccErrorContextDepAdded = NV_FALSE;
     NvU32                   callingContextGfid;
     Device                 *pDevice;
     NvBool                  bUvmOwnedFlag;
+    NvU32                   subDeviceId      = pChannelGpfifoParams->subDeviceId;
+
+    // check that subdevice ID is within range and one-hot encoded
+    if (subDeviceId != 0)
+    {
+        NV_CHECK_OR_RETURN(LEVEL_ERROR,
+            ((subDeviceId & ~DRF_MASK(NVA06F_DMA_SUBDEVICE_MASK)) == 0) &&
+            (nvPopCount32(subDeviceId) == 1),
+            NV_ERR_INVALID_ARGUMENT);
+    }
+    pKernelChannel->subDeviceId = subDeviceId;
 
     if (rmapiLockIsOwner())
     {
@@ -198,11 +206,21 @@ kchannelConstruct_IMPL
     NV_ASSERT_OR_RETURN(FLD_TEST_DRF(OS04, _FLAGS, _CHANNEL_TYPE, _PHYSICAL, flags),
         NV_ERR_NOT_SUPPORTED);
 
+    // Block new channel creation in vGPU guest after host signaled reset required.
+    if (IS_VIRTUAL(pGpu) && pGpu->getProperty(pGpu, PDB_PROP_GPU_VGPU_RESET_REQUIRED))
+    {
+        NV_PRINTF(LEVEL_ERROR,
+                  "vGPU guest: GPU reset pending; blocking new channel creation.\n");
+        return NV_ERR_RESET_REQUIRED;
+    }
+
     pKernelChannel->refCount = 1;
     pKernelChannel->bIsContextBound = NV_FALSE;
     pKernelChannel->nextObjectClassID = 0;
     pKernelChannel->subctxId = 0;
     pKernelChannel->vaSpaceId = 0;
+    pKernelChannel->goldenCtxUpdateFlags = 0;
+
     pKernelChannel->bSkipCtxBufferAlloc = FLD_TEST_DRF(OS04, _FLAGS,
                                                        _SKIP_CTXBUFFER_ALLOC, _TRUE, flags);
     pKernelChannel->cid = portAtomicIncrementU32(&pSys->currentChannelUniqueId);
@@ -283,7 +301,7 @@ kchannelConstruct_IMPL
             pKernelChannel->privilegeLevel = NV_KERNELCHANNEL_ALLOC_INTERNALFLAGS_PRIVILEGE_KERNEL;
             pChannelGpfifoParams->flags = FLD_SET_DRF(OS04, _FLAGS, _PRIVILEGED_CHANNEL, _TRUE, pChannelGpfifoParams->flags);
         }
-        else if (rmclientIsAdmin(pRmClient, privLevel) || hypervisorCheckForObjectAccess(hClient))
+        else if (rmclientIsAdmin(pRmClient, privLevel) || hypervisorCheckForObjectAccess(pRmClient))
         {
             pKernelChannel->privilegeLevel = NV_KERNELCHANNEL_ALLOC_INTERNALFLAGS_PRIVILEGE_ADMIN;
             pChannelGpfifoParams->flags = FLD_SET_DRF(OS04, _FLAGS, _PRIVILEGED_CHANNEL, _TRUE, pChannelGpfifoParams->flags);
@@ -322,7 +340,8 @@ kchannelConstruct_IMPL
     // this allocation should be allowed or not. CPU RM can and should properly
     // check this.
     //
-    if (IS_MIG_ENABLED(pGpu) && !RMCFG_FEATURE_PLATFORM_GSP && !bMIGInUse)
+    if (IS_MIG_ENABLED(pGpu) && !RMCFG_FEATURE_PLATFORM_GSP
+        && !bMIGInUse && !pGpu->pGpuArch->bGpuArchIsZeroFb)
     {
         NvBool bTopLevelScrubberEnabled = NV_FALSE;
         NvBool bTopLevelScrubberConstructed = NV_FALSE;
@@ -332,7 +351,7 @@ kchannelConstruct_IMPL
         {
             Heap *pHeap = GPU_GET_HEAP(pGpu);
             NvU32 pmaConfigs = PMA_QUERY_SCRUB_ENABLED | PMA_QUERY_SCRUB_VALID;
-            NV_ASSERT_OK(pmaQueryConfigs(&pHeap->pmaObject, &pmaConfigs));
+            NV_ASSERT_OK(pmaQueryConfigs(pHeap->pPmaObject, &pmaConfigs));
             bTopLevelScrubberEnabled = (pmaConfigs & PMA_QUERY_SCRUB_ENABLED) != 0x0;
             bTopLevelScrubberConstructed = (pmaConfigs & PMA_QUERY_SCRUB_VALID) != 0x0;
         }
@@ -381,6 +400,7 @@ kchannelConstruct_IMPL
         // in mirroring this allocation in the host, as the channel is
         // already mirrored.
         //
+
         NV_ASSERT_OK_OR_GOTO(status,
             pRmApi->AllocWithSecInfo(pRmApi,
                                      hClient,
@@ -430,8 +450,10 @@ kchannelConstruct_IMPL
             status = NV_ERR_INVALID_ARGUMENT;
             NV_ASSERT_OR_GOTO(status == NV_OK, cleanup);
         }
+
     }
     pKernelChannel->pKernelChannelGroupApi = pKernelChannelGroupApi;
+    pKernelChannel->pKernelChannelGroup    = pKernelChannelGroup;
 
     NV_ASSERT_OR_RETURN(pKernelChannelGroupApi != NULL, NV_ERR_INVALID_STATE);
     NV_ASSERT_OR_RETURN(pKernelChannelGroup != NULL, NV_ERR_INVALID_STATE);
@@ -526,13 +548,28 @@ kchannelConstruct_IMPL
     }
     else if (!(RMCFG_FEATURE_PLATFORM_GSP && !pKernelChannel->bGspOwned))
     {
-        NV_ASSERT_OK(kchannelGetNotifierInfo(pGpu, pDevice,
+        notifierStatus = kchannelGetNotifierInfo(pGpu, pDevice,
             pKernelChannel->hErrorContext,
             &pKernelChannel->pErrContextMemDesc,
             &pKernelChannel->errorContextType,
-            &pKernelChannel->errorContextOffset));
-        NV_ASSERT(pKernelChannel->errorContextType !=
-                  ERROR_NOTIFIER_TYPE_NONE);
+            &pErrorContextRef,
+            &pKernelChannel->errorContextOffset);
+        // vGPU notifier handles can refer to guest-only objects.
+        NV_CHECK_TRUE_OR_GOTO(status, LEVEL_ERROR,
+            notifierStatus != NV_ERR_INSUFFICIENT_PERMISSIONS, notifierStatus, cleanup);
+        NV_ASSERT_OK(notifierStatus);
+        if (notifierStatus == NV_OK)
+        {
+            if (pErrorContextRef != NULL)
+            {
+                NV_ASSERT_OK_OR_GOTO(status,
+                                     refAddDependant(pErrorContextRef, pResourceRef),
+                                     cleanup);
+                bErrorContextDepAdded = NV_TRUE;
+            }
+            NV_ASSERT(pKernelChannel->errorContextType !=
+                      ERROR_NOTIFIER_TYPE_NONE);
+        }
     }
     if (pKernelChannel->hEccErrorContext == NV01_NULL_OBJECT)
     {
@@ -540,13 +577,28 @@ kchannelConstruct_IMPL
     }
     else if (!(RMCFG_FEATURE_PLATFORM_GSP && !pKernelChannel->bGspOwned))
     {
-        NV_ASSERT_OK(kchannelGetNotifierInfo(pGpu, pDevice,
+        notifierStatus = kchannelGetNotifierInfo(pGpu, pDevice,
             pKernelChannel->hEccErrorContext,
             &pKernelChannel->pEccErrContextMemDesc,
             &pKernelChannel->eccErrorContextType,
-            &pKernelChannel->eccErrorContextOffset));
-        NV_ASSERT(pKernelChannel->eccErrorContextType !=
-                  ERROR_NOTIFIER_TYPE_NONE);
+            &pEccErrorContextRef,
+            &pKernelChannel->eccErrorContextOffset);
+        NV_CHECK_TRUE_OR_GOTO(status, LEVEL_ERROR,
+            notifierStatus != NV_ERR_INSUFFICIENT_PERMISSIONS, notifierStatus, cleanup);
+        NV_ASSERT_OK(notifierStatus);
+        if (notifierStatus == NV_OK)
+        {
+            if ((pEccErrorContextRef != NULL) &&
+                (pEccErrorContextRef != pErrorContextRef))
+            {
+                NV_ASSERT_OK_OR_GOTO(status,
+                                     refAddDependant(pEccErrorContextRef, pResourceRef),
+                                     cleanup);
+                bEccErrorContextDepAdded = NV_TRUE;
+            }
+            NV_ASSERT(pKernelChannel->eccErrorContextType !=
+                      ERROR_NOTIFIER_TYPE_NONE);
+        }
     }
 
     if (IS_GSP_CLIENT(pGpu) || bFullSriov)
@@ -754,52 +806,68 @@ kchannelConstruct_IMPL
 
     pKernelChannel->bCCSecureChannel = FLD_TEST_DRF(OS04, _FLAGS, _CC_SECURE, _TRUE, flags);
     pKernelChannel->bUseScrubKey = FLD_TEST_DRF(OS04, _FLAGS, _CHANNEL_SKIP_SCRUBBER, _TRUE, pChannelGpfifoParams->flags);
-    if (pKernelChannel->bCCSecureChannel)
     {
-        ConfidentialCompute* pConfCompute = GPU_GET_CONF_COMPUTE(pGpu);
+        ConfidentialCompute *pConfCompute = GPU_GET_CONF_COMPUTE(pGpu);
+        NvBool bReadyCheckNeeded = pKernelChannel->bCCSecureChannel;
+        bReadyCheckNeeded = pKernelChannel->bCCSecureChannel || gpuIsTdispFeatureEnabled(pGpu);
+        // Gate on the VR-BM licensing bit.
+        bReadyCheckNeeded = bReadyCheckNeeded ||
+                            ((pConfCompute != NULL) && gpuIsSelfHosted(pGpu) &&
+                             gpuIsBmLicenseEnabledInHw_HAL(pGpu));
 
-        // return early if gpu is not ready to accept work
-        if ((pConfCompute != NULL) && kchannelCheckIsUserMode(pKernelChannel)
-            && !confComputeAcceptClientRequest(pGpu, pConfCompute))
+        // For CC/TDISP/VR-BM, Block channel creation until GPU ready state is SET.
+        if (bReadyCheckNeeded && (pConfCompute != NULL) && kchannelCheckIsUserMode(pKernelChannel)
+                && !confComputeAcceptClientRequest(pGpu, pConfCompute))
         {
-            return NV_ERR_NOT_READY;
+            status = NV_ERR_NOT_READY;
+            goto cleanup;
         }
-
-        if ((pConfCompute != NULL) && pConfCompute->getProperty(pConfCompute, PDB_PROP_CONFCOMPUTE_KEY_ROTATION_SUPPORTED))
+        if (pKernelChannel->bCCSecureChannel)
         {
-            KEY_ROTATION_STATUS state;
-            NvU32 h2dKey;
-            NV_ASSERT_OK_OR_GOTO(status,
-                                 confComputeGetKeyPairByChannel(pGpu, pConfCompute, pKernelChannel, &h2dKey, NULL),
-                                 cleanup);
-            NV_ASSERT_OK_OR_GOTO(status,
-                                 confComputeGetKeyRotationStatus(pConfCompute, h2dKey, &state),
-                                 cleanup);
-            if (state != KEY_ROTATION_STATUS_IDLE)
+            if ((pConfCompute != NULL) && pConfCompute->getProperty(pConfCompute, PDB_PROP_CONFCOMPUTE_KEY_ROTATION_SUPPORTED))
             {
-                status = NV_ERR_KEY_ROTATION_IN_PROGRESS;
-                goto cleanup;
+                KEY_ROTATION_STATUS state;
+                NvU32 h2dKey;
+                NV_ASSERT_OK_OR_GOTO(status,
+                                     confComputeGetKeyPairByChannel(pGpu, pConfCompute, pKernelChannel, &h2dKey, NULL),
+                                     cleanup);
+                NV_ASSERT_OK_OR_GOTO(status,
+                                     confComputeGetKeyRotationStatus(pConfCompute, h2dKey, &state),
+                                     cleanup);
+                if (state != KEY_ROTATION_STATUS_IDLE)
+                {
+                    status = NV_ERR_KEY_ROTATION_IN_PROGRESS;
+                    goto cleanup;
+                }
             }
+
+            //
+            // Retrieve IV from keystore as it needs to be transmitted to GPU.
+            // On Hopper this will also retrieve the key and IV mask.
+            // On Blackwell and later the key and IV mask are retrieved after a successful control
+            // call to GSP-RM to ensure that the keystore and keymanager keyseeds stay in sync.
+            //
+            NV_ASSERT_OK_OR_GOTO(status,
+                                 confComputeKeyStoreRetrieveViaChannel_HAL(pConfCompute, pKernelChannel, ROTATE_IV_ALL_VALID,
+                                                                           CHANNEL_IV_OPERATION_INCLUDE_ONLY,
+                                                                           &pKernelChannel->clientKmb),
+                                 cleanup);
+
+            portMemCopy(pChannelGpfifoParams->encryptIv,
+                        sizeof(pChannelGpfifoParams->encryptIv),
+                        pKernelChannel->clientKmb.encryptBundle.iv,
+                        sizeof(pKernelChannel->clientKmb.encryptBundle.iv));
+
+            portMemCopy(pChannelGpfifoParams->decryptIv,
+                        sizeof(pChannelGpfifoParams->decryptIv),
+                        pKernelChannel->clientKmb.decryptBundle.iv,
+                        sizeof(pKernelChannel->clientKmb.decryptBundle.iv));
+
+            portMemCopy(pChannelGpfifoParams->hmacNonce,
+                        sizeof(pChannelGpfifoParams->hmacNonce),
+                        pKernelChannel->clientKmb.hmacBundle.nonce,
+                        sizeof(pKernelChannel->clientKmb.hmacBundle.nonce));
         }
-        status = kchannelDeriveAndRetrieveKmb_HAL(pGpu, pKernelChannel, ROTATE_IV_ALL_VALID,
-                                                  NV_TRUE, &pKernelChannel->clientKmb);
-        NV_ASSERT_OR_GOTO(status == NV_OK, cleanup);
-
-        portMemCopy(pChannelGpfifoParams->encryptIv,
-                    sizeof(pChannelGpfifoParams->encryptIv),
-                    pKernelChannel->clientKmb.encryptBundle.iv,
-                    sizeof(pKernelChannel->clientKmb.encryptBundle.iv));
-
-        portMemCopy(pChannelGpfifoParams->decryptIv,
-                    sizeof(pChannelGpfifoParams->decryptIv),
-                    pKernelChannel->clientKmb.decryptBundle.iv,
-                    sizeof(pKernelChannel->clientKmb.decryptBundle.iv));
-
-        portMemCopy(pChannelGpfifoParams->hmacNonce,
-                    sizeof(pChannelGpfifoParams->hmacNonce),
-                    pKernelChannel->clientKmb.hmacBundle.nonce,
-                    sizeof(pKernelChannel->clientKmb.hmacBundle.nonce));
-
     }
 
     // Set TLS state and BAR0 window if we are working with Gr
@@ -941,8 +1009,18 @@ kchannelConstruct_IMPL
         bRpcAllocated = NV_TRUE;
     }
 
+    if (pKernelChannel->bCCSecureChannel)
+    {
+        ConfidentialCompute *pConfCompute = GPU_GET_CONF_COMPUTE(pGpu);
+
+        NV_ASSERT_OK_OR_GOTO(status,
+                             confComputeKeyStoreDeriveViaChannel_HAL(pConfCompute, pKernelChannel,
+                                                                     ROTATE_IV_ALL_VALID),
+                             cleanup);
+    }
+
     if (kfifoIsPerRunlistChramEnabled(pKernelFifo) ||
-        (gpuIsCCorApmFeatureEnabled(pGpu) || bMIGInUse))
+        (gpuIsCCFeatureEnabled(pGpu) || bMIGInUse))
     {
         SLI_LOOP_START(SLI_LOOP_FLAGS_BC_ONLY | SLI_LOOP_FLAGS_IGNORE_REENTRANCY)
         {
@@ -1020,6 +1098,7 @@ kchannelConstruct_IMPL
     // Cache the hVASpace for this channel in the KernelChannel object
     pKernelChannel->hVASpace = pKernelChannel->pKernelCtxShareApi->hVASpace;
 
+    NvBool bCheckKeyRotation = NV_FALSE;
     ConfidentialCompute *pConfCompute = GPU_GET_CONF_COMPUTE(pGpu);
     if ((pConfCompute != NULL) &&
         (pConfCompute->getProperty(pConfCompute, PDB_PROP_CONFCOMPUTE_CC_FEATURE_ENABLED)) &&
@@ -1027,16 +1106,28 @@ kchannelConstruct_IMPL
         (pKernelChannel->bCCSecureChannel))
     {
         // Create persistent mapping to key rotation notifier
-        NV_ASSERT_OK_OR_GOTO(
-            status,
-            kchannelSetKeyRotationNotifier_HAL(pGpu, pKernelChannel, NV_TRUE),
-            cleanup);
+        NV_ASSERT_OK_OR_GOTO(status,
+                             confComputeRotationNotifHandler_HAL(pGpu, pConfCompute, pRmApi,
+                                                                 hClient, pKernelChannel,
+                                                                 &bCheckKeyRotation, NV_TRUE),
+                             cleanup);
+
     }
 
 cleanup:
     if (bLockAcquired)
-        rmDeviceGpuLocksRelease(pGpu, GPUS_LOCK_FLAGS_NONE, NULL);
+    {
+        if ((status == NV_OK) &&
+            ((pKernelChannel->privilegeLevel == NV_KERNELCHANNEL_ALLOC_INTERNALFLAGS_PRIVILEGE_ADMIN) ||
+                (pKernelChannel->privilegeLevel == NV_KERNELCHANNEL_ALLOC_INTERNALFLAGS_PRIVILEGE_USER)))
+        {
+            pGpu->numUserKernelChannel++;
+            if (pGpu->numUserKernelChannel == 1)
+                gpuRusdRequestPermanentDataPoll(pGpu);
+        }
 
+        rmDeviceGpuLocksRelease(pGpu, GPUS_LOCK_FLAGS_NONE, NULL);
+    }
     // These fields are only needed internally; clear them here
     pChannelGpfifoParams->hPhysChannelGroup = 0;
     pChannelGpfifoParams->internalFlags = 0;
@@ -1054,6 +1145,14 @@ cleanup:
     if (status != NV_OK)
     {
         // Remove any dependencies we may have added; we don't want our destructor called when freeing anything below
+        if (bEccErrorContextDepAdded)
+        {
+            refRemoveDependant(pEccErrorContextRef, pResourceRef);
+        }
+        if (bErrorContextDepAdded)
+        {
+            refRemoveDependant(pErrorContextRef, pResourceRef);
+        }
         if (pKernelGraphicsContext != NULL)
         {
             refRemoveDependant(RES_GET_REF(pKernelGraphicsContext), pResourceRef);
@@ -1126,6 +1225,9 @@ kchannelDestruct_IMPL
     OBJGPU                      *pGpu   = GPU_RES_GET_GPU(pKernelChannel);
     NV_STATUS                    status = NV_OK;
     KernelChannelGroup          *pKernelChannelGroup = NULL;
+    KernelFifo *pKernelFifo = GPU_GET_KERNEL_FIFO(pGpu);
+
+    NV_ASSERT(pKernelFifo != NULL);
 
     NV_ASSERT(pKernelChannel->pKernelChannelGroupApi != NULL);
     pKernelChannelGroup = pKernelChannel->pKernelChannelGroupApi->pKernelChannelGroup;
@@ -1148,29 +1250,26 @@ kchannelDestruct_IMPL
         return;
     }
 
+    if ((pKernelChannel->privilegeLevel == NV_KERNELCHANNEL_ALLOC_INTERNALFLAGS_PRIVILEGE_ADMIN) ||
+        (pKernelChannel->privilegeLevel == NV_KERNELCHANNEL_ALLOC_INTERNALFLAGS_PRIVILEGE_USER))
+    {
+        NV_ASSERT_OR_GOTO(pGpu->numUserKernelChannel > 0, skipChannelCounterDecrement);
+        pGpu->numUserKernelChannel--;
+        if (pGpu->numUserKernelChannel == 0)
+            gpuRusdRequestPermanentDataPoll(pGpu);
+
+skipChannelCounterDecrement:;
+    }
+
     ConfidentialCompute *pConfCompute = GPU_GET_CONF_COMPUTE(pGpu);
     NvBool bCheckKeyRotation = NV_FALSE;
-    NvU32 h2dKey, d2hKey;
     if ((pConfCompute != NULL) &&
         (pConfCompute->getProperty(pConfCompute, PDB_PROP_CONFCOMPUTE_CC_FEATURE_ENABLED)) &&
         (pConfCompute->getProperty(pConfCompute, PDB_PROP_CONFCOMPUTE_KEY_ROTATION_SUPPORTED)) &&
         (pKernelChannel->bCCSecureChannel))
     {
-        NV_ASSERT_OK(confComputeUpdateFreedChannelStats(pGpu, pConfCompute, pKernelChannel));
-
-        // check if we need to trigger key rotation after freeing this channel
-        KEY_ROTATION_STATUS state;
-        NV_ASSERT_OK(confComputeGetKeyPairByChannel(pGpu, pConfCompute, pKernelChannel, &h2dKey, &d2hKey));
-        NV_ASSERT_OK(confComputeGetKeyRotationStatus(pConfCompute, h2dKey, &state));
-        if ((state == KEY_ROTATION_STATUS_PENDING) ||
-            (state == KEY_ROTATION_STATUS_PENDING_TIMER_SUSPENDED))
-        {
-            bCheckKeyRotation = NV_TRUE;
-        }
-
-        NV_ASSERT_OK(kchannelSetEncryptionStatsBuffer_HAL(pGpu, pKernelChannel, NULL, NV_FALSE));
-        pRmApi->Free(pRmApi, hClient, pKernelChannel->hEncryptStatsBuf);
-        NV_ASSERT_OK(kchannelSetKeyRotationNotifier_HAL(pGpu, pKernelChannel, NV_FALSE));
+        NV_ASSERT_OK(confComputeRotationNotifHandler_HAL(pGpu, pConfCompute, pRmApi, hClient, pKernelChannel,
+                                            &bCheckKeyRotation, NV_FALSE));
     }
 
     if (RMCFG_FEATURE_PLATFORM_GSP && !pKernelChannel->bGspOwned)
@@ -1215,6 +1314,12 @@ kchannelDestruct_IMPL
         }
     }
 
+    INST_BLOCK_DESC instblk;
+    if (kchannelGetInstBlkDesc(pKernelChannel, &instblk) == NV_OK)
+    {
+        krcMmuExceptionCacheDelete(GPU_GET_KERNEL_RC(pGpu), &instblk);
+    }
+
     _kchannelFreeHalData(pGpu, pKernelChannel);
 
     NV_ASSERT(pKernelChannel->pKernelChannelGroupApi != NULL);
@@ -1242,7 +1347,6 @@ kchannelDestruct_IMPL
     }
 
     kchannelFreeHwID_HAL(pGpu, pKernelChannel);
-    kchannelFreeMmuExceptionInfo(pKernelChannel);
 
     NV_ASSERT(pKernelChannel->refCount == 1);
 
@@ -1253,127 +1357,10 @@ kchannelDestruct_IMPL
         // we wait until this channel's SW state is cleared out before triggerring key rotation
         // so that the key rotation code doesn't try to notify this channel or check its idle state.
         //
+        NvU32 h2dKey, d2hKey;
+        NV_ASSERT_OK(confComputeGetKeyPairByChannel(pGpu, pConfCompute, pKernelChannel, &h2dKey, &d2hKey));
         NV_ASSERT_OK(confComputeCheckAndPerformKeyRotation(pGpu, pConfCompute, h2dKey, d2hKey));
     }
-}
-
-NV_STATUS
-kchannelMap_IMPL
-(
-    KernelChannel     *pKernelChannel,
-    CALL_CONTEXT      *pCallContext,
-    RS_CPU_MAP_PARAMS *pParams,
-    RsCpuMapping      *pCpuMapping
-)
-{
-    OBJGPU *pGpu;
-    NV_STATUS rmStatus;
-    RsClient *pRsClient = pCallContext->pClient;
-    RmClient *pRmClient = dynamicCast(pRsClient, RmClient);
-    GpuResource *pGpuResource;
-
-    NV_ASSERT_OR_RETURN(!pKernelChannel->bClientAllocatedUserD, NV_ERR_INVALID_REQUEST);
-
-    rmStatus = gpuresGetByDeviceOrSubdeviceHandle(pRsClient,
-                                                  pCpuMapping->pContextRef->hResource,
-                                                  &pGpuResource);
-    if (rmStatus != NV_OK)
-        return rmStatus;
-
-    pGpu = GPU_RES_GET_GPU(pGpuResource);
-    GPU_RES_SET_THREAD_BC_STATE(pGpuResource);
-
-    // If the flags are fifo default then offset/length passed in
-    if (DRF_VAL(OS33, _FLAGS, _FIFO_MAPPING, pCpuMapping->flags) == NVOS33_FLAGS_FIFO_MAPPING_DEFAULT)
-    {
-        // Validate the offset and limit passed in.
-        if (pCpuMapping->offset >= pKernelChannel->userdLength)
-            return NV_ERR_INVALID_BASE;
-        if (pCpuMapping->length == 0)
-            return NV_ERR_INVALID_LIMIT;
-        if (pCpuMapping->offset + pCpuMapping->length > pKernelChannel->userdLength)
-            return NV_ERR_INVALID_LIMIT;
-    }
-    else
-    {
-        pCpuMapping->offset = 0x0;
-        pCpuMapping->length = pKernelChannel->userdLength;
-    }
-
-    rmStatus = kchannelMapUserD(pGpu, pKernelChannel,
-                                rmclientGetCachedPrivilege(pRmClient),
-                                pCpuMapping->offset,
-                                pCpuMapping->pPrivate->protect,
-                                &pCpuMapping->pLinearAddress,
-                                &(pCpuMapping->pPrivate->pPriv));
-
-    if (rmStatus != NV_OK)
-        return rmStatus;
-
-    // Save off the mapping
-    _kchannelUpdateFifoMapping(pKernelChannel,
-                               pGpu,
-                               (pRsClient->type == CLIENT_TYPE_KERNEL),
-                               pCpuMapping->pLinearAddress,
-                               pCpuMapping->pPrivate->pPriv,
-                               pCpuMapping->length,
-                               pCpuMapping->flags,
-                               pCpuMapping->pContextRef->hResource,
-                               pCpuMapping);
-
-    return NV_OK;
-}
-
-NV_STATUS
-kchannelUnmap_IMPL
-(
-    KernelChannel *pKernelChannel,
-    CALL_CONTEXT  *pCallContext,
-    RsCpuMapping  *pCpuMapping
-)
-{
-    OBJGPU   *pGpu;
-    RsClient *pRsClient = pCallContext->pClient;
-    RmClient *pRmClient = dynamicCast(pRsClient, RmClient);
-
-    if (pKernelChannel->bClientAllocatedUserD)
-    {
-        DBG_BREAKPOINT();
-        return NV_ERR_INVALID_REQUEST;
-    }
-
-    pGpu = pCpuMapping->pPrivate->pGpu;
-
-    kchannelUnmapUserD(pGpu,
-                       pKernelChannel,
-                       rmclientGetCachedPrivilege(pRmClient),
-                       &pCpuMapping->pLinearAddress,
-                       &pCpuMapping->pPrivate->pPriv);
-
-    return NV_OK;
-}
-
-NV_STATUS
-kchannelGetMapAddrSpace_IMPL
-(
-    KernelChannel    *pKernelChannel,
-    CALL_CONTEXT     *pCallContext,
-    NvU32             mapFlags,
-    NV_ADDRESS_SPACE *pAddrSpace
-)
-{
-    OBJGPU *pGpu = GPU_RES_GET_GPU(pKernelChannel);
-    KernelFifo *pKernelFifo = GPU_GET_KERNEL_FIFO(pGpu);
-    NvU32 userdAperture;
-    NvU32 userdAttribute;
-
-    NV_ASSERT_OK_OR_RETURN(kfifoGetUserdLocation_HAL(pKernelFifo,
-                                                     &userdAperture,
-                                                     &userdAttribute));
-    if (pAddrSpace)
-        *pAddrSpace = userdAperture;
-
-    return NV_OK;
 }
 
 NV_STATUS
@@ -1482,7 +1469,7 @@ CliGetKernelChannelWithDevice
 
     *ppKernelChannel = NULL;
 
-    NV_ASSERT_OK_OR_RETURN(clientGetResourceRef(pClient, hKernelChannel, &pResourceRef));
+    NV_CHECK_OK_OR_RETURN(LEVEL_ERROR, clientGetResourceRef(pClient, hKernelChannel, &pResourceRef));
 
     pKernelChannel = dynamicCast(pResourceRef->pResource, KernelChannel);
     NV_CHECK_OR_RETURN(LEVEL_INFO, pKernelChannel != NULL, NV_ERR_OBJECT_NOT_FOUND);
@@ -1741,15 +1728,17 @@ kchannelNotifyRc_IMPL
 
     if (IS_GFID_VF(kchannelGetGfid(pKernelChannel)))
     {
-        NV_PRINTF(LEVEL_INFO, "Notification for channel 0x%x stop is already performed on guest-RM\n",
-                  kchannelGetDebugTag(pKernelChannel));
+        NV_PRINTF(LEVEL_INFO,
+            "Notification for " FMT_CHANNEL_DEBUG_TAG " stop is already performed on guest-RM\n",
+            kchannelGetDebugTag(pKernelChannel));
         return NV_OK;
     }
 
     if (pKernelChannel->hErrorContext == NV01_NULL_OBJECT &&
         pKernelChannel->hEccErrorContext == NV01_NULL_OBJECT)
     {
-        NV_PRINTF(LEVEL_WARNING, "Channel 0x%x has no notifier set\n",
+        NV_PRINTF(LEVEL_WARNING,
+                  FMT_CHANNEL_DEBUG_TAG " has no notifier set\n",
                   kchannelGetDebugTag(pKernelChannel));
         return NV_OK;
     }
@@ -1766,8 +1755,9 @@ kchannelNotifyRc_IMPL
     if (rmStatus != NV_OK)
     {
         NV_PRINTF(LEVEL_ERROR,
-            "Failed to set error notifier for channel 0x%x with error 0x%x.\n",
-            kchannelGetDebugTag(pKernelChannel), rmStatus);
+            "Failed to set error notifier for " FMT_CHANNEL_DEBUG_TAG " with error 0x%x.\n",
+            kchannelGetDebugTag(pKernelChannel),
+            rmStatus);
     }
     return rmStatus;
 }
@@ -1803,15 +1793,19 @@ void kchannelNotifyEvent_IMPL
     pEventNotification = inotifyGetNotificationList(staticCast(pKernelChannel, INotifier));
     if (pEventNotification != NULL)
     {
-        NV_PRINTF(LEVEL_INFO, "Posting event on channel = 0x%x with info16 = 0x%x\n",
-           kchannelGetDebugTag(pKernelChannel), (NvU32)info16);
+        NV_PRINTF(LEVEL_INFO,
+            "Posting event on " FMT_CHANNEL_DEBUG_TAG " with info16 = 0x%x\n",
+            kchannelGetDebugTag(pKernelChannel),
+            (NvU32)info16);
         // ping any events on the list of type notifyIndex
         osEventNotificationWithInfo(pGpu, pEventNotification, notifyIndex, info32, info16,
                                     pNotifyParams, notifyParamsSize);
     }
     else
     {
-        NV_PRINTF(LEVEL_INFO, "No event on channel = 0x%x\n", kchannelGetDebugTag(pKernelChannel));
+        NV_PRINTF(LEVEL_INFO,
+                  "No event on " FMT_CHANNEL_DEBUG_TAG "\n",
+                  kchannelGetDebugTag(pKernelChannel));
     }
 
     return;
@@ -1850,7 +1844,7 @@ NV_STATUS kchannelUpdateNotifierMem_IMPL
         return NV_OK;
 
     addressSpace = memdescGetAddressSpace(pNotifierMemDesc);
-    if (RMCFG_FEATURE_PLATFORM_GSP)
+    if (RMCFG_FEATURE_PLATFORM_GSP && !pGpu->pGpuArch->bGpuArchIsZeroFb)
         NV_ASSERT_OR_RETURN(addressSpace == ADDR_FBMEM, NV_ERR_INVALID_STATE);
 
     //
@@ -1969,6 +1963,7 @@ kchannelGetNotifierInfo
     NvHandle            hErrorContext,
     MEMORY_DESCRIPTOR **ppMemDesc,
     ErrorNotifierType  *pNotifierType,
+    RsResourceRef     **ppNotifierRef,
     NvU64              *pOffset
 )
 {
@@ -1978,9 +1973,11 @@ kchannelGetNotifierInfo
 
     NV_ASSERT_OR_RETURN(ppMemDesc != NULL, NV_ERR_INVALID_PARAMETER);
     NV_ASSERT_OR_RETURN(pNotifierType != NULL, NV_ERR_INVALID_PARAMETER);
+    NV_ASSERT_OR_RETURN(ppNotifierRef != NULL, NV_ERR_INVALID_PARAMETER);
 
     *ppMemDesc = NULL;
     *pNotifierType = ERROR_NOTIFIER_TYPE_UNKNOWN;
+    *ppNotifierRef = NULL;
     *pOffset = 0;
 
     if (hErrorContext == NV01_NULL_OBJECT)
@@ -1995,13 +1992,8 @@ kchannelGetNotifierInfo
     {
         if (memdescGetAddressSpace(pMemory->pMemDesc) == ADDR_VIRTUAL)
         {
-            //
-            // GPUVA case: Get the underlying DMA mapping in this case. In GSP
-            // client mode + SLI, GSP won't be able to write to notifiers on
-            // other GPUs.
-            //
+            // GPUVA case: Get the underlying DMA mapping in this case.
             NvU64 offset;
-            NvU32 subdeviceInstance;
             NvU64 notifyGpuVA = memdescGetPhysAddr(pMemory->pMemDesc,
                                                    AT_GPU_VA, 0);
             CLI_DMA_MAPPING_INFO *pDmaMappingInfo;
@@ -2012,7 +2004,6 @@ kchannelGetNotifierInfo
                 RES_GET_HANDLE(pDevice),
                 RES_GET_HANDLE(pMemory),
                 notifyGpuVA,
-                gpumgrGetDeviceGpuMask(pGpu->deviceInstance),
                 &pDmaMappingInfo);
 
             if (!bFound)
@@ -2022,6 +2013,9 @@ kchannelGetNotifierInfo
                 return NV_ERR_INVALID_STATE;
             }
 
+            NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
+                CliCheckDmaMappingAccess(pDmaMappingInfo, NV_TRUE));
+
             offset = notifyGpuVA - pDmaMappingInfo->DmaOffset;
             if (offset + sizeof(NOTIFICATION) > pDmaMappingInfo->pMemDesc->Size)
             {
@@ -2030,17 +2024,7 @@ kchannelGetNotifierInfo
                 return NV_ERR_INVALID_STATE;
             }
 
-            subdeviceInstance = gpumgrGetSubDeviceInstanceFromGpu(
-                gpumgrGetParentGPU(pGpu));
-            SLI_LOOP_START(SLI_LOOP_FLAGS_NONE)
-            if (IsSLIEnabled(pGpu) && IS_GSP_CLIENT(pGpu))
-            {
-                NV_PRINTF(LEVEL_ERROR, "GSP does not support SLI\n");
-                return NV_ERR_NOT_SUPPORTED;
-            }
-            SLI_LOOP_END
-
-            if (!pDmaMappingInfo->KernelVAddr[subdeviceInstance])
+            if (!pDmaMappingInfo->KernelVAddr)
             {
                 NV_PRINTF(LEVEL_ERROR,
                           "Kernel VA addr mapping not present for notifier\n");
@@ -2049,20 +2033,28 @@ kchannelGetNotifierInfo
             *ppMemDesc = pDmaMappingInfo->pMemDesc;
             // The notifier format here is struct NOTIFICATION, same as ctxdma
             *pNotifierType = ERROR_NOTIFIER_TYPE_CTXDMA;
+            *ppNotifierRef = RES_GET_REF(pMemory);
             *pOffset = offset;
         }
         else
         {
+            NV_CHECK_OR_RETURN(LEVEL_ERROR, !memdescIsReadOnlyForDevice(pMemory->pMemDesc),
+                               NV_ERR_INSUFFICIENT_PERMISSIONS);
             *ppMemDesc = pMemory->pMemDesc;
             *pNotifierType = ERROR_NOTIFIER_TYPE_MEMORY;
+            *ppNotifierRef = RES_GET_REF(pMemory);
         }
         return NV_OK;
     }
 
     if (ctxdmaGetByHandle(pRsClient, hErrorContext, &pContextDma) == NV_OK)
     {
+        NV_CHECK_OR_RETURN(LEVEL_ERROR,
+            !pContextDma->bReadOnly && !memdescIsReadOnlyForDevice(pContextDma->pMemDesc),
+            NV_ERR_INSUFFICIENT_PERMISSIONS);
         *ppMemDesc = pContextDma->pMemDesc;
         *pNotifierType = ERROR_NOTIFIER_TYPE_CTXDMA;
+        *ppNotifierRef = RES_GET_REF(pContextDma);
         return NV_OK;
     }
 
@@ -2157,8 +2149,9 @@ kchannelIsSchedulable_IMPL
     gfId = kchannelGetGfid(pKernelChannel);
     if (IS_GFID_VF(gfId))
     {
-        NV_PRINTF(LEVEL_INFO, "Check for channel schedulability for channel 0x%x is already performed on guest-RM\n",
-                  kchannelGetDebugTag(pKernelChannel));
+        NV_PRINTF(LEVEL_INFO,
+            "Check for channel schedulability for " FMT_CHANNEL_DEBUG_TAG " is already performed on guest-RM\n",
+            kchannelGetDebugTag(pKernelChannel));
         return NV_TRUE;
     }
 
@@ -2176,8 +2169,8 @@ kchannelIsSchedulable_IMPL
     if (pGVAS != NULL && gvaspaceIsExternallyOwned(pGVAS) && IS_GR(engineDesc) && !pKernelChannel->bIsContextBound)
     {
         NV_PRINTF(LEVEL_ERROR,
-                  "Cannot schedule externally-owned channel with unbound allocations :0x%x!\n",
-                  kchannelGetDebugTag(pKernelChannel));
+            "Cannot schedule externally-owned " FMT_CHANNEL_DEBUG_TAG " with unbound allocations!\n",
+            kchannelGetDebugTag(pKernelChannel));
         return NV_FALSE;
     }
     return NV_TRUE;
@@ -2286,6 +2279,18 @@ _kchannelAllocOrDescribeInstMem
     else
     {
         pKernelChannel->bClientAllocatedUserD = NV_TRUE;
+    }
+
+    // Bug 3874640: USERD is always expected to be client-allocated, except on amodel or sriov-less vgpu.
+    NvBool bAllowPreallocUserd = IS_MODS_AMODEL(pGpu) || IS_VIRTUAL_WITHOUT_SRIOV(pGpu) ||
+                                 (hypervisorIsVgxHyper() && !gpuIsSriovEnabled(pGpu));
+
+    if (!pKernelChannel->bClientAllocatedUserD && !bAllowPreallocUserd)
+    {
+        status = NV_ERR_INVALID_ARGUMENT;
+        NV_PRINTF(LEVEL_ERROR, "Client must allocate USERD\n");
+
+        goto failed;
     }
 
     // Alloc/describe instmem memdescs depending on platform
@@ -2451,8 +2456,10 @@ _kchannelDescribeMemDescsFromParams
     else if (pKernelChannelGroupApi->pKernelChannelGroup
                  ->pMthdBuffers[runqueue].pMemDesc == NULL)
     {
-        NV_ASSERT(pChannelGpfifoParams->mthdbufMem.size > 0);
-        NV_ASSERT(pChannelGpfifoParams->mthdbufMem.base != 0);
+        NV_ASSERT_OR_ELSE(pChannelGpfifoParams->mthdbufMem.size > 0,
+                          SLI_LOOP_RETURN(NV_ERR_INVALID_ARGUMENT););
+        NV_ASSERT_OR_ELSE(pChannelGpfifoParams->mthdbufMem.base != 0,
+                          SLI_LOOP_RETURN(NV_ERR_INVALID_ARGUMENT););
         status = memdescCreate(&pKernelChannelGroupApi->pKernelChannelGroup
                                     ->pMthdBuffers[runqueue].pMemDesc,
                                pGpu,
@@ -2789,6 +2796,36 @@ _kchannelSendChannelAllocRpc
             }
             pRpcParams->ProcessID = pKernelChannel->ProcessID;
             pRpcParams->SubProcessID= pKernelChannel->SubProcessID;
+
+            //
+            // If we auto-created an internal TSG, tell GSP which grpID to
+            // use so both sides stay in sync (mirrors ChID sync logic).
+            //
+            // Skip this on vGPU host: vGPU plugin (vmiop-vgpu) pre-allocates TSGs locally
+            // on GSP that kernel-RM is not aware of. Forcing kernel-RM's grpID onto GSP
+            // would collide with those plugin TSGs.
+            //
+            if (pKernelChannelGroup->bAllocatedByRm &&
+                !IS_VGPU_GSP_PLUGIN_OFFLOAD_ENABLED(pGpu))
+            {
+                pRpcParams->internalFlags = FLD_SET_DRF_NUM(
+                    _KERNELCHANNEL, _ALLOC_INTERNALFLAGS,
+                    _INTERNAL_TSG_ID, pKernelChannelGroup->grpID,
+                    pRpcParams->internalFlags);
+                pRpcParams->internalFlags = FLD_SET_DRF(
+                    _KERNELCHANNEL, _ALLOC_INTERNALFLAGS,
+                    _INTERNAL_TSG_ID_VALID, _TRUE,
+                    pRpcParams->internalFlags);
+            }
+        }
+
+        /* Pack privilegeLevel into internalFlags for full SR-IOV so host plugin can use*/
+        if (bFullSriov)
+        {
+            pRpcParams->internalFlags =
+                FLD_SET_DRF_NUM(_KERNELCHANNEL, _ALLOC_INTERNALFLAGS, _PRIVILEGE,
+                                pKernelChannel->privilegeLevel,
+                                pRpcParams->internalFlags);
         }
     }
 
@@ -2869,8 +2906,9 @@ NV_STATUS kchannelBindToRunlist_IMPL
     if (status != NV_OK)
     {
         NV_PRINTF(LEVEL_ERROR,
-                  "Failed to set RunlistID 0x%08x for channel 0x%08x\n",
-                  engineDesc, kchannelGetDebugTag(pKernelChannel));
+            "Failed to set RunlistID 0x%08x for " FMT_CHANNEL_DEBUG_TAG "\n",
+            engineDesc,
+            kchannelGetDebugTag(pKernelChannel));
         SLI_LOOP_BREAK;
     }
 
@@ -2981,10 +3019,12 @@ kchannelCtrlCmdResetIsolatedChannel_IMPL
     OBJGPU    *pGpu      = GPU_RES_GET_GPU(pKernelChannel);
     RM_API    *pRmApi    = GPU_GET_PHYSICAL_RMAPI(pGpu);
 
-
     // This ctrl sets bIsRcPending in the KernelChannel object. Because Kernel-RM is
     // the source of truth on this, it's important that this ctrl is called from CPU-RM
-    NV_ASSERT_OR_RETURN(!RMCFG_FEATURE_PLATFORM_GSP, NV_ERR_INVALID_OPERATION);
+
+    // In case of vGPU this Rmctrl gets called in GSP-RM only,
+    // this RmCtrl is issued from guest kernel RM and then called by the GSP plugin directly to GSP RM
+    // Since bIsRcPending is handled in guest, so we need to allow the call in GSP RM.
 
     // Call internal RMCTRL on physical-RM, kchannelFwdToInternalCtrl() is not
     // used because no conversion from KernelChannel to Channel is required
@@ -3029,11 +3069,12 @@ kchannelCtrlCmdResetChannel_IMPL
     pResetChannelParams->bIsRcPending =
         pKernelChannel->bIsRcPending[gpumgrGetSubDeviceInstanceFromGpu(pGpu)];
 
-    //
-    // All real hardware management is done in the host.
-    // Do an RPC to the host to do the hardware update and return.
-    //
-    if (IS_VIRTUAL(pGpu) || IS_GSP_CLIENT(pGpu))
+    if (IS_VIRTUAL(pGpu))
+    {
+        return kfifoGuestRcRecoverChannel(pGpu, GPU_GET_KERNEL_FIFO(pGpu),
+                                          pKernelChannel, pResetChannelParams, NULL);
+    }
+    else if (IS_GSP_CLIENT(pGpu))
     {
         NV_RM_RPC_CONTROL(pGpu,
                           pRmCtrlParams->hClient,
@@ -3085,7 +3126,6 @@ kchannelCtrlCmdGpFifoSchedule_IMPL
     kchannelSetRunlistSet(pGpu, pKernelChannel, NV_TRUE);
     SLI_LOOP_END
 
-
     //
     // All real hardware management is done in the host.
     // Do an RPC to the host to do the hardware update and return.
@@ -3099,18 +3139,12 @@ kchannelCtrlCmdGpFifoSchedule_IMPL
                           pRmCtrlParams->pParams,
                           pRmCtrlParams->paramsSize,
                           rmStatus);
-
         return rmStatus;
     }
 
-    //
-    // Do an internal control call to do channel reset
-    // on Host (Physical) RM
-    //
-    return kchannelFwdToInternalCtrl_HAL(pGpu,
-                                         pKernelChannel,
-                                         NVA06F_CTRL_CMD_INTERNAL_GPFIFO_SCHEDULE,
-                                         pRmCtrlParams);
+    NV_PRINTF(LEVEL_ERROR, "Invalid state during gpfifo schedule call for "
+              FMT_CHANNEL_DEBUG_TAG "\n", kchannelGetDebugTag(pKernelChannel));
+    return NV_ERR_INVALID_STATE;
 }
 
 NV_STATUS
@@ -3125,9 +3159,9 @@ kchannelCtrlCmdSetErrorNotifier_IMPL
     NV_STATUS rmStatus = NV_OK;
 
     NV_PRINTF(LEVEL_INFO,
-              "calling setErrorNotifier on channel: 0x%x, broadcast to TSG: %s\n",
-              kchannelGetDebugTag(pKernelChannel),
-              pSetErrorNotifierParams->bNotifyEachChannelInTSG ? "true" : "false");
+        "calling setErrorNotifier on " FMT_CHANNEL_DEBUG_TAG ", broadcast to TSG: %s\n",
+        kchannelGetDebugTag(pKernelChannel),
+        pSetErrorNotifierParams->bNotifyEachChannelInTSG ? "true" : "false");
 
     scope = pSetErrorNotifierParams->bNotifyEachChannelInTSG ?
                 RC_NOTIFIER_SCOPE_TSG :
@@ -3166,9 +3200,9 @@ kchannelCtrlCmdBind_IMPL
         // the same runlist as whole TSG.
         // We do that in fifoRunlistSetId()
         NV_PRINTF(LEVEL_INFO,
-                  "Bind requested for channel %d belonging to TSG %d.\n",
-                  kchannelGetDebugTag(pKernelChannel),
-                  pKernelChannel->pKernelChannelGroupApi->pKernelChannelGroup->grpID);
+            "Bind requested for " FMT_CHANNEL_DEBUG_TAG " belonging to TSG %d.\n",
+            kchannelGetDebugTag(pKernelChannel),
+            pKernelChannel->pKernelChannelGroupApi->pKernelChannelGroup->grpID);
     }
 
     localRmEngineType = globalRmEngineType = gpuGetRmEngineType(pParams->engineType);
@@ -3189,8 +3223,10 @@ kchannelCtrlCmdBind_IMPL
 
     }
 
-    NV_PRINTF(LEVEL_INFO, "Binding Channel %d to Engine %d\n",
-              kchannelGetDebugTag(pKernelChannel), globalRmEngineType);
+    NV_PRINTF(LEVEL_INFO,
+              "Binding " FMT_CHANNEL_DEBUG_TAG " to Engine %d\n",
+              kchannelGetDebugTag(pKernelChannel),
+              globalRmEngineType);
 
     // Translate globalRmEngineType -> enginedesc
     NV_ASSERT_OK_OR_CAPTURE_FIRST_ERROR(rmStatus,
@@ -3215,6 +3251,13 @@ kchannelCtrlCmdSetInterleaveLevel_IMPL
     OBJGPU          *pGpu         = GPU_RES_GET_GPU(pKernelChannel);
     NV_STATUS        status       = NV_OK;
 
+    status = kfifoValidateInterleaveLevelAccess(pGpu,
+                                                pParams->channelInterleaveLevel);
+    if (status != NV_OK)
+    {
+        return status;
+    }
+
     if (IS_VIRTUAL(pGpu) || IS_GSP_CLIENT(pGpu))
     {
         CALL_CONTEXT *pCallContext = resservGetTlsCallContext();
@@ -3227,7 +3270,7 @@ kchannelCtrlCmdSetInterleaveLevel_IMPL
                           pRmCtrlParams->pParams,
                           pRmCtrlParams->paramsSize,
                           status);
-        NV_CHECK_OR_RETURN(LEVEL_INFO, status == NV_OK, NV_ERR_NOT_SUPPORTED);
+        NV_CHECK_OK_OR_RETURN(LEVEL_INFO, status);
     }
 
     status = kchangrpSetInterleaveLevel(pGpu, pKernelChannel->pKernelChannelGroupApi->pKernelChannelGroup, pParams->channelInterleaveLevel);
@@ -3261,16 +3304,14 @@ kchannelCtrlCmdGpfifoGetWorkSubmitToken_IMPL
     KernelFifo   *pKernelFifo   = GPU_GET_KERNEL_FIFO(pGpu);
     CALL_CONTEXT *pCallContext  = resservGetTlsCallContext();
     RmCtrlParams *pRmCtrlParams = pCallContext->pControlParams;
-    NvBool bIsMIGEnabled        = IS_MIG_ENABLED(pGpu);
+    NvBool bIsVgpuRpcNeeded = NV_FALSE;
 
-    NvBool bIsModsVgpu          = NV_FALSE;
-
-    NvBool bIsVgpuRpcNeeded     = (bIsModsVgpu || (IS_VIRTUAL(pGpu) &&
-                                  !(IS_VIRTUAL_WITH_SRIOV(pGpu) && !bIsMIGEnabled &&
-                                    kfifoIsPerRunlistChramEnabled(pKernelFifo)))) &&
-                                    (!pKernelFifo->bGuestGenenratesWorkSubmitToken);
-
-    NvBool bGenerateWorkSubmitToken = !bIsModsVgpu || pKernelFifo->bGuestGenenratesWorkSubmitToken;
+    if (IS_VIRTUAL(pGpu))
+    {
+        bIsVgpuRpcNeeded = !(IS_VIRTUAL_WITH_SRIOV(pGpu) && !(IS_MIG_ENABLED(pGpu)) &&
+                             kfifoIsPerRunlistChramEnabled(pKernelFifo)) &&
+                            (!pKernelFifo->bGuestGenenratesWorkSubmitToken);
+    }
 
     //
     // vGPU:
@@ -3302,8 +3343,6 @@ kchannelCtrlCmdGpfifoGetWorkSubmitToken_IMPL
             return rmStatus;
         }
     }
-
-    if (bGenerateWorkSubmitToken)
     {
         NV_ASSERT_OR_RETURN(pKernelChannel->pKernelChannelGroupApi != NULL, NV_ERR_INVALID_STATE);
 
@@ -3646,10 +3685,216 @@ _kchannelClearVAList
     return NV_OK;
 }
 
+// Commit the engine context addr to instmem
+NV_STATUS
+kchannelCommitEngineContext_IMPL
+(
+    OBJGPU        *pGpu,
+    KernelChannel *pKernelChannel,
+    NvU32          engine,
+    NvBool         bSkipPreempt
+)
+{
+    KernelFifo            *pKernelFifo = GPU_GET_KERNEL_FIFO(pGpu);
+    FIFO_INSTANCE_BLOCK   *pInstanceBlock = NULL;
+    OBJVASPACE            *pVAS           = NULL;
+    NvU8                  *pInstMem;
+    NV_STATUS              status         = NV_OK;
+    NV_STATUS              rmEngCtxSetupStatus = NV_OK;
+    ENGINE_CTX_DESCRIPTOR *pEngCtx;
+    NvU64                  addr;
+    NvU32                  targetAddr, targetAddrHi;
+    NvU32                  targetVal, targetValHi;
+    MEMORY_DESCRIPTOR     *pTempMemDesc;
+    MEMORY_DESCRIPTOR     *pGpuInstMemDesc;
+
+    NV_ASSERT_OR_RETURN(engine != ENG_FIFO, NV_ERR_INVALID_ARGUMENT);
+
+    NV_ASSERT_OR_RETURN(pKernelChannel != NULL, NV_ERR_INVALID_CHANNEL);
+
+    if (IS_GR(engine))
+    {
+        NV_ASSERT_OK_OR_RETURN(kchannelCheckBcStateCurrent(pGpu, pKernelChannel));
+    }
+
+    NV_PRINTF(LEVEL_INFO,
+              FMT_CHANNEL_DEBUG_TAG " engine %s (0x%x)\n",
+              kchannelGetDebugTag(pKernelChannel),
+              kfifoGetEngineName_HAL(GPU_GET_KERNEL_FIFO(pGpu),
+                                     ENGINE_INFO_TYPE_ENG_DESC,
+                                     engine),
+              engine);
+
+    pVAS = pKernelChannel->pVAS;
+
+    SLI_LOOP_START(SLI_LOOP_FLAGS_BC_ONLY | SLI_LOOP_FLAGS_IGNORE_REENTRANCY)
+
+    targetAddr   = 0;
+    targetAddrHi = 0;
+    targetVal    = 0;
+    targetValHi  = 0;
+
+    pInstanceBlock = pKernelChannel->pFifoHalData[gpumgrGetSubDeviceInstanceFromGpu(pGpu)];
+    if (pInstanceBlock == NULL)
+    {
+        NV_PRINTF(LEVEL_ERROR, "Failed to retrieve channel instance block!\n");
+        SLI_LOOP_RETURN(NV_ERR_INSUFFICIENT_RESOURCES);
+    }
+
+    pGpuInstMemDesc = pInstanceBlock->pInstanceBlockDesc;
+
+    if (!pGpuInstMemDesc)
+        SLI_LOOP_RETURN(NV_ERR_INSUFFICIENT_RESOURCES);
+
+    NV_ASSERT(!memdescHasSubDeviceMemDescs(pGpuInstMemDesc));
+
+    // Update the instance block with TPC Count for this context.
+    // Adding this check to ensure, the instance block being committed to Engine
+    // has valid TPC Count for the given channel.
+    //
+    pInstMem = kbusMapRmAperture_HAL(pGpu, pGpuInstMemDesc);
+    if (pInstMem == NULL)
+    {
+        SLI_LOOP_RETURN(NV_ERR_INSUFFICIENT_RESOURCES);
+    }
+
+    pEngCtx = pKernelChannel->pKernelChannelGroup->ppEngCtxDesc[gpumgrGetSubDeviceInstanceFromGpu(pGpu)];
+
+    pTempMemDesc = pEngCtx ? pEngCtx->pMemDesc : NULL;
+
+    if (pTempMemDesc != NULL)
+    {
+        //
+        // For virtual context, UMD has already alloced/mapped the engine context.
+        // So simply get the vaddr
+        //
+        if (memdescGetAddressSpace(pTempMemDesc) == ADDR_VIRTUAL)
+        {
+            //
+            // No need to track the VA for virtual context.
+            // This is OK since SCG will continue to use single address space.
+            //
+            // NOTE: Adding map tracking is causing issues due to memory allocation in IRQ path.
+            // We can look into this later if we need m-vas in scg path.
+            //
+#ifdef DEBUG
+            // Check whether virtual context runs in SCG mode
+            KernelChannelGroup *pKernelChannelGroup = pKernelChannel->pKernelChannelGroup;
+            OBJVASPACE         *pCheckVAS = NULL;
+            OBJEHEAP           *pSubctxIdHeap;
+            EMEMBLOCK          *pBlock;
+            NvU32               maxSubCtx;
+            NvU32               i;
+
+            NV_ASSERT_OR_RETURN(pKernelChannelGroup != NULL, NV_ERR_INVALID_STATE);
+
+            pSubctxIdHeap = pKernelChannelGroup->pSubctxIdHeap;
+
+            maxSubCtx = kfifoChannelGroupGetLocalMaxSubcontext_HAL(pGpu,
+                pKernelFifo, pKernelChannelGroup, NV_FALSE);
+
+            for (i = 0; i < maxSubCtx; i++)
+            {
+                pBlock = pSubctxIdHeap->eheapGetBlock(pSubctxIdHeap,
+                                                      i,
+                                                      NV_FALSE);
+                if (pBlock != NULL)
+                {
+                    if (pCheckVAS != NULL)
+                    {
+                        NV_ASSERT(pCheckVAS ==
+                                  (((KernelCtxShare *)pBlock->pData)->pVAS));
+                    }
+                    else
+                    {
+                        pCheckVAS = ((KernelCtxShare *)pBlock->pData)->pVAS;
+                    }
+                }
+            }
+#endif
+        }
+
+        status = vaListFindVa(&pEngCtx->vaList, pVAS, &addr);
+        if (status == NV_OK)
+        {
+            //
+            // Only increment the refcnt for non-UVM channel.
+            // For UVM, We have already added mapping in the UVM channel bind ctrl call.
+            //
+            if(vaListGetManaged(&pEngCtx->vaList))
+            {
+                NV_ASSERT_OK_OR_GOTO(status,
+                    vaListAddVa(&pEngCtx->vaList, pVAS, addr),
+                    fail);
+            }
+        }
+        else
+        {
+            NV_ASSERT_OK_FAILED("vaListFindVa", status);
+            goto fail;
+        }
+
+        if (IS_GR(engine))
+        {
+            KernelGraphicsContext *pKernelGraphicsContext;
+
+            NV_ASSERT_OK_OR_GOTO(status,
+                kgrctxFromKernelChannel(pKernelChannel, &pKernelGraphicsContext),
+                fail);
+
+            NV_PRINTF(LEVEL_INFO,
+                "Context Buffer VA for GPU 0x%x " FMT_CHANNEL_DEBUG_TAG " is vaddr_hi: 0x%x vaddr_lo: 0x%x\n",
+                pGpu->gpuInstance,
+                kchannelGetDebugTag(pKernelChannel),
+                NvU64_HI32(addr),
+                NvU64_LO32(addr));
+
+            NV_ASSERT_OK_OR_GOTO(status,
+                kgrctxGetSubctxHeaderVa(pGpu, pKernelGraphicsContext, pKernelChannel,
+                                       pKernelChannel->pVAS, pKernelChannel->subctxId, &addr),
+                fail);
+
+            NV_PRINTF(LEVEL_INFO,
+                "Context Header VA for GPU 0x%x " FMT_CHANNEL_DEBUG_TAG " vaddr_hi: 0x%x vaddr_lo: 0x%x\n",
+                pGpu->gpuInstance,
+                kchannelGetDebugTag(pKernelChannel),
+                NvU64_HI32(addr),
+                NvU64_LO32(addr));
+        }
+    }
+    else
+    {
+        addr = 0x0ULL;
+    }
+
+    rmEngCtxSetupStatus = kfifoChannelGetEngineContextOffset_HAL(pGpu, pKernelFifo,
+            engine, &targetAddr, &targetAddrHi);
+
+     // Only program engine-specific pointers if needed.
+    if (rmEngCtxSetupStatus == NV_OK)
+    {
+        kfifoChannelGetEngineContextFieldFormat_HAL(pGpu, pKernelFifo,
+                                                   addr, &targetVal, &targetValHi);
+
+        MEM_WR32( pInstMem + targetAddr,   targetVal);
+        MEM_WR32( pInstMem + targetAddrHi, targetValHi);
+    }
+
+fail:
+    kbusUnmapRmAperture_HAL(pGpu, pGpuInstMemDesc, &pInstMem, NV_TRUE);
+    if (status != NV_OK)
+    {
+        SLI_LOOP_BREAK;
+    }
+    SLI_LOOP_END
+
+    return status;
+}
+
 /**
  * @brief Set or clear the Engine Context Memdesc.
  *
- * Should be committed to hardware after this using channelCommitEngineContext().
+ * Should be committed to hardware after this using kchannelCommitEngineContext().
  * Should be unmapped before cleared/changed using kchannelUnmapEngineCtxBuf()
  *
  * @param[in] pGpu
@@ -3673,7 +3918,7 @@ kchannelSetEngineContextMemDesc_IMPL
     KernelChannelGroup *pKernelChannelGroup = pKernelChannel->pKernelChannelGroupApi->pKernelChannelGroup;
 
     NV_PRINTF(LEVEL_INFO,
-              "ChID %x engDesc 0x%x pMemDesc %p\n",
+              FMT_CHANNEL_DEBUG_TAG " engDesc 0x%x pMemDesc %p\n",
               kchannelGetDebugTag(pKernelChannel), engDesc, pMemDesc);
 
     NV_ASSERT_OR_RETURN(engDesc != ENG_FIFO, NV_ERR_INVALID_PARAMETER);
@@ -3717,8 +3962,6 @@ kchannelSetEngineContextMemDesc_IMPL
     if (pMemDesc != NULL)
     {
         // We are setting a memdesc
-        if (pMemDesc->Allocated > 0)
-            pMemDesc->Allocated++;
         memdescAddRef(pMemDesc);
 
         if (memdescGetAddressSpace(pMemDesc) == ADDR_VIRTUAL)
@@ -3767,8 +4010,9 @@ kchannelUnmapEngineCtxBuf_IMPL
     ENGINE_CTX_DESCRIPTOR *pEngCtxDesc;
 
     NV_PRINTF(LEVEL_INFO,
-              "ChID %x engDesc 0x%x\n",
-              kchannelGetDebugTag(pKernelChannel), engDesc);
+              FMT_CHANNEL_DEBUG_TAG " engDesc 0x%x\n",
+              kchannelGetDebugTag(pKernelChannel),
+              engDesc);
 
     NV_ASSERT_OR_RETURN(engDesc != ENG_FIFO, NV_ERR_INVALID_PARAMETER);
 
@@ -3811,9 +4055,8 @@ kchannelCheckBcStateCurrent_IMPL
     NvBool bBcState = gpumgrGetBcEnabledStatus(pGpu);
     NvU8   channelBcStateEnum = bBcState ? KERNEL_CHANNEL_BCSTATE_ENABLED : KERNEL_CHANNEL_BCSTATE_DISABLED;
 
-    NV_PRINTF(
-        LEVEL_INFO,
-        "GPU = %d, ChID = %d, bcStateCurrent = %d, channelBcStateEnum = %d\n",
+    NV_PRINTF(LEVEL_INFO,
+        "GPU = %d, " FMT_CHANNEL_DEBUG_TAG ", bcStateCurrent = %d, channelBcStateEnum = %d\n",
         pGpu->gpuInstance,
         kchannelGetDebugTag(pKernelChannel),
         pKernelChannel->bcStateCurrent,
@@ -3853,9 +4096,12 @@ kchannelMapEngineCtxBuf_IMPL
         NV_ASSERT_OK_OR_RETURN(kchannelCheckBcStateCurrent(pGpu, pKernelChannel));
     }
 
-    NV_PRINTF(LEVEL_INFO, "ChID %d engDesc %s (0x%x) \n",
+    NV_PRINTF(LEVEL_INFO,
+              FMT_CHANNEL_DEBUG_TAG " engDesc %s (0x%x) \n",
               kchannelGetDebugTag(pKernelChannel),
-              kfifoGetEngineName_HAL(GPU_GET_KERNEL_FIFO(pGpu), ENGINE_INFO_TYPE_ENG_DESC, engDesc),
+              kfifoGetEngineName_HAL(GPU_GET_KERNEL_FIFO(pGpu),
+                                     ENGINE_INFO_TYPE_ENG_DESC,
+                                     engDesc),
               engDesc);
 
     pVAS = pKernelChannel->pVAS;
@@ -3884,6 +4130,7 @@ kchannelMapEngineCtxBuf_IMPL
     else if (status == NV_ERR_OBJECT_NOT_FOUND)
     {
         NvU32 flags = DMA_ALLOC_VASPACE_NONE;
+        NvU32 updateFlags = DMA_UPDATE_VASPACE_FLAGS_NONE;
         if (gvaspaceIsExternallyOwned(pGVAS))
         {
             // We should never land up here if VA space is externally owned!
@@ -3893,9 +4140,10 @@ kchannelMapEngineCtxBuf_IMPL
         }
 
         kfifoGetCtxBufferMapFlags_HAL(pGpu, pKernelFifo, engDesc, &flags);
+        updateFlags |= kchannelGetGoldenCtxUpdateFlags(pKernelChannel);
 
         status = dmaMapBuffer_HAL(pGpu, GPU_GET_DMA(pGpu), pVAS, pTempMemDesc, &addr,
-            flags, DMA_UPDATE_VASPACE_FLAGS_NONE);
+            flags, updateFlags);
         if (status != NV_OK)
         {
             NV_PRINTF(LEVEL_ERROR,
@@ -3994,7 +4242,6 @@ kchannelUpdateWorkSubmitTokenNotifIndex_IMPL
                                          RES_GET_HANDLE(pDevice),
                                          RES_GET_HANDLE(pMemory),
                                          physAddr,
-                                         gpumgrGetDeviceGpuMask(pGpu->deviceInstance),
                                          &pDmaMappingInfo),
                     NV_ERR_GENERIC);
 
@@ -4092,6 +4339,15 @@ kchannelGetGfid_IMPL
     return pKernelChannel->pKernelChannelGroupApi->pKernelChannelGroup->gfid;
 }
 
+NvU32
+kchannelGetGoldenCtxUpdateFlags_IMPL
+(
+    KernelChannel *pKernelChannel
+)
+{
+    return pKernelChannel->goldenCtxUpdateFlags;
+}
+
 NvBool
 kchannelIsCpuMapped
 (
@@ -4177,136 +4433,6 @@ kchannelGetChannelPhysicalState_KERNEL
     return NV_OK;
 }
 
-NV_STATUS
-kchannelMapUserD_IMPL
-(
-    OBJGPU         *pGpu,
-    KernelChannel  *pKernelChannel,
-    RS_PRIV_LEVEL   privLevel,
-    NvU64           offset,
-    NvU32           protect,
-    NvP64          *ppCpuVirtAddr,
-    NvP64          *ppPriv
-)
-{
-    NV_STATUS status      = NV_OK;
-    NvU64     userBase;
-    NvU64     userOffset;
-    NvU64     userSize;
-    NvU32     cachingMode = NV_MEMORY_UNCACHED;
-
-    // if USERD is allocated by client
-    if (pKernelChannel->bClientAllocatedUserD)
-    {
-        return NV_OK;
-    }
-
-    status = kchannelGetUserdInfo_HAL(pGpu, pKernelChannel,
-                                      &userBase, &userOffset, &userSize);
-
-    if (status != NV_OK)
-        return status;
-
-
-    if (userBase == pGpu->busInfo.gpuPhysAddr)
-    {
-        // Create a mapping of BAR0
-        status = osMapGPU(pGpu, privLevel, NvU64_LO32(userOffset+offset),
-                 NvU64_LO32(userSize), protect, ppCpuVirtAddr, ppPriv);
-        goto done;
-    }
-
-    if (pGpu->getProperty(pGpu, PDB_PROP_GPU_COHERENT_CPU_MAPPING))
-    {
-        cachingMode = NV_MEMORY_CACHED;
-    }
-
-    //
-    // If userBase is not bar0, then it is bar1 and we create a regular memory
-    // mapping.
-    //
-    if (privLevel >= RS_PRIV_LEVEL_KERNEL)
-    {
-        status = osMapPciMemoryKernel64(pGpu, userBase + userOffset + offset,
-                                        userSize, protect, ppCpuVirtAddr, cachingMode);
-    }
-    else
-    {
-        status = osMapPciMemoryUser(pGpu->pOsGpuInfo,
-                                    userBase + userOffset + offset,
-                                    userSize, protect, ppCpuVirtAddr,
-                                    ppPriv, cachingMode);
-    }
-    if (!((status == NV_OK) && *ppCpuVirtAddr))
-    {
-        NV_PRINTF(LEVEL_ERROR,
-                  "BAR1 offset 0x%llx for USERD of channel %x could not be cpu mapped\n",
-                  userOffset, kchannelGetDebugTag(pKernelChannel));
-    }
-
-done:
-
-    // Indicate channel is mapped
-    if (status == NV_OK)
-    {
-            SLI_LOOP_START(SLI_LOOP_FLAGS_BC_ONLY)
-            kchannelSetCpuMapped(pGpu, pKernelChannel, NV_TRUE);
-            SLI_LOOP_END
-    }
-
-    return status;
-}
-
-void
-kchannelUnmapUserD_IMPL
-(
-    OBJGPU         *pGpu,
-    KernelChannel  *pKernelChannel,
-    RS_PRIV_LEVEL   privLevel,
-    NvP64          *ppCpuVirtAddr,
-    NvP64          *ppPriv
-)
-{
-    NV_STATUS status;
-    NvU64     userBase;
-    NvU64     userOffset;
-    NvU64     userSize;
-
-    if (pKernelChannel->bClientAllocatedUserD)
-    {
-        return;
-    }
-
-    status = kchannelGetUserdInfo_HAL(pGpu, pKernelChannel,
-                                      &userBase, &userOffset, &userSize);
-
-    NV_ASSERT_OR_RETURN_VOID(status == NV_OK);
-
-    if (userBase == pGpu->busInfo.gpuPhysAddr)
-    {
-        osUnmapGPU(pGpu->pOsGpuInfo, privLevel, *ppCpuVirtAddr,
-                   NvU64_LO32(userSize), *ppPriv);
-    }
-    else
-    {
-        // GF100+
-        // Unmap Cpu virt mapping
-        if (privLevel >= RS_PRIV_LEVEL_KERNEL)
-        {
-            osUnmapPciMemoryKernel64(pGpu, *ppCpuVirtAddr);
-        }
-        else
-        {
-            osUnmapPciMemoryUser(pGpu->pOsGpuInfo, *ppCpuVirtAddr,
-                                 userSize, *ppPriv);
-        }
-    }
-
-    // Indicate channel is !mapped
-    kchannelSetCpuMapped(pGpu, pKernelChannel, NV_FALSE);
-    return;
-}
-
 static NV_STATUS
 _kchannelGetUserMemDesc
 (
@@ -4354,7 +4480,7 @@ kchannelGetFromDualHandle_IMPL
         return NV_OK;
     }
 
-    if (CliGetChannelGroup(pClient->hClient, hDual, &pChanGrpRef, NULL) == NV_OK)
+    if (CliGetChannelGroup(pClient, hDual, &pChanGrpRef, NULL) == NV_OK)
     {
         KernelChannelGroupApi *pKernelChannelGroupApi = dynamicCast(
             pChanGrpRef->pResource,
@@ -4408,48 +4534,18 @@ kchannelGetFromDualHandleRestricted_IMPL
     return NV_OK;
 }
 
-static void
-_kchannelUpdateFifoMapping
-(
-    KernelChannel    *pKernelChannel,
-    OBJGPU           *pGpu,
-    NvBool            bKernel,
-    NvP64             cpuAddress,
-    NvP64             priv,
-    NvU64             cpuMapLength,
-    NvU32             flags,
-    NvHandle          hSubdevice,
-    RsCpuMapping     *pMapping
-)
-{
-    pMapping->pPrivate->pGpu      = pGpu;
-    pMapping->pPrivate->bKernel   = bKernel;
-    pMapping->processId = osGetCurrentProcess();
-    pMapping->pLinearAddress      = cpuAddress;
-    pMapping->pPrivate->pPriv     = priv;
-    pMapping->length              = cpuMapLength;
-    pMapping->flags               = flags;
-    pMapping->pContext            = (void*)(NvUPtr)pKernelChannel->ChID;
-}
-
 NV_STATUS kchannelDeriveAndRetrieveKmb_KERNEL
 (
     OBJGPU *pGpu,
     KernelChannel *pKernelChannel,
-    ROTATE_IV_TYPE rotateOperation,
-    NvBool bIncludeIvOrNonce,
     CC_KMB *keyMaterialBundle
 )
 {
     ConfidentialCompute *pCC = GPU_GET_CONF_COMPUTE(pGpu);
-
     NV_ASSERT(pCC != NULL);
-
-    NV_ASSERT_OK_OR_RETURN(confComputeKeyStoreDeriveViaChannel_HAL(pCC, pKernelChannel, rotateOperation,
-                                                                   bIncludeIvOrNonce, keyMaterialBundle));
-
-    return (confComputeKeyStoreRetrieveViaChannel_HAL(pCC, pKernelChannel, rotateOperation,
-                                                      bIncludeIvOrNonce, keyMaterialBundle));
+    NV_ASSERT_OK_OR_RETURN(confComputeKeyStoreDeriveViaChannel_HAL(pCC, pKernelChannel, ROTATE_IV_ALL_VALID));
+    return (confComputeKeyStoreRetrieveViaChannel_HAL(pCC, pKernelChannel, ROTATE_IV_ALL_VALID,
+                                                      CHANNEL_IV_OPERATION_INCLUDE_ONLY, keyMaterialBundle));
 }
 
 /*!
@@ -4495,12 +4591,10 @@ kchannelCtrlCmdGetKmb_KERNEL
     if ((pConfCompute != NULL) && pConfCompute->getProperty(pConfCompute, PDB_PROP_CONFCOMPUTE_KEY_ROTATION_SUPPORTED))
     {
         RM_API            *pRmApi         = rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL);
-        RsClient          *pRsClient      = NULL;
+        RsClient          *pRsClient      = RES_GET_CLIENT(pKernelChannel);
         RsResourceRef     *pResourceRef   = NULL;
-        NvHandle           hClient        = RES_GET_CLIENT_HANDLE(pKernelChannel);
+        NvHandle           hClient        = pRsClient->hClient;
         NvHandle           hDevice        = RES_GET_HANDLE(GPU_RES_GET_DEVICE(pKernelChannel));
-
-        NV_ASSERT_OK_OR_RETURN(serverGetClientUnderLock(&g_resServ, hClient, &pRsClient));
         // check if a valid memory handle was passed to us
         if (clientGetResourceRef(pRsClient, pGetKmbParams->hMemory, &pResourceRef) == NV_OK)
         {
@@ -4518,14 +4612,14 @@ kchannelCtrlCmdGetKmb_KERNEL
             NV_ASSERT_OK_OR_RETURN(pRmApi->DupObject(pRmApi, hClient, hDevice,
                                                      &pKernelChannel->hEncryptStatsBuf,
                                                      hClient, pGetKmbParams->hMemory, 0));
-            NV_ASSERT_OK_OR_GOTO(status, 
+            NV_ASSERT_OK_OR_GOTO(status,
                 clientGetResourceRef(pRsClient, pKernelChannel->hEncryptStatsBuf, &pResourceRef),
                 cleanup);
             Memory *pMemory = dynamicCast(pResourceRef->pResource, Memory);
             NV_ASSERT_OR_ELSE((pMemory != NULL) && (pMemory->pMemDesc != NULL),
                 status = NV_ERR_INVALID_ARGUMENT;
                 goto cleanup);
-            NV_ASSERT_OK_OR_GOTO(status, 
+            NV_ASSERT_OK_OR_GOTO(status,
                 kchannelSetEncryptionStatsBuffer_HAL(pGpu, pKernelChannel, pMemory->pMemDesc, NV_TRUE),
                 cleanup);
         }
@@ -4580,7 +4674,7 @@ kchannelCtrlRotateSecureChannelIv_KERNEL
     NV_PRINTF(LEVEL_INFO, "Rotating IV in CPU-RM.\n");
 
     status = confComputeKeyStoreRetrieveViaChannel_HAL(
-        pCC, pKernelChannel, rotateIvOperation, NV_TRUE, &pKernelChannel->clientKmb);
+        pCC, pKernelChannel, rotateIvOperation, CHANNEL_IV_OPERATION_INCLUDE_AND_ROTATE, &pKernelChannel->clientKmb);
 
     if (status != NV_OK)
     {
@@ -4657,55 +4751,6 @@ kchannelCtrlRotateSecureChannelIv_PHYSICAL
     }
 
     return NV_OK;
-}
-
-/*!
- * Fill in per-channel MMU exception data and allocate memory for this data if
- * necessary
- *
- * @param[inout]    pKernelChannel
- * @param[in]       pMmuExceptionData MMU exception data to be copied
- */
-void
-kchannelFillMmuExceptionInfo_IMPL
-(
-    KernelChannel           *pKernelChannel,
-    FIFO_MMU_EXCEPTION_DATA *pMmuExceptionData
-)
-{
-    NV_STATUS status = NV_OK;
-
-    NV_ASSERT_OR_RETURN_VOID(pKernelChannel);
-
-    if (pKernelChannel->pMmuExceptionData == NULL)
-    {
-        pKernelChannel->pMmuExceptionData = portMemAllocNonPaged(sizeof(FIFO_MMU_EXCEPTION_DATA));
-        if (pKernelChannel->pMmuExceptionData == NULL)
-            status = NV_ERR_NO_MEMORY;
-    }
-
-    if (status == NV_OK)
-    {
-        portMemCopy(pKernelChannel->pMmuExceptionData,
-                    sizeof(FIFO_MMU_EXCEPTION_DATA),
-                    pMmuExceptionData,
-                    sizeof(FIFO_MMU_EXCEPTION_DATA));
-    }
-}
-
-/*!
- * Free per-channel MMU exception data if it exists
- *
- * @param[inout]    pKernelChannel
- */
-void
-kchannelFreeMmuExceptionInfo_IMPL
-(
-    KernelChannel           *pKernelChannel
-)
-{
-    portMemFree(pKernelChannel->pMmuExceptionData);
-    pKernelChannel->pMmuExceptionData = NULL;
 }
 
 /*!
@@ -4916,3 +4961,62 @@ _kchannelGetKeyRotationNotifier(KernelChannel *pKernelChannel)
 {
     return pKernelChannel->pKeyRotationNotifier;
 }
+
+FIFO_CHANNEL_INFO kchannelGetInfo(KernelChannel* pKernelChannel)
+{
+    NV_ASSERT(pKernelChannel->pKernelChannelGroup != NULL);
+    NV_ASSERT(pKernelChannel->pKernelChannelGroup->runlistId == pKernelChannel->runlistId);
+
+    return (FIFO_CHANNEL_INFO){pKernelChannel->ChID,
+           (FIFO_TSG_INFO){pKernelChannel->pKernelChannelGroup->grpID, pKernelChannel->runlistId}};
+}
+
+NV_STATUS
+kchannelGetInstBlkDesc_IMPL
+(
+    KernelChannel   *pKernelChannel,
+    INST_BLOCK_DESC *pInstBlkDesc
+)
+{
+    FIFO_INSTANCE_BLOCK *pInstanceBlock;
+    MEMORY_DESCRIPTOR   *pInstBlkMemDesc;
+    NV_ADDRESS_SPACE     addrSpace;
+
+    NV_ASSERT_OR_RETURN(pKernelChannel != NULL, NV_ERR_INVALID_ARGUMENT);
+    NV_ASSERT_OR_RETURN(pInstBlkDesc != NULL, NV_ERR_INVALID_ARGUMENT);
+
+    pInstanceBlock = pKernelChannel->pFifoHalData[0];
+    NV_ASSERT_OR_RETURN(pInstanceBlock != NULL, NV_ERR_INVALID_STATE);
+
+    pInstBlkMemDesc = pInstanceBlock->pInstanceBlockDesc;
+    NV_ASSERT_OR_RETURN(pInstBlkMemDesc != NULL, NV_ERR_INVALID_STATE);
+
+    pInstBlkDesc->address = memdescGetPhysAddr(pInstBlkMemDesc, AT_GPU, 0);
+    pInstBlkDesc->gfid    = kchannelGetGfid(pKernelChannel);
+
+    addrSpace = memdescGetAddressSpace(pInstBlkMemDesc);
+    switch (addrSpace)
+    {
+        case ADDR_FBMEM:
+            pInstBlkDesc->aperture = INST_BLOCK_APERTURE_VIDEO_MEMORY;
+            break;
+
+        case ADDR_SYSMEM:
+            if (memdescGetCpuCacheAttrib(pInstBlkMemDesc) == NV_MEMORY_CACHED)
+            {
+                pInstBlkDesc->aperture = INST_BLOCK_APERTURE_SYSTEM_COHERENT_MEMORY;
+            }
+            else
+            {
+                pInstBlkDesc->aperture = INST_BLOCK_APERTURE_SYSTEM_NON_COHERENT_MEMORY;
+            }
+            break;
+
+        default:
+            NV_PRINTF(LEVEL_ERROR, "Invalid instance block aperture 0x%x\n", addrSpace);
+            return NV_ERR_INVALID_STATE;
+    }
+
+    return NV_OK;
+}
+

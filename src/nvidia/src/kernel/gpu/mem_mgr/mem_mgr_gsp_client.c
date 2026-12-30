@@ -27,7 +27,6 @@
 #include "gpu/mmu/kern_gmmu.h"
 #include "gpu/bus/kern_bus.h"
 #include "gpu/gsp/gsp_static_config.h"
-#include "vgpu/vgpu_events.h"
 #include <ctrl/ctrl2080/ctrl2080fb.h>
 #include "gpu/mem_mgr/fermi_dma.h"
 #include "nvoc/prelude.h"
@@ -90,6 +89,7 @@ memmgrInitBaseFbRegions_FWCLIENT
         pMemoryManager->Ram.fbRegion[i].bSupportCompressed = pFbRegionInfo->supportCompressed;
         pMemoryManager->Ram.fbRegion[i].bSupportISO        = pFbRegionInfo->supportISO;
         pMemoryManager->Ram.fbRegion[i].rsvdSize           = pFbRegionInfo->reserved;
+        pMemoryManager->Ram.fbRegion[i].regionTag          = pFbRegionInfo->regionTag;
         // CPU-RM is not responsible for saving GSP-RM allocations
         pMemoryManager->Ram.fbRegion[i].bLostOnSuspend     = NV_TRUE;
 
@@ -119,7 +119,8 @@ memmgrInitBaseFbRegions_FWCLIENT
     pMemoryManager->Ram.fbAddrSpaceSizeMb =
         (pMemoryManager->Ram.fbRegion[pFbRegionInfoParams->numFBRegions - 1].limit + bias) >> 20;
 
-    NV_ASSERT(pMemoryManager->Ram.fbAddrSpaceSizeMb >= pMemoryManager->Ram.fbTotalMemSizeMb);
+    NV_ASSERT_OR_RETURN(pMemoryManager->Ram.fbAddrSpaceSizeMb >= pMemoryManager->Ram.fbTotalMemSizeMb,
+                        NV_ERR_INVALID_DATA);
 
     // Dump some stats, region table is dumped in memsysStateLoad
     NV_PRINTF(LEVEL_INFO, "FB Memory from Static info:\n");

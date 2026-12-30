@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2015-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2015-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -33,6 +33,10 @@
 
 #if NVOS_IS_LIBOS && defined(DEBUG)
 #include "gsp_error_injection.h"
+#endif
+
+#if NVOS_IS_LIBOS && !defined(GSP_PLUGIN_BUILD)
+#include "kernel/gpu/gsp/gsp_trace_rats_macro.h"
 #endif
 
 #if !PORT_IS_MODULE_SUPPORTED(debug)
@@ -174,13 +178,20 @@ static struct PORT_MEM_GLOBALS
         PORT_MEM_ALLOCATOR_IMPL pagedImpl;
         PORT_MEM_ALLOCATOR_IMPL nonPagedImpl;
     } alloc;
-    NvU32 initCount;
-    NvU32 totalAllocators;
+    PORT_ATOMIC NvU32 initCount;
+    PORT_ATOMIC NvU32 totalAllocators;
 #if PORT_MEM_TRACK_USE_LIMIT
     NvBool bLimitEnabled;
     PORT_MEM_ALLOCATOR_TRACKING *pGfidTracking[PORT_MEM_LIMIT_MAX_GFID];
 #endif
+    PORT_MEM_OOM_REPORT_CB pOomReportCb;
+    PORT_ATOMIC NvU32 bFirstOomSnapshotCaptured;
+    PORT_ATOMIC NvU32 oomReasonCount[PORT_MEM_OOM_REASON_COUNT];
+
+    PORT_MEM_OOM_SNAPSHOT firstOomSnapshot;
 } portMemGlobals;
+
+#define PORT_MEM_OOM_REPORT_INTERVAL 10U
 
 //
 // Memory counter implementation
@@ -205,7 +216,11 @@ _portMemExTrackingSetOrGetAllocUsableSize
 )
 {
 #if PORT_MEM_HEADER_HAS_BLOCK_SIZE
+#if PORT_MEM_HEADER_USE_COMPACT_LIMIT_FIELDS
+    PORT_MEM_SUB_HEADER_PTR(pMem)->blockSize = (NvU32)*pSize;
+#else
     PORT_MEM_SUB_HEADER_PTR(pMem)->blockSize = *pSize;
+#endif
 #else
     *pSize = _portMemExTrackingGetAllocUsableSizeWrapper(pMem);
 #endif
@@ -274,6 +289,56 @@ _portMemCounterInc
                 break;
         } while (!PORT_MEM_ATOMIC_CAS_U32(&pCounter->peakAllocs, activeAllocs, peakAllocs));
     }
+
+#if PORT_MEM_TRACK_ALLOC_SIZE
+#if PORT_IS_FUNC_SUPPORTED(portMemExTrackingGetHeapSize)
+    // Check aggregate heap utilization and fragmentation
+    if (pCounter == &portMemGlobals.mainTracking.counter)
+    {
+        NvLength allocatedSize = pCounter->activeSize + (pCounter->activeAllocs * PORT_MEM_STAGING_SIZE);
+        NvLength heapSize = portMemExTrackingGetHeapSize();
+        NvLength freeHeapSize = heapSize - allocatedSize;
+
+        // Check whether heap utilization is above ~90% (1 - 1/16 == 93.75%)
+        if (allocatedSize > (heapSize - (heapSize >> 4)))
+        {
+            static NvU32 rateLimit = 0;
+            if (rateLimit % 50 == 0)
+            {
+                portDbgPrintf("WARNING: GSP-RM malloc heap usage above 90%% capacity %"NvUPtr_fmtu" / %"NvUPtr_fmtu" bytes\n",
+                    allocatedSize, heapSize);
+            }
+            rateLimit++;
+        }
+
+#if PORT_IS_FUNC_SUPPORTED(portMemGetLargestFreeChunkSize)
+#define FRAGMENTATION_CHECK_INTERVAL 100
+        static NvU32 fragCheckLimit = 0;
+        
+        if (fragCheckLimit % FRAGMENTATION_CHECK_INTERVAL == 0)
+        {
+            NvLength largestFreeChunkSize = portMemGetLargestFreeChunkSize();
+
+            // Check whether fragmentation is >=75% (Fragmentation: 1 - (largestFreeChunkSize / freeHeapSize))
+            if (largestFreeChunkSize <= (freeHeapSize >> 2))
+            {
+                portDbgPrintf("WARNING: GSP-RM malloc heap fragmentation above 75%% %"NvUPtr_fmtu" / %"NvUPtr_fmtu")\n",
+                    largestFreeChunkSize, freeHeapSize);
+
+                // Compare (freeChunkSize / freeHeapSize) for current and peak (cross-multiplied), then update peak
+                if ((largestFreeChunkSize * pCounter->peakFragmentation.freeHeapSize) <=
+                    (freeHeapSize * pCounter->peakFragmentation.largestFreeChunkSize))
+                {
+                    pCounter->peakFragmentation.largestFreeChunkSize = largestFreeChunkSize;
+                    pCounter->peakFragmentation.freeHeapSize = freeHeapSize;
+                }
+            }
+        }
+        fragCheckLimit++;
+#endif
+    }
+#endif
+#endif
 }
 static NV_INLINE void
 _portMemCounterDec
@@ -306,6 +371,7 @@ _portMemCounterDec
 #if PORT_MEM_TRACK_USE_FENCEPOSTS
 #define PORT_MEM_FENCE_HEAD_MAGIC 0x68656164 // 'head'
 #define PORT_MEM_FENCE_TAIL_MAGIC 0x7461696c // 'tail'
+#define PORT_MEM_FENCE_FREE_MAGIC 0x66726565 // 'free'
 
 static NV_INLINE void
 _portMemFenceInit
@@ -560,7 +626,7 @@ static void _portMemTrackAlloc(
     NvU32 gfid
     PORT_MEM_CALLERINFO_COMMA_TYPE_PARAM
 );
-static void _portMemTrackFree(PORT_MEM_ALLOCATOR_TRACKING *pTracking, void *pMem);
+static NvBool _portMemTrackFree(PORT_MEM_ALLOCATOR_TRACKING *pTracking, void *pMem);
 
 
 
@@ -847,7 +913,7 @@ portMemShutdown(NvBool bForceSilent)
 #if (PORT_MEM_TRACK_PRINT_LEVEL > PORT_MEM_TRACK_PRINT_LEVEL_SILENT)
     if (!bForceSilent)
     {
-        portMemPrintAllTrackingInfo();
+        portMemPrintAllTrackingInfo(NV_TRUE);
     }
 #endif
     PORT_MEM_LOG_DESTROY();
@@ -1129,7 +1195,7 @@ void portMemGfidTrackingFree(NvU32 gfid)
 
     }
 
-    portMemPrintTrackingInfo(pTracking);
+    portMemPrintTrackingInfo(pTracking, NV_TRUE);
 }
 
 #endif
@@ -1145,7 +1211,7 @@ _portMemAllocatorAlloc
     NvU32 gfid = 0;
     void *pMem = NULL;
 #if NVOS_IS_LIBOS && defined(DEBUG)
-    __error_injection_probe(NV2082_CTRL_GSP_INJECT_TARGET_NVPORT_MEM_ALLOC, 0);
+    ERROR_INJECTION_PROBE_PF(NV2082_CTRL_GSP_INJECT_TARGET_NVPORT_MEM_ALLOC);
     if (g_bMemoryAllocationFailure)
     {
         portDbgPrintf("  !!! MEMORY ALLOCATION FAILURE !!!\n");
@@ -1172,7 +1238,10 @@ _portMemAllocatorAlloc
 
     // Check if per-process memory limit will be exhausted by this allocation
     if (PORT_MEM_LIMIT_EXCEEDED(gfid, length))
+    {
+        portMemReportOom(length, PORT_MEM_OOM_REASON_GSP_RM_HEAP_OOM);
         return NULL;
+    }
 
     if (length > 0)
     {
@@ -1187,14 +1256,30 @@ _portMemAllocatorAlloc
             }
         }
 #endif
+#if PORT_MEM_HEADER_USE_COMPACT_LIMIT_FIELDS
+        // Compact headers cannot track sizes larger than NvU32.
+        if (length > NV_U32_MAX)
+        {
+            portMemReportOom(length, PORT_MEM_OOM_REASON_GSP_RM_HEAP_OOM);
+            return NULL;
+        }
+#endif
         if (!portSafeAddLength(length, PORT_MEM_STAGING_SIZE, &paddedLength))
         {
             return NULL;
         }
         pMem = pAlloc->_portAlloc(pAlloc, paddedLength);
     }
+    if (pMem == NULL && length > 0)
+    {
+        portMemReportOom(length, PORT_MEM_OOM_REASON_GSP_RM_HEAP_OOM);
+    }
     if (pMem != NULL)
     {
+#if NVOS_IS_LIBOS && !defined(GSP_PLUGIN_BUILD)
+        GSP_TRACE_RATS_ADD_RECORD_WITH_BACKTRACE(NV_RATS_GSP_TRACE_TYPE_PORT_MEM_ALLOC,
+                                                 (NvU64)pMem, (NvU32)length);
+#endif
         pMem = PORT_MEM_ADD_HEADER_PTR(pMem);
         _portMemTrackAlloc(_portMemGetTracking(pAlloc), pMem, length, gfid
                            PORT_MEM_CALLERINFO_COMMA_PARAM);
@@ -1215,16 +1300,23 @@ _portMemAllocatorFree
     }
     if (pMem != NULL)
     {
-        _portMemTrackFree(_portMemGetTracking(pAlloc), pMem);
-        pMem = PORT_MEM_SUB_HEADER_PTR(pMem);
-        pAlloc->_portFree(pAlloc, pMem);
+        if (_portMemTrackFree(_portMemGetTracking(pAlloc), pMem))
+        {
+            pMem = PORT_MEM_SUB_HEADER_PTR(pMem);
+#if NVOS_IS_LIBOS && !defined(GSP_PLUGIN_BUILD)
+            GSP_TRACE_RATS_ADD_RECORD(NV_RATS_GSP_TRACE_TYPE_PORT_MEM_FREE,
+                                      (NvU64)pMem, (NvU32)0);
+#endif
+            pAlloc->_portFree(pAlloc, pMem);
+        }
     }
 }
 
 void
 portMemPrintTrackingInfo
 (
-    const PORT_MEM_ALLOCATOR_TRACKING *pTracking
+    const PORT_MEM_ALLOCATOR_TRACKING *pTracking,
+    NvBool bReportLeaks
 )
 {
     if (pTracking == NULL)
@@ -1246,7 +1338,7 @@ portMemPrintTrackingInfo
     else
         portDbgPrintf("[NvPort] ======== Memory Allocator %p Tracking ======== \n", pTracking->pAllocator);
 
-    if (pTracking->counter.activeAllocs != 0)
+    if (bReportLeaks && (pTracking->counter.activeAllocs != 0))
         portDbgPrintf("  !!! MEMORY LEAK DETECTED (%u blocks) !!!\n",
                       pTracking->counter.activeAllocs);
 
@@ -1291,6 +1383,29 @@ portMemPrintTrackingInfo
                     stats.allocatedSize,
                     stats.usefulSize,
                     stats.metaSize);
+
+        if (pTracking->counter.peakFragmentation.freeHeapSize > 0)
+        {
+            // Only aggregate tracking prints fragmentation data
+#if PORT_IS_FUNC_SUPPORTED(portMemExTrackingGetHeapSize)
+#if PORT_IS_FUNC_SUPPORTED(portMemGetLargestFreeChunkSize)
+            NvLength allocatedSize = pTracking->counter.activeSize + (pTracking->counter.activeAllocs * PORT_MEM_STAGING_SIZE);
+            NvLength heapSize = portMemExTrackingGetHeapSize();
+            NvLength largestFreeChunkSize = portMemGetLargestFreeChunkSize();
+            NvLength freeHeapSize = heapSize - allocatedSize;
+
+            portDbgPrintf("  FRAG:   %"NvUPtr_fmtu"%% curr fragmentation @ %"NvUPtr_fmtu" bytes largest free chunk with %"NvUPtr_fmtu" bytes free heap\n",
+                    (100 - ((100 * largestFreeChunkSize) / freeHeapSize)),
+                    largestFreeChunkSize,
+                    freeHeapSize);
+#endif
+#endif
+
+            portDbgPrintf("          %"NvUPtr_fmtu"%% peak fragmentation @ %"NvUPtr_fmtu" bytes largest free chunk with %"NvUPtr_fmtu" bytes free heap\n",
+                    (100 - ((100 * pTracking->counter.peakFragmentation.largestFreeChunkSize) / pTracking->counter.peakFragmentation.freeHeapSize)),
+                    pTracking->counter.peakFragmentation.largestFreeChunkSize,
+                    pTracking->counter.peakFragmentation.freeHeapSize);
+        }
     }
 #endif
 
@@ -1370,15 +1485,219 @@ portMemPrintTrackingInfo
 }
 
 void
-portMemPrintAllTrackingInfo(void)
+portMemPrintAllTrackingInfo(NvBool bReportLeaks)
 {
     const PORT_MEM_ALLOCATOR_TRACKING *pTracking = &portMemGlobals.mainTracking;
     PORT_MEM_LOCK_ACQUIRE(portMemGlobals.trackingLock);
     do
     {
-        portMemPrintTrackingInfo(pTracking);
+        portMemPrintTrackingInfo(pTracking, bReportLeaks);
     } while ((pTracking = pTracking->pNext) != &portMemGlobals.mainTracking);
     PORT_MEM_LOCK_RELEASE(portMemGlobals.trackingLock);
+}
+
+void
+portMemRegisterOomReportCb(PORT_MEM_OOM_REPORT_CB pReportCb)
+{
+    portMemGlobals.pOomReportCb = pReportCb;
+}
+
+void
+portMemGetMallocHeapStats(PORT_MEM_HEAP_SNAPSHOT *pOut)
+{
+    if (pOut == NULL)
+        return;
+
+    portMemSet(pOut, 0, sizeof(*pOut));
+
+#if PORT_IS_FUNC_SUPPORTED(portMemExTrackingGetHeapSize)
+    {
+        PORT_MEM_COUNTER *pCounter = &portMemGlobals.mainTracking.counter;
+        NvLength heapSize = portMemExTrackingGetHeapSize();
+        NvLength allocatedSize = pCounter->activeSize +
+            ((NvLength)pCounter->activeAllocs * PORT_MEM_STAGING_SIZE);
+        NvLength freeSize = (heapSize > allocatedSize)
+                            ? (heapSize - allocatedSize) : 0U;
+
+        pOut->heapSize = heapSize;
+        pOut->freeSize = freeSize;
+
+#if PORT_IS_FUNC_SUPPORTED(portMemGetLargestFreeChunkSize)
+        {
+            NvLength largestFreeChunk = portMemGetLargestFreeChunkSize();
+            NvU32    fragPct = 0U;
+
+            // Clamp the ratio to 100 to avoid an unsigned underflow in the subtraction below.
+            if (freeSize > 0U && largestFreeChunk <= freeSize)
+            {
+                fragPct = (NvU32)(100U - ((100U * largestFreeChunk) / freeSize));
+            }
+
+            pOut->largestFreeChunk = largestFreeChunk;
+            pOut->fragPct          = fragPct;
+        }
+#endif
+    }
+#endif
+
+#if PORT_IS_FUNC_SUPPORTED(portMemExTrackingGetActiveStats)
+    {
+        PORT_MEM_TRACK_ALLOCATOR_STATS stats;
+
+        portMemSet(&stats, 0, sizeof(stats));
+        if (portMemExTrackingGetActiveStats(NULL, &stats) == NV_OK)
+        {
+            pOut->active.numAllocations = stats.numAllocations;
+            pOut->active.allocatedSize  = stats.allocatedSize;
+            pOut->active.usefulSize     = stats.usefulSize;
+            pOut->active.metaSize       = stats.metaSize;
+        }
+    }
+#endif
+
+#if PORT_IS_FUNC_SUPPORTED(portMemExTrackingGetTotalStats)
+    {
+        PORT_MEM_TRACK_ALLOCATOR_STATS stats;
+
+        portMemSet(&stats, 0, sizeof(stats));
+        if (portMemExTrackingGetTotalStats(NULL, &stats) == NV_OK)
+        {
+            pOut->total.numAllocations = stats.numAllocations;
+            pOut->total.allocatedSize  = stats.allocatedSize;
+            pOut->total.usefulSize     = stats.usefulSize;
+            pOut->total.metaSize       = stats.metaSize;
+        }
+    }
+#endif
+
+#if PORT_IS_FUNC_SUPPORTED(portMemExTrackingGetPeakStats)
+    {
+        PORT_MEM_TRACK_ALLOCATOR_STATS stats;
+
+        portMemSet(&stats, 0, sizeof(stats));
+        if (portMemExTrackingGetPeakStats(NULL, &stats) == NV_OK)
+        {
+            pOut->peak.numAllocations = stats.numAllocations;
+            pOut->peak.allocatedSize  = stats.allocatedSize;
+            pOut->peak.usefulSize     = stats.usefulSize;
+            pOut->peak.metaSize       = stats.metaSize;
+        }
+    }
+#endif
+}
+
+void
+portMemGetOomSnapshot(PORT_MEM_OOM_SNAPSHOT *pOut)
+{
+    if (pOut == NULL)
+        return;
+
+    *pOut = portMemGlobals.firstOomSnapshot;
+}
+
+static NvU32
+_portMemIncrementOomReasonCount(PORT_MEM_OOM_REASON reason)
+{
+    if ((reason <= PORT_MEM_OOM_REASON_UNKNOWN) ||
+        (reason >= PORT_MEM_OOM_REASON_COUNT))
+    {
+        reason = PORT_MEM_OOM_REASON_UNKNOWN;
+    }
+
+    return PORT_MEM_ATOMIC_INC_U32(&portMemGlobals.oomReasonCount[reason]);
+}
+
+void
+portMemReportOom
+(
+    NvLength            requestedSize,
+    PORT_MEM_OOM_REASON reason
+)
+{
+    NvU32 oomReasonCount;
+#if PORT_MEM_TRACK_USE_LIMIT
+    NvU32 gfidIdx;
+#endif
+    PORT_MEM_HEAP_SNAPSHOT heapSnap;
+    PORT_MEM_OOM_SNAPSHOT oomSnap;
+
+    oomReasonCount = _portMemIncrementOomReasonCount(reason);
+
+    // Capture before callback/rate-limit gates so NvDump sees the root OOM.
+    if (PORT_MEM_ATOMIC_CAS_U32(&portMemGlobals.bFirstOomSnapshotCaptured,
+                                1U,
+                                0U))
+    {
+        PORT_MEM_OOM_SNAPSHOT *pSnap = &portMemGlobals.firstOomSnapshot;
+
+        portMemSet(pSnap, 0, sizeof(*pSnap));
+        pSnap->oomCount      = oomReasonCount;
+        pSnap->reason        = reason;
+        pSnap->requestedSize = requestedSize;
+        portMemGetMallocHeapStats(&pSnap->heap);
+
+        pSnap->bValid = NV_TRUE;
+    }
+
+    if (portMemGlobals.pOomReportCb == NULL)
+        return;
+
+    if (oomReasonCount != 1U &&
+        (oomReasonCount % PORT_MEM_OOM_REPORT_INTERVAL) != 0U)
+    {
+        return;
+    }
+
+    portDbgPrintf("[NvPort] ===== OOM REPORT #%u (requested %"NvUPtr_fmtu" bytes) =====\n",
+                  oomReasonCount, requestedSize);
+
+    portDbgPrintf("  --- GSP-RM Malloc Heap ---\n");
+    portMemGetMallocHeapStats(&heapSnap);
+#if PORT_IS_FUNC_SUPPORTED(portMemExTrackingGetHeapSize)
+    portDbgPrintf("  FREE:   %"NvUPtr_fmtu" bytes of %"NvUPtr_fmtu" bytes heap\n",
+                  heapSnap.freeSize, heapSnap.heapSize);
+#if PORT_IS_FUNC_SUPPORTED(portMemGetLargestFreeChunkSize)
+    portDbgPrintf("  FRAG:   %u%% fragmentation,"
+                  " largest free chunk %"NvUPtr_fmtu" bytes\n",
+                  heapSnap.fragPct, heapSnap.largestFreeChunk);
+#endif
+#endif
+
+    portMemPrintAllTrackingInfo(NV_FALSE);
+
+#if PORT_MEM_TRACK_USE_LIMIT
+    for (gfidIdx = 0U; gfidIdx < PORT_MEM_LIMIT_MAX_GFID; ++gfidIdx)
+    {
+        PORT_MEM_ALLOCATOR_TRACKING *pGfidTracking =
+            portMemGlobals.pGfidTracking[gfidIdx];
+
+        if (pGfidTracking == NULL)
+            continue;
+
+        portDbgPrintf("  GFID %u: %"NvUPtr_fmtu" / %"NvUPtr_fmtu" bytes RM",
+                      gfidIdx + 1U,
+                      pGfidTracking->counterGfid,
+                      pGfidTracking->limitGfid);
+        portDbgPrintf(", %"NvUPtr_fmtu" / %"NvUPtr_fmtu" bytes LibOS",
+                      pGfidTracking->counterLibosGfid,
+                      pGfidTracking->limitLibosGfid);
+        portDbgPrintf("\n");
+    }
+#endif
+
+    portMemSet(&oomSnap, 0, sizeof(oomSnap));
+    oomSnap.bValid        = NV_TRUE;
+    oomSnap.oomCount      = oomReasonCount;
+    oomSnap.reason        = reason;
+    oomSnap.requestedSize = requestedSize;
+    oomSnap.heap          = heapSnap;
+
+    if (portMemGlobals.pOomReportCb != NULL)
+    {
+        portMemGlobals.pOomReportCb(&oomSnap);
+    }
+
+    portDbgPrintf("[NvPort] ===== END OOM REPORT =====\n");
 }
 
 #if portMemExTrackingGetActiveStats_SUPPORTED
@@ -1584,7 +1903,7 @@ _portMemTrackingRelease
 
 #if (PORT_MEM_TRACK_PRINT_LEVEL > PORT_MEM_TRACK_PRINT_LEVEL_SILENT)
     if (bReportLeaks && (pTracking->counter.activeAllocs != 0))
-        portMemPrintTrackingInfo(pTracking);
+        portMemPrintTrackingInfo(pTracking, bReportLeaks);
 #else
     PORT_UNREFERENCED_VARIABLE(bReportLeaks);
 #endif
@@ -1646,7 +1965,7 @@ _portMemTrackAlloc
 #endif
 }
 
-static void
+static NvBool
 _portMemTrackFree
 (
     PORT_MEM_ALLOCATOR_TRACKING *pTracking,
@@ -1654,8 +1973,20 @@ _portMemTrackFree
 )
 {
     NvLength size = 0;
+#if PORT_MEM_TRACK_USE_FENCEPOSTS
+    PORT_MEM_HEADER *pHead = (PORT_MEM_HEADER*)pMem - 1;
+#endif
 
-    if (pTracking == NULL) return;
+    if (pTracking == NULL) return NV_TRUE;
+
+#if PORT_MEM_TRACK_USE_FENCEPOSTS
+    if (pHead->fence.magic == PORT_MEM_FENCE_FREE_MAGIC)
+    {
+        PORT_MEM_PRINT_ERROR("Detected double free of block at address %p\n", pMem);
+        PORT_ASSERT_CHECKED(pHead->fence.magic == PORT_MEM_FENCE_FREE_MAGIC);
+        return NV_FALSE;
+    }
+#endif
 
 #if PORT_MEM_TRACK_ALLOC_SIZE
     size = _portMemExTrackingGetAllocUsableSizeWrapper(pMem);
@@ -1681,6 +2012,12 @@ _portMemTrackFree
         PORT_MEM_COUNTER_DEC(&portMemGlobals.pGfidTracking[gfidIdx]->counter, size);
     }
 #endif
+
+#if PORT_MEM_TRACK_USE_FENCEPOSTS
+    pHead->fence.magic = PORT_MEM_FENCE_FREE_MAGIC;
+#endif
+
+    return NV_TRUE;
 }
 
 

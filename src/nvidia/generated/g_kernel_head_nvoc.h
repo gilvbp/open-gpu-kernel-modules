@@ -16,7 +16,7 @@ extern "C" {
 #endif
 
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -129,6 +129,7 @@ struct __nvoc_inner_struc_KernelHead_1__ {
     } Callback;
     NvU32 VblankCountTimeout;
     NvU32 IntrState;
+    PORT_SPINLOCK *pSpinlock;
 };
 
 
@@ -168,6 +169,8 @@ struct KernelHead {
     // Data members
     struct __nvoc_inner_struc_KernelHead_1__ Vblank;
     NvU32 PublicId;
+    NvBool bIsPanelReplayEnabled;
+    void *pRgVblankCb;
 };
 
 
@@ -177,13 +180,9 @@ struct NVOC_METADATA__KernelHead {
     const struct NVOC_METADATA__Object metadata__Object;
 };
 
-#ifndef __NVOC_CLASS_KernelHead_TYPEDEF__
-#define __NVOC_CLASS_KernelHead_TYPEDEF__
-typedef struct KernelHead KernelHead;
-#endif /* __NVOC_CLASS_KernelHead_TYPEDEF__ */
-
 #ifndef __nvoc_class_id_KernelHead
-#define __nvoc_class_id_KernelHead 0x0145e6
+#define __nvoc_class_id_KernelHead 0x0145e6u
+typedef struct KernelHead KernelHead;
 #endif /* __nvoc_class_id_KernelHead */
 
 // Casting support
@@ -199,14 +198,135 @@ extern const struct NVOC_CLASS_DEF __nvoc_class_def_KernelHead;
     ((KernelHead*) __nvoc_dynamicCast(staticCast((pThis), Dynamic), classInfo(KernelHead)))
 #endif //__nvoc_kernel_head_h_disabled
 
-NV_STATUS __nvoc_objCreateDynamic_KernelHead(KernelHead**, Dynamic*, NvU32, va_list);
+NV_STATUS __nvoc_objCreateDynamic_KernelHead(Dynamic**, Dynamic*, NvU32, va_list);
 
 NV_STATUS __nvoc_objCreate_KernelHead(KernelHead**, Dynamic*, NvU32);
-#define __objCreate_KernelHead(ppNewObj, pParent, createFlags) \
-    __nvoc_objCreate_KernelHead((ppNewObj), staticCast((pParent), Dynamic), (createFlags))
+#define __objCreate_KernelHead(__nvoc_ppNewObj, __nvoc_pParent, __nvoc_createFlags) \
+    __nvoc_objCreate_KernelHead((__nvoc_ppNewObj), staticCast((__nvoc_pParent), Dynamic), (__nvoc_createFlags))
 
 
-// Wrapper macros
+// Wrapper macros for implementation functions
+NV_STATUS kheadConstruct_IMPL(struct KernelHead *pKernelHead);
+#define __nvoc_kheadConstruct(pKernelHead) kheadConstruct_IMPL(pKernelHead)
+
+void kheadDestruct_IMPL(struct KernelHead *pKernelHead);
+#define __nvoc_kheadDestruct(pKernelHead) kheadDestruct_IMPL(pKernelHead)
+
+#ifdef __nvoc_kernel_head_h_disabled
+static inline NvU32 kheadGetVblankTotalCounter(struct KernelHead *pKernelHead) {
+    NV_ASSERT_FAILED_PRECOMP("KernelHead was disabled!");
+    return 0;
+}
+#else // __nvoc_kernel_head_h_disabled
+#define kheadGetVblankTotalCounter(pKernelHead) kheadGetVblankTotalCounter_IMPL(pKernelHead)
+#endif // __nvoc_kernel_head_h_disabled
+
+#ifdef __nvoc_kernel_head_h_disabled
+static inline void kheadSetVblankTotalCounter(struct KernelHead *pKernelHead, NvU32 arg2) {
+    NV_ASSERT_FAILED_PRECOMP("KernelHead was disabled!");
+}
+#else // __nvoc_kernel_head_h_disabled
+#define kheadSetVblankTotalCounter(pKernelHead, arg2) kheadSetVblankTotalCounter_IMPL(pKernelHead, arg2)
+#endif // __nvoc_kernel_head_h_disabled
+
+#ifdef __nvoc_kernel_head_h_disabled
+static inline NvU32 kheadGetVblankLowLatencyCounter(struct KernelHead *pKernelHead) {
+    NV_ASSERT_FAILED_PRECOMP("KernelHead was disabled!");
+    return 0;
+}
+#else // __nvoc_kernel_head_h_disabled
+#define kheadGetVblankLowLatencyCounter(pKernelHead) kheadGetVblankLowLatencyCounter_IMPL(pKernelHead)
+#endif // __nvoc_kernel_head_h_disabled
+
+#ifdef __nvoc_kernel_head_h_disabled
+static inline void kheadSetVblankLowLatencyCounter(struct KernelHead *pKernelHead, NvU32 arg2) {
+    NV_ASSERT_FAILED_PRECOMP("KernelHead was disabled!");
+}
+#else // __nvoc_kernel_head_h_disabled
+#define kheadSetVblankLowLatencyCounter(pKernelHead, arg2) kheadSetVblankLowLatencyCounter_IMPL(pKernelHead, arg2)
+#endif // __nvoc_kernel_head_h_disabled
+
+#ifdef __nvoc_kernel_head_h_disabled
+static inline NvU32 kheadGetVblankNormLatencyCounter(struct KernelHead *pKernelHead) {
+    NV_ASSERT_FAILED_PRECOMP("KernelHead was disabled!");
+    return 0;
+}
+#else // __nvoc_kernel_head_h_disabled
+#define kheadGetVblankNormLatencyCounter(pKernelHead) kheadGetVblankNormLatencyCounter_395e98(pKernelHead)
+#endif // __nvoc_kernel_head_h_disabled
+
+#ifdef __nvoc_kernel_head_h_disabled
+static inline void kheadSetVblankNormLatencyCounter(struct KernelHead *pKernelHead, NvU32 arg2) {
+    NV_ASSERT_FAILED_PRECOMP("KernelHead was disabled!");
+}
+#else // __nvoc_kernel_head_h_disabled
+#define kheadSetVblankNormLatencyCounter(pKernelHead, arg2) kheadSetVblankNormLatencyCounter_d44104(pKernelHead, arg2)
+#endif // __nvoc_kernel_head_h_disabled
+
+void kheadAddVblankCallback_IMPL(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, VBLANKCALLBACK *arg3);
+#ifdef __nvoc_kernel_head_h_disabled
+static inline void kheadAddVblankCallback(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, VBLANKCALLBACK *arg3) {
+    NV_ASSERT_FAILED_PRECOMP("KernelHead was disabled!");
+}
+#else // __nvoc_kernel_head_h_disabled
+#define kheadAddVblankCallback(pGpu, pKernelHead, arg3) kheadAddVblankCallback_IMPL(pGpu, pKernelHead, arg3)
+#endif // __nvoc_kernel_head_h_disabled
+
+void kheadDeleteVblankCallback_IMPL(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, VBLANKCALLBACK *arg3);
+#ifdef __nvoc_kernel_head_h_disabled
+static inline void kheadDeleteVblankCallback(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, VBLANKCALLBACK *arg3) {
+    NV_ASSERT_FAILED_PRECOMP("KernelHead was disabled!");
+}
+#else // __nvoc_kernel_head_h_disabled
+#define kheadDeleteVblankCallback(pGpu, pKernelHead, arg3) kheadDeleteVblankCallback_IMPL(pGpu, pKernelHead, arg3)
+#endif // __nvoc_kernel_head_h_disabled
+
+void kheadPauseVblankCbNotifications_IMPL(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, VBLANKCALLBACK *arg3);
+#ifdef __nvoc_kernel_head_h_disabled
+static inline void kheadPauseVblankCbNotifications(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, VBLANKCALLBACK *arg3) {
+    NV_ASSERT_FAILED_PRECOMP("KernelHead was disabled!");
+}
+#else // __nvoc_kernel_head_h_disabled
+#define kheadPauseVblankCbNotifications(pGpu, pKernelHead, arg3) kheadPauseVblankCbNotifications_IMPL(pGpu, pKernelHead, arg3)
+#endif // __nvoc_kernel_head_h_disabled
+
+NvU32 kheadCheckVblankCallbacksQueued_IMPL(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, NvU32 arg3, NvU32 *arg4);
+#ifdef __nvoc_kernel_head_h_disabled
+static inline NvU32 kheadCheckVblankCallbacksQueued(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, NvU32 arg3, NvU32 *arg4) {
+    NV_ASSERT_FAILED_PRECOMP("KernelHead was disabled!");
+    return 0;
+}
+#else // __nvoc_kernel_head_h_disabled
+#define kheadCheckVblankCallbacksQueued(pGpu, pKernelHead, arg3, arg4) kheadCheckVblankCallbacksQueued_IMPL(pGpu, pKernelHead, arg3, arg4)
+#endif // __nvoc_kernel_head_h_disabled
+
+NvU32 kheadReadVblankIntrState_IMPL(struct OBJGPU *pGpu, struct KernelHead *pKernelHead);
+#ifdef __nvoc_kernel_head_h_disabled
+static inline NvU32 kheadReadVblankIntrState(struct OBJGPU *pGpu, struct KernelHead *pKernelHead) {
+    NV_ASSERT_FAILED_PRECOMP("KernelHead was disabled!");
+    return 0;
+}
+#else // __nvoc_kernel_head_h_disabled
+#define kheadReadVblankIntrState(pGpu, pKernelHead) kheadReadVblankIntrState_IMPL(pGpu, pKernelHead)
+#endif // __nvoc_kernel_head_h_disabled
+
+void kheadWriteVblankIntrState_IMPL(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, NvU32 arg3);
+#ifdef __nvoc_kernel_head_h_disabled
+static inline void kheadWriteVblankIntrState(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, NvU32 arg3) {
+    NV_ASSERT_FAILED_PRECOMP("KernelHead was disabled!");
+}
+#else // __nvoc_kernel_head_h_disabled
+#define kheadWriteVblankIntrState(pGpu, pKernelHead, arg3) kheadWriteVblankIntrState_IMPL(pGpu, pKernelHead, arg3)
+#endif // __nvoc_kernel_head_h_disabled
+
+
+// Wrapper macros for halified functions
+#define kheadGetVblankTotalCounter_HAL(pKernelHead) kheadGetVblankTotalCounter(pKernelHead)
+#define kheadSetVblankTotalCounter_HAL(pKernelHead, arg2) kheadSetVblankTotalCounter(pKernelHead, arg2)
+#define kheadGetVblankLowLatencyCounter_HAL(pKernelHead) kheadGetVblankLowLatencyCounter(pKernelHead)
+#define kheadSetVblankLowLatencyCounter_HAL(pKernelHead, arg2) kheadSetVblankLowLatencyCounter(pKernelHead, arg2)
+#define kheadGetVblankNormLatencyCounter_HAL(pKernelHead) kheadGetVblankNormLatencyCounter(pKernelHead)
+#define kheadSetVblankNormLatencyCounter_HAL(pKernelHead, arg2) kheadSetVblankNormLatencyCounter(pKernelHead, arg2)
 #define kheadResetPendingLastData_FNPTR(pKernelHead) pKernelHead->__kheadResetPendingLastData__
 #define kheadResetPendingLastData(pGpu, pKernelHead, pThreadState) kheadResetPendingLastData_DISPATCH(pGpu, pKernelHead, pThreadState)
 #define kheadResetPendingLastData_HAL(pGpu, pKernelHead, pThreadState) kheadResetPendingLastData_DISPATCH(pGpu, pKernelHead, pThreadState)
@@ -314,275 +434,112 @@ static inline void kheadHandleRgSemIntr_DISPATCH(struct OBJGPU *pGpu, struct Ker
     pKernelHead->__kheadHandleRgSemIntr__(pGpu, pKernelHead, pHeadIntrMask, pThreadState);
 }
 
+// Virtual method declarations and/or inline definitions
+// Exported method declarations and/or inline definitions
+// HAL method declarations without bodies
 NvU32 kheadGetVblankTotalCounter_IMPL(struct KernelHead *pKernelHead);
-
-
-#ifdef __nvoc_kernel_head_h_disabled
-static inline NvU32 kheadGetVblankTotalCounter(struct KernelHead *pKernelHead) {
-    NV_ASSERT_FAILED_PRECOMP("KernelHead was disabled!");
-    return 0;
-}
-#else //__nvoc_kernel_head_h_disabled
-#define kheadGetVblankTotalCounter(pKernelHead) kheadGetVblankTotalCounter_IMPL(pKernelHead)
-#endif //__nvoc_kernel_head_h_disabled
-
-#define kheadGetVblankTotalCounter_HAL(pKernelHead) kheadGetVblankTotalCounter(pKernelHead)
 
 void kheadSetVblankTotalCounter_IMPL(struct KernelHead *pKernelHead, NvU32 arg2);
 
-
-#ifdef __nvoc_kernel_head_h_disabled
-static inline void kheadSetVblankTotalCounter(struct KernelHead *pKernelHead, NvU32 arg2) {
-    NV_ASSERT_FAILED_PRECOMP("KernelHead was disabled!");
-}
-#else //__nvoc_kernel_head_h_disabled
-#define kheadSetVblankTotalCounter(pKernelHead, arg2) kheadSetVblankTotalCounter_IMPL(pKernelHead, arg2)
-#endif //__nvoc_kernel_head_h_disabled
-
-#define kheadSetVblankTotalCounter_HAL(pKernelHead, arg2) kheadSetVblankTotalCounter(pKernelHead, arg2)
-
 NvU32 kheadGetVblankLowLatencyCounter_IMPL(struct KernelHead *pKernelHead);
-
-
-#ifdef __nvoc_kernel_head_h_disabled
-static inline NvU32 kheadGetVblankLowLatencyCounter(struct KernelHead *pKernelHead) {
-    NV_ASSERT_FAILED_PRECOMP("KernelHead was disabled!");
-    return 0;
-}
-#else //__nvoc_kernel_head_h_disabled
-#define kheadGetVblankLowLatencyCounter(pKernelHead) kheadGetVblankLowLatencyCounter_IMPL(pKernelHead)
-#endif //__nvoc_kernel_head_h_disabled
-
-#define kheadGetVblankLowLatencyCounter_HAL(pKernelHead) kheadGetVblankLowLatencyCounter(pKernelHead)
 
 void kheadSetVblankLowLatencyCounter_IMPL(struct KernelHead *pKernelHead, NvU32 arg2);
 
-
-#ifdef __nvoc_kernel_head_h_disabled
-static inline void kheadSetVblankLowLatencyCounter(struct KernelHead *pKernelHead, NvU32 arg2) {
-    NV_ASSERT_FAILED_PRECOMP("KernelHead was disabled!");
-}
-#else //__nvoc_kernel_head_h_disabled
-#define kheadSetVblankLowLatencyCounter(pKernelHead, arg2) kheadSetVblankLowLatencyCounter_IMPL(pKernelHead, arg2)
-#endif //__nvoc_kernel_head_h_disabled
-
-#define kheadSetVblankLowLatencyCounter_HAL(pKernelHead, arg2) kheadSetVblankLowLatencyCounter(pKernelHead, arg2)
-
-static inline NvU32 kheadGetVblankNormLatencyCounter_46f6a7(struct KernelHead *pKernelHead) {
-    return NV_ERR_NOT_SUPPORTED;
-}
-
-
-#ifdef __nvoc_kernel_head_h_disabled
-static inline NvU32 kheadGetVblankNormLatencyCounter(struct KernelHead *pKernelHead) {
-    NV_ASSERT_FAILED_PRECOMP("KernelHead was disabled!");
-    return 0;
-}
-#else //__nvoc_kernel_head_h_disabled
-#define kheadGetVblankNormLatencyCounter(pKernelHead) kheadGetVblankNormLatencyCounter_46f6a7(pKernelHead)
-#endif //__nvoc_kernel_head_h_disabled
-
-#define kheadGetVblankNormLatencyCounter_HAL(pKernelHead) kheadGetVblankNormLatencyCounter(pKernelHead)
-
-static inline void kheadSetVblankNormLatencyCounter_b3696a(struct KernelHead *pKernelHead, NvU32 arg2) {
-    return;
-}
-
-
-#ifdef __nvoc_kernel_head_h_disabled
-static inline void kheadSetVblankNormLatencyCounter(struct KernelHead *pKernelHead, NvU32 arg2) {
-    NV_ASSERT_FAILED_PRECOMP("KernelHead was disabled!");
-}
-#else //__nvoc_kernel_head_h_disabled
-#define kheadSetVblankNormLatencyCounter(pKernelHead, arg2) kheadSetVblankNormLatencyCounter_b3696a(pKernelHead, arg2)
-#endif //__nvoc_kernel_head_h_disabled
-
-#define kheadSetVblankNormLatencyCounter_HAL(pKernelHead, arg2) kheadSetVblankNormLatencyCounter(pKernelHead, arg2)
-
 void kheadResetPendingLastData_v03_00(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, THREAD_STATE_NODE *pThreadState);
-
-static inline void kheadResetPendingLastData_f2d351(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, THREAD_STATE_NODE *pThreadState) {
-    NV_ASSERT_PRECOMP(0);
-}
-
-NvBool kheadReadVblankIntrEnable_KERNEL_v04_00(struct OBJGPU *pGpu, struct KernelHead *pKernelHead);
-
-NvBool kheadReadVblankIntrEnable_KERNEL_v05_02(struct OBJGPU *pGpu, struct KernelHead *pKernelHead);
-
-static inline NvBool kheadReadVblankIntrEnable_86b752(struct OBJGPU *pGpu, struct KernelHead *pKernelHead) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_FALSE);
-}
 
 NvBool kheadReadVblankIntrEnable_v03_00(struct OBJGPU *pGpu, struct KernelHead *pKernelHead);
 
-static inline NvBool kheadReadVblankIntrEnable_72a2e1(struct OBJGPU *pGpu, struct KernelHead *pKernelHead) {
-    NV_ASSERT_PRECOMP(0);
-    return NV_FALSE;
-}
+NvBool kheadReadVblankIntrEnable_KERNEL_v05_02(struct OBJGPU *pGpu, struct KernelHead *pKernelHead);
+
+NvBool kheadReadVblankIntrEnable_KERNEL_v04_00(struct OBJGPU *pGpu, struct KernelHead *pKernelHead);
 
 NvBool kheadGetDisplayInitialized_KERNEL(struct OBJGPU *pGpu, struct KernelHead *pKernelHead);
 
-static inline NvBool kheadGetDisplayInitialized_86b752(struct OBJGPU *pGpu, struct KernelHead *pKernelHead) {
-    NV_ASSERT_OR_RETURN_PRECOMP(0, NV_FALSE);
-}
-
-void kheadWriteVblankIntrEnable_KERNEL_v04_00(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, NvBool arg3);
+void kheadWriteVblankIntrEnable_v03_00(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, NvBool arg3);
 
 void kheadWriteVblankIntrEnable_KERNEL_v05_02(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, NvBool arg3);
 
-static inline void kheadWriteVblankIntrEnable_e426af(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, NvBool arg3) {
-    NV_ASSERT_PRECOMP(0);
-    return;
-}
-
-void kheadWriteVblankIntrEnable_v03_00(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, NvBool arg3);
+void kheadWriteVblankIntrEnable_KERNEL_v04_00(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, NvBool arg3);
 
 void kheadProcessVblankCallbacks_IMPL(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, NvU32 arg3);
-
-static inline void kheadProcessVblankCallbacks_e426af(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, NvU32 arg3) {
-    NV_ASSERT_PRECOMP(0);
-    return;
-}
-
-static inline void kheadResetPendingVblank_d715ac(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, THREAD_STATE_NODE *pThreadState) {
-    kheadResetPendingLastData(pGpu, pKernelHead, pThreadState);
-}
-
-static inline void kheadResetPendingVblank_e426af(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, THREAD_STATE_NODE *pThreadState) {
-    NV_ASSERT_PRECOMP(0);
-    return;
-}
 
 void kheadResetPendingVblank_v03_00(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, THREAD_STATE_NODE *pThreadState);
 
 void kheadResetPendingVblank_v04_01(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, THREAD_STATE_NODE *pThreadState);
 
-static inline void kheadResetPendingVblank_f2d351(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, THREAD_STATE_NODE *pThreadState) {
-    NV_ASSERT_PRECOMP(0);
-}
-
 NvBool kheadReadPendingVblank_v03_00(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, NvU32 *pCachedIntr, THREAD_STATE_NODE *pThreadState);
 
-static inline NvBool kheadReadPendingVblank_72a2e1(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, NvU32 *pCachedIntr, THREAD_STATE_NODE *pThreadState) {
+NvU32 kheadGetLoadVCounter_v05_01(struct OBJGPU *pGpu, struct KernelHead *pKernelHead);
+
+NvU32 kheadGetLoadVCounter_v03_00(struct OBJGPU *pGpu, struct KernelHead *pKernelHead);
+
+NvU32 kheadGetCrashLockCounterV_v05_01(struct OBJGPU *pGpu, struct KernelHead *pKernelHead);
+
+NvU32 kheadReadPendingRgLineIntr_v03_00(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, THREAD_STATE_NODE *pThreadState);
+
+void kheadVsyncNotificationOverRgVblankIntr_v04_04(struct OBJGPU *pGpu, struct KernelHead *pKernelHead);
+
+void kheadResetRgLineIntrMask_v03_00(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, NvU32 headIntrMask, THREAD_STATE_NODE *pThreadState);
+
+void kheadProcessRgLineCallbacks_KERNEL(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, NvU32 head, NvU32 *headIntrMask, NvU32 *clearIntrMask, NvBool isIsr);
+
+void kheadReadPendingRgSemIntr_v04_01(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, HEADINTRMASK *pHeadIntrMask, THREAD_STATE_NODE *pThreadState, NvU32 *pCachedIntr);
+
+void kheadHandleRgSemIntr_v04_01(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, HEADINTRMASK *pHeadIntrMask, THREAD_STATE_NODE *pThreadState);
+
+// Inline HAL method definitions
+static inline NvU32 kheadGetVblankNormLatencyCounter_395e98(struct KernelHead *pKernelHead){
+    return NV_ERR_NOT_SUPPORTED;
+}
+
+static inline void kheadSetVblankNormLatencyCounter_d44104(struct KernelHead *pKernelHead, NvU32 arg2){
+    return;
+}
+
+static inline NvBool kheadReadVblankIntrEnable_72a2e1(struct OBJGPU *pGpu, struct KernelHead *pKernelHead){
     NV_ASSERT_PRECOMP(0);
     return NV_FALSE;
 }
 
-NvU32 kheadGetLoadVCounter_v03_00(struct OBJGPU *pGpu, struct KernelHead *pKernelHead);
-
-NvU32 kheadGetLoadVCounter_v05_01(struct OBJGPU *pGpu, struct KernelHead *pKernelHead);
-
-static inline NvU32 kheadGetLoadVCounter_4a4dee(struct OBJGPU *pGpu, struct KernelHead *pKernelHead) {
-    return 0;
-}
-
-NvU32 kheadGetCrashLockCounterV_v05_01(struct OBJGPU *pGpu, struct KernelHead *pKernelHead);
-
-static inline NvU32 kheadGetCrashLockCounterV_4a4dee(struct OBJGPU *pGpu, struct KernelHead *pKernelHead) {
-    return 0;
-}
-
-NvU32 kheadReadPendingRgLineIntr_v03_00(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, THREAD_STATE_NODE *pThreadState);
-
-static inline NvU32 kheadReadPendingRgLineIntr_4a4dee(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, THREAD_STATE_NODE *pThreadState) {
-    return 0;
-}
-
-void kheadVsyncNotificationOverRgVblankIntr_v04_04(struct OBJGPU *pGpu, struct KernelHead *pKernelHead);
-
-static inline void kheadVsyncNotificationOverRgVblankIntr_b3696a(struct OBJGPU *pGpu, struct KernelHead *pKernelHead) {
+static inline void kheadWriteVblankIntrEnable_e426af(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, NvBool arg3){
+    NV_ASSERT_PRECOMP(0);
     return;
 }
 
-void kheadResetRgLineIntrMask_v03_00(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, NvU32 headIntrMask, THREAD_STATE_NODE *pThreadState);
-
-static inline void kheadResetRgLineIntrMask_b3696a(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, NvU32 headIntrMask, THREAD_STATE_NODE *pThreadState) {
-    return;
+static inline void kheadResetPendingVblank_d715ac(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, THREAD_STATE_NODE *pThreadState){
+    kheadResetPendingLastData(pGpu, pKernelHead, pThreadState);
 }
 
-void kheadProcessRgLineCallbacks_KERNEL(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, NvU32 head, NvU32 *headIntrMask, NvU32 *clearIntrMask, NvBool isIsr);
-
-static inline void kheadProcessRgLineCallbacks_ca557d(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, NvU32 head, NvU32 *headIntrMask, NvU32 *clearIntrMask, NvBool isIsr) {
-    NV_ASSERT_OR_RETURN_VOID_PRECOMP(0);
-}
-
-void kheadReadPendingRgSemIntr_v04_01(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, HEADINTRMASK *pHeadIntrMask, THREAD_STATE_NODE *pThreadState, NvU32 *pCachedIntr);
-
-static inline void kheadReadPendingRgSemIntr_b3696a(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, HEADINTRMASK *pHeadIntrMask, THREAD_STATE_NODE *pThreadState, NvU32 *pCachedIntr) {
-    return;
-}
-
-void kheadHandleRgSemIntr_v04_01(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, HEADINTRMASK *pHeadIntrMask, THREAD_STATE_NODE *pThreadState);
-
-static inline void kheadHandleRgSemIntr_b3696a(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, HEADINTRMASK *pHeadIntrMask, THREAD_STATE_NODE *pThreadState) {
-    return;
-}
-
-NV_STATUS kheadConstruct_IMPL(struct KernelHead *arg_pKernelHead);
-
-#define __nvoc_kheadConstruct(arg_pKernelHead) kheadConstruct_IMPL(arg_pKernelHead)
-void kheadAddVblankCallback_IMPL(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, VBLANKCALLBACK *arg3);
-
-#ifdef __nvoc_kernel_head_h_disabled
-static inline void kheadAddVblankCallback(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, VBLANKCALLBACK *arg3) {
-    NV_ASSERT_FAILED_PRECOMP("KernelHead was disabled!");
-}
-#else //__nvoc_kernel_head_h_disabled
-#define kheadAddVblankCallback(pGpu, pKernelHead, arg3) kheadAddVblankCallback_IMPL(pGpu, pKernelHead, arg3)
-#endif //__nvoc_kernel_head_h_disabled
-
-void kheadDeleteVblankCallback_IMPL(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, VBLANKCALLBACK *arg3);
-
-#ifdef __nvoc_kernel_head_h_disabled
-static inline void kheadDeleteVblankCallback(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, VBLANKCALLBACK *arg3) {
-    NV_ASSERT_FAILED_PRECOMP("KernelHead was disabled!");
-}
-#else //__nvoc_kernel_head_h_disabled
-#define kheadDeleteVblankCallback(pGpu, pKernelHead, arg3) kheadDeleteVblankCallback_IMPL(pGpu, pKernelHead, arg3)
-#endif //__nvoc_kernel_head_h_disabled
-
-void kheadPauseVblankCbNotifications_IMPL(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, VBLANKCALLBACK *arg3);
-
-#ifdef __nvoc_kernel_head_h_disabled
-static inline void kheadPauseVblankCbNotifications(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, VBLANKCALLBACK *arg3) {
-    NV_ASSERT_FAILED_PRECOMP("KernelHead was disabled!");
-}
-#else //__nvoc_kernel_head_h_disabled
-#define kheadPauseVblankCbNotifications(pGpu, pKernelHead, arg3) kheadPauseVblankCbNotifications_IMPL(pGpu, pKernelHead, arg3)
-#endif //__nvoc_kernel_head_h_disabled
-
-NvU32 kheadCheckVblankCallbacksQueued_IMPL(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, NvU32 arg3, NvU32 *arg4);
-
-#ifdef __nvoc_kernel_head_h_disabled
-static inline NvU32 kheadCheckVblankCallbacksQueued(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, NvU32 arg3, NvU32 *arg4) {
-    NV_ASSERT_FAILED_PRECOMP("KernelHead was disabled!");
+static inline NvU32 kheadGetLoadVCounter_b2b553(struct OBJGPU *pGpu, struct KernelHead *pKernelHead){
     return 0;
 }
-#else //__nvoc_kernel_head_h_disabled
-#define kheadCheckVblankCallbacksQueued(pGpu, pKernelHead, arg3, arg4) kheadCheckVblankCallbacksQueued_IMPL(pGpu, pKernelHead, arg3, arg4)
-#endif //__nvoc_kernel_head_h_disabled
 
-NvU32 kheadReadVblankIntrState_IMPL(struct OBJGPU *pGpu, struct KernelHead *pKernelHead);
-
-#ifdef __nvoc_kernel_head_h_disabled
-static inline NvU32 kheadReadVblankIntrState(struct OBJGPU *pGpu, struct KernelHead *pKernelHead) {
-    NV_ASSERT_FAILED_PRECOMP("KernelHead was disabled!");
+static inline NvU32 kheadGetCrashLockCounterV_b2b553(struct OBJGPU *pGpu, struct KernelHead *pKernelHead){
     return 0;
 }
-#else //__nvoc_kernel_head_h_disabled
-#define kheadReadVblankIntrState(pGpu, pKernelHead) kheadReadVblankIntrState_IMPL(pGpu, pKernelHead)
-#endif //__nvoc_kernel_head_h_disabled
 
-void kheadWriteVblankIntrState_IMPL(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, NvU32 arg3);
-
-#ifdef __nvoc_kernel_head_h_disabled
-static inline void kheadWriteVblankIntrState(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, NvU32 arg3) {
-    NV_ASSERT_FAILED_PRECOMP("KernelHead was disabled!");
+static inline NvU32 kheadReadPendingRgLineIntr_b2b553(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, THREAD_STATE_NODE *pThreadState){
+    return 0;
 }
-#else //__nvoc_kernel_head_h_disabled
-#define kheadWriteVblankIntrState(pGpu, pKernelHead, arg3) kheadWriteVblankIntrState_IMPL(pGpu, pKernelHead, arg3)
-#endif //__nvoc_kernel_head_h_disabled
 
+static inline void kheadVsyncNotificationOverRgVblankIntr_d44104(struct OBJGPU *pGpu, struct KernelHead *pKernelHead){
+    return;
+}
+
+static inline void kheadResetRgLineIntrMask_d44104(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, NvU32 headIntrMask, THREAD_STATE_NODE *pThreadState){
+    return;
+}
+
+static inline void kheadReadPendingRgSemIntr_d44104(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, HEADINTRMASK *pHeadIntrMask, THREAD_STATE_NODE *pThreadState, NvU32 *pCachedIntr){
+    return;
+}
+
+static inline void kheadHandleRgSemIntr_d44104(struct OBJGPU *pGpu, struct KernelHead *pKernelHead, HEADINTRMASK *pHeadIntrMask, THREAD_STATE_NODE *pThreadState){
+    return;
+}
+
+// Static dispatch method declarations
+// Static inline method definitions
 #undef PRIVATE_FIELD
 
 

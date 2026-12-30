@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -455,7 +455,7 @@ _importDescriptorEnqueueWait
 
     if (pOsEvent != NULL)
     {
-        status = osUserHandleToKernelPtr(hClient, pOsEvent, &pValidatedOsEvent);
+        status = osGetAndRefEventFromUserHandle(hClient, pOsEvent, &pValidatedOsEvent);
         if (status != NV_OK)
         {
             goto fail;
@@ -465,7 +465,9 @@ _importDescriptorEnqueueWait
     pNode = listAppendNew(&pFabricImportDesc->waitingImportersList);
     if (pNode == NULL)
     {
-        osDereferenceObjectCount(pValidatedOsEvent);
+        if (pValidatedOsEvent != NULL)
+            osDereferenceObjectCount(pValidatedOsEvent);
+
         status = NV_ERR_NO_MEMORY;
         goto fail;
     }
@@ -906,21 +908,46 @@ memoryfabricimportv2IsGpuMapAllowed_IMPL
     Memory *pMemory = staticCast(pMemoryFabricImportV2, Memory);
     FABRIC_IMPORT_MEMDESC_DATA *pMemdescData;
     NvU32 cliqueId;
+    NvU8 cliqueType;
+    NvU64 clique;
     NV_STATUS status;
 
     if (!gpuFabricProbeIsSupported(pGpu))
         return NV_TRUE;
 
-    pMemdescData =
-        (FABRIC_IMPORT_MEMDESC_DATA *)memdescGetMemData(pMemory->pMemDesc);
+    pMemdescData = (FABRIC_IMPORT_MEMDESC_DATA *)memdescGetMemData(pMemory->pMemDesc);
+    cliqueType = GPU_FABRIC_CLIQUE_TYPE(pMemdescData->clique);
 
-    status = gpuFabricProbeGetFabricCliqueId(pGpu->pGpuFabricProbeInfoKernel,
-                                             &cliqueId);
+    status = gpuFabricProbeGetFabricCliqueIdByType(pGpu->pGpuFabricProbeInfoKernel,
+                                                   cliqueType, &cliqueId);
     if (status != NV_OK)
     {
-        NV_PRINTF(LEVEL_ERROR, "unable to query cliqueId 0x%x\n", status);
+        NV_PRINTF(LEVEL_ERROR, "unable to query clique ID of mapper 0x%x\n", status);
         return NV_FALSE;
     }
 
-    return (cliqueId == pMemdescData->cliqueId);
+    clique = GPU_FABRIC_MAKE_CLIQUE(cliqueType, cliqueId);
+
+    if (pMemdescData->clique != clique)
+    {
+        NV_PRINTF(LEVEL_ERROR, "clique does not match: owner %llu, mapper %llu\n",
+                  pMemdescData->clique, clique);
+        return NV_FALSE;
+    }
+
+    if (pMemdescData->bwMode != knvlinkGetBWMode(pGpu, GPU_GET_KERNEL_NVLINK(pGpu)))
+    {
+        NV_PRINTF(LEVEL_ERROR, "bwMode does not match: owner %u, mapper  %u\n",
+                  pMemdescData->bwMode, knvlinkGetBWMode(pGpu, GPU_GET_KERNEL_NVLINK(pGpu)));
+        return NV_FALSE;
+    }
+
+    if (pMemdescData->bwModeEpoch != knvlinkGetBWModeEpoch(pGpu, GPU_GET_KERNEL_NVLINK(pGpu)))
+    {
+        NV_PRINTF(LEVEL_ERROR, "bwModeEpoch does not match: owner %llu, mapper %llu\n",
+                  pMemdescData->bwModeEpoch, knvlinkGetBWModeEpoch(pGpu, GPU_GET_KERNEL_NVLINK(pGpu)));
+        return NV_FALSE;
+    }
+
+    return NV_TRUE;
 }

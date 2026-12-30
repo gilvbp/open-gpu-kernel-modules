@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1999-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1999-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -23,6 +23,7 @@
 
 
 
+
 #include <nv_ref.h>
 #include <nv.h>
 #include <nv_escape.h>
@@ -32,7 +33,7 @@
 #include <class/cl0000.h>
 #include <rmosxfac.h> // Declares RmInitRm().
 #include "gpu/gpu.h"
-#include "gps.h"
+#include "pfmReqHndlr.h"
 #include <platform/chipset/chipset.h>
 
 #include <gpu/timer/objtmr.h>
@@ -94,6 +95,98 @@
 // the duration of rescheduling.
 //
 #define TIMER_RESCHED_TIME_DURING_PM_RESUME_NS      (100 * 1000 * 1000)
+
+static void RmInflatePageArray(
+    RmPhysAddr *pteArray,
+    NvU64 pageCountFrom,
+    NvU64 pageSizeFrom,
+    NvU64 pageCountTo,
+    NvU64 pageSizeTo);
+static void RmDeflatePageArray(
+    RmPhysAddr *pteArray,
+    NvU64 pageCountFrom,
+    NvU64 pageSizeFrom,
+    NvU64 pageCountTo,
+    NvU64 pageSizeTo);
+
+static void RmInflatePageArray(
+    RmPhysAddr *pteArray,
+    NvU64 pageCountFrom,
+    NvU64 pageSizeFrom,
+    NvU64 pageCountTo,
+    NvU64 pageSizeTo)
+{
+    NV_ASSERT(pageCountFrom <= pageCountTo);
+    NV_ASSERT(pageSizeFrom >= pageSizeTo);
+    NvUPtr dstPageIdx, dstPageOffset;
+    NvU64 i;
+    // convert the idx from pageCount_to to pageCount_from.
+    NvU64 dstPageShift = NV_SRC_TO_DST_PAGE_SHIFT(pageSizeTo, pageSizeFrom);
+
+    //
+    // We can do the translation in place by moving backwards, since there
+    // will always be more RM pages than OS pages
+    //
+    for (i = pageCountTo - 1; i != NV_U64_MAX; i--)
+    {
+        dstPageIdx = i >> dstPageShift;
+        dstPageOffset = (i & ((1 << dstPageShift) - 1)) *
+                pageSizeTo;
+        pteArray[i] = pteArray[dstPageIdx] + dstPageOffset;
+    }
+}
+
+static void RmDeflatePageArray(
+    RmPhysAddr *pteArray,
+    NvU64 pageCountFrom,
+    NvU64 pageSizeFrom,
+    NvU64 pageCountTo,
+    NvU64 pageSizeTo)
+{
+    NV_ASSERT(pageCountFrom >= pageCountTo);
+    NV_ASSERT(pageSizeFrom <= pageSizeTo);
+    NvU64 i;
+
+    for (i = 0; i < pageCountTo; i++)
+    {
+        pteArray[i] = pteArray[(i << NV_SRC_TO_DST_PAGE_SHIFT(pageSizeFrom, pageSizeTo))];
+    }
+
+    // Zero out the rest of the addresses, which are now invalid
+    portMemSet(pteArray + i, 0, sizeof(*pteArray) * (pageCountFrom - i));
+}
+
+void convertPageArrayBetweenOsAndRm(
+    RmPhysAddr *pteArray,
+    NvU64 pageCountFrom,
+    NvU64 pageSizeFrom,
+    NvU64 pageCountTo,
+    NvU64 pageSizeTo,
+    NvU64 *newPageCountTo)
+{
+    if (pageSizeFrom < pageSizeTo)
+    {
+        RmDeflatePageArray(pteArray,
+            pageCountFrom,
+            pageSizeFrom,
+            pageCountTo,
+            pageSizeTo
+        );
+        if (newPageCountTo)
+        {
+            *newPageCountTo = pageCountTo;
+        }
+    }
+    else if (pageSizeFrom > pageSizeTo)
+    {
+        RmInflatePageArray(pteArray,
+            pageCountFrom,
+            pageSizeFrom,
+            pageCountTo,
+            pageSizeTo
+        );
+    }
+}
 
 //
 // Helper function which can be called before doing any RM control
@@ -172,7 +265,41 @@ NvBool osIsSwPreInitOnly
     return NV_FALSE;
 }
 
-const NvU8 * RmGetGpuUuidRaw(
+static NV_STATUS RmGenerateGpuUuidFromDvsecPdi
+(
+    nv_state_t *pNv,
+    NvUuid *pUuid
+)
+{
+    NV_STATUS rmStatus;
+    NvU64 pdi;
+    nv_priv_t *pNvp;
+    NvU16 chipId;
+
+    if ((pNv == NULL) || (pUuid == NULL))
+    {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+
+    pNvp = NV_GET_NV_PRIV(pNv);
+    if (pNvp == NULL)
+    {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+
+    chipId = (NvU16)decodePmcBoot42ChipId(pNvp->pmc_boot_42);
+
+    rmStatus = nv_pci_read_gpu_pdi_from_dvsec(pNv, &pdi);
+    if (rmStatus == NV_OK)
+    {
+        rmStatus = nvGenerateGpuUuid(chipId, pdi, pUuid);
+    }
+
+    return rmStatus;
+}
+
+const NvU8 * RmGetGpuUuidRaw
+(
     nv_state_t *pNv
 )
 {
@@ -181,15 +308,22 @@ const NvU8 * RmGetGpuUuidRaw(
     NvU32 gidFlags;
     NvBool isApiLockTaken = NV_FALSE;
 
+    if (pNv == NULL)
+    {
+        goto err;
+    }
+
     if (pNv->nv_uuid_cache.valid)
-        return pNv->nv_uuid_cache.uuid;
+    {
+        goto done;
+    }
 
     if (!rmapiLockIsOwner())
     {
         rmStatus = rmapiLockAcquire(RMAPI_LOCK_FLAGS_READ, RM_LOCK_MODULES_GPU);
         if (rmStatus != NV_OK)
         {
-            return NULL;
+            goto err;
         }
 
         isApiLockTaken = NV_TRUE;
@@ -210,7 +344,16 @@ const NvU8 * RmGetGpuUuidRaw(
     {
         if (!pNv->nv_uuid_cache.pci_uuid_read_attempted)
         {
-            rmStatus = pciPbiReadUuid(pNv->handle, pNv->nv_uuid_cache.uuid);
+            rmStatus = RmGenerateGpuUuidFromDvsecPdi(pNv,
+                                                     (NvUuid *)pNv->nv_uuid_cache.uuid);
+
+            pNv->nv_uuid_cache.pci_uuid_from_dvsec_pdi = (rmStatus == NV_OK);
+
+            if (rmStatus == NV_ERR_NOT_SUPPORTED)
+            {
+                rmStatus = pciPbiReadUuid(pNv->handle, pNv->nv_uuid_cache.uuid);
+            }
+
             pNv->nv_uuid_cache.pci_uuid_read_attempted = NV_TRUE;
             pNv->nv_uuid_cache.pci_uuid_status = rmStatus;
         }
@@ -234,7 +377,7 @@ const NvU8 * RmGetGpuUuidRaw(
     else if (rmStatus == NV_ERR_NOT_SUPPORTED)
     {
         nv_printf(NV_DBG_INFO,
-                  "NVRM: PBI is not supported for GPU " NV_PCI_DEV_FMT "\n",
+                  "NVRM: early GPU UUID retrieval is not supported for GPU " NV_PCI_DEV_FMT "\n",
                   NV_PCI_DEV_FMT_ARGS(pNv));
     }
 
@@ -242,14 +385,20 @@ const NvU8 * RmGetGpuUuidRaw(
              | DRF_DEF(2080_GPU_CMD,_GPU_GET_GID_FLAGS,_FORMAT,_BINARY);
 
     if (!pGpu)
+    {
         goto err;
+    }
 
     rmStatus = gpuGetGidInfo(pGpu, NULL, NULL, gidFlags);
     if (rmStatus != NV_OK)
+    {
         goto err;
+    }
 
     if (!pGpu->gpuUuid.isInitialized)
+    {
         goto err;
+    }
 
     // copy the uuid from the OBJGPU uuid cache
     os_mem_copy(pNv->nv_uuid_cache.uuid, pGpu->gpuUuid.uuid, GPU_UUID_LEN);
@@ -351,7 +500,7 @@ RmLogGpuCrash(OBJGPU *pGpu)
                 "NVRM: A GPU crash dump has been created. If possible, please run\n"
                 "NVRM: nvidia-bug-report.sh as root to collect this data before\n"
                 "NVRM: the NVIDIA kernel module is unloaded.\n");
-            if (hypervisorIsVgxHyper())
+            if (!IS_GSP_CLIENT(pGpu) && hypervisorIsVgxHyper())
             {
                 nv_printf(NV_DBG_ERRORS, "NVRM: Dumping nvlogs buffers\n");
                 nvlogDumpToKernelLog(NV_FALSE);
@@ -370,7 +519,7 @@ RmLogGpuCrash(OBJGPU *pGpu)
 
 static void free_os_event_under_lock(nv_event_t *event)
 {
-    event->active = NV_FALSE;
+    portAtomicSetS32(&event->active, 0);
 
     // If refcount > 0, event will be freed by osDereferenceObjectCount
     // when the last associated RM event is freed.
@@ -522,7 +671,7 @@ static NV_STATUS allocate_os_event(
     new_event->hParent  = hParent;
     new_event->nvfp     = nvfp;
     new_event->fd       = fd;
-    new_event->active   = NV_TRUE;
+    portAtomicSetS32(&new_event->active, 1);
     new_event->refcount = 0;
 
     portSyncSpinlockAcquire(nv->event_spinlock);
@@ -551,7 +700,7 @@ done:
     }
     else
     {
-        NV_PRINTF(LEVEL_ERROR, "failed to allocate OS event: 0x%08x\n", status);
+        NV_PRINTF(LEVEL_INFO, "failed to allocate OS event: 0x%08x\n", status);
         status = NV_ERR_INSUFFICIENT_RESOURCES;
         portMemFree(new_event);
     }
@@ -560,8 +709,9 @@ done:
 }
 
 static NV_STATUS free_os_event(
-    NvHandle    hParent,
-    NvU32       fd
+    nv_file_private_t  *nvfp,
+    NvHandle            hParent,
+    NvU32               fd
 )
 {
     nv_state_t *nv = nv_get_ctl_state();
@@ -572,7 +722,9 @@ static NV_STATUS free_os_event(
     tmp = event = nv->event_list;
     while (event)
     {
-        if ((event->fd == fd) && (event->hParent == hParent))
+        if ((event->fd == fd) && (event->hParent == hParent)
+            && (event->nvfp == nvfp)
+           )
         {
             if (event == nv->event_list)
                 nv->event_list = event->next;
@@ -615,13 +767,13 @@ static void RmExecuteWorkItem(
 {
     nv_work_item_t *pWi = (nv_work_item_t *)pWorkItem;
     NvU32 gpuMask = 0;
-    NvU32 releaseLocks = 0;
+    OsQueueWorkItemFlags releaseLocks = {0};
 
-    if (!(pWi->flags & NV_WORK_ITEM_FLAGS_REQUIRES_GPU) &&
-        ((pWi->flags & OS_QUEUE_WORKITEM_FLAGS_LOCK_GPUS) ||
-         (pWi->flags & OS_QUEUE_WORKITEM_FLAGS_LOCK_GPU_GROUP_DEVICE) ||
-         (pWi->flags & OS_QUEUE_WORKITEM_FLAGS_LOCK_GPU_GROUP_SUBDEVICE) ||
-         (pWi->flags & OS_QUEUE_WORKITEM_FLAGS_FULL_GPU_SANITY)))
+    if (!(pWi->flags.bRequiresGpu) &&
+        (pWi->flags.bLockGpus ||
+         pWi->flags.bLockGpuGroupDevice ||
+         pWi->flags.bLockGpuGroupSubdevice ||
+         pWi->flags.bFullGpuSanity))
     {
         // Requesting one of the GPU locks without providing a GPU instance
         NV_ASSERT(0);
@@ -636,7 +788,7 @@ static void RmExecuteWorkItem(
     }
 
     // Some work items may not require a valid GPU instance
-    if (pWi->flags & NV_WORK_ITEM_FLAGS_REQUIRES_GPU)
+    if (pWi->flags.bRequiresGpu)
     {
         // Make sure that pGpu is present
         OBJGPU *pGpu = gpumgrGetGpu(pWi->gpuInstance);
@@ -646,10 +798,14 @@ static void RmExecuteWorkItem(
 
             NV_ASSERT_OR_GOTO(nv != NULL, done);
 
-            if (!((pWi->flags & OS_QUEUE_WORKITEM_FLAGS_DROP_ON_UNLOAD_QUEUE_FLUSH) && os_is_queue_flush_ongoing(nv->queue)))
+            NvU32 prevGpuInst = gpumgrSetCurrentGpuInstance(pGpu->gpuInstance);
+
+            if (!(pWi->flags.bDropOnUnloadQueueFlush && os_is_queue_flush_ongoing(nv->queue)))
             {
                 pWi->func.pGpuFunction(pWi->gpuInstance, pWi->pData);
             }
+
+            gpumgrSetCurrentGpuInstance(prevGpuInst);
         }
         else
         {
@@ -658,7 +814,7 @@ static void RmExecuteWorkItem(
     }
     else
     {
-        if (!((pWi->flags & OS_QUEUE_WORKITEM_FLAGS_DROP_ON_UNLOAD_QUEUE_FLUSH) && os_is_queue_flush_ongoing(NULL)))
+        if (!(pWi->flags.bDropOnUnloadQueueFlush && os_is_queue_flush_ongoing(NULL)))
         {
             pWi->func.pSystemFunction(pWi->pData);
         }
@@ -668,8 +824,7 @@ done:
     // Release any locks taken
     workItemLocksRelease(releaseLocks, gpuMask);
 
-    if ((pWi->pData != NULL) &&
-        !(pWi->flags & NV_WORK_ITEM_FLAGS_DONT_FREE_DATA))
+    if ((pWi->pData != NULL) && !(pWi->flags.bDontFreeParams))
     {
         portMemFree(pWi->pData);
     }
@@ -850,7 +1005,12 @@ static NV_STATUS RmAccessRegistry(
             break;
 
         case NVOS38_ACCESS_TYPE_WRITE_DWORD:
-            if (isDevice && osIsAdministrator())
+            if (!osIsAdministrator())
+            {
+                RmStatus = NV_ERR_INSUFFICIENT_PERMISSIONS;
+                break;
+            }
+            if (isDevice)
             {
                 while ((pGpu = gpumgrGetNextGpu(gpuMask, &gpuInstance)) != NULL)
                 {
@@ -882,7 +1042,12 @@ static NV_STATUS RmAccessRegistry(
             break;
 
         case NVOS38_ACCESS_TYPE_WRITE_BINARY:
-            if (isDevice && osIsAdministrator())
+            if (!osIsAdministrator())
+            {
+                RmStatus = NV_ERR_INSUFFICIENT_PERMISSIONS;
+                break;
+            }
+            if (isDevice)
             {
                 while ((pGpu = gpumgrGetNextGpu(gpuMask, &gpuInstance)) != NULL)
                 {
@@ -1028,6 +1193,30 @@ done:
     return status;
 }
 
+static void RmSanitizeLogString(
+    char *pString,
+    NvU32 stringLength
+)
+{
+    NvU32 i;
+
+    if (pString == NULL)
+        return;
+
+    for (i = 0; i < stringLength; i++)
+    {
+        NvU8 ch = (NvU8)pString[i];
+
+        if (ch == '\0')
+            return;
+
+        if ((ch < 0x20) || (ch == 0x7f))
+        {
+            pString[i] = '?';
+        }
+    }
+}
+
 static NV_STATUS RmPerformVersionCheck(
     void *pData,
     NvU32 dataSize
@@ -1122,6 +1311,9 @@ static NV_STATUS RmPerformVersionCheck(
     procId = os_get_current_process();
     os_get_current_process_name(procName, sizeof(procName));
 
+    RmSanitizeLogString(pParams->versionString, NV_RM_API_VERSION_STRING_LENGTH);
+    RmSanitizeLogString(procName, sizeof(procName));
+
     nv_printf(NV_DBG_ERRORS,
               "NVRM: API mismatch: the client '%s' (pid %u)\n"
               "NVRM: has the version %s, but this kernel module has\n"
@@ -1134,40 +1326,6 @@ static NV_STATUS RmPerformVersionCheck(
     os_string_copy(pParams->versionString, rmStr);
 
     return NV_ERR_GENERIC;
-}
-
-//
-// Check if the NVPCF _DSM functions are implemented under
-// NVPCF scope or GPU device scope.
-// As part of RM initialisation this function checks the
-// support of NVPCF _DSM function implementation under
-// NVPCF scope, in case that fails, clear the cached DSM
-// support status and retry the NVPCF _DSM function under
-// GPU scope.
-//
-static void RmCheckNvpcfDsmScope(
-    OBJGPU *pGpu
-)
-{
-    NvU32 supportedFuncs = 0;
-    NvU16 dsmDataSize = sizeof(supportedFuncs);
-    nv_state_t *nv = NV_GET_NV_STATE(pGpu);
-    ACPI_DSM_FUNCTION acpiDsmFunction = ACPI_DSM_FUNCTION_NVPCF_2X;
-    NvU32 acpiDsmSubFunction = NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_SUPPORTED;
-
-    nv->nvpcf_dsm_in_gpu_scope = NV_FALSE;
-
-    if ((osCallACPI_DSM(pGpu, acpiDsmFunction, acpiDsmSubFunction,
-                        &supportedFuncs, &dsmDataSize) != NV_OK) ||
-        (FLD_TEST_DRF(PCF0100, _CTRL_CONFIG_DSM,
-                      _FUNC_GET_SUPPORTED_IS_SUPPORTED, _NO, supportedFuncs)) ||
-        (dsmDataSize != sizeof(supportedFuncs)))
-    {
-        nv->nvpcf_dsm_in_gpu_scope = NV_TRUE;
-
-        // clear cached DSM function status
-        uncacheDsmFuncStatus(pGpu, acpiDsmFunction, acpiDsmSubFunction);
-    }
 }
 
 NV_STATUS RmPowerSourceChangeEvent(
@@ -1194,7 +1352,7 @@ NV_STATUS RmPowerSourceChangeEvent(
  * of the system) when RM is not available to receive the Dx notifiers.
  * This function gets the latest D-Notifier status from SBIOS
  * when RM is ready to receive and handle those events.
- * Use GPS_FUNC_REQUESTDXSTATE subfunction to invoke current Dx state.
+ * Use PFM_REQ_HNDLR_FUNC_REQUESTDXSTATE subfunction to invoke current Dx state.
  *
  * @param[in]   pNv   nv_state_t pointer.
  */
@@ -1207,13 +1365,13 @@ void RmRequestDNotifierState(
     NvU16 dsmDataSize    = sizeof(supportedFuncs);
     NV_STATUS status     = NV_OK;
 
-    status = osCallACPI_DSM(pGpu, ACPI_DSM_FUNCTION_GPS_2X,
-                            GPS_FUNC_REQUESTDXSTATE, &supportedFuncs,
+    status = osCallACPI_DSM(pGpu, ACPI_DSM_FUNCTION_PRH_2X,
+                            PFM_REQ_HNDLR_FUNC_REQUESTDXSTATE, &supportedFuncs,
                             &dsmDataSize);
     if (status != NV_OK)
     {
         //
-        // Call for 'GPS_FUNC_REQUESTDXSTATE' subfunction may fail if the
+        // Call for 'PFM_REQ_HNDLR_FUNC_REQUESTDXSTATE' subfunction may fail if the
         // SBIOS/EC does not have the corresponding implementation.
         //
         NV_PRINTF(LEVEL_INFO,
@@ -1282,6 +1440,37 @@ static void RmHandleDNotifierEvent(
     }
 }
 
+static NvU32 RmDmabufMmapGetCpuCacheType(
+    OBJGPU            *pGpu,
+    MEMORY_DESCRIPTOR *pMemDesc,
+    NvU8               mappingType
+)
+{
+    if (memdescGetAddressSpace(pMemDesc) == ADDR_SYSMEM)
+    {
+        return memdescGetCpuCacheAttrib(pMemDesc);
+    }
+
+#if defined(NVCPU_X86_64)
+    return NV_MEMORY_WRITECOMBINED;
+#elif defined(NVCPU_AARCH64)
+    if ((pGpu->getProperty(pGpu, PDB_PROP_GPU_COHERENT_CPU_MAPPING)) &&
+        (mappingType == NV_DMABUF_EXPORT_MAPPING_TYPE_DEFAULT))
+    {
+        // C2C - cached mapping
+        return NV_MEMORY_CACHED;
+    }
+    else
+    {
+        // PCIe/BAR1 - WC mapping
+        return NV_MEMORY_WRITECOMBINED;
+    }
+#else
+    // Default to uncached for other platforms for now
+    return NV_MEMORY_UNCACHED;
+#endif
+}
+
 static NV_STATUS
 RmDmabufVerifyMemHandle(
     OBJGPU             *pGpu,
@@ -1290,6 +1479,7 @@ RmDmabufVerifyMemHandle(
     NvU64               offset,
     NvU64               size,
     void               *pGpuInstanceInfo,
+    NvU8                mappingType,
     MEMORY_DESCRIPTOR **ppMemDesc
 )
 {
@@ -1314,8 +1504,16 @@ RmDmabufVerifyMemHandle(
     }
 
     pMemDesc = pSrcMemory->pMemDesc;
+    if (pMemDesc == NULL)
+    {
+        return NV_ERR_INVALID_STATE;
+    }
 
-    if (pGpuInstanceInfo != NULL)
+    //
+    // We skip the partitionable heap check when the source memory is in
+    // sysmem as there is no valid heap (pHeap will be NULL).
+    //
+    if (pGpuInstanceInfo != NULL && memdescGetAddressSpace(pMemDesc) != ADDR_SYSMEM)
     {
         KERNEL_MIG_GPU_INSTANCE *pKernelMIGGpuInstance;
         pKernelMIGGpuInstance = (KERNEL_MIG_GPU_INSTANCE *) pGpuInstanceInfo;
@@ -1327,7 +1525,7 @@ RmDmabufVerifyMemHandle(
     }
 
     // Check if hMemory belongs to the same pGpu
-    if ((pMemDesc->pGpu != pGpu) &&
+    if ((pMemDesc->pGpu != pGpu) ||
         (pSrcMemory->pGpu != pGpu))
     {
         return NV_ERR_INVALID_OBJECT_PARENT;
@@ -1340,9 +1538,16 @@ RmDmabufVerifyMemHandle(
         return NV_ERR_INVALID_ARGUMENT;
     }
 
-    // Only supported for vidmem and sysmem(only for 0FB) handles
-    if ((memdescGetAddressSpace(pMemDesc) != ADDR_FBMEM) &&
-        (!pGpu->getProperty(pGpu, PDB_PROP_GPU_ZERO_FB)))
+    // Permitted for both video memory and system memory allocations.
+    if (!((memdescGetAddressSpace(pMemDesc) == ADDR_FBMEM) ||
+          (memdescGetAddressSpace(pMemDesc) == ADDR_SYSMEM)))
+    {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+
+    // Only default export mapping is supported for ADDR_SYSMEM.
+    if ((mappingType != NV_DMABUF_EXPORT_MAPPING_TYPE_DEFAULT) &&
+        (memdescGetAddressSpace(pMemDesc) == ADDR_SYSMEM))
     {
         return NV_ERR_INVALID_ARGUMENT;
     }
@@ -1368,9 +1573,12 @@ RmDmabufGetClientAndDevice(
     NvHandle *phClient,
     NvHandle *phDevice,
     NvHandle *phSubdevice,
-    void    **ppGpuInstanceInfo
+    void    **ppGpuInstanceInfo,
+    NvBool   *pbStaticPhysAddrs
 )
 {
+    RsClient *pClient;
+    Memory   *pMemory;
     MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
 
     // No dma-buf support for SLI-enabled GPU
@@ -1396,18 +1604,21 @@ RmDmabufGetClientAndDevice(
         }
     }
 
+    NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
+                          serverGetClientUnderLock(&g_resServ, hClient, &pClient));
+
+    NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
+                          memGetByHandle(pClient, hMemory, &pMemory));
+
+    *pbStaticPhysAddrs = (memdescGetAddressSpace(pMemory->pMemDesc) == ADDR_SYSMEM) ||
+                         (pGpu->getProperty(pGpu, PDB_PROP_GPU_COHERENT_CPU_MAPPING) &&
+                          (mappingType == NV_DMABUF_EXPORT_MAPPING_TYPE_DEFAULT)) ||
+                         kbusIsStaticBar1Enabled(pGpu, GPU_GET_KERNEL_BUS(pGpu));
+
     if (IS_MIG_ENABLED(pGpu))
     {
         MIG_INSTANCE_REF ref;
-        RsClient *pClient;
-        Memory *pMemory;
         KernelMIGManager *pKernelMIGManager = GPU_GET_KERNEL_MIG_MANAGER(pGpu);
-
-        NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
-                              serverGetClientUnderLock(&g_resServ, hClient, &pClient));
-
-        NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
-                              memGetByHandle(pClient, hMemory, &pMemory));
 
         NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
                               kmigmgrGetInstanceRefFromDevice(pGpu, pKernelMIGManager,
@@ -1453,7 +1664,8 @@ RmDmabufPutClientAndDevice(
     NV_ASSERT_OK(kmigmgrDecRefCount(pKernelMIGGpuInstance->pShare));
 }
 
-static NV_STATUS RmP2PDmaMapPagesCoherent(
+static NV_STATUS RmP2PDmaMapPages(
+    nv_state_t      *pNv,
     nv_dma_device_t *peer,
     NvU64            pageSize,
     NvU32            pageCount,
@@ -1466,12 +1678,30 @@ static NV_STATUS RmP2PDmaMapPagesCoherent(
     NvU32 osPagesPerP2PPage, osPageCount, count;
     NvBool bDmaMapped = NV_FALSE;
     NvU32 i, j, index;
+    void *pgmap = NULL;
+    NvBool bPageMapRef = NV_FALSE;
 
     NV_ASSERT_OR_RETURN((pageSize >= os_page_size), NV_ERR_INVALID_ARGUMENT);
 
+    if (pNv->coherent_gpu_mem_mode == NV_COHERENT_GPU_MEM_MODE_DRIVER)
+    {
+        // Take a refcount on the dev_pagemap created for GPU memory by UVM
+        pgmap = nv_dma_get_dev_pagemap(pDmaAddresses[0]);
+        if (pgmap == NULL)
+        {
+            NV_PRINTF(LEVEL_ERROR,
+                      "Failed to get a reference on dev_pagemap in CDMM(driver) mode\n");
+            return NV_ERR_NOT_SUPPORTED;
+        }
+
+        bPageMapRef = NV_TRUE;
+    }
+
     if (pageSize == os_page_size)
     {
-        return nv_dma_map_alloc(peer, pageCount, pDmaAddresses, NV_FALSE, ppPriv);
+        status = nv_dma_map_alloc(peer, pageCount, pDmaAddresses, NV_FALSE, NV_FALSE, ppPriv);
+
+        goto put_pgmap;
     }
 
     //
@@ -1504,7 +1734,7 @@ static NV_STATUS RmP2PDmaMapPagesCoherent(
         }
     }
 
-    status = nv_dma_map_alloc(peer, osPageCount, pOsDmaAddresses, NV_FALSE, ppPriv);
+    status = nv_dma_map_alloc(peer, osPageCount, pOsDmaAddresses, NV_FALSE, NV_FALSE, ppPriv);
     if (status != NV_OK)
     {
         goto failed;
@@ -1547,6 +1777,11 @@ static NV_STATUS RmP2PDmaMapPagesCoherent(
 
     os_free_mem(pOsDmaAddresses);
 
+    if (bPageMapRef)
+    {
+        nv_dma_put_dev_pagemap(pgmap);
+    }
+
     return NV_OK;
 
 failed:
@@ -1559,6 +1794,12 @@ failed:
     if (pOsDmaAddresses != NULL)
     {
         os_free_mem(pOsDmaAddresses);
+    }
+
+put_pgmap:
+    if (bPageMapRef)
+    {
+        nv_dma_put_dev_pagemap(pgmap);
     }
 
     return status;
@@ -1617,6 +1858,21 @@ NvBool NV_API_CALL rm_init_adapter(
     NV_ENTER_RM_RUNTIME(sp,fp);
     threadStateInit(&threadState, THREAD_STATE_FLAGS_DEVICE_INIT);
 
+    //
+    // If GPU is driving any frame buffer console(vesafb, efifb etc)
+    // mark the console as client driven
+    //
+    pNv->client_managed_console = rm_get_uefi_console_status(pNv);
+
+    //
+    // For GPU driving console, disable console access here, to ensure no console
+    // writes through BAR1 can interfere with physical RM's setup of BAR1
+    //
+    if (pNv->client_managed_console && !pNv->sysmem_mapped_console)
+    {
+        os_disable_console_access();
+    }
+
     // LOCK: acquire API lock
     if (rmapiLockAcquire(API_LOCK_FLAGS_NONE, RM_LOCK_MODULES_INIT) == NV_OK)
     {
@@ -1635,6 +1891,11 @@ NvBool NV_API_CALL rm_init_adapter(
 
         // UNLOCK: release API lock
         rmapiLockRelease();
+    }
+
+    if (pNv->client_managed_console && !pNv->sysmem_mapped_console)
+    {
+        os_enable_console_access();
     }
 
     threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
@@ -1656,6 +1917,11 @@ void NV_API_CALL rm_disable_adapter(
 
     NV_ASSERT_OK(os_flush_work_queue(pNv->queue, NV_TRUE));
 
+    if (pNv->client_managed_console && !pNv->sysmem_mapped_console)
+    {
+        os_disable_console_access();
+    }
+
     // LOCK: acquire API lock
     if (rmapiLockAcquire(API_LOCK_FLAGS_NONE, RM_LOCK_MODULES_DESTROY) == NV_OK)
     {
@@ -1670,6 +1936,11 @@ void NV_API_CALL rm_disable_adapter(
 
         // UNLOCK: release API lock
         rmapiLockRelease();
+    }
+
+    if (pNv->client_managed_console && !pNv->sysmem_mapped_console)
+    {
+        os_enable_console_access();
     }
 
     NV_ASSERT_OK(os_flush_work_queue(pNv->queue, NV_TRUE));
@@ -1688,6 +1959,11 @@ void NV_API_CALL rm_shutdown_adapter(
     NV_ENTER_RM_RUNTIME(sp,fp);
     threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
 
+    if (pNv->client_managed_console && !pNv->sysmem_mapped_console)
+    {
+        os_disable_console_access();
+    }
+
     // LOCK: acquire API lock
     if (rmapiLockAcquire(API_LOCK_FLAGS_NONE, RM_LOCK_MODULES_DESTROY) == NV_OK)
     {
@@ -1695,6 +1971,11 @@ void NV_API_CALL rm_shutdown_adapter(
 
         // UNLOCK: release API lock
         rmapiLockRelease();
+    }
+
+    if (pNv->client_managed_console && !pNv->sysmem_mapped_console)
+    {
+        os_enable_console_access();
     }
 
     threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
@@ -1843,14 +2124,14 @@ NV_STATUS NV_API_CALL rm_release_all_gpus_lock(
 }
 
 /*!
- * @brief Handle ACPI_NOTIFY_GPS_STATUS_CHANGE event.
+ * @brief Handle PFM_REQ_HNDLR(PRH) ACPI event .
  *
- * This function is called for GPS when SBIOS trigger
- * gps STATUS_CHANGE event, which calls rm control call
- * NV0000_CTRL_CMD_SYSTEM_GPS_CONTROL to init the GPS
+ * This function is called for PRH when SBIOS trigger
+ * PRH STATUS_CHANGE event, which calls rm control call
+ * NV0000_CTRL_CMD_SYSTEM_PFM_REQ_HNDLR_CONTROL to init the PRH
  * data from SBIOS.
  */
-static void RmHandleGPSStatusChange
+static void RmAcpiEventPfmReqHndlrEventStatusChange
 (
     nv_state_t *pNv
 )
@@ -1858,7 +2139,7 @@ static void RmHandleGPSStatusChange
     NV_STATUS          rmStatus;
     RM_API            *pRmApi;
     THREAD_STATE_NODE  threadState;
-    NV0000_CTRL_SYSTEM_GPS_CONTROL_PARAMS gpsControl = { 0 };
+    NV0000_CTRL_SYSTEM_PFM_REQ_HNDLR_CONTROL_PARAMS pfmReqHndlrControl = { 0 };
 
     pRmApi = RmUnixRmApiPrologue(pNv, &threadState, RM_LOCK_MODULES_ACPI);
     if (pRmApi == NULL)
@@ -1866,12 +2147,13 @@ static void RmHandleGPSStatusChange
         return;
     }
 
-    gpsControl.command = NV0000_CTRL_CMD_SYSTEM_GPS_DATA_INIT_USING_SBIOS_AND_ACK;
-    gpsControl.locale  = NV0000_CTRL_CMD_SYSTEM_GPS_LOCALE_SYSTEM;
+    pfmReqHndlrControl.command = NV0000_CTRL_CMD_SYSTEM_PFM_REQ_HNDLR_DATA_INIT_USING_SBIOS_AND_ACK;
+    pfmReqHndlrControl.locale  = NV0000_CTRL_CMD_SYSTEM_PFM_REQ_HNDLR_LOCALE_SYSTEM;
+    pfmReqHndlrControl.data    = 0;
 
     //
-    // NV0000_CTRL_CMD_SYSTEM_GPS_CONTROL is not a subdevice command.
-    // But, Inside GPS module, the first GPU, which has GPS
+    // NV0000_CTRL_CMD_SYSTEM_PFM_REQ_HNDLR_CONTROL is not a subdevice command.
+    // But, Inside PRH module, the first GPU, which has PRH supported and
     // enabled will be grabbed with GPU manager. The RMAPI_API_LOCK_INTERNAL
     // will internally grab the GPU locks and wake-up all the GPUs. Ideally
     // this control call should be GPU specific command, if internally
@@ -1880,16 +2162,16 @@ static void RmHandleGPSStatusChange
     rmStatus = pRmApi->Control(pRmApi,
                                pNv->rmapi.hClient,
                                pNv->rmapi.hClient,
-                               NV0000_CTRL_CMD_SYSTEM_GPS_CONTROL,
-                               (void *)&gpsControl,
-                               sizeof(NV0000_CTRL_SYSTEM_GPS_CONTROL_PARAMS));
+                               NV0000_CTRL_CMD_SYSTEM_PFM_REQ_HNDLR_CONTROL,
+                               (void *)&pfmReqHndlrControl,
+                               sizeof(NV0000_CTRL_SYSTEM_PFM_REQ_HNDLR_CONTROL_PARAMS));
 
     RmUnixRmApiEpilogue(pNv, &threadState);
 
     if (rmStatus != NV_OK)
     {
         NV_PRINTF(LEVEL_ERROR,
-                  "%s: Failed to handle ACPI GPS status change event, status=0x%x\n",
+                  "%s: Failed to handle ACPI PFM_REQ_HNDLR status change event, status=0x%x\n",
                   __FUNCTION__, rmStatus);
     }
 }
@@ -1922,8 +2204,8 @@ void NV_API_CALL rm_acpi_notify(
             break;
         }
 
-        case ACPI_NOTIFY_GPS_STATUS_CHANGE:
-            RmHandleGPSStatusChange(nv);
+        case PFM_REQ_HNDLR_EVENT_STATUS_CHANGE:
+            RmAcpiEventPfmReqHndlrEventStatusChange(nv);
             break;
 
         case ACPI_NOTIFY_POWER_LEVEL_D1:    /* fallthrough */
@@ -1943,550 +2225,6 @@ void NV_API_CALL rm_acpi_notify(
     NV_EXIT_RM_RUNTIME(sp,fp);
 }
 
-static void nv_align_mmap_offset_length(
-    nv_usermap_access_params_t *nvuap)
-{
-    NvU64 page_size = os_page_size;
-    NvU64 end = nvuap->size + (nvuap->addr & (page_size - 1));
-
-    nvuap->memArea.numRanges = 1;
-    nvuap->memArea.pRanges[0].start = NV_ALIGN_DOWN(nvuap->addr, page_size);
-    nvuap->memArea.pRanges[0].size = NV_ALIGN_UP(end, page_size);
-    nvuap->offset = NV_ALIGN_DOWN(nvuap->offset, page_size);
-}
-
-static inline NV_STATUS RmGetArrayMinMax(
-    NvU64 *array,
-    NvU64 count,
-    NvU64 *min,
-    NvU64 *max
-)
-{
-    NvU64 i;
-
-    if (array == NULL)
-    {
-        return NV_ERR_INVALID_ARGUMENT;
-    }
-
-    *min = array[0];
-    *max = array[0];
-
-    if (count == 1)
-        return NV_OK;
-
-    for (i = 1; i < count; i++)
-    {
-        if (array[i] > *max)
-            *max = array[i];
-
-        if (array[i] < *min)
-            *min = array[i];
-    }
-
-    return NV_OK;
-}
-
-static NV_STATUS RmGetAllocPrivate(RmClient *, NvU32, NvU64, NvU64, NvU32 *, void **,
-                                   NvU64 *);
-
-static NV_STATUS RmValidateMmapRequest(
-    nv_state_t *pNv,
-    NvU64       offset,
-    NvU64       length,
-    NvU32      *pProtection
-)
-{
-    NV2080_CTRL_GPU_VALIDATE_MEM_MAP_REQUEST_PARAMS params = { 0 };
-    RM_API *pRmApi = rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL);
-    NV_STATUS status;
-
-    if (osIsAdministrator())
-    {
-        *pProtection = NV_PROTECT_READ_WRITE;
-        return NV_OK;
-    }
-
-    params.addressStart = offset;
-    params.addressLength = length;
-
-    status = pRmApi->Control(pRmApi, pNv->rmapi.hClient,
-                             pNv->rmapi.hSubDevice,
-                             NV2080_CTRL_CMD_GPU_VALIDATE_MEM_MAP_REQUEST,
-                             &params, sizeof(params));
-
-    if (status == NV_OK)
-    {
-        *pProtection = params.protection;
-    }
-
-    return status;
-}
-
-static NV_STATUS RmSetUserMapAccessRange(
-    nv_usermap_access_params_t *nvuap
-)
-{
-    NV_STATUS status = NV_OK;
-
-    if (nvuap->contig)
-    {
-         nvuap->access_start = nvuap->memArea.pRanges[0].start;
-         nvuap->access_size = nvuap->memArea.pRanges[0].size;
-    }
-    else
-    {
-        NvU64 highest_address_mapped;
-        NvU64 lowest_address_mapped;
-
-        status = RmGetArrayMinMax(nvuap->page_array, nvuap->num_pages,
-                                  &lowest_address_mapped,
-                                  &highest_address_mapped);
-        if (status != NV_OK)
-        {
-            return status;
-        }
-
-        nvuap->access_start = lowest_address_mapped;
-        nvuap->access_size = (highest_address_mapped + os_page_size) - lowest_address_mapped;
-    }
-
-    return status;
-}
-
-static NV_STATUS RmGetMmapPteArray(
-    KernelMemorySystem         *pKernelMemorySystem,
-    RsClient                   *pClient,
-    NvHandle                    hMemory,
-    nv_usermap_access_params_t *nvuap
-)
-{
-    NV_STATUS status = NV_OK;
-    NvU64 pages = 0;
-    Memory *pMemory = NULL;
-    PMEMORY_DESCRIPTOR pMemDesc  = NULL;
-    RsResourceRef *pResourceRef;
-    NvU64 i;
-    NvU64 *pteArray;
-    NvU64 index;
-
-    if (nvuap == NULL)
-    {
-        return NV_ERR_INVALID_ARGUMENT;
-    }
-
-    //
-    // If we're mapping a memory handle, we can get the data from the
-    // descriptor (required if the allocation being mapped is discontiguous).
-    //
-    if (clientGetResourceRef(pClient, hMemory, &pResourceRef) == NV_OK)
-    {
-        pMemory = dynamicCast(pResourceRef->pResource, Memory);
-        if (pMemory != NULL)
-        {
-            pMemDesc = pMemory->pMemDesc;
-            nvuap->contig = memdescGetContiguity(pMemDesc, AT_CPU);
-        }
-    }
-
-    //
-    // In the discontiguous case, the page array needs to be large enough to hold
-    // the 4K-page-sized addresses that we will then deflate to OS page addresses.
-    // For the contiguous case, we can create the OS-page-sized addresses
-    // directly in the array.
-    //
-    if (nvuap->contig)
-    {
-        pages = nvuap->memArea.pRanges[0].size / os_page_size;
-    }
-    else
-    {
-        pages = nvuap->memArea.pRanges[0].size / NV_RM_PAGE_SIZE;
-    }
-
-    NV_ASSERT_OR_RETURN(pages != 0, NV_ERR_INVALID_ARGUMENT);
-
-    status = os_alloc_mem((void **)&nvuap->page_array, (pages * sizeof(NvU64)));
-    if (status != NV_OK)
-    {
-        return status;
-    }
-
-    if (!nvuap->contig)
-    {
-        pteArray = memdescGetPteArray(pMemDesc, AT_CPU);
-        index = nvuap->offset / NV_RM_PAGE_SIZE;
-
-        //
-        // We're guaranteed to have a MEMORY_DESCRIPTOR in the discontiguous
-        // case. Copy over the addresses now.
-        //
-        portMemCopy((void *)nvuap->page_array,
-                    pages * sizeof(NvU64), (void *)&pteArray[index],
-                    pages * sizeof(NvU64));
-
-        if (NV_RM_PAGE_SIZE < os_page_size)
-        {
-            RmDeflateRmToOsPageArray(nvuap->page_array, pages);
-            pages = NV_RM_PAGES_TO_OS_PAGES(pages);
-        }
-
-        //
-        // Convert the GPU physical addresses to system physical addresses,
-        // if applicable.
-        //
-        for (i = 0; i < pages; i++)
-        {
-            nvuap->page_array[i] += pKernelMemorySystem->coherentCpuFbBase;
-        }
-    }
-    else
-    {
-        // Offset is accounted in nvuap->memArea.pRanges[0].start.
-        for (nvuap->page_array[0] = nvuap->memArea.pRanges[0].start, i = 1;
-             i < pages; i++)
-        {
-            nvuap->page_array[i] = nvuap->page_array[i-1] + os_page_size;
-        }
-    }
-
-    nvuap->num_pages = pages;
-
-    return status;
-}
-
-/* Must be called with the API lock and the GPU locks */
-static NV_STATUS RmCreateMmapContextLocked(
-    RmClient   *pRmClient,
-    NvHandle    hDevice,
-    NvHandle    hMemory,
-    NvP64       address,
-    NvU64       size,
-    NvU64       offset,
-    NvU32       cachingType,
-    NvU32       fd
-)
-{
-    NV_STATUS status = NV_OK;
-    void *pAllocPriv = NULL;
-    OBJGPU *pGpu = NULL;
-    RsClient *pClient = staticCast(pRmClient, RsClient);
-    KernelMemorySystem *pKernelMemorySystem = NULL;
-    NvBool bCoherentAtsCpuOffset = NV_FALSE;
-    NvBool bSriovHostCoherentFbOffset = NV_FALSE;
-    nv_state_t *pNv = NULL;
-    NvU64 addr = (NvU64)address;
-    NvU32 prot = 0;
-    NvU64 pageIndex = 0;
-    nv_usermap_access_params_t *nvuap = NULL;
-    NvBool bClientMap = (pClient->hClient == hDevice);
-
-    if (!bClientMap)
-    {
-        if (CliSetGpuContext(pClient->hClient, hDevice, &pGpu, NULL) != NV_OK)
-        {
-            Subdevice *pSubdevice;
-
-            status = subdeviceGetByHandle(pClient, hDevice, &pSubdevice);
-            if (status != NV_OK)
-                return status;
-
-            pGpu = GPU_RES_GET_GPU(pSubdevice);
-
-            GPU_RES_SET_THREAD_BC_STATE(pSubdevice);
-        }
-    }
-    nvuap = tlsEntryGet(TLS_ENTRY_ID_MAPPING_CONTEXT);
-    if (nvuap != NULL)
-    {
-        NV_ASSERT(tlsEntryRelease(TLS_ENTRY_ID_MAPPING_CONTEXT) == 0);
-        prot = NV_PROTECT_READ_WRITE;
-        //
-        // TODO: Add this to the mapping context so we don't need to do gymnastics
-        // to figure out what the correct pNv is
-        //
-        pNv = NV_GET_NV_STATE(pGpu);
-        goto add_ctx_to_file;
-    }
-
-    NV_ASSERT_OK_OR_RETURN(os_alloc_mem((void**)&nvuap, sizeof(nv_usermap_access_params_t)));
-    portMemSet(nvuap, 0, sizeof(nv_usermap_access_params_t));
-
-    NV_ASSERT_OK_OR_GOTO(status, os_alloc_mem((void**)&(nvuap->memArea.pRanges), sizeof(MemoryRange)), free_nvuap);
-
-    nvuap->addr = addr;
-    nvuap->size = size;
-    nvuap->offset = offset;
-    nvuap->caching = cachingType;
-
-    //
-    // Assume the allocation is contiguous until RmGetMmapPteArray
-    // determines otherwise.
-    //
-    nvuap->contig = NV_TRUE;
-    nv_align_mmap_offset_length(nvuap);
-
-    if (pGpu != NULL)
-    {
-        pNv = NV_GET_NV_STATE(pGpu);
-        pKernelMemorySystem = GPU_GET_KERNEL_MEMORY_SYSTEM(pGpu);
-        bCoherentAtsCpuOffset = IS_COHERENT_CPU_ATS_OFFSET(pKernelMemorySystem, addr, size);
-        bSriovHostCoherentFbOffset = os_is_vgx_hyper() &&
-            IS_COHERENT_FB_OFFSET(pKernelMemorySystem, addr, size);
-    }
-    //
-    // If no device is given, or the address isn't in the given device's BARs,
-    // validate this as a system memory mapping and associate it with the
-    // control device.
-    //
-    if ((pNv == NULL) ||
-        (!IS_REG_OFFSET(pNv, addr, size) &&
-         !IS_FB_OFFSET(pNv, addr, size) &&
-         !(bCoherentAtsCpuOffset || bSriovHostCoherentFbOffset) &&
-         !IS_IMEM_OFFSET(pNv, addr, size)))
-    {
-        pNv = nv_get_ctl_state();
-
-        //
-        // Validate the mapping request by looking up the underlying sysmem
-        // allocation.
-        //
-        status = RmGetAllocPrivate(pRmClient, hMemory, addr, size, &prot, &pAllocPriv,
-                                   &pageIndex);
-
-        if (status != NV_OK)
-        {
-            goto done;
-        }
-    }
-    else
-    {
-        //
-        // Validate the mapping request for ATS and get pteArray
-        //
-        if (bCoherentAtsCpuOffset)
-        {
-            status = RmGetMmapPteArray(pKernelMemorySystem, pClient, hMemory, nvuap);
-            if (status != NV_OK)
-            {
-                goto done;
-            }
-        }
-        else if (bSriovHostCoherentFbOffset)
-        {
-            status = RmGetMmapPteArray(pKernelMemorySystem, pClient, hMemory, nvuap);
-            if (status != NV_OK)
-            {
-                goto done;
-            }
-
-            //
-            // nvuap->page_array(allocated in RmGetMmapPteArray) is not assigned
-            // to nvamc->page_array if onlining status is false(which is the case with
-            // bSriovHostCoherentFbOffset) and so doesn't get freed if not done here.
-            // The call to RmGetMmapPteArray is for getting the contig and num
-            // pages of the allocation.
-            //
-            os_free_mem(nvuap->page_array);
-            nvuap->page_array = NULL;
-
-            //
-            // This path is taken in the case of self-hosted SRIOV host where
-            // the coherent GPU memory is not onlined but the CPU mapping to
-            // the coherent GPU memory is done via C2C(instead of BAR1) and so
-            // only contig can be supported for now.
-            //
-            if (!nvuap->contig && (nvuap->num_pages > 1))
-            {
-                NV_PRINTF(LEVEL_ERROR, "Mapping of Non-contig allocation for "
-                          "not onlined coherent GPU memory not supported\n");
-                status = NV_ERR_NOT_SUPPORTED;
-                goto done;
-            }
-        }
-
-        NV_ASSERT_OK_OR_GOTO(status, RmSetUserMapAccessRange(nvuap), done);
-
-        status = nv_check_usermap_access_params(pNv, nvuap);
-        if (status != NV_OK)
-        {
-            goto done;
-        }
-
-        // Validate the mapping request for BAR's.
-        status = RmValidateMmapRequest(pNv, nvuap->access_start,
-                                       nvuap->access_size, &prot);
-        if (status != NV_OK)
-        {
-            goto done;
-        }
-    }
-
-add_ctx_to_file:
-    status = nv_add_mapping_context_to_file(pNv, nvuap, prot, pAllocPriv,
-                                            pageIndex, fd);
-
-done:
-    os_free_mem(nvuap->memArea.pRanges);
-free_nvuap:
-    os_free_mem(nvuap);
-    return status;
-}
-
-// TODO: Bug 1802250: [uvm8] Use an alt stack in all functions in unix/src/osapi.c
-NV_STATUS rm_create_mmap_context(
-    NvHandle    hClient,
-    NvHandle    hDevice,
-    NvHandle    hMemory,
-    NvP64       address,
-    NvU64       size,
-    NvU64       offset,
-    NvU32       cachingType,
-    NvU32       fd
-)
-{
-    NV_STATUS rmStatus = NV_OK;
-    // LOCK: acquire API lock
-    if ((rmStatus = rmapiLockAcquire(RMAPI_LOCK_FLAGS_READ, RM_LOCK_MODULES_OSAPI)) == NV_OK)
-    {
-        CLIENT_ENTRY *pClientEntry;
-        RmClient *pRmClient;
-
-        if (NV_OK != serverutilAcquireClient(hClient, LOCK_ACCESS_READ, &pClientEntry,
-                &pRmClient))
-        {
-            // UNLOCK: release API lock
-            rmapiLockRelease();
-            return NV_ERR_INVALID_CLIENT;
-        }
-
-        if (pRmClient->ProcID != osGetCurrentProcess())
-        {
-            rmStatus = NV_ERR_INVALID_CLIENT;
-        }
-        // LOCK: acquire GPUs lock
-        else if ((rmStatus = rmGpuLocksAcquire(GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_OSAPI)) == NV_OK)
-        {
-            rmStatus = RmCreateMmapContextLocked(pRmClient, hDevice,
-                                                 hMemory, address, size, offset,
-                                                 cachingType, fd);
-            // UNLOCK: release GPUs lock
-            rmGpuLocksRelease(GPUS_LOCK_FLAGS_NONE, NULL);
-        }
-
-        serverutilReleaseClient(LOCK_ACCESS_READ, pClientEntry);
-
-        // UNLOCK: release API lock
-        rmapiLockRelease();
-    }
-
-    return rmStatus;
-}
-
-static NV_STATUS RmGetAllocPrivate(
-    RmClient   *pRmClient,
-    NvU32       hMemory,
-    NvU64       offset,
-    NvU64       length,
-    NvU32      *pProtection,
-    void      **ppPrivate,
-    NvU64      *pPageIndex
-)
-{
-    NV_STATUS rmStatus;
-    PMEMORY_DESCRIPTOR pMemDesc;
-    NvU32 pageOffset;
-    NvU64 pageCount;
-    NvU64 endingOffset;
-    RsResourceRef *pResourceRef;
-    RmResource *pRmResource;
-    void *pMemData;
-    NvBool bPeerIoMem;
-    NvBool bReadOnlyMem;
-    *pProtection = NV_PROTECT_READ_WRITE;
-    *ppPrivate = NULL;
-
-    pageOffset = (offset & ~os_page_mask);
-    offset &= os_page_mask;
-
-    NV_ASSERT_OR_RETURN(rmapiLockIsOwner(), NV_ERR_INVALID_LOCK_STATE);
-
-    rmStatus = clientGetResourceRef(staticCast(pRmClient, RsClient),
-        hMemory, &pResourceRef);
-    if (rmStatus != NV_OK)
-        goto done;
-
-    pRmResource = dynamicCast(pResourceRef->pResource, RmResource);
-    if (!pRmResource)
-    {
-        rmStatus = NV_ERR_INVALID_OBJECT;
-        goto done;
-    }
-
-    rmStatus = rmresGetMemoryMappingDescriptor(pRmResource, &pMemDesc);
-    if (rmStatus != NV_OK)
-        goto done;
-
-    bReadOnlyMem = memdescGetFlag(pMemDesc, MEMDESC_FLAGS_USER_READ_ONLY);
-    bPeerIoMem = memdescGetFlag(pMemDesc, MEMDESC_FLAGS_PEER_IO_MEM);
-
-    if (!(pMemDesc->Allocated || bPeerIoMem ||
-        memdescGetFlag(pMemDesc, MEMDESC_FLAGS_ALLOC_FROM_SCANOUT_CARVEOUT)))
-    {
-        rmStatus = NV_ERR_OBJECT_NOT_FOUND;
-        goto done;
-    }
-
-    switch (memdescGetAddressSpace(pMemDesc))
-    {
-        case ADDR_SYSMEM:
-        case ADDR_EGM:
-            break;
-        default:
-            rmStatus = NV_ERR_OBJECT_NOT_FOUND;
-            goto done;
-    }
-
-    pMemData = memdescGetMemData(pMemDesc);
-    if (pMemData == NULL)
-    {
-        rmStatus = NV_ERR_OBJECT_NOT_FOUND;
-        goto done;
-    }
-
-    rmStatus = os_match_mmap_offset(pMemData, offset, pPageIndex);
-    if (rmStatus != NV_OK)
-        goto done;
-
-    if (!portSafeAddU64(pageOffset, length, &endingOffset))
-    {
-        rmStatus = NV_ERR_INVALID_ARGUMENT;
-        goto done;
-    }
-
-    pageCount = (endingOffset / os_page_size);
-
-    if (!portSafeAddU64(*pPageIndex + ((endingOffset % os_page_size) ? 1 : 0),
-                        pageCount, &pageCount))
-    {
-        rmStatus = NV_ERR_INVALID_ARGUMENT;
-        goto done;
-    }
-
-    if (pageCount > NV_RM_PAGES_TO_OS_PAGES(pMemDesc->PageCount))
-    {
-        rmStatus = NV_ERR_INVALID_ARGUMENT;
-        goto done;
-    }
-
-    if (bReadOnlyMem)
-       *pProtection = NV_PROTECT_READABLE;
-
-    *ppPrivate = pMemData;
-
-done:
-    return rmStatus;
-}
 
 NV_STATUS rm_get_adapter_status(
     nv_state_t *pNv,
@@ -2588,69 +2326,6 @@ void NV_API_CALL rm_destroy_event_locks(
     NV_EXIT_RM_RUNTIME(sp,fp);
 }
 
-void NV_API_CALL rm_get_vbios_version(
-    nvidia_stack_t *sp,
-    nv_state_t *pNv,
-    char *vbiosString
-)
-{
-    void   *fp;
-    NV2080_CTRL_BIOS_GET_INFO_V2_PARAMS *params;
-    RM_API *pRmApi;
-    THREAD_STATE_NODE threadState;
-    const size_t vbiosStringLen = 15; // "xx.xx.xx.xx.xx"
-
-    os_snprintf(vbiosString, vbiosStringLen, "??.??.??.??.??");
-
-    NV_ENTER_RM_RUNTIME(sp,fp);
-
-    params = portMemAllocNonPaged(sizeof(*params));
-    if (params == NULL)
-    {
-        NV_EXIT_RM_RUNTIME(sp,fp);
-        return;
-    }
-
-    portMemSet(params, 0, sizeof(*params));
-
-    params->biosInfoList[0].index = NV2080_CTRL_BIOS_INFO_INDEX_REVISION;
-    params->biosInfoList[1].index = NV2080_CTRL_BIOS_INFO_INDEX_OEM_REVISION;
-    params->biosInfoListSize = 2;
-
-    pRmApi = RmUnixRmApiPrologue(pNv, &threadState, RM_LOCK_MODULES_VBIOS);
-    if (pRmApi != NULL)
-    {
-        NV_STATUS rmStatus;
-
-        rmStatus = pRmApi->Control(pRmApi,
-                                   pNv->rmapi.hClient,
-                                   pNv->rmapi.hSubDevice,
-                                   NV2080_CTRL_CMD_BIOS_GET_INFO_V2,
-                                   params,
-                                   sizeof(*params));
-
-        if (rmStatus == NV_OK)
-        {
-            const NvU32 biosRevision = params->biosInfoList[0].data;
-            const NvU32 biosOEMRevision = params->biosInfoList[1].data;
-
-            os_snprintf(vbiosString, vbiosStringLen,
-                        "%02x.%02x.%02x.%02x.%02x",
-                        (biosRevision & 0xff000000) >> 24,
-                        (biosRevision & 0x00ff0000) >> 16,
-                        (biosRevision & 0x0000ff00) >>  8,
-                        (biosRevision & 0x000000ff) >>  0,
-                        biosOEMRevision);
-        }
-
-        RmUnixRmApiEpilogue(pNv, &threadState);
-    }
-
-    portMemFree(params);
-
-    NV_EXIT_RM_RUNTIME(sp,fp);
-}
-
 NV_STATUS NV_API_CALL rm_stop_user_channels(
     nvidia_stack_t *sp,
     nv_state_t *pNv
@@ -2741,6 +2416,63 @@ done:
     return bIoCoherent;
 }
 
+NV_STATUS NV_API_CALL rm_validate_ioctls(
+    nvidia_stack_t     *sp,
+    NvU32               command,
+    NvU32               dataSize
+)
+{
+    void *fp;
+    size_t arg_size = dataSize;
+    int arg_cmd = (command & 0xFF);
+    int i;
+    NV_STATUS status;
+
+    NV_ENTER_RM_RUNTIME(sp,fp);
+
+    static const struct {
+        unsigned int cmdKey;
+        size_t paramSize;
+    } rm_ioctls_table[] = {
+    #define _RM_IOCTL_ENTRY(_cmd, _type) \
+        { .cmdKey = ((_cmd) & 0xFF), .paramSize = sizeof(_type),}
+        /*rm_ioctls */
+        _RM_IOCTL_ENTRY(NV_ESC_ALLOC_OS_EVENT, nv_ioctl_alloc_os_event_t),
+        _RM_IOCTL_ENTRY(NV_ESC_FREE_OS_EVENT, nv_ioctl_free_os_event_t),
+        _RM_IOCTL_ENTRY(NV_ESC_RM_GET_EVENT_DATA, NVOS41_PARAMETERS),
+    };
+
+    status = RmValidateIoctl(command, dataSize);
+    if (status != NV_ERR_INVALID_COMMAND)
+    {
+        goto done;
+    }
+
+    for (i = 0; i < NV_ARRAY_ELEMENTS(rm_ioctls_table); ++i)
+    {
+        if (arg_cmd == rm_ioctls_table[i].cmdKey)
+        {
+            if (arg_size == rm_ioctls_table[i].paramSize)
+            {
+                status = NV_OK;
+                goto done;
+            }
+            nv_printf(NV_DBG_ERRORS, "NVRM: invalid %d structure size, expected %d, got %d!\n",
+                      rm_ioctls_table[i].cmdKey, rm_ioctls_table[i].paramSize, arg_size);
+
+            status = NV_ERR_INVALID_ARGUMENT;
+            goto done;
+        }
+    }
+
+    // Unknown IOCTL case. Not found in any rm and RM Tables.
+    status = NV_ERR_INVALID_COMMAND;
+done:
+    NV_EXIT_RM_RUNTIME(sp,fp);
+
+    return status;
+}
+
 NV_STATUS NV_API_CALL rm_ioctl(
     nvidia_stack_t     *sp,
     nv_state_t         *pNv,
@@ -2785,7 +2517,9 @@ NV_STATUS NV_API_CALL rm_ioctl(
                 break;
             }
 
-            pApi->Status = free_os_event(pApi->hClient, pApi->fd);
+            pApi->Status = free_os_event(
+                nvfp,
+                pApi->hClient, pApi->fd);
             break;
         }
         case NV_ESC_RM_GET_EVENT_DATA:
@@ -3291,11 +3025,12 @@ static NV_STATUS RmRunNanoTimerCallback(
     // GPU timer events are also handled in same mammer allowing us to have same functionality
     // for callback functions.
     //
-    status = osQueueWorkItemWithFlags(pGpu,
-                                      _tmrEventServiceTimerWorkItem,
-                                      pTmrEvent,
-                                      (OS_QUEUE_WORKITEM_FLAGS_LOCK_GPU_GROUP_DEVICE |
-                                       OS_QUEUE_WORKITEM_FLAGS_DONT_FREE_PARAMS));
+    status = osQueueWorkItem(pGpu,
+                             _tmrEventServiceTimerWorkItem,
+                             pTmrEvent,
+                             (OsQueueWorkItemFlags){
+                               .bLockGpuGroupDevice = NV_TRUE,
+                               .bDontFreeParams = NV_TRUE});
     if (status != NV_OK)
     {
         NV_PRINTF(LEVEL_ERROR,"Queuing workitem for timer event failed with status :0x%x\n", status);
@@ -3557,7 +3292,7 @@ NV_STATUS NV_API_CALL rm_is_supported_device(
                                                              FLD_TEST_DRF(_PMC, _BOOT_1, _VGPU, _VF, pmc_boot_1),
                                                              NV_IS_SOC_DISPLAY_DEVICE(pNv),
                                                              NULL,
-                                                             NV_FALSE /* bIsTccOrMcdm */);
+                                                             NULL);
         if (!bIsFirmwareCapable)
         {
             if (hypervisorIsVgxHyper())
@@ -3630,14 +3365,11 @@ threadfree:
     return rmStatus;
 }
 
-NvBool NV_API_CALL rm_is_supported_pci_device(
+NvBool NV_API_CALL rm_is_nvidia_gpu_device(
     NvU8   pci_class,
     NvU8   pci_subclass,
     NvU16  vendor,
-    NvU16  device,
-    NvU16  subsystem_vendor,
-    NvU16  subsystem_device,
-    NvBool print_legacy_warning
+    NvU16  device
 )
 {
     const NvU16 nv_pci_vendor_id            = 0x10DE;
@@ -3667,11 +3399,28 @@ NvBool NV_API_CALL rm_is_supported_pci_device(
         return NV_FALSE;
     }
 
-    if (rm_is_legacy_device(
-            device,
-            subsystem_vendor,
-            subsystem_device,
-            print_legacy_warning))
+    return NV_TRUE;
+}
+
+NvBool NV_API_CALL rm_is_supported_pci_device(
+    NvU8   pci_class,
+    NvU8   pci_subclass,
+    NvU16  vendor,
+    NvU16  device,
+    NvU16  subsystem_vendor,
+    NvU16  subsystem_device,
+    NvBool print_legacy_warning
+)
+{
+    if (!rm_is_nvidia_gpu_device(pci_class, pci_subclass, vendor, device))
+    {
+        return NV_FALSE;
+    }
+
+    if (rm_is_legacy_device(device,
+                            subsystem_vendor,
+                            subsystem_device,
+                            print_legacy_warning))
     {
         return NV_FALSE;
     }
@@ -4066,7 +3815,7 @@ void RmI2cAddGpuPorts(nv_state_t * pNv)
     OBJGPU    *pGpu = NV_GET_NV_PRIV_PGPU(pNv);
     NV0073_CTRL_SYSTEM_GET_SUPPORTED_PARAMS systemGetSupportedParams = { 0 };
 
-    if (IS_VIRTUAL(pGpu))
+    if (IS_VIRTUAL(pGpu) || NV_IS_SOC_DISPLAY_DEVICE(pNv))
         return;
 
     // Make displayId as Invalid.
@@ -4320,9 +4069,24 @@ void NV_API_CALL rm_power_source_change_event(
 )
 {
     THREAD_STATE_NODE threadState;
-    void       *fp;
-    nv_state_t *nv;
-    NV_STATUS rmStatus = NV_OK;
+    void           *fp;
+    nv_state_t     *nv;
+    static NvBool   first_event_seen = NV_FALSE;
+    static NvU32    last_event_val = 0;
+    NV_STATUS       rmStatus = NV_OK;
+
+    // Some systems generate spurious power source changed ACPI events.
+    // Before entering the PM runtime and waking the GPU, see if the power
+    // state has actually changed. If not, return without waking the GPU.
+    if ((first_event_seen != NV_FALSE) && (last_event_val == event_val))
+    {
+        return;
+    }
+    else
+    {
+        first_event_seen = NV_TRUE;
+        last_event_val = event_val;
+    }
 
     NV_ENTER_RM_RUNTIME(sp,fp);
     threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
@@ -4348,9 +4112,9 @@ void NV_API_CALL rm_power_source_change_event(
                 }
                 os_unref_dynamic_power(nv, NV_DYNAMIC_PM_FINE);
             }
-            // UNLOCK: release API lock
-            rmapiLockRelease();
         }
+        // UNLOCK: release API lock
+        rmapiLockRelease();
     }
 
     if (rmStatus != NV_OK)
@@ -4419,60 +4183,68 @@ NV_STATUS NV_API_CALL rm_p2p_dma_map_pages(
     THREAD_STATE_NODE threadState;
     NV_STATUS rmStatus;
     void *fp;
+    NvU32 i, j;
+    OBJGPU *pGpu;
+    nv_state_t *pNv;
 
     if (ppPriv == NULL)
-    {
         return NV_ERR_INVALID_ARGUMENT;
-    }
 
     *ppPriv = NULL;
 
     NV_ENTER_RM_RUNTIME(sp,fp);
     threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
 
-    if ((rmStatus = rmapiLockAcquire(API_LOCK_FLAGS_NONE, RM_LOCK_MODULES_P2P)) == NV_OK)
+    rmStatus = rmapiLockAcquire(API_LOCK_FLAGS_NONE, RM_LOCK_MODULES_P2P);
+    if (rmStatus != NV_OK)
+        goto done;
+
+    pGpu = gpumgrGetGpuFromUuid(pGpuUuid,
+                DRF_DEF(2080_GPU_CMD, _GPU_GET_GID_FLAGS, _TYPE, _SHA1) |
+                DRF_DEF(2080_GPU_CMD, _GPU_GET_GID_FLAGS, _FORMAT, _BINARY));
+    if (pGpu == NULL)
     {
-        OBJGPU *pGpu = gpumgrGetGpuFromUuid(pGpuUuid,
-            DRF_DEF(2080_GPU_CMD, _GPU_GET_GID_FLAGS, _TYPE, _SHA1) |
-            DRF_DEF(2080_GPU_CMD, _GPU_GET_GID_FLAGS, _FORMAT, _BINARY));
-        if (pGpu == NULL)
-        {
-            rmStatus = NV_ERR_INVALID_ARGUMENT;
-        }
-        else
-        {
-            NvU32 i;
-
-            if (pGpu->getProperty(pGpu, PDB_PROP_GPU_COHERENT_CPU_MAPPING))
-            {
-                rmStatus = RmP2PDmaMapPagesCoherent(peer, pageSize, pageCount,
-                                                    pDmaAddresses, ppPriv);
-            }
-            else
-            {
-                nv_state_t *nv = NV_GET_NV_STATE(pGpu);
-                for (i = 0; i < pageCount; i++)
-                {
-                    // Peer mappings through this API are always via BAR1
-                    rmStatus = nv_dma_map_peer(peer, nv->dma_dev, 0x1,
-                                               pageSize / os_page_size,
-                                               &pDmaAddresses[i]);
-                    if ((rmStatus != NV_OK) && (i > 0))
-                    {
-                        NvU32 j;
-                        for (j = i - 1; j < pageCount; j--)
-                        {
-                            nv_dma_unmap_peer(peer, pageSize / os_page_size,
-                                              pDmaAddresses[j]);
-                        }
-                    }
-                }
-            }
-        }
-
-        rmapiLockRelease();
+        rmStatus = NV_ERR_INVALID_ARGUMENT;
+        goto unlock;
     }
 
+    pNv = NV_GET_NV_STATE(pGpu);
+
+    if (pNv->coherent)
+    {
+        rmStatus = RmP2PDmaMapPages(pNv, peer, pageSize, pageCount,
+                                    pDmaAddresses, ppPriv);
+        goto unlock;
+    }
+
+    // Check if the topology is supported for third party p2p
+    if (!nv_grdma_pci_topology_supported(pNv, peer))
+    {
+        rmStatus = NV_ERR_NOT_SUPPORTED;
+        goto unlock;
+    }
+
+    for (i = 0; i < pageCount; i++)
+    {
+        // Map BAR1 PFNs for non-coherent platforms
+        rmStatus = nv_dma_map_peer(peer, pNv->dma_dev, 0x1,
+                                   pageSize / os_page_size,
+                                   &pDmaAddresses[i]);
+        if (rmStatus != NV_OK)
+        {
+            for (j = 0; j < i; j++)
+            {
+                nv_dma_unmap_peer(peer, pageSize / os_page_size,
+                                  pDmaAddresses[j]);
+            }
+            goto unlock;
+        }
+    }
+
+unlock:
+    rmapiLockRelease();
+
+done:
     threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
     NV_EXIT_RM_RUNTIME(sp,fp);
 
@@ -4544,7 +4316,8 @@ NV_STATUS NV_API_CALL rm_p2p_get_pages_persistent(
     NvBool          bForcePcie,
     void           *pPlatformData,
     void           *pGpuInfo,
-    void          **ppMigInfo
+    void          **ppMigInfo,
+    NvBool         *pMemCpuCacheable
 )
 {
     THREAD_STATE_NODE threadState;
@@ -4562,6 +4335,7 @@ NV_STATUS NV_API_CALL rm_p2p_get_pages_persistent(
                                            p2pObject,
                                            pPhysicalAddresses,
                                            pEntries,
+                                           pMemCpuCacheable,
                                            bForcePcie,
                                            pPlatformData,
                                            pGpuInfo,
@@ -4587,7 +4361,8 @@ NV_STATUS NV_API_CALL rm_p2p_get_pages(
     NvU32      *pRreqMbH,
     NvU32      *pEntries,
     NvU8      **ppGpuUuid,
-    void       *pPlatformData
+    void       *pPlatformData,
+    NvBool     *pMemCpuCacheable
 )
 {
     THREAD_STATE_NODE threadState;
@@ -4609,6 +4384,7 @@ NV_STATUS NV_API_CALL rm_p2p_get_pages(
                                                             pWreqMbH,
                                                             pRreqMbH,
                                                             pEntries,
+                                                            pMemCpuCacheable,
                                                             &pGpu,
                                                             pPlatformData);
         if (rmStatus == NV_OK)
@@ -4620,8 +4396,8 @@ NV_STATUS NV_API_CALL rm_p2p_get_pages(
             if (pGid == NULL)
             {
                 NV_ASSERT_OK(RmP2PPutPages(p2pToken, vaSpaceToken,
-                                               gpuVirtualAddress,
-                                               pPlatformData));
+                                           gpuVirtualAddress,
+                                           pPlatformData));
                 rmStatus = NV_ERR_GENERIC;
             }
             else
@@ -4630,6 +4406,8 @@ NV_STATUS NV_API_CALL rm_p2p_get_pages(
                 if (rmStatus == NV_OK)
                     os_mem_copy(*ppGpuUuid, pGid, GPU_UUID_LEN);
             }
+
+            *pMemCpuCacheable = nv->coherent;
         }
 
         // UNLOCK: release API lock
@@ -4885,68 +4663,6 @@ void NV_API_CALL rm_set_rm_firmware_requested(
 }
 
 //
-// This function will be called by nv_procfs_read_gpu_info().
-// nv_procfs_read_gpu_info() will not print the 'GPU Firmware:' field at
-// all if the 'version' string is empty.
-//
-// If GSP is enabled (firmware was requested), this function needs to return
-// the firmware version or "NA" in case of any errors.
-//
-// If GSP is not enabled (firmware was not requested), this function needs to
-// return the empty string, regardless of error cases.
-//
-void NV_API_CALL rm_get_firmware_version(
-    nvidia_stack_t *sp,
-    nv_state_t *nv,
-    char *version,
-    NvLength version_length
-)
-{
-    NV2080_CTRL_GSP_GET_FEATURES_PARAMS params = { 0 };
-    RM_API            *pRmApi;
-    THREAD_STATE_NODE  threadState;
-    NV_STATUS          rmStatus = NV_OK;
-    void              *fp;
-
-    NV_ENTER_RM_RUNTIME(sp,fp);
-
-    pRmApi = RmUnixRmApiPrologue(nv, &threadState, RM_LOCK_MODULES_GPU);
-    if (pRmApi != NULL)
-    {
-        rmStatus = pRmApi->Control(pRmApi,
-                                   nv->rmapi.hClient,
-                                   nv->rmapi.hSubDevice,
-                                   NV2080_CTRL_CMD_GSP_GET_FEATURES,
-                                   &params,
-                                   sizeof(params));
-
-        RmUnixRmApiEpilogue(nv, &threadState);
-    }
-    else
-    {
-        rmStatus = NV_ERR_INVALID_STATE;
-    }
-
-    if (rmStatus != NV_OK)
-    {
-        if (RMCFG_FEATURE_GSP_CLIENT_RM && nv->request_firmware)
-        {
-            const char *pTmpString = "N/A";
-            portStringCopy(version, version_length, pTmpString, portStringLength(pTmpString) + 1);
-        }
-        NV_PRINTF(LEVEL_INFO,
-                  "%s: Failed to query gpu build versions, status=0x%x\n",
-                  __FUNCTION__,
-                  rmStatus);
-        goto finish;
-    }
-    portMemCopy(version, version_length, params.firmwareVersion, sizeof(params.firmwareVersion));
-
-finish:
-    NV_EXIT_RM_RUNTIME(sp,fp);
-}
-
-//
 // disable GPU SW state persistence
 //
 
@@ -4959,8 +4675,15 @@ void NV_API_CALL rm_disable_gpu_state_persistence(nvidia_stack_t *sp, nv_state_t
     NV_ENTER_RM_RUNTIME(sp,fp);
     threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
 
-    pGpu->setProperty(pGpu, PDB_PROP_GPU_PERSISTENT_SW_STATE, NV_FALSE);
-    osModifyGpuSwStatePersistence(pGpu->pOsGpuInfo, NV_FALSE);
+    if (osIsInitOnProbeEnabled(pGpu->pOsGpuInfo))
+    {
+        osSetCachedPersistenceMode(pGpu->pOsGpuInfo, NV_FALSE);
+    }
+    else
+    {
+        pGpu->setProperty(pGpu, PDB_PROP_GPU_PERSISTENT_SW_STATE, NV_FALSE);
+        osModifyGpuSwStatePersistence(pGpu->pOsGpuInfo, NV_FALSE);
+    }
 
     threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
     NV_EXIT_RM_RUNTIME(sp,fp);
@@ -4992,22 +4715,8 @@ void  NV_API_CALL  rm_kernel_rmapi_op(nvidia_stack_t *sp, void *ops_cmd)
             break;
 
         case NV04_MAP_MEMORY:
-        {
-            //
-            // We need to free NVUAP for MEM_SPACE_USER mappings,
-            // since we're not going through the regular path
-            //
-            nv_usermap_access_params_t *pNvuap = NULL;
             Nv04MapMemoryKernel(&ops->params.mapMemory);
-            pNvuap = (nv_usermap_access_params_t *) tlsEntryGet(TLS_ENTRY_ID_MAPPING_CONTEXT);
-            if (pNvuap != NULL)
-            {
-                NV_ASSERT(tlsEntryRelease(TLS_ENTRY_ID_MAPPING_CONTEXT) == 0);
-                os_free_mem(pNvuap->memArea.pRanges);
-                os_free_mem(pNvuap);
-            }
             break;
-        }
 
         case NV04_UNMAP_MEMORY:
             Nv04UnmapMemoryKernel(&ops->params.unmapMemory);
@@ -5061,8 +4770,6 @@ void RmInitAcpiMethods(OBJOS *pOS, OBJSYS *pSys, OBJGPU *pGpu)
 
     nv_acpi_methods_init(&handlesPresent);
 
-    // Check if NVPCF _DSM functions are implemented under NVPCF or GPU device scope.
-    RmCheckNvpcfDsmScope(pGpu);
     acpiDsmInit(pGpu);
 }
 
@@ -5085,33 +4792,24 @@ void RmUnInitAcpiMethods(OBJSYS *pSys)
 //
 void RmInflateOsToRmPageArray(RmPhysAddr *pteArray, NvU64 pageCount)
 {
-    NvUPtr osPageIdx, osPageOffset;
-    NvU64 i;
-
-    //
-    // We can do the translation in place by moving backwards, since there
-    // will always be more RM pages than OS pages
-    //
-    for (i = pageCount - 1; i != NV_U64_MAX; i--)
-    {
-        osPageIdx = i >> NV_RM_TO_OS_PAGE_SHIFT;
-        osPageOffset = (i & ((1 << NV_RM_TO_OS_PAGE_SHIFT) - 1)) *
-                NV_RM_PAGE_SIZE;
-        pteArray[i] = pteArray[osPageIdx] + osPageOffset;
-    }
+    RmInflatePageArray(
+        pteArray,
+        NV_RM_PAGES_TO_OS_PAGES(pageCount),
+        os_page_size,
+        pageCount,
+        NV_RM_PAGE_SIZE
+    );
 }
 
 void RmDeflateRmToOsPageArray(RmPhysAddr *pteArray, NvU64 pageCount)
 {
-    NvU64 i;
-
-    for (i = 0; i < NV_RM_PAGES_TO_OS_PAGES(pageCount); i++)
-    {
-        pteArray[i] = pteArray[(i << NV_RM_TO_OS_PAGE_SHIFT)];
-    }
-
-    // Zero out the rest of the addresses, which are now invalid
-    portMemSet(pteArray + i, 0, sizeof(*pteArray) * (pageCount - i));
+    RmDeflatePageArray(
+        pteArray,
+        pageCount,
+        NV_RM_PAGE_SIZE,
+        NV_RM_PAGES_TO_OS_PAGES(pageCount),
+        os_page_size
+    );
 }
 
 NvBool NV_API_CALL
@@ -5136,17 +4834,6 @@ rm_get_device_remove_flag
     threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
     NV_EXIT_RM_RUNTIME(sp,fp);
     return bRemove;
-}
-
-NvBool NV_API_CALL
-rm_gpu_need_4k_page_isolation
-(
-    nv_state_t *nv
-)
-{
-    nv_priv_t *nvp = NV_GET_NV_PRIV(nv);
-
-    return nvp->b_4k_page_isolation_required;
 }
 
 //
@@ -5359,7 +5046,7 @@ void NV_API_CALL rm_check_for_gpu_surprise_removal(
 
         if ((rmStatus = rmDeviceGpuLocksAcquire(pGpu, GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_GPU)) == NV_OK)
         {
-            osHandleGpuLost(pGpu);
+            osHandleGpuLost(pGpu, NV_TRUE);
             rmDeviceGpuLocksRelease(pGpu, GPUS_LOCK_FLAGS_NONE, NULL);
         }
 
@@ -5455,28 +5142,34 @@ NvBool NV_API_CALL rm_disable_iomap_wc(void)
 // Must be called with API lock and GPU lock held.
 //
 NV_STATUS NV_API_CALL rm_dma_buf_dup_mem_handle(
-    nvidia_stack_t  *sp,
-    nv_state_t      *nv,
-    NvHandle         hSrcClient,
-    NvHandle         hDstClient,
-    NvHandle         hDevice,
-    NvHandle         hSubdevice,
-    void            *pGpuInstanceInfo,
-    NvHandle         hMemory,
-    NvU64            offset,
-    NvU64            size,
-    NvHandle        *phMemoryDuped,
-    void           **ppMemInfo
+    nvidia_stack_t   *sp,
+    nv_state_t       *nv,
+    NvHandle          hSrcClient,
+    NvHandle          hDstClient,
+    NvHandle          hDevice,
+    NvHandle          hSubdevice,
+    void             *pGpuInstanceInfo,
+    NvHandle          hMemory,
+    NvU64             offset,
+    NvU64             size,
+    NvU8              mappingType,
+    NvHandle         *phMemoryDuped,
+    void            **ppMemInfo,
+    NvBool           *pbCanMmap,
+    NvU32            *pCacheType,
+    NvBool           *pbReadOnlyMem,
+    nv_memory_type_t *pMemoryType
 )
 {
     MEMORY_DESCRIPTOR *pMemDesc;
-    THREAD_STATE_NODE threadState;
-    NV_STATUS rmStatus;
+    THREAD_STATE_NODE *pThreadState;
+    NV_STATUS rmStatus = NV_ERR_NO_MEMORY;
     OBJGPU *pGpu;
     void *fp;
 
     NV_ENTER_RM_RUNTIME(sp,fp);
-    threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
+    pThreadState = threadStateAlloc(THREAD_STATE_FLAGS_NONE);
+    NV_ASSERT_OR_GOTO(pThreadState != NULL, Done);
 
     pGpu = NV_GET_NV_PRIV_PGPU(nv);
 
@@ -5486,7 +5179,7 @@ NV_STATUS NV_API_CALL rm_dma_buf_dup_mem_handle(
 
     rmStatus = RmDmabufVerifyMemHandle(pGpu, hSrcClient, hMemory,
                                        offset, size, pGpuInstanceInfo,
-                                       &pMemDesc);
+                                       mappingType, &pMemDesc);
     if (rmStatus == NV_OK)
     {
         RM_API *pRmApi = rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL);
@@ -5520,10 +5213,40 @@ NV_STATUS NV_API_CALL rm_dma_buf_dup_mem_handle(
                 *phMemoryDuped = hMemoryDuped;
             }
         }
+
+        if (rmStatus != NV_OK)
+        {
+            goto Done;
+        }
+
         *ppMemInfo = (void *) pMemDesc;
+
+        *pCacheType    = RmDmabufMmapGetCpuCacheType(pGpu, pMemDesc, mappingType);
+        *pbReadOnlyMem = memdescGetFlag(pMemDesc, MEMDESC_FLAGS_USER_READ_ONLY);
+
+        if (memdescGetFlag(pMemDesc, MEMDESC_FLAGS_PEER_IO_MEM))
+        {
+            *pMemoryType = NV_MEMORY_TYPE_DEVICE_MMIO;
+        }
+        else if (memdescGetAddressSpace(pMemDesc) == ADDR_SYSMEM)
+        {
+            *pMemoryType = NV_MEMORY_TYPE_SYSTEM;
+        }
+        else
+        {
+            // TODO: Assume NV_MEMORY_TYPE_FRAMEBUFFER is for now.
+            // Add Proper handling for NV_MEMORY_TYPE_REGISTERS.
+            *pMemoryType = NV_MEMORY_TYPE_FRAMEBUFFER;
+        }
+
+        // mmap is allowed for both video memory and system memory allocations.
+        *pbCanMmap = ((memdescGetAddressSpace(pMemDesc) == ADDR_SYSMEM) ||
+                      (memdescGetAddressSpace(pMemDesc) == ADDR_FBMEM));
     }
 
-    threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
+Done:
+    if (pThreadState != NULL)
+        threadStateFree(pThreadState, THREAD_STATE_FLAGS_NONE);
     NV_EXIT_RM_RUNTIME(sp,fp);
 
     return rmStatus;
@@ -5581,14 +5304,20 @@ NV_STATUS NV_API_CALL rm_dma_buf_map_mem_handle(
     MemoryArea            *pMemArea
 )
 {
-    THREAD_STATE_NODE threadState;
+    THREAD_STATE_NODE *pThreadState;
     NV_STATUS rmStatus = NV_ERR_INVALID_ARGUMENT;
     OBJGPU *pGpu;
     MEMORY_DESCRIPTOR *pMemDesc;
     void *fp;
 
     NV_ENTER_RM_RUNTIME(sp,fp);
-    threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
+    pThreadState = threadStateAlloc(THREAD_STATE_FLAGS_NONE);
+    if (pThreadState == NULL)
+    {
+        NV_ASSERT(0);
+        rmStatus = NV_ERR_NO_MEMORY;
+        goto Done;
+    }
 
     NV_ASSERT_OR_GOTO(((pMemArea != NULL) &&
                        (pMemInfo != NULL)) &&
@@ -5597,12 +5326,29 @@ NV_STATUS NV_API_CALL rm_dma_buf_map_mem_handle(
     pGpu = NV_GET_NV_PRIV_PGPU(nv);
     pMemDesc = (MEMORY_DESCRIPTOR *) pMemInfo;
 
-    if (((pGpu->getProperty(pGpu, PDB_PROP_GPU_COHERENT_CPU_MAPPING)) ||
-        (pGpu->getProperty(pGpu, PDB_PROP_GPU_ZERO_FB))) &&
-        (mappingType == NV_DMABUF_EXPORT_MAPPING_TYPE_DEFAULT))
+    if ((memdescGetAddressSpace(pMemDesc) == ADDR_SYSMEM) ||
+        (pGpu->getProperty(pGpu, PDB_PROP_GPU_COHERENT_CPU_MAPPING) &&
+         (mappingType == NV_DMABUF_EXPORT_MAPPING_TYPE_DEFAULT)))
     {
-        KernelMemorySystem *pKernelMemorySystem = GPU_GET_KERNEL_MEMORY_SYSTEM(pGpu);
         NvBool contiguity = memdescCheckContiguity(pMemDesc, AT_CPU);
+        NvU64 physCpuBase = 0llu;
+
+        // Vidmem on coherent GPU: offset from coherent FB base.
+        if (memdescGetAddressSpace(pMemDesc) == ADDR_FBMEM)
+        {
+            KernelMemorySystem *pKernelMemorySystem = GPU_GET_KERNEL_MEMORY_SYSTEM(pGpu);
+
+            physCpuBase = pKernelMemorySystem->coherentCpuFbBase;
+        }
+
+        // On localized allocations over C2C/nvlink mappings, RDMA is not supported
+        if (memdescGetFlag(pMemDesc, MEMDESC_FLAGS_ALLOC_AS_LOCALIZED))
+        {
+            NV_PRINTF(LEVEL_ERROR, "RDMA is not supported for localized memory"
+                                  " over coherent mappings\n");
+            rmStatus = NV_ERR_NOT_SUPPORTED;
+            goto Done;
+        }
 
         if (contiguity)
         {
@@ -5611,7 +5357,7 @@ NV_STATUS NV_API_CALL rm_dma_buf_map_mem_handle(
             NV_ASSERT_OK_OR_GOTO(rmStatus, os_alloc_mem((void **) &pMemArea->pRanges,
                 sizeof(MemoryRange)), Done);
 
-            pMemArea->pRanges[0].start = pKernelMemorySystem->coherentCpuFbBase + physAddr;
+            pMemArea->pRanges[0].start = physCpuBase + physAddr;
             pMemArea->pRanges[0].size  = memRange.size;
             pMemArea->numRanges = 1;
         }
@@ -5632,7 +5378,7 @@ NV_STATUS NV_API_CALL rm_dma_buf_map_mem_handle(
             {
                 NvU64 physAddr = memdescGetPhysAddr(pMemDesc, AT_CPU,
                     realStart + (idx * memdescPageSize));
-                pMemArea->pRanges[idx].start = pKernelMemorySystem->coherentCpuFbBase + physAddr;
+                pMemArea->pRanges[idx].start = physCpuBase + physAddr;
                 pMemArea->pRanges[idx].size  = memdescPageSize;
             }
 
@@ -5698,7 +5444,8 @@ NV_STATUS NV_API_CALL rm_dma_buf_map_mem_handle(
     }
 
 Done:
-    threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
+    if (pThreadState != NULL)
+        threadStateFree(pThreadState, THREAD_STATE_FLAGS_NONE);
     NV_EXIT_RM_RUNTIME(sp,fp);
 
     return rmStatus;
@@ -5722,15 +5469,16 @@ void NV_API_CALL rm_dma_buf_unmap_mem_handle(
     THREAD_STATE_NODE threadState;
     OBJGPU *pGpu;
     void *fp;
+    MEMORY_DESCRIPTOR *pMemDesc = (MEMORY_DESCRIPTOR *) pMemInfo;
 
     NV_ENTER_RM_RUNTIME(sp,fp);
     threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
 
     pGpu = NV_GET_NV_PRIV_PGPU(nv);
 
-    if ((pGpu->getProperty(pGpu, PDB_PROP_GPU_COHERENT_CPU_MAPPING) ||
-        pGpu->getProperty(pGpu, PDB_PROP_GPU_ZERO_FB)) &&
-        (mappingType == NV_DMABUF_EXPORT_MAPPING_TYPE_DEFAULT))
+    if ((memdescGetAddressSpace(pMemDesc) == ADDR_SYSMEM) ||
+        (pGpu->getProperty(pGpu, PDB_PROP_GPU_COHERENT_CPU_MAPPING) &&
+         (mappingType == NV_DMABUF_EXPORT_MAPPING_TYPE_DEFAULT)))
     {
         os_free_mem(memArea.pRanges);
     }
@@ -5739,7 +5487,6 @@ void NV_API_CALL rm_dma_buf_unmap_mem_handle(
         KernelBus *pKernelBus;
         NvU64 idx;
         NvU64 barOffset;
-        MEMORY_DESCRIPTOR *pMemDesc = (MEMORY_DESCRIPTOR *) pMemInfo;
         NvBool bForcePcie = (mappingType == NV_DMABUF_EXPORT_MAPPING_TYPE_FORCE_PCIE);
 
         pKernelBus = GPU_GET_KERNEL_BUS(pGpu);
@@ -5803,14 +5550,7 @@ NV_STATUS NV_API_CALL rm_dma_buf_get_client_and_device(
         {
             rmStatus = RmDmabufGetClientAndDevice(pGpu, hClient, hMemory, mappingType,
                                                   phClient, phDevice,
-                                                  phSubdevice, ppGpuInstanceInfo);
-            if (rmStatus == NV_OK)
-            {
-                *pbStaticPhysAddrs = ((pGpu->getProperty(pGpu, PDB_PROP_GPU_COHERENT_CPU_MAPPING) ||
-                                       pGpu->getProperty(pGpu, PDB_PROP_GPU_ZERO_FB)) &&
-                                      (mappingType == NV_DMABUF_EXPORT_MAPPING_TYPE_DEFAULT)) ||
-                                      kbusIsStaticBar1Enabled(pGpu, GPU_GET_KERNEL_BUS(pGpu));
-            }
+                                                  phSubdevice, ppGpuInstanceInfo, pbStaticPhysAddrs);
 
             rmDeviceGpuLocksRelease(pGpu, GPUS_LOCK_FLAGS_NONE, NULL);
         }
@@ -5978,4 +5718,107 @@ void NV_API_CALL rm_notify_gpu_removal(
     NV_ENTER_RM_RUNTIME(sp,fp);
     rm_notify_gpu_addition_removal_helper(nv, NV_FALSE);
     NV_EXIT_RM_RUNTIME(sp,fp);
+}
+
+NvBool NV_API_CALL rm_wait_for_bar_firewall(
+    nvidia_stack_t * sp,
+    NvU32 domain,
+    NvU8  bus,
+    NvU8  device,
+    NvU8  function,
+    NvU16 devId,
+    NvU16 subsystemId
+)
+{
+    NvBool ret;
+    void *fp = NULL;
+
+    // no state set up yet for threadstate or RM locks
+    NV_ENTER_RM_RUNTIME(sp,fp);
+    ret = gpumgrWaitForBarFirewall(domain, bus, device, function, devId, subsystemId);
+    NV_EXIT_RM_RUNTIME(sp,fp);
+
+    return ret;
+}
+
+static NvU32 devfreq_clk_to_domain(
+    TEGRASOC_DEVFREQ_CLK devfreqClk
+)
+{
+    NvU32 clkDomain = NV2080_CTRL_CLK_DOMAIN_TEGRA_UNDEFINED;
+    switch (devfreqClk)
+    {
+        case TEGRASOC_DEVFREQ_CLK_GPC:
+            clkDomain = NV2080_CTRL_CLK_DOMAIN_TEGRA_GPCCLK;
+            break;
+
+        case TEGRASOC_DEVFREQ_CLK_NVD:
+            clkDomain = NV2080_CTRL_CLK_DOMAIN_TEGRA_NVDCLK;
+            break;
+
+        default:
+            break;
+    }
+
+    return clkDomain;
+}
+
+NV_STATUS NV_API_CALL rm_pmu_perfmon_get_load(
+    nvidia_stack_t *sp,
+    nv_state_t *nv,
+    NvU32 *load,
+    TEGRASOC_DEVFREQ_CLK devfreqClk
+)
+{
+    NV2080_CTRL_PERF_GET_TEGRA_PERFMON_SAMPLE_PARAMS params = { 0 };
+    NvU32 clkDomain = devfreq_clk_to_domain(devfreqClk);
+    nv_priv_t *nvp = NV_GET_NV_PRIV(nv);
+    RM_API *pRmApi;
+    NV_STATUS status;
+    void *fp;
+
+    if (clkDomain == NV2080_CTRL_CLK_DOMAIN_TEGRA_UNDEFINED)
+    {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+
+    if (nvp->dynamic_power.state == NV_DYNAMIC_POWER_STATE_IDLE_INDICATED ||
+        nvp->dynamic_power.state == NV_DYNAMIC_POWER_STATE_IDLE_SUSTAINED)
+    {
+        *load = 0;
+        return NV_OK;
+    }
+
+    NV_ENTER_RM_RUNTIME(sp, fp);
+
+    if (rmapiLockAcquire(API_LOCK_FLAGS_NONE, RM_LOCK_MODULES_OSAPI) == NV_OK)
+    {
+        pRmApi = rmapiGetInterface(RMAPI_API_LOCK_INTERNAL);
+        if (pRmApi == NULL)
+        {
+            status = NV_ERR_INVALID_STATE;
+            rmapiLockRelease();
+            goto rm_pmu_perfmon_get_load_exit;
+        }
+
+        params.clkDomain = clkDomain;
+        status = pRmApi->Control(pRmApi, nv->rmapi.hClient, nv->rmapi.hSubDevice,
+                                 NV2080_CTRL_CMD_PERF_GET_TEGRA_PERFMON_SAMPLE,
+                                 &params, sizeof(params));
+        if (status == NV_OK)
+        {
+            *load = params.clkPercentBusy;
+        }
+
+        rmapiLockRelease();
+    }
+    else
+    {
+        status = NV_ERR_INVALID_STATE;
+    }
+
+rm_pmu_perfmon_get_load_exit:
+    NV_EXIT_RM_RUNTIME(sp, fp);
+
+    return status;
 }

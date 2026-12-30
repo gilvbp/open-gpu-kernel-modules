@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2015-2021 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2015-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -28,6 +28,7 @@
 #include "resserv/rs_resource.h"
 #include "resserv/rs_client.h"
 #include "resserv/rs_server.h"
+
 
 #if !(RS_STANDALONE)
 #include "os/os.h"
@@ -446,11 +447,10 @@ refFindChildOfType
 {
     if (bExactMatch)
     {
-        RsIndexIter it = indexRefIter(&pParentRef->childRefMap, internalClassId);
-        if (indexRefIterNext(&it))
-        {
-            RsResourceRef *pResourceRef = *it.pValue;
+        RsResourceRef *pResourceRef = childRefFindClass(pParentRef, internalClassId);
 
+        if (pResourceRef != NULL)
+        {
             if (ppResourceRef != NULL)
                 *ppResourceRef = pResourceRef;
 
@@ -459,25 +459,32 @@ refFindChildOfType
     }
     else
     {
-        RsIndexSupermapIter it = multimapSubmapIterAll(&pParentRef->childRefMap);
-        while (multimapSubmapIterNext(&it))
+        RsResourceRef *pResourceRef;
+        NvU32 classId = 0;
+
+        //
+        // Walk every class ID since it's possible the object derives from internalClassId
+        // and might not match exactly.
+        //
+        while (NULL != (pResourceRef = mapFindGEQ(RES_CHILD_MAP(pParentRef),
+                                                  RES_CHILD_KEY_FIRST(classId))))
         {
-            RsIndexSubmap *pSubmap = it.pValue;
-            RsIndexIter subIt = multimapSubmapIterItems(&pParentRef->childRefMap, pSubmap);
-            if (multimapItemIterNext(&subIt))
+            classId = pResourceRef->internalClassId;
+
+            if (objDynamicCastById(pResourceRef->pResource, internalClassId) != NULL)
             {
-                RsResourceRef *pResourceRef = *subIt.pValue;
-
-                if (objDynamicCastById(pResourceRef->pResource, internalClassId) == NULL)
-                    continue;
-
                 if (ppResourceRef != NULL)
                     *ppResourceRef = pResourceRef;
 
                 return NV_OK;
             }
-        }
 
+            // classId is an NvU32; stop rather than wrapping to 0 and looping.
+            if (classId == NV_U32_MAX)
+                break;
+
+            classId++;
+        }
     }
 
     return NV_ERR_OBJECT_NOT_FOUND;
@@ -497,7 +504,7 @@ refFindAncestorOfType
     {
         if (pAncestorRef->internalClassId == internalClassId)
         {
-            if(pAncestorRef->bInvalidated)
+            if (pAncestorRef->flags & RS_RESOURCE_REF_INVALIDATED)
                 return NV_ERR_OBJECT_NOT_FOUND;
 
             if (ppAncestorRef != NULL)
@@ -532,6 +539,18 @@ refHasAncestor
     return NV_FALSE;
 }
 
+static NvBool
+refShouldTrackMappingBackRef
+(
+    RsResourceRef *pResourceRef,
+    RsResourceRef *pContextRef
+)
+{
+    return (pContextRef != NULL) &&
+           (pContextRef != pResourceRef) &&
+           !refHasAncestor(pResourceRef, pContextRef);
+}
+
 NV_STATUS
 refAddMapping
 (
@@ -553,9 +572,7 @@ refAddMapping
         return status;
     }
 
-    if ((pContextRef != NULL) &&
-        (pContextRef != pResourceRef) &&
-        !refHasAncestor(pResourceRef, pContextRef))
+    if (refShouldTrackMappingBackRef(pResourceRef, pContextRef))
     {
         listAppendExisting(&pContextRef->backRefs, pCpuMapping);
     }
@@ -579,8 +596,7 @@ refRemoveMapping
     RsCpuMapping *pCpuMapping
 )
 {
-    if ((pCpuMapping->pContextRef != NULL) &&
-        !refHasAncestor(pResourceRef, pCpuMapping->pContextRef))
+    if (refShouldTrackMappingBackRef(pResourceRef, pCpuMapping->pContextRef))
     {
         listRemove(&pCpuMapping->pContextRef->backRefs, pCpuMapping);
     }
@@ -610,23 +626,92 @@ refFreeCpuMappingPrivate
 #endif /* RS_STANDALONE */
 
 NV_STATUS
-refAddInterMapping
+refCreateInterMapping
 (
-    RsResourceRef *pMapperRef,
-    RsResourceRef *pMappableRef,
-    RsResourceRef *pContextRef,
-    RsInterMapping **ppMapping
+    RsServer        *pServer,
+    RsResourceRef   *pMapperRef,
+    RsInterMapping **ppInterMapping
 )
 {
-    RsInterMapping *pInterMapping;
+    RsInterMapping *pInterMapping = NULL;
 
-    NV_ASSERT(pMapperRef != NULL);
-    NV_ASSERT(pMappableRef != NULL);
-    NV_ASSERT(pMappableRef != pMapperRef);
+    NV_ASSERT_OR_RETURN(pMapperRef != NULL, NV_ERR_INVALID_ARGUMENT);
+    NV_ASSERT_OR_RETURN(ppInterMapping != NULL, NV_ERR_INVALID_ARGUMENT);
+    NV_ASSERT_OR_RETURN((pServer != NULL) && (pServer->pAllocator != NULL), NV_ERR_INVALID_STATE);
 
-    pInterMapping = listAppendNew(&pMapperRef->interMappings);
+    pInterMapping = (RsInterMapping *)PORT_ALLOC(pServer->pAllocator, sizeof(*pInterMapping));
     if (pInterMapping == NULL)
+    {
+        *ppInterMapping = NULL;
         return NV_ERR_NO_MEMORY;
+    }
+
+    portMemSet(pInterMapping, 0, sizeof(*pInterMapping));
+
+    *ppInterMapping = pInterMapping;
+
+    return NV_OK;
+}
+
+NV_STATUS
+refDestroyInterMapping
+(
+    RsServer       *pServer,
+    RsResourceRef  *pMapperRef,
+    RsInterMapping *pInterMapping
+)
+{
+    NV_ASSERT_OR_RETURN(pMapperRef != NULL, NV_ERR_INVALID_ARGUMENT);
+    NV_ASSERT_OR_RETURN(pInterMapping != NULL, NV_ERR_INVALID_ARGUMENT);
+    NV_ASSERT_OR_RETURN((pServer != NULL) && (pServer->pAllocator != NULL), NV_ERR_INVALID_STATE);
+
+    PORT_FREE(pServer->pAllocator, pInterMapping);
+
+    return NV_OK;
+}
+
+NV_STATUS
+refAddInterMapping
+(
+    RsResourceRef  *pMapperRef,
+    RsResourceRef  *pMappableRef,
+    NvU64           dmaOffset,
+    RsResourceRef  *pContextRef,
+    RsInterMapping *pInterMapping
+)
+{
+    RsInterMappingMap *pInterMappings;
+
+    NV_ASSERT_OR_RETURN(pMapperRef != NULL, NV_ERR_INVALID_ARGUMENT);
+    NV_ASSERT_OR_RETURN(pMappableRef != NULL, NV_ERR_INVALID_ARGUMENT);
+    NV_ASSERT_OR_RETURN(pMappableRef != pMapperRef, NV_ERR_INVALID_ARGUMENT);
+    NV_ASSERT_OR_RETURN(pInterMapping != NULL, NV_ERR_INVALID_ARGUMENT);
+
+    pInterMappings = mapFind(&pMapperRef->interMappingContextMap, pContextRef->hResource);
+
+    if (pInterMappings == NULL)
+    {
+        pInterMappings = mapInsertNew(&pMapperRef->interMappingContextMap, pContextRef->hResource);
+        NV_ASSERT_OR_RETURN(pInterMappings != NULL, NV_ERR_NO_MEMORY);
+        mapInitIntrusive(pInterMappings);
+    }
+
+    if (!mapInsertExisting(pInterMappings, dmaOffset, pInterMapping))
+    {
+        RsInterMapping *pExistingInterMapping = mapFind(pInterMappings, dmaOffset);
+        if (pExistingInterMapping != NULL)
+        {
+            NV_PRINTF(LEVEL_ERROR,
+                      "Duplicate inter mapping detected at dmaOffset: 0x%llX. newSize: 0x%llX existingSize: 0x%llX\n",
+                      dmaOffset, pInterMapping->size, pExistingInterMapping->size);
+            return NV_ERR_INVALID_ARGUMENT;
+        }
+        else
+        {
+            NV_PRINTF(LEVEL_ERROR, "Failed to add inter mapping at dmaOffset: 0x%llX\n", dmaOffset);
+            return NV_ERR_INVALID_STATE;
+        }
+    }
 
     // Add backref linked to this inter-mapping
     listAppendExisting(&pMappableRef->interBackRefsMappable, pInterMapping);
@@ -645,9 +730,7 @@ refAddInterMapping
     pInterMapping->pMappableRef = pMappableRef;
     pInterMapping->pContextRef = pContextRef;
     pInterMapping->pMapperRef = pMapperRef;
-
-    if (ppMapping != NULL)
-        *ppMapping = pInterMapping;
+    pInterMapping->dmaOffset = dmaOffset;
 
     return NV_OK;
 }
@@ -656,11 +739,13 @@ void
 refRemoveInterMapping
 (
     RsResourceRef *pMapperRef,
-    RsInterMapping *pMapping
+    RsInterMapping *pMapping,
+    NvBool bKeepPerContextMap
 )
 {
     RsResourceRef *pMappableRef = pMapping->pMappableRef;
     RsResourceRef *pContextRef = pMapping->pContextRef;
+    RsInterMappingMap *pInterMappings = mapFind(&pMapperRef->interMappingContextMap, pContextRef->hResource);
 
     // Find and remove the mappable's backref linked to this inter-mapping
     listRemove(&pMappableRef->interBackRefsMappable, pMapping);
@@ -672,27 +757,14 @@ refRemoveInterMapping
         listRemove(&pContextRef->interBackRefsContext, pMapping);
     }
 
-    listRemove(&pMapperRef->interMappings, pMapping);
-}
+    NV_ASSERT(pInterMappings != NULL);
+    mapRemove(pInterMappings, pMapping);
 
-NV_STATUS
-refCacheRef
-(
-    RsResourceRef *pParentRef,
-    RsResourceRef *pResourceRef
-)
-{
-    return indexAdd(&pParentRef->cachedRefMap, pResourceRef->internalClassId, pResourceRef);
-}
-
-NV_STATUS
-refUncacheRef
-(
-    RsResourceRef *pParentRef,
-    RsResourceRef *pResourceRef
-)
-{
-    return indexRemove(&pParentRef->cachedRefMap, pResourceRef->internalClassId, pResourceRef);
+    if (!bKeepPerContextMap && mapCount(pInterMappings) == 0)
+    {
+        mapDestroy(pInterMappings);
+        mapRemove(&pMapperRef->interMappingContextMap, pInterMappings);
+    }
 }
 
 NV_STATUS
@@ -702,17 +774,67 @@ refAddDependant
     RsResourceRef *pDependantRef
 )
 {
-    NV_STATUS status;
+    RsDependencyEdge *pDependencyEdge;
+    RsDependencyEdge *pNextEdge = NULL;
+    RsRefDependencyListIter iter;
+    RsRefDependentListIter dependentIter;
 
     // dependencies are implicit between a parent resource reference and child resource reference
     if (refHasAncestor(pDependantRef, pResourceRef))
         return NV_OK;
 
-    status = indexAdd(&pDependantRef->depBackRefMap, pResourceRef->internalClassId, pResourceRef);
-    if (status != NV_OK)
-        return status;
+    // check for an existing edge before adding another
+    iter = listIterAll(&pDependantRef->depBackRefList);
+    while (listIterNext(&iter))
+    {
+        if (iter.pValue->pDependencyRef == pResourceRef)
+        {
+            return NV_OK;
+        }
+    }
 
-    return indexAdd(&pResourceRef->depRefMap, pDependantRef->internalClassId, pDependantRef);
+    pDependencyEdge = PORT_ALLOC(pResourceRef->pClient->pAllocator, sizeof(RsDependencyEdge));
+    if (pDependencyEdge == NULL)
+    {
+        return NV_ERR_INSUFFICIENT_RESOURCES;
+    }
+    pDependencyEdge->pDependencyRef = pResourceRef;
+    pDependencyEdge->pDependentRef = pDependantRef;
+
+    listAppendExisting(&pDependantRef->depBackRefList, pDependencyEdge);
+
+    // Preserve the multimap's class/handle iteration order for cascading frees.
+    dependentIter = listIterAll(&pResourceRef->depRefList);
+    while (listIterNext(&dependentIter))
+    {
+        RsResourceRef *pExistingRef = dependentIter.pValue->pDependentRef;
+
+        if ((pExistingRef->internalClassId > pDependantRef->internalClassId) ||
+            ((pExistingRef->internalClassId == pDependantRef->internalClassId) &&
+             (pExistingRef->hResource > pDependantRef->hResource)))
+        {
+            pNextEdge = dependentIter.pValue;
+            break;
+        }
+    }
+    listInsertExisting(&pResourceRef->depRefList, pNextEdge, pDependencyEdge);
+
+    return NV_OK;
+}
+
+void
+refRemoveDependencyEdge
+(
+    RsDependencyEdge *pDependencyEdge,
+    PORT_MEM_ALLOCATOR *pAllocator
+)
+{
+    RsResourceRef *pDependencyRef = pDependencyEdge->pDependencyRef;
+    RsResourceRef *pDependentRef = pDependencyEdge->pDependentRef;
+
+    listRemove(&pDependentRef->depBackRefList, pDependencyEdge);
+    listRemove(&pDependencyRef->depRefList, pDependencyEdge);
+    PORT_FREE(pAllocator, pDependencyEdge);
 }
 
 void
@@ -722,8 +844,17 @@ refRemoveDependant
     RsResourceRef *pDependantRef
 )
 {
-    indexRemove(&pDependantRef->depBackRefMap, pResourceRef->internalClassId, pResourceRef);
-    indexRemove(&pResourceRef->depRefMap, pDependantRef->internalClassId, pDependantRef);
+    RsRefDependencyListIter iter;
+
+    iter = listIterAll(&pDependantRef->depBackRefList);
+    while (listIterNext(&iter))
+    {
+        if (iter.pValue->pDependencyRef == pResourceRef)
+        {
+            refRemoveDependencyEdge(iter.pValue, pResourceRef->pClient->pAllocator);
+            return;
+        }
+    }
 }
 
 NvBool

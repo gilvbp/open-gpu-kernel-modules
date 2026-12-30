@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2000-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2000-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -37,11 +37,10 @@
 #include "gpu/gsp/gsp_init_args.h"
 #include "gpu/gsp/kernel_gsp.h"
 #include "gpu/pmu/kern_pmu.h"
-#include "rmgspseq.h"
 #include "core/thread_state.h"
 #include "vgpu/rpc.h"
 #include "gpu/mem_sys/kern_mem_sys.h"
-#include <gpu/fsp/kern_fsp.h>
+#include "gpu/timer/objtmr.h"
 
 //
 // Helper functions
@@ -49,6 +48,21 @@
 static NV_STATUS gpuPowerManagementEnter(OBJGPU *, NvU32 newLevel, NvU32 flags);
 static NV_STATUS gpuPowerManagementResume(OBJGPU *, NvU32 oldLevel, NvU32 flags);
 static NV_STATUS _gpuPollCFGAndCheckD3Hot(OBJGPU *);
+
+static void _gpuWaitForGfwBootOkFailureStore(
+    OBJGPU *pGpu, NV_STATUS status);
+static void _gpuInitLibosLoggingStructuresFailureStore(
+    OBJGPU *pGpu, NV_STATUS status);
+static void _gpuGspPrepareForBootstrapFailureStore(
+    OBJGPU *pGpu, NV_STATUS status);
+static void _gpuGspBootstrapFailureStore(
+    OBJGPU *pGpu, NV_STATUS status);
+static void _gpuBootGspRmProxyFailureStore(
+    OBJGPU *pGpu, NV_STATUS status);
+static void _gpuGspPrepareSuspendResumeDataFailureStore(
+    OBJGPU *pGpu, NV_STATUS status);
+static void _gpuGspUnloadRmFailureStore(
+    OBJGPU *pGpu, NV_STATUS status);
 
 // XXX Needs to be further cleaned up. No new code should be placed in this
 // routine. Please use the per-engine StateLoad() and StateUnload() routines
@@ -70,6 +84,13 @@ gpuPowerManagementEnter(OBJGPU *pGpu, NvU32 newLevel, NvU32 flags)
         {
             unloadMode = KGSP_UNLOAD_MODE_GC6_ENTER;
         }
+        else if ((pGpu->getProperty(pGpu, PDB_PROP_GPU_PREINITIALIZED_WPR_REGION)) &&
+                 (flags & GPU_STATE_FLAGS_PM_SUSPEND) &&
+                 (!pGpu->getProperty(pGpu, PDB_PROP_GPU_SC7_SUPPORTED)))
+        {
+            // Mode is specifc to S3, as WPR carveout remains preserved
+            unloadMode = KGSP_UNLOAD_MODE_SR_WITH_WPR_IN_SYSMEM;
+        }
         else
         {
             unloadMode = KGSP_UNLOAD_MODE_SR_SUSPEND;
@@ -78,6 +99,8 @@ gpuPowerManagementEnter(OBJGPU *pGpu, NvU32 newLevel, NvU32 flags)
             status = kgspPrepareSuspendResumeData_HAL(pGpu, pKernelGsp);
             if (status != NV_OK)
             {
+                _gpuGspPrepareSuspendResumeDataFailureStore(
+                    pGpu, status);
                 return status;
             }
         }
@@ -106,6 +129,8 @@ gpuPowerManagementEnter(OBJGPU *pGpu, NvU32 newLevel, NvU32 flags)
         {
             NV_PRINTF(LEVEL_ERROR, "GSP unload failed at suspend (bootMode 0x%x, newLevel 0x%x): 0x%x\n",
                       unloadMode, newLevel, status);
+            _gpuGspUnloadRmFailureStore(
+                pGpu, status);
             goto done;
         }
 
@@ -164,6 +189,8 @@ gpuPowerManagementResume(OBJGPU *pGpu, NvU32 oldLevel, NvU32 flags)
         NV_ASSERT(status == NV_OK);
     }
 
+    pGpu->resumeFootprint |= 1<<RESUME_FOOTPRINT_BEFORE_SB;
+
     if (IS_GSP_CLIENT(pGpu))
     {
         //
@@ -180,7 +207,6 @@ gpuPowerManagementResume(OBJGPU *pGpu, NvU32 oldLevel, NvU32 flags)
 
         gspSrInitArgs.oldLevel = oldLevel;
         gspSrInitArgs.flags = flags;
-        gspSrInitArgs.bInPMTransition = NV_TRUE;
 
         kgspPopulateGspRmInitArgs(pGpu, pKernelGsp, &gspSrInitArgs);
 
@@ -188,6 +214,11 @@ gpuPowerManagementResume(OBJGPU *pGpu, NvU32 oldLevel, NvU32 flags)
         status = kgspWaitForGfwBootOk_HAL(pGpu, pKernelGsp);
         if (status != NV_OK)
         {
+            _gpuWaitForGfwBootOkFailureStore(
+                pGpu, status);
+
+            GCX_D3BREAK_AND_BUGCHECK(pGpu, GCX_BREAK_BUGCHECK_CODE_GFW_BOOT_TIMEOUT_ERROR);
+
             goto done;
         }
 
@@ -197,12 +228,26 @@ gpuPowerManagementResume(OBJGPU *pGpu, NvU32 oldLevel, NvU32 flags)
         }
         else
         {
-            bootMode = KGSP_BOOT_MODE_SR_RESUME;
+            if (pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_STANDBY) &&
+                pGpu->getProperty(pGpu, PDB_PROP_GPU_PREINITIALIZED_WPR_REGION) &&
+                !pGpu->getProperty(pGpu, PDB_PROP_GPU_SC7_SUPPORTED))
+            {
+                bootMode = KGSP_BOOT_MODE_SR_WITH_WPR_IN_SYSMEM;
+            }
+            else
+            {
+                bootMode = KGSP_BOOT_MODE_SR_RESUME;
+            }
 
             status = kpmuInitLibosLoggingStructures(pGpu, GPU_GET_KERNEL_PMU(pGpu));
             if (status != NV_OK)
             {
                 NV_PRINTF(LEVEL_ERROR, "cannot init libOS PMU logging structures: 0x%x\n", status);
+                _gpuInitLibosLoggingStructuresFailureStore(
+                    pGpu, status);
+
+                GCX_D3BREAK_AND_BUGCHECK(pGpu, GCX_BREAK_BUGCHECK_CODE_LIBOS_LOGGING_INIT_ERROR);
+
                 goto done;
             }
 
@@ -220,6 +265,11 @@ gpuPowerManagementResume(OBJGPU *pGpu, NvU32 oldLevel, NvU32 flags)
         if (status != NV_OK)
         {
             NV_PRINTF(LEVEL_ERROR, "GSP boot preparation failed at resume (bootMode 0x%x): 0x%x\n", bootMode, status);
+            _gpuGspPrepareForBootstrapFailureStore(
+                pGpu, status);
+
+            GCX_D3BREAK_AND_BUGCHECK(pGpu, GCX_BREAK_BUGCHECK_CODE_GSP_PREPARE_BOOTSTRAP_ERROR);
+
             goto done;
         }
 
@@ -227,39 +277,59 @@ gpuPowerManagementResume(OBJGPU *pGpu, NvU32 oldLevel, NvU32 flags)
         if (status != NV_OK)
         {
             NV_PRINTF(LEVEL_ERROR, "GSP boot failed at resume (bootMode 0x%x): 0x%x\n", bootMode, status);
+            _gpuGspBootstrapFailureStore(
+                pGpu, status);
+
+            GCX_D3BREAK_AND_BUGCHECK(pGpu, GCX_BREAK_BUGCHECK_CODE_GSP_BOOTSTRAP_ERROR);
+
             goto done;
         }
     }
     else
     {
-        // Boot GSP-FMC for monolithic RM
-        KernelFsp *pKernelFsp = GPU_GET_KERNEL_FSP(pGpu);
-        if ((pKernelFsp != NULL) && !IS_VIRTUAL(pGpu))
+        // Boot GSP-RM proxy through COT command either via FSP or SEC2
+        if (!IS_VIRTUAL(pGpu))
         {
-            pKernelFsp->setProperty(pKernelFsp, PDB_PROP_KFSP_BOOT_COMMAND_OK, NV_FALSE);
-
-            status = kfspPrepareAndSendBootCommands_HAL(pGpu, pKernelFsp);
+            status = gpuBootGspRmProxy(pGpu);
             if (status != NV_OK)
             {
-                NV_PRINTF(LEVEL_ERROR, "FSP boot command failed during resume.\n");
+                NV_PRINTF(LEVEL_ERROR, "GSP-RM proxy boot command failed during resume.\n");
+                _gpuBootGspRmProxyFailureStore(
+                    pGpu, status);
+                GCX_D3BREAK_AND_BUGCHECK(pGpu, GCX_BREAK_BUGCHECK_CODE_GSP_RM_PROXY_BOOT_ERROR);
                 goto done;
             }
         }
 
     }
+    pGpu->resumeFootprint |= 1<<RESUME_FOOTPRINT_END_SB;
 
     // This is a no-op in CPU-RM
     NV_ASSERT_OK_OR_GOTO(status, gpuPowerManagementResumePreLoadPhysical(pGpu, oldLevel, flags), done);
 
     pGpu->setProperty(pGpu, PDB_PROP_GPU_VGA_ENABLED, NV_FALSE);
 
-    NV_ASSERT_OK_OR_GOTO(status, gpuStateLoad(pGpu,
+    pGpu->resumeFootprint |= 1<<RESUME_FOOTPRINT_BEFORE_STATE_LOAD;
+    status = gpuStateLoad(pGpu,
         IS_GPU_GC6_STATE_EXITING(pGpu) ?
         GPU_STATE_FLAGS_PRESERVING | GPU_STATE_FLAGS_PM_TRANSITION | GPU_STATE_FLAGS_GC6_TRANSITION :
-        GPU_STATE_FLAGS_PRESERVING | GPU_STATE_FLAGS_PM_TRANSITION), done);
+        GPU_STATE_FLAGS_PRESERVING | GPU_STATE_FLAGS_PM_TRANSITION);
+
+    if (status != NV_OK)
+    {
+        GCX_D3BREAK_AND_BUGCHECK(pGpu, GCX_BREAK_BUGCHECK_CODE_STATE_LOAD_ERROR);
+        goto done;
+    }
+
+    pGpu->resumeFootprint |= 1<<RESUME_FOOTPRINT_END_STATE_LOAD;
 
     // This is a no-op in CPU-RM
-    NV_ASSERT_OK_OR_GOTO(status, gpuPowerManagementResumePostLoadPhysical(pGpu), done);
+    status = gpuPowerManagementResumePostLoadPhysical(pGpu);
+    if (status != NV_OK)
+    {
+        GCX_D3BREAK_AND_BUGCHECK(pGpu, GCX_BREAK_BUGCHECK_CODE_RESUME_POST_LOAD_ERROR);
+        goto done;
+    }
 
     NV_PRINTF(LEVEL_NOTICE, "Adapter now in D0 state\n");
 
@@ -317,6 +387,167 @@ _gpuPollCFGAndCheckD3Hot(OBJGPU *pGpu)
         gpuCheckGc6inD3Hot(pGpu);
     }
     return NV_OK;
+}
+
+static void
+_gpuWaitForGfwBootOkFailureStore
+(
+    OBJGPU *pGpu,
+    NV_STATUS status
+)
+{
+    NVPOWERSTATE_FAILURE *const pFailure =
+        &pGpu->powerStateFailure;
+    NVPOWERSTATE_FAILURE_WAIT_FOR_GFW_BOOT_OK *const pFailureData =
+        &pFailure->data.waitForGfwBootOk;
+
+    if (nvPowerStateFailureIsPopulated(pFailure))
+    {
+        return;
+    }
+
+    pFailure->stage = NVPOWERSTATE_STAGE_WAIT_FOR_GFW_BOOT_OK;
+    pFailure->status = status;
+
+    PORT_UNREFERENCED_VARIABLE(pFailureData);
+}
+
+static void
+_gpuInitLibosLoggingStructuresFailureStore
+(
+    OBJGPU *pGpu,
+    NV_STATUS status
+)
+{
+    NVPOWERSTATE_FAILURE *const pFailure =
+        &pGpu->powerStateFailure;
+    NVPOWERSTATE_FAILURE_INIT_LIBOS_LOGGING_STRUCTURES *const pFailureData =
+        &pFailure->data.initLibosLoggingStructures;
+
+    if (nvPowerStateFailureIsPopulated(pFailure))
+    {
+        return;
+    }
+
+    pFailure->stage = NVPOWERSTATE_STAGE_INIT_LIBOS_LOGGING_STRUCTURES;
+    pFailure->status = status;
+
+    PORT_UNREFERENCED_VARIABLE(pFailureData);
+}
+
+static void
+_gpuGspPrepareForBootstrapFailureStore
+(
+    OBJGPU *pGpu,
+    NV_STATUS status
+)
+{
+    NVPOWERSTATE_FAILURE *const pFailure =
+        &pGpu->powerStateFailure;
+    NVPOWERSTATE_FAILURE_GSP_PREPARE_FOR_BOOTSTRAP *const pFailureData =
+        &pFailure->data.gspPrepareForBootstrap;
+
+    if (nvPowerStateFailureIsPopulated(pFailure))
+    {
+        return;
+    }
+
+    pFailure->stage = NVPOWERSTATE_STAGE_GSP_PREPARE_FOR_BOOTSTRAP;
+    pFailure->status = status;
+
+    PORT_UNREFERENCED_VARIABLE(pFailureData);
+}
+
+static void
+_gpuGspBootstrapFailureStore
+(
+    OBJGPU *pGpu,
+    NV_STATUS status
+)
+{
+    NVPOWERSTATE_FAILURE *const pFailure =
+        &pGpu->powerStateFailure;
+    NVPOWERSTATE_FAILURE_GSP_BOOTSTRAP *const pFailureData =
+        &pFailure->data.gspBootstrap;
+
+    if (nvPowerStateFailureIsPopulated(pFailure))
+    {
+        return;
+    }
+
+    pFailure->stage = NVPOWERSTATE_STAGE_GSP_BOOTSTRAP;
+    pFailure->status = status;
+
+    PORT_UNREFERENCED_VARIABLE(pFailureData);
+}
+
+static void
+_gpuBootGspRmProxyFailureStore
+(
+    OBJGPU *pGpu,
+    NV_STATUS status
+)
+{
+    NVPOWERSTATE_FAILURE *const pFailure =
+        &pGpu->powerStateFailure;
+    NVPOWERSTATE_FAILURE_BOOT_GSP_RM_PROXY *const pFailureData =
+        &pFailure->data.bootGspRmProxy;
+
+    if (nvPowerStateFailureIsPopulated(pFailure))
+    {
+        return;
+    }
+
+    pFailure->stage = NVPOWERSTATE_STAGE_BOOT_GSP_RM_PROXY;
+    pFailure->status = status;
+
+    PORT_UNREFERENCED_VARIABLE(pFailureData);
+}
+
+static void
+_gpuGspPrepareSuspendResumeDataFailureStore
+(
+    OBJGPU *pGpu,
+    NV_STATUS status
+)
+{
+    NVPOWERSTATE_FAILURE *const pFailure =
+        &pGpu->powerStateFailure;
+    NVPOWERSTATE_FAILURE_GSP_PREPARE_SUSPEND_RESUME_DATA *const pFailureData =
+        &pFailure->data.gspPrepareSuspendResumeData;
+
+    if (nvPowerStateFailureIsPopulated(pFailure))
+    {
+        return;
+    }
+
+    pFailure->stage = NVPOWERSTATE_STAGE_GSP_PREPARE_SUSPEND_RESUME_DATA;
+    pFailure->status = status;
+
+    PORT_UNREFERENCED_VARIABLE(pFailureData);
+}
+
+static void
+_gpuGspUnloadRmFailureStore
+(
+    OBJGPU *pGpu,
+    NV_STATUS status
+)
+{
+    NVPOWERSTATE_FAILURE *const pFailure =
+        &pGpu->powerStateFailure;
+    NVPOWERSTATE_FAILURE_GSP_UNLOAD_RM *const pFailureData =
+        &pFailure->data.gspUnloadRm;
+
+    if (nvPowerStateFailureIsPopulated(pFailure))
+    {
+        return;
+    }
+
+    pFailure->stage = NVPOWERSTATE_STAGE_GSP_UNLOAD_RM;
+    pFailure->status = status;
+
+    PORT_UNREFERENCED_VARIABLE(pFailureData);
 }
 
 NV_STATUS

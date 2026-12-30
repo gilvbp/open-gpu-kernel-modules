@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2011-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2011-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -155,7 +155,8 @@
 #define LSF_FALCON_ID_GSPLITE_RISCV_EB  (28U)
 #define LSF_FALCON_ID_DISPLAY_RISCV_EB  (29U)
 #define LSF_FALCON_ID_FBFALCON_RISCV_EB (30U)
-#define LSF_FALCON_ID_END               (31U)
+#define LSF_FALCON_ID_LPSEC             (31U)
+#define LSF_FALCON_ID_END               (32U)
 
 #define LSF_FALCON_ID_INVALID   (0xFFFFFFFFU)
 
@@ -183,10 +184,12 @@
 #define LSF_FALCON_ID_END_30           (30U)
 
 #define LSF_FALCON_INSTANCE_DEFAULT_0           (0x0U)
+#define LSF_FALCON_INSTANCE_DEFAULT_3           (0x3U)
+#define LSF_FALCON_INSTANCE_DEFAULT_4           (0x4U)
 #define LSF_FALCON_INSTANCE_COUNT_DEFAULT_1     (0x1U)
 
-// Currently max supported instance is 8 for FECS/GPCCS SMC
-#define LSF_FALCON_INSTANCE_FECS_GPCCS_MAX      (0x8U)
+// Currently max supported instance is 24 for FECS/GPCCS SMC
+#define LSF_FALCON_INSTANCE_FECS_GPCCS_MAX      (0x18U)
 #define LSF_FALCON_INSTANCE_INVALID             (0xFFFFFFFFU)
 #define LSF_FALCON_INDEX_MASK_DEFAULT_0         (0x0U)
 
@@ -204,7 +207,8 @@
                                              (falconId == LSF_FALCON_ID_FECS_RISCV_EB)    ||  \
                                              (falconId == LSF_FALCON_ID_GPCCS_RISCV_EB)   ||  \
                                              (falconId == LSF_FALCON_ID_GSPLITE_RISCV_EB) ||  \
-                                             (falconId == LSF_FALCON_ID_OFA_RISCV_EB))
+                                             (falconId == LSF_FALCON_ID_OFA_RISCV_EB)     ||  \
+                                             (falconId == LSF_FALCON_ID_LPSEC))
 
 
 /*!
@@ -282,7 +286,7 @@ typedef enum
     LSF_SHARED_DATA_SUB_WPR_USE_CASE_ID_APM_RTS               = 3
 } LSF_SHARED_DATA_SUB_WPR_USE_CASE_ID_ENUM;
 
-#define LSF_SHARED_DATA_SUB_WPR_USE_CASE_ID_MAX         LSF_SHARED_DATA_SUB_WPR_USE_CASE_ID_APM_RTS
+#define LSF_SHARED_DATA_SUB_WPR_USE_CASE_ID_MAX         LSF_SHARED_DATA_SUB_WPR_USE_CASE_ID_PLAYREADY_SHARED_DATA
 #define LSF_SHARED_DATA_SUB_WPR_USE_CASE_ID_INVALID     (0xFFFFFFFFU)
 
 #define MAX_SUPPORTED_SHARED_SUB_WPR_USE_CASES          LSF_SHARED_DATA_SUB_WPR_USE_CASE_ID_MAX
@@ -442,7 +446,7 @@ typedef struct
  * clientMask     - Bit map of all clients currently using this region
  * shadowMemStartAddress- FB location from where contents need to be copied to startAddress
  */
-typedef struct _def_acr_dmem_region_prop
+typedef struct def_acr_dmem_region_prop
 {
     NvU32   startAddress;
     NvU32   endAddress;
@@ -458,7 +462,7 @@ typedef struct _def_acr_dmem_region_prop
  * noOfRegions   - Number of regions used by RM.
  * regionProps   - Region properties
  */
-typedef struct _def_acr_regions
+typedef struct def_acr_regions
 {
     NvU32                     noOfRegions;
     RM_FLCN_ACR_REGION_PROP   regionProps[RM_FLCN_ACR_MAX_REGIONS];
@@ -471,7 +475,7 @@ typedef struct _def_acr_regions
  * vprEndAddress    : End address of VPR region. SEC2 binary updates this value
  * hdcpPolicies     : VPR display policies. SEC2 binary updates this value
  */
-typedef  struct _def_acr_vpr_dmem_desc
+typedef  struct def_acr_vpr_dmem_desc
 {
     NvU32 bVprEnabled;
     NvU32 vprStartAddress;
@@ -493,7 +497,7 @@ typedef  struct _def_acr_vpr_dmem_desc
  * ucodeBlobBase- Used for Tegra, stores non-WPR start address where kernel stores ucode blob
  * ucodeBlobSize- Used for Tegra, stores the size of the ucode blob
  */
-typedef struct _def_acr_dmem_desc
+typedef struct def_acr_dmem_desc
 {
     NvU32                signatures[4];
     NvU32                wprRegionID;
@@ -517,24 +521,24 @@ typedef struct _def_acr_dmem_desc
 */
 #define MAX_SFBHUB_ENCRYPTION_REGION_KEY_SIZE 4
 
-typedef struct _def_acr_hub_scratch_data
+typedef struct def_acr_hub_scratch_data
 {
     NvU32    key[MAX_SFBHUB_ENCRYPTION_REGION_KEY_SIZE];
     NvU32    nonce[MAX_SFBHUB_ENCRYPTION_REGION_KEY_SIZE];
 } ACR_BSI_HUB_DESC, *PACR_BSI_HUB_DESC;
 
 #define MAX_HUB_ENCRYPTION_REGION_COUNT 3
-typedef struct _def_acr_hub_scratch_array
+typedef struct def_acr_hub_scratch_array
 {
     ACR_BSI_HUB_DESC entries[MAX_HUB_ENCRYPTION_REGION_COUNT];
 } ACR_BSI_HUB_DESC_ARRAY, *PACR_BSI_HUB_DESC_ARRAY;
 
-typedef struct _def_acr_reserved_dmem
+typedef struct def_acr_reserved_dmem
 {
     NvU32            reservedDmem[(LSF_BOOTSTRAP_OWNER_RESERVED_DMEM_SIZE/4)];  // Always first..
 } ACR_RESERVED_DMEM, *PACR_RESERVED_DMEM;
 
-typedef struct _def_booter_reserved_dmem
+typedef struct def_booter_reserved_dmem
 {
     NvU32            reservedDmem[(LSF_BOOTSTRAP_OWNER_RESERVED_DMEM_SIZE/4)];  // Always first..
 } BOOTER_RESERVED_DMEM;
@@ -564,7 +568,7 @@ typedef struct _def_booter_reserved_dmem
 // LS encryption context, to store data to decrypt LS images.
 #define LS_ENCRYPTION_AES128_CBC_IV_SIZE_BYTE (16)
 
-typedef struct
+typedef struct LSF_ENCRYPTION_CONTEXT
 {
     NvU8   bLsEncrypted;
     NvU8   rsvd[3];

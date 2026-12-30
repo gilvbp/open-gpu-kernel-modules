@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -29,9 +29,12 @@
   */
 #include "gpu/gpu.h"
 #include "gpu/fsp/kern_fsp.h"
+#include "cper/gpu_cper.h"
+#include "diagnostics/op_event_log.h"
 #include "os/os.h"
 #include "nvrm_registry.h"
 #include "gpu_mgr/gpu_mgr.h"
+#include "mctp_format.h"
 #include "fsp/fsp_clock_boost_rpc.h"
 
 #if RMCFG_MODULE_ENABLED (GSP)
@@ -52,15 +55,15 @@
 #define HEADER_DWORD_NVDM 1
 #define HEADER_DWORD_MAX  2
 
+#define KFSP_GPU_INIT_CPER_BUFFER_SIZE 1024
+
 /*!
 * Local object related functions
 */
 static void kfspInitRegistryOverrides(OBJGPU *, KernelFsp *);
 static NV_STATUS kfspWaitForResponse(OBJGPU *pGpu, KernelFsp *pKernelFsp);
-static NV_INLINE void kfspSetResponseTimeout(OBJGPU *pGpu, KernelFsp *pKernelFsp);
+static NV_INLINE void kfspSetResponseTimeout(OBJGPU *pGpu, KernelFsp *pKernelFsp, NvU32 timeoutUs);
 static NV_INLINE NV_STATUS kfspCheckResponseTimeout(OBJGPU *pGpu, KernelFsp *pKernelFsp);
-static NV_STATUS kfspSendMessage(OBJGPU *pGpu, KernelFsp *pKernelFsp, NvU8 *pPayload, NvU32 size, NvU32 nvdmType);
-static NV_STATUS kfspReadMessage(OBJGPU *pGpu, KernelFsp *pKernelFsp, NvU8 *pPayloadBuffer, NvU32 payloadBufferSize);
 static NV_STATUS kfspPollForAsyncResponse(OBJGPU *pGpu, OBJTMR *pTmr, TMR_EVENT *pEvent);
 static void kfspProcessAsyncResponseCallback(NvU32 gpuInstance, void *pCallbackArgs);
 static void kfspProcessAsyncResponse(OBJGPU *pGpu,KernelFsp *pKernelFsp);
@@ -71,9 +74,13 @@ static NV_STATUS kfspScheduleAsyncResponseCheck(OBJGPU *pGpu, KernelFsp *pKernel
 static void kfspClearAsyncResponseState(KernelFsp *pKernelFsp);
 
 NV_STATUS
-kfspConstructEngine_IMPL(OBJGPU *pGpu, KernelFsp *pKernelFsp, ENGDESCRIPTOR engDesc)
+kfspConstructEngine_IMPL
+(
+    OBJGPU *pGpu,
+    KernelFsp *pKernelFsp,
+    ENGDESCRIPTOR engDesc
+)
 {
-    NV_STATUS status;
 
     // Initialize based on registry keys
     kfspInitRegistryOverrides(pGpu, pKernelFsp);
@@ -85,12 +92,26 @@ kfspConstructEngine_IMPL(OBJGPU *pGpu, KernelFsp *pKernelFsp, ENGDESCRIPTOR engD
 
     kfspClearAsyncResponseState(pKernelFsp);
 
+    //
+    // Create a timer event for polling FSP async responses.
+    // This may not be supported in all environments (e.g., MODS), in which
+    // case we'll use synchronous polling instead.
+    //
     OBJTMR *pTmr = GPU_GET_TIMER(pGpu);
-    status = tmrEventCreate(pTmr, &(pKernelFsp->pPollEvent),
-                            kfspPollForAsyncResponse, NULL,
-                            TMR_FLAGS_NONE);
+    NV_STATUS tmrStatus = tmrEventCreate(pTmr, &(pKernelFsp->pPollEvent),
+                                         kfspPollForAsyncResponse, NULL,
+                                         TMR_FLAGS_NONE);
+    if (tmrStatus != NV_OK)
+    {
+        NV_PRINTF(LEVEL_WARNING,
+                  "OS timer not supported for FSP (status=0x%x), will use synchronous polling\n",
+                  tmrStatus);
+        pKernelFsp->pPollEvent = NULL;
+    }
 
-    return status;
+    NV_CHECK_OK_OR_RETURN(LEVEL_ERROR, kfspConstructHal_HAL(pGpu, pKernelFsp));
+
+    return NV_OK;
 }
 
 /*!
@@ -107,12 +128,6 @@ kfspInitRegistryOverrides
 )
 {
     NvU32 data = 0;
-
-    if (osReadRegistryDword(pGpu, NV_REG_STR_RM_DEVINIT_BY_SECURE_BOOT, &data) == NV_OK && data == NV_REG_STR_RM_DEVINIT_BY_SECURE_BOOT_DISABLE)
-    {
-        NV_PRINTF(LEVEL_WARNING, "RM to boot GSP due to regkey override.\n");
-        pKernelFsp->setProperty(pKernelFsp, PDB_PROP_KFSP_RM_BOOT_GSP, NV_TRUE);
-    }
 
     if (((osReadRegistryDword(pGpu, NV_REG_STR_RM_DISABLE_FSP, &data) == NV_OK) &&
         (data == NV_REG_STR_RM_DISABLE_FSP_YES) && IS_EMULATION(pGpu)) ||
@@ -160,29 +175,56 @@ kfspInitRegistryOverrides
                                "during boot is disabled using the regkey.\n");
         pKernelFsp->setProperty(pKernelFsp, PDB_PROP_KFSP_FSP_FUSE_ERROR_CHECK_ENABLED, NV_FALSE);
     }
-
 }
 
 void
 kfspReleaseProxyImage_IMPL
 (
     OBJGPU    *pGpu,
-    KernelFsp *pKernelFsp
+    KernelFsp *pKernelFsp,
+    NvU32      flags
 )
 {
+    //
+    // We are not in a PM transition - GPU_STATE_FLAGS_PRESERVING not set, or 
+    // PDB_PROP_GPU_REUSE_INIT_CONTING_MEM is not set 
+    // = free init mem
+    //
+    NvBool bFreeInitMem = !pGpu->getProperty(pGpu, PDB_PROP_GPU_REUSE_INIT_CONTING_MEM) ||
+                          !(flags & GPU_STATE_FLAGS_PRESERVING);
+
     if (pKernelFsp->pSysmemFrtsMemdesc != NULL)
     {
         kfspFrtsSysmemLocationClear_HAL(pGpu, pKernelFsp);
-        memdescUnmap(pKernelFsp->pSysmemFrtsMemdesc, NV_TRUE, 0,
+        memdescUnmap(pKernelFsp->pSysmemFrtsMemdesc, NV_TRUE,
             memdescGetKernelMapping(pKernelFsp->pSysmemFrtsMemdesc),
             memdescGetKernelMappingPriv(pKernelFsp->pSysmemFrtsMemdesc));
-        memdescFree(pKernelFsp->pSysmemFrtsMemdesc);
-        memdescDestroy(pKernelFsp->pSysmemFrtsMemdesc);
-        pKernelFsp->pSysmemFrtsMemdesc = NULL;
+        if (bFreeInitMem)
+        {
+            memdescFree(pKernelFsp->pSysmemFrtsMemdesc);
+            memdescDestroy(pKernelFsp->pSysmemFrtsMemdesc);
+            pKernelFsp->pSysmemFrtsMemdesc = NULL;
+        }
     }
 
-    // With Keep WPR feature, keep the GSP-FMC and BootArgsMemdesc.
-    if (!(pGpu->getProperty(pGpu, PDB_PROP_GPU_KEEP_WPR_ACROSS_GC6_SUPPORTED) && IS_GPU_GC6_STATE_ENTERING(pGpu)))
+    //
+    // Keep GSP-FMC and BootArgsMemdesc when Keep WPR feature is supported
+    // 
+    // Free the descriptors if:
+    // - Keep WPR feature is NOT supported (hardware cannot preserve WPR memory), OR
+    // - Keep WPR IS supported but BOTH of the following are true:
+    //   * NOT entering GC6 state, AND
+    //   * bFreeInitMem is TRUE (should free init memory)
+    //
+    // Keep the descriptors ONLY when:
+    // - Keep WPR feature IS supported (hardware capability), AND
+    // - EITHER:
+    //   * Entering GC6 state (original behavior), OR
+    //   * bFreeInitMem is FALSE (PDB_PROP_GPU_REUSE_INIT_CONTIG_MEM extends 
+    //     the 'keep' behavior to all PM transitions to avoid memory fragmentation)
+    //
+    if (!pGpu->getProperty(pGpu, PDB_PROP_GPU_KEEP_WPR_ACROSS_GC6_SUPPORTED) ||
+        (!IS_GPU_GC6_STATE_ENTERING(pGpu) && bFreeInitMem))
     {
         if (pKernelFsp->pGspFmcMemdesc != NULL)
         {
@@ -213,13 +255,17 @@ kfspCleanupBootState_IMPL
     KernelFsp *pKernelFsp
 )
 {
-    OBJTMR *pTmr = GPU_GET_TIMER(pGpu);
-    tmrEventDestroy(pTmr, pKernelFsp->pPollEvent);
+    if (pKernelFsp->pPollEvent != NULL)
+    {
+        OBJTMR *pTmr = GPU_GET_TIMER(pGpu);
+        tmrEventDestroy(pTmr, pKernelFsp->pPollEvent);
+        pKernelFsp->pPollEvent = NULL;
+    }
 
     portMemFree(pKernelFsp->pCotPayload);
     pKernelFsp->pCotPayload = NULL;
 
-    kfspReleaseProxyImage(pGpu, pKernelFsp);
+    kfspReleaseProxyImage(pGpu, pKernelFsp, GPU_STATE_DEFAULT);
 
     if (pKernelFsp->bClockBoostSupported)
     {
@@ -248,6 +294,7 @@ kfspStateUnload_IMPL
     NvU32      flags
 )
 {
+    kfspReleaseProxyImage(pGpu, pKernelFsp, flags);
     return NV_OK;
 }
 
@@ -272,7 +319,27 @@ kfspStateDestroy_IMPL
         memdescDestroy(pKernelFsp->pVidmemFrtsMemdesc);
         pKernelFsp->pVidmemFrtsMemdesc = NULL;
     }
+}
 
+/*
+ * @brief GpuWaitConditionFunc for FSP ready
+ *
+ * @param[in] pGpu          GPU object pointer
+ * @param[in] pCondData     KernelFsp object pointer
+ *
+ * @returns   NvBool        NV_TRUE if command and message fsp
+ *                          queues are empty
+ */
+static NvBool
+_kfspWaitForCanSend
+(
+    OBJGPU *pGpu,
+    void   *pCondData
+)
+{
+    KernelFsp *pKernelFsp = (KernelFsp*) pCondData;
+
+    return kfspCanSendPacket_HAL(pGpu, pKernelFsp);
 }
 
 /*!
@@ -296,40 +363,11 @@ kfspPollForCanSend_IMPL
     gpuSetTimeout(pGpu, GPU_TIMEOUT_DEFAULT, &timeout,
         GPU_TIMEOUT_FLAGS_OSTIMER);
 
-    while (!kfspCanSendPacket_HAL(pGpu, pKernelFsp))
+    status = gpuTimeoutCondWait(pGpu, _kfspWaitForCanSend, pKernelFsp, &timeout);
+    if (status != NV_OK)
     {
-        //
-        // For now we assume that any response from FSP before RM message
-        // send is complete indicates an error and we should abort.
-        //
-        // Ongoing dicussion on usefullness of this check. Bug to be filed.
-        //
-        if (kfspIsResponseAvailable_HAL(pGpu, pKernelFsp))
-        {
-            kfspReadMessage(pGpu, pKernelFsp, NULL, 0);
-            NV_PRINTF(LEVEL_ERROR,
-                "Received error message from FSP while waiting to send.\n");
-            status = NV_ERR_GENERIC;
-            break;
-        }
-
-        osSpinLoop();
-
-        status = gpuCheckTimeout(pGpu, &timeout);
-        if (status != NV_OK)
-        {
-            if ((status == NV_ERR_TIMEOUT) &&
-                kfspCanSendPacket_HAL(pGpu, pKernelFsp))
-            {
-                status = NV_OK;
-            }
-            else
-            {
-                NV_PRINTF(LEVEL_ERROR,
-                    "Timed out waiting for FSP command queue to be empty.\n");
-            }
-            break;
-        }
+        NV_PRINTF(LEVEL_ERROR,
+            "Timed out waiting for FSP queues to be empty.\n");
     }
 
     return status;
@@ -340,6 +378,7 @@ kfspPollForCanSend_IMPL
  *
  * @param[in] pGpu       OBJGPU pointer
  * @param[in] pKernelFsp KernelFsp pointer
+ * @param[in] timeoutUs  Timeout value in microseconds
  *
  * @return NV_OK, or NV_ERR_TIMEOUT
  */
@@ -347,10 +386,11 @@ NV_STATUS
 kfspPollForResponse_IMPL
 (
     OBJGPU    *pGpu,
-    KernelFsp *pKernelFsp
+    KernelFsp *pKernelFsp,
+    NvU32      timeoutUs
 )
 {
-    kfspSetResponseTimeout(pGpu, pKernelFsp);
+    kfspSetResponseTimeout(pGpu, pKernelFsp, timeoutUs);
     return kfspWaitForResponse(pGpu, pKernelFsp);
 }
 
@@ -400,15 +440,17 @@ kfspWaitForResponse
  *
  * @param[in] pGpu       OBJGPU pointer
  * @param[in] pKernelFsp KernelFsp pointer
+ * @param[in] timeoutUs  Timeout value in microseconds
  */
 static NV_INLINE void
 kfspSetResponseTimeout
 (
-    OBJGPU *pGpu,
-    KernelFsp *pKernelFsp
+    OBJGPU    *pGpu,
+    KernelFsp *pKernelFsp,
+    NvU32      timeoutUs
 )
 {
-    gpuSetTimeout(pGpu, GPU_TIMEOUT_DEFAULT, &(pKernelFsp->rpcTimeout),
+    gpuSetTimeout(pGpu, timeoutUs, &(pKernelFsp->rpcTimeout),
                   GPU_TIMEOUT_FLAGS_OSTIMER);
 }
 
@@ -431,7 +473,7 @@ kfspCheckResponseTimeout
 }
 
 /*!
- * @brief Send a MCTP message to FSP via EMEM
+ * @brief Send a MCTP message to FSP
  *
  * @param[in] pGpu               OBJGPU pointer
  * @param[in] pKernelFsp         KernelFsp pointer
@@ -441,7 +483,7 @@ kfspCheckResponseTimeout
  *
  * @return NV_OK, or NV_ERR_*
  */
-static NV_STATUS
+NV_STATUS
 kfspSendMessage
 (
     OBJGPU    *pGpu,
@@ -458,6 +500,7 @@ kfspSendMessage
     NvU32 headerSize;
     NvU32 *pHeader;
     NvU32 maxPacketSize;
+    NvU32 packetSize;
     NvBool bSinglePacket;
     NV_STATUS status;
     NvU8 *pBuffer = NULL;
@@ -470,19 +513,23 @@ kfspSendMessage
     //
     headerSize = sizeof(NvU32) * HEADER_DWORD_MAX;
     maxPacketSize = kfspGetMaxSendPacketSize_HAL(pGpu, pKernelFsp);
-    packetPayloadCapacity = maxPacketSize - headerSize;
-    bSinglePacket = (size <= packetPayloadCapacity);
     // Allocate buffer to hold a full packet
-    pBuffer = portMemAllocNonPaged(maxPacketSize);
+    packetSize = NV_MIN(maxPacketSize, size + headerSize);
+    packetPayloadCapacity = packetSize - headerSize;
+    bSinglePacket = (size <= packetPayloadCapacity);
+    pBuffer = portMemAllocNonPaged(packetSize);
     NV_CHECK_OR_RETURN(LEVEL_ERROR, pBuffer != NULL, NV_ERR_NO_MEMORY);
-    portMemSet(pBuffer, 0, maxPacketSize);
+    portMemSet(pBuffer, 0, packetSize);
     pHeader = (NvU32*)pBuffer;
     // First packet
     seid = kfspNvdmToSeid_HAL(pGpu, pKernelFsp, nvdmType);
-    // SOM=1,EOM=?,SEID,SEQ=0
-    pHeader[HEADER_DWORD_MCTP] = kfspCreateMctpHeader_HAL(pGpu, pKernelFsp, 1,
-                                                     (NvU8)bSinglePacket, seid, seq);
-    pHeader[HEADER_DWORD_NVDM] = kfspCreateNvdmHeader_HAL(pGpu, pKernelFsp, nvdmType);
+    pHeader[HEADER_DWORD_MCTP] = mctpCreateTransportHeader(
+        1,               // SOM = 1 (start of message)
+        !!bSinglePacket, // EOM = 1 if single packet, 0 if multi-packet
+        seid,            // Source endpoint ID
+        0,               // DEID = 0 (unused)
+        seq);            // Sequence number
+    pHeader[HEADER_DWORD_NVDM] = mctpCreateNvdmHeader((NvU8)nvdmType);
 
     curPayloadSize = NV_MIN(size, packetPayloadCapacity);
     portMemCopy(pBuffer + headerSize, packetPayloadCapacity, pPayload, curPayloadSize);
@@ -505,9 +552,12 @@ kfspSendMessage
             NvBool bLastPacket = (dataRemaining <= packetPayloadCapacity);
             curPayloadSize = (bLastPacket) ? dataRemaining : packetPayloadCapacity;
 
-            pHeader[HEADER_DWORD_MCTP] = kfspCreateMctpHeader_HAL(pGpu, pKernelFsp, 0,
-                                                             (NvU8)bLastPacket, seid,
-                                                             (++seq) % 4);
+            pHeader[HEADER_DWORD_MCTP] = mctpCreateTransportHeader(
+                0,             // SOM = 0 (continuation packet)
+                !!bLastPacket, // EOM = 1 if last packet, 0 otherwise
+                seid,          // Source endpoint ID
+                0,             // DEID = 0 (unused)
+                (++seq) % 4);  // Sequence number
             portMemCopy(pBuffer + headerSize, packetPayloadCapacity,
                         pPayload + dataSent, curPayloadSize);
 
@@ -547,7 +597,7 @@ failed:
  * @return NV_OK, NV_ERR_INVALID_DATA, NV_ERR_INSUFFICIENT_RESOURCES, or errors
  *         from functions called within
  */
-static NV_STATUS
+NV_STATUS
 kfspReadMessage
 (
     OBJGPU    *pGpu,
@@ -580,7 +630,7 @@ kfspReadMessage
         NvU8  tag;
 
         // Wait for next packet
-        status = kfspPollForResponse(pGpu, pKernelFsp);
+        status = kfspPollForResponse(pGpu, pKernelFsp, GPU_TIMEOUT_DEFAULT);
         if (status != NV_OK)
         {
             goto done;
@@ -689,7 +739,7 @@ kfspSendAndReadMessage_IMPL
         return status;
     }
 
-    status = kfspPollForResponse(pGpu, pKernelFsp);
+    status = kfspPollForResponse(pGpu, pKernelFsp, GPU_TIMEOUT_DEFAULT);
     if (status != NV_OK)
     {
         return status;
@@ -785,9 +835,13 @@ kfspPollForAsyncResponse
 
     if (kfspIsResponseAvailable_HAL(pGpu, pKernelFsp))
     {
-        status = osQueueWorkItemWithFlags(pGpu, kfspProcessAsyncResponseCallback, NULL,
-                                          OS_QUEUE_WORKITEM_FLAGS_LOCK_SEMA |
-                                          OS_QUEUE_WORKITEM_FLAGS_LOCK_GPU_GROUP_DEVICE);
+        status = osQueueWorkItem(
+            pGpu,
+            kfspProcessAsyncResponseCallback,
+            NULL,
+            (OsQueueWorkItemFlags){
+                .bLockSema = NV_TRUE,
+                .bLockGpuGroupDevice = NV_TRUE});
         if (status != NV_OK)
         {
             NV_PRINTF(LEVEL_ERROR, "Failed to schedule work item, status=%x\n", status);
@@ -907,12 +961,20 @@ kfspScheduleAsyncResponseCheck
         return NV_ERR_IN_USE;
     }
 
-    OBJTMR *pTmr = GPU_GET_TIMER(pGpu);
-    NV_STATUS status = tmrEventScheduleRel(pTmr, pKernelFsp->pPollEvent,
-                                           ASYNC_FSP_POLL_PERIOD_MS * 1000 * 1000);
-    if (status != NV_OK)
+    //
+    // If OS timers are not supported (e.g., MODS), fall back to synchronous polling.
+    // In this case, we don't schedule an async timer callback but instead will poll
+    // synchronously when needed.
+    //
+    if (pKernelFsp->pPollEvent != NULL)
     {
-        return status;
+        OBJTMR *pTmr = GPU_GET_TIMER(pGpu);
+        NV_STATUS status = tmrEventScheduleRel(pTmr, pKernelFsp->pPollEvent,
+                                               ASYNC_FSP_POLL_PERIOD_MS * 1000 * 1000);
+        if (status != NV_OK)
+        {
+            return status;
+        }
     }
 
     pKernelFsp->rpcState.callback = callback;
@@ -920,7 +982,7 @@ kfspScheduleAsyncResponseCheck
     pKernelFsp->rpcState.pResponseBuffer = pBuffer;
     pKernelFsp->rpcState.responseBufferSize = bufferSize;
 
-    kfspSetResponseTimeout(pGpu, pKernelFsp);
+    kfspSetResponseTimeout(pGpu, pKernelFsp, GPU_TIMEOUT_DEFAULT);
     pKernelFsp->bBusy = NV_TRUE;
 
     return NV_OK;
@@ -943,4 +1005,88 @@ kfspClearAsyncResponseState
     pKernelFsp->rpcState.pCallbackArgs = NULL;
     pKernelFsp->rpcState.pResponseBuffer = NULL;
     pKernelFsp->rpcState.responseBufferSize = 0;
+}
+
+void
+kfspEmitGpuInitErrorCper_IMPL
+(
+    OBJGPU              *pGpu,
+    KernelFsp           *pKernelFsp,
+    const NV_CPER_GUID  *pNotifyType,
+    NvU16                eventSubType,
+    const char          *pXidMessage
+)
+{
+    NvU8 *pCperBytes;
+    const NvU32 cperBufferSize = KFSP_GPU_INIT_CPER_BUFFER_SIZE;
+    NV_STATUS cperStatus;
+    NV_CPER_GUID fruId;
+    NvU32 recordSize = 0;
+    const NV_CPER_GUID *pFruId = NULL;
+    static const NV_CPER_GUID creatorId = NV_CPER_CREATOR_NVIDIA_GPU_PF_DRIVER_GUID;
+
+    if (pGpu == NULL || pNotifyType == NULL || pXidMessage == NULL)
+        return;
+
+    pCperBytes = (NvU8 *)portMemAllocNonPaged(cperBufferSize);
+    if (pCperBytes == NULL)
+        return;
+
+    if (pGpu->gpuUuid.isInitialized && cperGuidFromUuidBytes(pGpu->gpuUuid.uuid, &fruId))
+        pFruId = &fruId;
+
+    NV_CPER_INIT_PARAMS initParams = {0};
+    initParams.pNotifyType = pNotifyType;
+    initParams.pCreatorId = &creatorId;
+    initParams.bTimestampPrecise = NV_FALSE;
+    initParams.sectionCount = 1;
+
+    cperStatus = cperInit(pCperBytes, cperBufferSize, &initParams);
+    if (cperStatus != NV_OK)
+        goto done;
+
+    NV_CPER_NV_EVENT_PARAMS eventParams = {0};
+    eventParams.traceId =
+        cperRecordIdToSequence(((const NV_CPER_RECORD_HEADER *)pCperBytes)->recordId);
+    eventParams.severity = NV_CPER_SEVERITY_FATAL;
+    eventParams.sectionFlags = NV_CPER_SECTION_FLAG_PRIMARY;
+    eventParams.pFruId = pFruId;
+    eventParams.pFruText = NULL;
+    eventParams.eventType = 0x7FFFu;
+    eventParams.eventSubType = eventSubType;
+    eventParams.pModuleSignature = "GPU-KFSP";
+    eventParams.originator = NV_CPER_NV_GPU_ORIGINATOR_PF_DRIVER;
+    eventParams.pdi = 0;
+    eventParams.sourcePartition = 0;
+    eventParams.sourceSubPartition = 0;
+
+    NV_CPER_NV_EVENT_SECTION_STATE eventState = {0};
+    cperStatus = cperAddNvidiaEventSection(pCperBytes, cperBufferSize, &eventParams, &eventState);
+    if (cperStatus != NV_OK)
+        goto done;
+
+    cperStatus = cperNvidiaEventAddGpuLegacyXidContext(&eventState, GPU_INIT_ERROR, pXidMessage);
+    if (cperStatus != NV_OK)
+        goto done;
+
+    if (cperGetRecordSize(pCperBytes, cperBufferSize, &recordSize) != NV_OK)
+        goto done;
+
+    if (pGpu->bCperDumpEnabled)
+        cperDumpRecord((PORT_DEVICE *)pGpu->pOsGpuInfo,
+                       PORT_LOG_LEVEL_ERROR,
+                       pCperBytes,
+                       recordSize,
+                       CPER_LOG_LEVEL_FW_BUG);
+
+    cperStatus = opEventLogAppend(pCperBytes, recordSize);
+    if (cperStatus != NV_OK)
+    {
+        goto done;
+    }
+
+    // Don't free pCperBytes if we're putting it in cperBufferList
+    return;
+done:
+    portMemFree(pCperBytes);
 }

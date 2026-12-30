@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -108,15 +108,19 @@ deviceCtrlCmdKPerfCudaLimitSetControl_IMPL
     {
         return NV_OK;
     }
+    else if (pGpu->getProperty(pGpu, PDB_PROP_GPU_CLKS_IN_TEGRA_SOC))
+    {
+        return NV_OK;
+    }
 
     // Obtain current Cuda limit activation setting.
-    NV_ASSERT_OK_OR_RETURN(kperfCudaLimitCliGet(pDevice, &bCudaLimitBefore));
+    NV_CHECK_OK_OR_RETURN(LEVEL_ERROR, kperfCudaLimitCliGet(pDevice, &bCudaLimitBefore));
 
     // Set Cuda activation setting and error check the client ref count.
-    NV_ASSERT_OK_OR_RETURN(kperfCudaLimitCliSet(pDevice, pParams->bCudaLimit));
+    NV_CHECK_OK_OR_RETURN(LEVEL_ERROR, kperfCudaLimitCliSet(pDevice, pParams->bCudaLimit));
 
     // Obtain current Cuda limit activation setting again.
-    NV_ASSERT_OK_OR_RETURN(kperfCudaLimitCliGet(pDevice, &bCudaLimitAfter));
+    NV_CHECK_OK_OR_RETURN(LEVEL_ERROR, kperfCudaLimitCliGet(pDevice, &bCudaLimitAfter));
 
     // If the limit is changing.
     if (bCudaLimitBefore != bCudaLimitAfter)

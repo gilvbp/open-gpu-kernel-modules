@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -28,7 +28,6 @@
 #include "diagnostics/nv_debug_dump.h"
 #include "gpu/bus/kern_bus.h"
 #include "gpu/mmu/kern_gmmu.h"
-#include "kernel/gpu/bif/kernel_bif.h"
 #include "nvrm_registry.h"
 #include "nv_ref.h"
 
@@ -61,10 +60,15 @@ subdeviceCtrlCmdMcGetArchInfo_IMPL
     }
     else
     {
-        pArchInfoParams->architecture = pGpu->chipInfo.pmcBoot0.arch;
-        pArchInfoParams->implementation = pGpu->chipInfo.pmcBoot0.impl;
-        pArchInfoParams->revision = (pGpu->chipInfo.pmcBoot0.majorRev << 4) | pGpu->chipInfo.pmcBoot0.minorRev;
-        pArchInfoParams->subRevision = pGpu->chipInfo.subRevision;
+        pArchInfoParams->architecture = pGpu->chipInfo.pmcBoot42.arch;
+        pArchInfoParams->implementation = pGpu->chipInfo.pmcBoot42.impl;
+        pArchInfoParams->revision = (pGpu->chipInfo.pmcBoot42.majorRev << 4) | pGpu->chipInfo.pmcBoot42.minorRev;
+        //
+        // Read cached value (warmed in gpuStatePostLoad). Must NOT call
+        // gpuGetChipSubRev_HAL here — NO_GPUS_ACCESS forbids HW access and on
+        // monolithic the HAL reaches NV_FUSE_ZB_OPT_SUBREVISION via fuseReadZB.
+        //
+        pArchInfoParams->subRevision = pGpu->chipInfo.chipSubRev;
     }
 
     return NV_OK;
@@ -132,6 +136,7 @@ _kmcDumpEngineFunc(OBJGPU *pGpu, PRB_ENCODER *pPrbEnc, NVD_STATE *pNvDumpState, 
         External_Cleanup);
 
     prbEncAddUInt32(pPrbEnc, NVDEBUG_ENG_MC_RMDATA_PMCBOOT0, pGpu->chipId0);
+    prbEncAddUInt32(pPrbEnc, NVDEBUG_ENG_MC_RMDATA_PMCBOOT42, pGpu->chipId1);
 
     NV_CHECK_OK_OR_GOTO(rmStatus, LEVEL_ERROR, // NVDEBUG_ENG_MC_RM_DATA
         prbEncNestedEnd(pPrbEnc),
@@ -202,8 +207,7 @@ kmcStateLoad_IMPL
 )
 {
     if (!RMCFG_FEATURE_PLATFORM_GSP &&
-        kbifGetBusIntfType_HAL(GPU_GET_KERNEL_BIF(pGpu)) !=
-        NV2080_CTRL_BUS_INFO_TYPE_AXI)
+        gpuGetBusIntfType_HAL(pGpu) != NV2080_CTRL_BUS_INFO_TYPE_AXI)
     {
         // Adjust the pci latency timer if needed
         _kmcSetPciLatencyTimer(pGpu, pKernelMc);

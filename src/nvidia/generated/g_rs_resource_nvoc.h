@@ -16,7 +16,7 @@ extern "C" {
 #endif
 
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2015-2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2015-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -53,16 +53,11 @@ extern "C" {
 extern "C" {
 #endif
 
-
 struct RsSession;
 
-#ifndef __NVOC_CLASS_RsSession_TYPEDEF__
-#define __NVOC_CLASS_RsSession_TYPEDEF__
-typedef struct RsSession RsSession;
-#endif /* __NVOC_CLASS_RsSession_TYPEDEF__ */
-
 #ifndef __nvoc_class_id_RsSession
-#define __nvoc_class_id_RsSession 0x830d90
+#define __nvoc_class_id_RsSession 0x830d90u
+typedef struct RsSession RsSession;
 #endif /* __nvoc_class_id_RsSession */
 
 
@@ -184,29 +179,19 @@ struct RS_RES_FREE_PARAMS_INTERNAL
 };
 
 struct NVOC_EXPORTED_METHOD_DEF;
-
 struct OBJGPU;
 
-#ifndef __NVOC_CLASS_OBJGPU_TYPEDEF__
-#define __NVOC_CLASS_OBJGPU_TYPEDEF__
-typedef struct OBJGPU OBJGPU;
-#endif /* __NVOC_CLASS_OBJGPU_TYPEDEF__ */
-
 #ifndef __nvoc_class_id_OBJGPU
-#define __nvoc_class_id_OBJGPU 0x7ef3cb
+#define __nvoc_class_id_OBJGPU 0x7ef3cbu
+typedef struct OBJGPU OBJGPU;
 #endif /* __nvoc_class_id_OBJGPU */
-
 
 
 struct OBJGPUGRP;
 
-#ifndef __NVOC_CLASS_OBJGPUGRP_TYPEDEF__
-#define __NVOC_CLASS_OBJGPUGRP_TYPEDEF__
-typedef struct OBJGPUGRP OBJGPUGRP;
-#endif /* __NVOC_CLASS_OBJGPUGRP_TYPEDEF__ */
-
 #ifndef __nvoc_class_id_OBJGPUGRP
-#define __nvoc_class_id_OBJGPUGRP 0xe40531
+#define __nvoc_class_id_OBJGPUGRP 0xe40531u
+typedef struct OBJGPUGRP OBJGPUGRP;
 #endif /* __nvoc_class_id_OBJGPUGRP */
 
 
@@ -319,13 +304,9 @@ struct NVOC_METADATA__RsResource {
     const struct NVOC_VTABLE__RsResource vtable;
 };
 
-#ifndef __NVOC_CLASS_RsResource_TYPEDEF__
-#define __NVOC_CLASS_RsResource_TYPEDEF__
-typedef struct RsResource RsResource;
-#endif /* __NVOC_CLASS_RsResource_TYPEDEF__ */
-
 #ifndef __nvoc_class_id_RsResource
-#define __nvoc_class_id_RsResource 0xd551cb
+#define __nvoc_class_id_RsResource 0xd551cbu
+typedef struct RsResource RsResource;
 #endif /* __nvoc_class_id_RsResource */
 
 // Casting support
@@ -341,14 +322,52 @@ extern const struct NVOC_CLASS_DEF __nvoc_class_def_RsResource;
     ((RsResource*) __nvoc_dynamicCast(staticCast((pThis), Dynamic), classInfo(RsResource)))
 #endif //__nvoc_rs_resource_h_disabled
 
-NV_STATUS __nvoc_objCreateDynamic_RsResource(RsResource**, Dynamic*, NvU32, va_list);
+NV_STATUS __nvoc_objCreateDynamic_RsResource(Dynamic**, Dynamic*, NvU32, va_list);
 
-NV_STATUS __nvoc_objCreate_RsResource(RsResource**, Dynamic*, NvU32, struct CALL_CONTEXT *arg_pCallContext, struct RS_RES_ALLOC_PARAMS_INTERNAL *arg_pParams);
-#define __objCreate_RsResource(ppNewObj, pParent, createFlags, arg_pCallContext, arg_pParams) \
-    __nvoc_objCreate_RsResource((ppNewObj), staticCast((pParent), Dynamic), (createFlags), arg_pCallContext, arg_pParams)
+NV_STATUS __nvoc_objCreate_RsResource(RsResource**, Dynamic*, NvU32, struct CALL_CONTEXT *pCallContext, struct RS_RES_ALLOC_PARAMS_INTERNAL *pParams);
+#define __objCreate_RsResource(__nvoc_ppNewObj, __nvoc_pParent, __nvoc_createFlags, pCallContext, pParams) \
+    __nvoc_objCreate_RsResource((__nvoc_ppNewObj), staticCast((__nvoc_pParent), Dynamic), (__nvoc_createFlags), pCallContext, pParams)
 
 
-// Wrapper macros
+// Wrapper macros for implementation functions
+NV_STATUS resConstruct_IMPL(struct RsResource *pResource, struct CALL_CONTEXT *pCallContext, struct RS_RES_ALLOC_PARAMS_INTERNAL *pParams);
+#define __nvoc_resConstruct(pResource, pCallContext, pParams) resConstruct_IMPL(pResource, pCallContext, pParams)
+
+void resDestruct_IMPL(struct RsResource *pResource);
+#define __nvoc_resDestruct(pResource) resDestruct_IMPL(pResource)
+
+NV_STATUS resSetFreeParams_IMPL(struct RsResource *pResource, struct CALL_CONTEXT *pCallContext, struct RS_RES_FREE_PARAMS_INTERNAL *pParams);
+#ifdef __nvoc_rs_resource_h_disabled
+static inline NV_STATUS resSetFreeParams(struct RsResource *pResource, struct CALL_CONTEXT *pCallContext, struct RS_RES_FREE_PARAMS_INTERNAL *pParams) {
+    NV_ASSERT_FAILED_PRECOMP("RsResource was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_rs_resource_h_disabled
+#define resSetFreeParams(pResource, pCallContext, pParams) resSetFreeParams_IMPL(pResource, pCallContext, pParams)
+#endif // __nvoc_rs_resource_h_disabled
+
+NV_STATUS resGetFreeParams_IMPL(struct RsResource *pResource, struct CALL_CONTEXT **ppCallContext, struct RS_RES_FREE_PARAMS_INTERNAL **ppParams);
+#ifdef __nvoc_rs_resource_h_disabled
+static inline NV_STATUS resGetFreeParams(struct RsResource *pResource, struct CALL_CONTEXT **ppCallContext, struct RS_RES_FREE_PARAMS_INTERNAL **ppParams) {
+    NV_ASSERT_FAILED_PRECOMP("RsResource was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_rs_resource_h_disabled
+#define resGetFreeParams(pResource, ppCallContext, ppParams) resGetFreeParams_IMPL(pResource, ppCallContext, ppParams)
+#endif // __nvoc_rs_resource_h_disabled
+
+NV_STATUS resControlLookup_IMPL(struct RsResource *pResource, struct RS_RES_CONTROL_PARAMS_INTERNAL *pParams, const struct NVOC_EXPORTED_METHOD_DEF **ppEntry);
+#ifdef __nvoc_rs_resource_h_disabled
+static inline NV_STATUS resControlLookup(struct RsResource *pResource, struct RS_RES_CONTROL_PARAMS_INTERNAL *pParams, const struct NVOC_EXPORTED_METHOD_DEF **ppEntry) {
+    NV_ASSERT_FAILED_PRECOMP("RsResource was disabled!");
+    return NV_ERR_NOT_SUPPORTED;
+}
+#else // __nvoc_rs_resource_h_disabled
+#define resControlLookup(pResource, pParams, ppEntry) resControlLookup_IMPL(pResource, pParams, ppEntry)
+#endif // __nvoc_rs_resource_h_disabled
+
+
+// Wrapper macros for halified functions
 #define resCanCopy_FNPTR(pResource) pResource->__nvoc_metadata_ptr->vtable.__resCanCopy__
 #define resCanCopy(pResource) resCanCopy_DISPATCH(pResource)
 #define resIsDuplicate_FNPTR(pResource) pResource->__nvoc_metadata_ptr->vtable.__resIsDuplicate__
@@ -459,6 +478,7 @@ static inline void resAddAdditionalDependants_DISPATCH(struct RsClient *pClient,
     pResource->__nvoc_metadata_ptr->vtable.__resAddAdditionalDependants__(pClient, pResource, pReference);
 }
 
+// Virtual method declarations and/or inline definitions
 NvBool resCanCopy_IMPL(struct RsResource *pResource);
 
 NV_STATUS resIsDuplicate_IMPL(struct RsResource *pResource, NvHandle hMemory, NvBool *pDuplicate);
@@ -481,7 +501,7 @@ NV_STATUS resMap_IMPL(struct RsResource *pResource, struct CALL_CONTEXT *pCallCo
 
 NV_STATUS resUnmap_IMPL(struct RsResource *pResource, struct CALL_CONTEXT *pCallContext, RsCpuMapping *pCpuMapping);
 
-static inline NvBool resIsPartialUnmapSupported_d69453(struct RsResource *pResource) {
+static inline NvBool resIsPartialUnmapSupported_d69453(struct RsResource *pResource){
     return NV_FALSE;
 }
 
@@ -497,60 +517,21 @@ NvBool resShareCallback_IMPL(struct RsResource *pResource, struct RsClient *pInv
 
 void resAddAdditionalDependants_IMPL(struct RsClient *pClient, struct RsResource *pResource, RsResourceRef *pReference);
 
-NV_STATUS resConstruct_IMPL(struct RsResource *arg_pResource, struct CALL_CONTEXT *arg_pCallContext, struct RS_RES_ALLOC_PARAMS_INTERNAL *arg_pParams);
-
-#define __nvoc_resConstruct(arg_pResource, arg_pCallContext, arg_pParams) resConstruct_IMPL(arg_pResource, arg_pCallContext, arg_pParams)
-void resDestruct_IMPL(struct RsResource *pResource);
-
-#define __nvoc_resDestruct(pResource) resDestruct_IMPL(pResource)
-NV_STATUS resSetFreeParams_IMPL(struct RsResource *pResource, struct CALL_CONTEXT *pCallContext, struct RS_RES_FREE_PARAMS_INTERNAL *pParams);
-
-#ifdef __nvoc_rs_resource_h_disabled
-static inline NV_STATUS resSetFreeParams(struct RsResource *pResource, struct CALL_CONTEXT *pCallContext, struct RS_RES_FREE_PARAMS_INTERNAL *pParams) {
-    NV_ASSERT_FAILED_PRECOMP("RsResource was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_rs_resource_h_disabled
-#define resSetFreeParams(pResource, pCallContext, pParams) resSetFreeParams_IMPL(pResource, pCallContext, pParams)
-#endif //__nvoc_rs_resource_h_disabled
-
-NV_STATUS resGetFreeParams_IMPL(struct RsResource *pResource, struct CALL_CONTEXT **ppCallContext, struct RS_RES_FREE_PARAMS_INTERNAL **ppParams);
-
-#ifdef __nvoc_rs_resource_h_disabled
-static inline NV_STATUS resGetFreeParams(struct RsResource *pResource, struct CALL_CONTEXT **ppCallContext, struct RS_RES_FREE_PARAMS_INTERNAL **ppParams) {
-    NV_ASSERT_FAILED_PRECOMP("RsResource was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_rs_resource_h_disabled
-#define resGetFreeParams(pResource, ppCallContext, ppParams) resGetFreeParams_IMPL(pResource, ppCallContext, ppParams)
-#endif //__nvoc_rs_resource_h_disabled
-
-NV_STATUS resControlLookup_IMPL(struct RsResource *pResource, struct RS_RES_CONTROL_PARAMS_INTERNAL *pParams, const struct NVOC_EXPORTED_METHOD_DEF **ppEntry);
-
-#ifdef __nvoc_rs_resource_h_disabled
-static inline NV_STATUS resControlLookup(struct RsResource *pResource, struct RS_RES_CONTROL_PARAMS_INTERNAL *pParams, const struct NVOC_EXPORTED_METHOD_DEF **ppEntry) {
-    NV_ASSERT_FAILED_PRECOMP("RsResource was disabled!");
-    return NV_ERR_NOT_SUPPORTED;
-}
-#else //__nvoc_rs_resource_h_disabled
-#define resControlLookup(pResource, pParams, ppEntry) resControlLookup_IMPL(pResource, pParams, ppEntry)
-#endif //__nvoc_rs_resource_h_disabled
-
+// Exported method declarations and/or inline definitions
+// HAL method declarations without bodies
+// Inline HAL method definitions
+// Static dispatch method declarations
+// Static inline method definitions
 #undef PRIVATE_FIELD
 
 
 /* @} */
 
-
 struct OBJGPU;
 
-#ifndef __NVOC_CLASS_OBJGPU_TYPEDEF__
-#define __NVOC_CLASS_OBJGPU_TYPEDEF__
-typedef struct OBJGPU OBJGPU;
-#endif /* __NVOC_CLASS_OBJGPU_TYPEDEF__ */
-
 #ifndef __nvoc_class_id_OBJGPU
-#define __nvoc_class_id_OBJGPU 0x7ef3cb
+#define __nvoc_class_id_OBJGPU 0x7ef3cbu
+typedef struct OBJGPU OBJGPU;
 #endif /* __nvoc_class_id_OBJGPU */
 
 
@@ -642,6 +623,8 @@ struct RS_INTER_MAP_PARAMS
     NvU64           offset;
     NvU64           length;
     NvU32           flags;
+    NvU32           flags2;
+    NvU32           kindOverride;
     NvU64           dmaOffset;              ///< [inout] RS-TODO rename this
     void           *pMemDesc;               ///< [out]
 
@@ -681,13 +664,15 @@ struct RsInterMapping
     RsResourceRef *pContextRef;      ///< A resource used to provide additional context for the mapping (e.g. hDevice)
     ListNode       mappableNode;
     ListNode       contextNode;
+    MapNode        interMappingNode;
     NvU32 flags;                     ///< Flags passed when mapping, same flags also passed when unmapping
+    NvU32 flags2;                    ///< Additional flags for the mapping
     NvU64 dmaOffset;
     NvU64 size;
     void *pMemDesc;
 };
-MAKE_LIST(RsInterMappingList, RsInterMapping);
-
+MAKE_INTRUSIVE_MAP(RsInterMappingMap, RsInterMapping, interMappingNode);
+MAKE_MAP(RsInterMappingContextMap, RsInterMappingMap);
 /**
  * Inter-mapping back-reference
  */
@@ -700,46 +685,44 @@ RS_RESOURCE_DESC *RsResInfoByExternalClassId(NvU32);
 NvU32 RsResInfoGetInternalClassId(const RS_RESOURCE_DESC *);
 
 /**
+ * An edge in the RsResourceRef dependency graph
+ * Maps a dependency edge from A to B (A->B): "A depends-on B"
+ *
+ * The dependent child pDependentRef depends on the dependency parent pDependencyRef.
+ */
+struct RsDependencyEdge
+{
+    RsResourceRef *pDependentRef; ///< A: Dependency child: the resource that depends on pDependencyRef
+    RsResourceRef *pDependencyRef; ///< B: Dependency parent: the resource depended on by pDependentRef
+    ListNode dependencyListNode; ///< Links into pDependentRef->depBackRefList
+    ListNode dependentListNode; ///< Links into pDependencyRef->depRefList
+};
+MAKE_INTRUSIVE_LIST(RsRefDependencyList, RsDependencyEdge, dependencyListNode);
+MAKE_INTRUSIVE_LIST(RsRefDependentList, RsDependencyEdge, dependentListNode);
+
+/**
+ * Bit masks for RsResourceRef.flags
+ *
+ * These are masks, not bit indices: use them directly against the flags member
+ * rather than wrapping them in NVBIT().
+ */
+typedef enum RS_RESOURCE_REF_FLAGS
+{
+    RS_RESOURCE_REF_SHARE_POLICY_LIST_MODIFIED = NVBIT(0), ///< Resource share policy has been modified by an API after resource creation
+    RS_RESOURCE_REF_INVALIDATED                = NVBIT(1)  ///< Reference has been freed but not removed yet
+} RS_RESOURCE_REF_FLAGS;
+
+/**
  * A reference to a resource that has been allocated in RM.
  */
 struct RsResourceRef
 {
     struct RsClient   *pClient;            ///< Pointer to the client that owns the ref
     struct RsResource *pResource;          ///< Pointer to the actual resource
-    NvHandle    hResource;          ///< Resource handle
+    NvU32       externalClassId;    ///< External resource class id
+    NvU32       internalClassId;    ///< Internal resource class id
     struct RsResourceRef *pParentRef; ///< Parent resource reference
-    RsIndex     childRefMap;        ///< Child reference multi-map: { internalClassId -> { handle -> RsResourceRef } }
-
-    /**
-     * Cached reference multi-map: { internalClassId -> { handle -> RsResourceRef } }
-     *
-     * The resource reference cache is a one-way association between this resource reference and
-     * any other resource reference. Resource server does not populate the cache so it is up to the
-     * resource implementation to manage it. clientRefIter can be used to iterate this cache.
-     */
-    RsIndex     cachedRefMap;
-
-    /**
-     * Dependants reference multi-map: { internalClassId -> { handle -> RsResourceRef } }
-     *
-     * A map of all resources that strongly depend on this resource.
-     */
-    RsIndex     depRefMap;
-
-    /**
-     * Dependants back-reference multi-map: { internalClassId -> { handle -> RsResourceRef } }
-     *
-     * AKA dependencies map
-     *
-     * A map of all resources that this resource strongly depends on.
-     */
-    RsIndex     depBackRefMap;
-
-    /**
-     * Policy under which this resource can be shared with other clients
-     */
-    RsShareList     sharePolicyList;
-    NvBool          bSharePolicyListModified;
+    NvHandle    hResource;          ///< Resource handle
 
     /**
      * A mask of the access rights that the owner client has on this object.
@@ -747,15 +730,41 @@ struct RsResourceRef
     RS_ACCESS_MASK accessMask;
 
     const RS_RESOURCE_DESC *pResourceDesc; ///< Cached pointer to the resource descriptor
-    NvU32       internalClassId;    ///< Internal resource class id
-    NvU32       externalClassId;    ///< External resource class id
-    NvU32       depth;              ///< The depth of this reference in the resource graph
-    NvBool      bInvalidated;       ///< Reference has been freed but not removed yet
+    NvU8        depth;              ///< The depth of this reference in the resource graph
+    NvU8        flags;              ///< RS_RESOURCE_REF_* bits
+
+    //
+    // Deprecated mirror of RS_RESOURCE_REF_INVALIDATED. Retained only because
+    // drivers/nvpcf reads it directly and cannot be modified from chips_a.
+    // Do not add new readers, and do not set it without also setting the flag;
+    // delete once the out-of-tree readers have moved to flags.
+    //
+    NvBool      bInvalidated;
+
+    IntrusiveMap childRefMap;       ///< Child map: { (internal class ID << 32 | handle) -> RsResourceRef }
+    MapNode     childNode;          ///< Links to parent RsResourceRef's childRefMap
+
+    /**
+     * Dependency edges to resources that strongly depend on this resource.
+     * This reference is pDependencyRef on each edge.
+     */
+    RsRefDependentList depRefList;
+
+    /**
+     * Dependency edges to resources that this resource strongly depends on.
+     * This reference is pDependentRef on each edge.
+     */
+    RsRefDependencyList depBackRefList;
+
+    /**
+     * Policy under which this resource can be shared with other clients
+     */
+    RsShareList     sharePolicyList;
 
     RsCpuMappingList cpuMappings;   ///< List of CPU mappings to the resource from this resource reference
     RsCpuMappingBackRefList backRefs;  ///< List of references that have this reference as a mapping context
 
-    RsInterMappingList interMappings;        ///< List of inter-resource mappings created by this resource
+    RsInterMappingContextMap interMappingContextMap;        ///< Map of inter-resource mappings created by this resource, context level
     RsInterMappingBackRefMappableList interBackRefsMappable; ///< List of inter-resource mappings this resource has been mapped into
     RsInterMappingBackRefContextList interBackRefsContext; ///< List of inter-resource mappings this context has been mapped into
 
@@ -763,9 +772,30 @@ struct RsResourceRef
     struct RsSession *pDependantSession; ///< If set, this ref is depended on by a shared session
 
     ListNode   freeNode;        ///< Links to the client's pendingFreeList
+
 };
 MAKE_MAP(RsRefMap, RsResourceRef);
+MAKE_INTRUSIVE_MAP(RsRefChildMap, RsResourceRef, childNode);
 MAKE_INTRUSIVE_LIST(RsRefFreeList, RsResourceRef, freeNode);
+
+//
+// childRefMap is declared as an untyped IntrusiveMap because RsRefChildMap
+// cannot be generated until RsResourceRef is complete. Access it through
+// RES_CHILD_MAP so the container macros see the typed form.
+//
+#define RES_CHILD_MAP(pRef) ((RsRefChildMap *)&(pRef)->childRefMap)
+
+//
+// Children are keyed on (internalClassId, hResource) so that a class's
+// children occupy one contiguous key range. Handles are unique within a
+// client, so the composite key is unique within a parent.
+//
+#define RES_CHILD_MAKE_KEY(classId, handle) ((((NvU64)(classId)) << 32) | (handle))
+#define RES_CHILD_KEY(pRef) RES_CHILD_MAKE_KEY((pRef)->internalClassId, (pRef)->hResource)
+
+/// Inclusive key bounds of the range holding every child of a given class.
+#define RES_CHILD_KEY_FIRST(classId) RES_CHILD_MAKE_KEY(classId, 0)
+#define RES_CHILD_KEY_LAST(classId)  RES_CHILD_MAKE_KEY(classId, NV_U32_MAX)
 
 
 // Iterator data structure to save state while walking through a list
@@ -774,7 +804,7 @@ struct RS_ITERATOR
     union
     {
         RsRefMapIter      mapIt; ///< Map iterator for all resource references under a client
-        RsIndexIter idxIt; ///< Index iterator for child references of a resource reference
+        RsRefChildMapIter childIt; ///< Map iterator for child references of a resource reference
     };
 
     struct RsClient *pClient;
@@ -789,7 +819,7 @@ struct RS_ITERATOR
 struct RS_ORDERED_ITERATOR
 {
     NvS8 depth; ///< Depth of index stack; special value of -1 implies that the scope reference should be iterated over as well
-    RsIndexIter idxIt[RS_MAX_RESOURCE_DEPTH+1]; ///< Stack of index iterators for child references of a resource reference
+    RsRefChildMapIter childIt[RS_MAX_RESOURCE_DEPTH+1]; ///< Stack of map iterators for child references of a resource reference
 
     struct RsClient *pClient;
     RsResourceRef *pScopeRef;    ///< Reference to the resource that limits the scope of iteration
@@ -927,6 +957,21 @@ NV_STATUS refAddDependant(RsResourceRef *pResourceRef, RsResourceRef *pDependant
 void refRemoveDependant(RsResourceRef *pResourceRef, RsResourceRef *pDependantRef);
 
 /**
+ * Remove a dependency edge from both endpoint lists, and free it.
+ */
+void refRemoveDependencyEdge(RsDependencyEdge *pDependencyEdge, PORT_MEM_ALLOCATOR *pAllocator);
+
+/**
+ * Allocates/Destroys a new inter-mapping
+ * @param[in] pServer Resource Server instance
+ * @param[in] pMapperRef The reference which owns the inter-mapping
+ * @param[in] pInterMapping (Destroy) The inter-mapping to destroy
+ * @param[out] ppInterMapping (Create) Allocates new inter-mapping
+ */
+NV_STATUS refCreateInterMapping(RsServer *pServer, RsResourceRef *pMapperRef, RsInterMapping **ppInterMapping);
+NV_STATUS refDestroyInterMapping(RsServer *pServer, RsResourceRef *pMapperRef, RsInterMapping *pInterMapping);
+
+/**
  * Find, Add, or Remove an inter-mapping between two resources to the Mapper's list of inter-mappings
  * Inter-mappings are stored in the Mapper, and are matched by both the MappableRef and offset.
  *
@@ -935,25 +980,11 @@ void refRemoveDependant(RsResourceRef *pResourceRef, RsResourceRef *pDependantRe
  *                         If NULL, will be ignored while matching inter-mappings
  * @param[in] dmaOffset The offset value assigned while mapping, used to identify mappings
  * @param[in] pContextRef A reference used during mapping and locking for additional context, used to identify mappings
- * @param[inout] ppMapping Writes the resulting inter-mapping, if successfully created (Add) or found (Find)
+ * @param[in] pInterMapping Writes the resulting inter-mapping, if successfully added (Add)
  * @param[in] pMapping The inter-mapping to remove (Remove)
  */
-NV_STATUS refAddInterMapping(RsResourceRef *pMapperRef, RsResourceRef *pMappableRef, RsResourceRef *pContextRef, RsInterMapping **ppMapping);
-void      refRemoveInterMapping(RsResourceRef *pMapperRef, RsInterMapping *pMapping);
-
-/**
- * Store a resource reference in another reference's cache.
- * @param[in]   pParentRef The resource reference that owns the cache
- * @param[in]   pResourceRef The resource reference to store in the cache
- */
-NV_STATUS refCacheRef(RsResourceRef *pParentRef, RsResourceRef *pResourceRef);
-
-/**
- * Remove a resource reference from another reference's cache
- * @param[in]   pParentRef The resource reference that owns the cache
- * @param[in]   pResourceRef The resource reference to de-index
- */
-NV_STATUS refUncacheRef(RsResourceRef *pParentRef, RsResourceRef *pResourceRef);
+NV_STATUS refAddInterMapping(RsResourceRef *pMapperRef, RsResourceRef *pMappableRef, NvU64 dmaOffset, RsResourceRef *pContextRef, RsInterMapping *pInterMapping);
+void      refRemoveInterMapping(RsResourceRef *pMapperRef, RsInterMapping *pMapping, NvBool bKeepPerContextMap);
 
 /**
  * Determine whether a reference is queued for removal

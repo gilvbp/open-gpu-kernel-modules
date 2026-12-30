@@ -104,21 +104,34 @@ typedef struct {
     } read_minval;
 } NvKmsSyncPtOpParams;
 
-enum FailAllocCoreChannelMethod {
-    FAIL_ALLOC_CORE_CHANNEL_RM_SETUP_CORE_CHANNEL = 0,
-    FAIL_ALLOC_CORE_CHANNEL_RESTORE_CONSOLE = 1,
+enum NvKmsFailAllocCoreChannelMethod {
+    NVKMS_FAIL_ALLOC_CORE_CHANNEL_RM_SETUP_CORE_CHANNEL = 0,
+    NVKMS_FAIL_ALLOC_CORE_CHANNEL_RESTORE_CONSOLE = 1,
+    NVKMS_FAIL_ALLOC_CORE_CHANNEL_NO_CLASS = 2,
 };
 
-NvBool nvkms_test_fail_alloc_core_channel(enum FailAllocCoreChannelMethod method);
+enum NvKmsFrlRateForce {
+  NVKMS_FRL_RATE_FORCE_NONE,
+  NVKMS_FRL_RATE_FORCE_MAX,
+  NVKMS_FRL_RATE_FORCE_MAX_DSC,
+};
+
+NvBool nvkms_test_fail_alloc_core_channel(enum NvKmsFailAllocCoreChannelMethod method);
+enum NvKmsFrlRateForce nvkms_force_frl_rate(void);
 NvBool nvkms_conceal_vrr_caps(void);
+NvBool nvkms_enhanced_pcon_support(void);
 NvBool nvkms_output_rounding_fix(void);
 NvBool nvkms_disable_hdmi_frl(void);
 NvBool nvkms_disable_vrr_memclk_switch(void);
 NvBool nvkms_hdmi_deepcolor(void);
-NvBool nvkms_vblank_sem_control(void);
+NvU32 nvkms_max_output_color_bpc(void);
 NvBool nvkms_opportunistic_display_sync(void);
 enum NvKmsDebugForceColorSpace nvkms_debug_force_color_space(void);
 NvBool nvkms_enable_overlay_layers(void);
+NvBool nvkms_opportunistic_flip_sync(void);
+NvBool nvkms_debug_logging(void);
+void nvkms_extcon_report_hdmi(NvBool state);
+void nvkms_extcon_report_hdmi_audio(NvBool state);
 
 void   nvkms_call_rm    (void *ops);
 void*  nvkms_alloc      (size_t size,
@@ -140,9 +153,6 @@ int    nvkms_memcmp     (const void *s1,
 size_t nvkms_strlen     (const char *s);
 int    nvkms_strcmp     (const char *s1,
                          const char *s2);
-char*  nvkms_strncpy    (char *dest,
-                         const char *src,
-                         size_t n);
 void   nvkms_usleep     (NvU64 usec);
 NvU64  nvkms_get_usec   (void);
 int    nvkms_copyin     (void *kptr,
@@ -158,12 +168,13 @@ NvBool nvkms_syncpt_op  (enum NvKmsSyncPtOp op,
 int    nvkms_snprintf   (char *str,
                          size_t size,
                          const char *format, ...)
-    __attribute__((format (printf, 3, 4)));
+    __attribute__((format (__printf__, 3, 4)));
 
 int    nvkms_vsnprintf  (char *str,
                          size_t size,
                          const char *format,
-                         va_list ap);
+                         va_list ap)
+    __attribute__((format (__printf__, 3, 0)));
 
 #define NVKMS_LOG_LEVEL_INFO  0
 #define NVKMS_LOG_LEVEL_WARN  1
@@ -305,8 +316,8 @@ void* nvkms_get_per_open_data(int fd);
 /*!
  * Raise and lower the reference count of the specified GPU.
  */
-NvBool nvkms_open_gpu(NvU32 gpuId);
-void nvkms_close_gpu(NvU32 gpuId);
+NvBool nvkms_open_gpu(NvU32 gpuId, NvBool reset_aware);
+void nvkms_close_gpu(NvU32 gpuId, NvBool reset_aware);
 
 
 /*!
@@ -359,6 +370,17 @@ NvBool nvkms_ioctl_from_kapi_try_pmlock
     struct nvkms_per_open *popen,
     NvU32 cmd, void *params_address, const size_t params_size
 );
+
+/*!
+ * Acquire/release the power management read lock around KAPI paths that
+ * call RM directly instead of going through nvkms_ioctl_from_kapi(), so
+ * that they cannot reach RM while the system is suspended and the PM
+ * lock is held for write.  Callers must not already hold the PM lock and
+ * must be able to sleep; on Linux the wait is freezable.  On platforms
+ * without a PM lock these are no-ops.
+ */
+void nvkms_lock_pm_from_kapi(void);
+void nvkms_unlock_pm_from_kapi(void);
 
 /*!
  * APIs for locking.

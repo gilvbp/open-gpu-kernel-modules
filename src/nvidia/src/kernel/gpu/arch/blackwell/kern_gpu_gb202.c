@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2022-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -34,12 +34,16 @@
 #include "gpu/mem_mgr/ce_utils.h"
 #include "nverror.h"
 #include "os/os.h"
+#include "gpu/gpu_mods_error.h"
 
-#include "published/blackwell/gb202/dev_boot.h"
+#include "published/blackwell/gb202/dev_pmc_zb.h"
 #include "published/blackwell/gb202/dev_xtl_ep_pcfg_gpu.h"
 
 #include "published/blackwell/gb202/dev_therm.h"
 #include "published/blackwell/gb202/dev_therm_addendum.h"
+#include "published/blackwell/gb202/hwproject.h"
+
+#include "kernel/gpu/ce/kernel_ce_shared.h"
 
 //
 // List of GPU children that present for the chip. List entries contain$
@@ -58,6 +62,7 @@ static const GPUCHILDPRESENT gpuChildrenPresent_GB202[] =
     GPU_CHILD_PRESENT(OBJTMR, 1),
     GPU_CHILD_PRESENT(KernelMIGManager, 1),
     GPU_CHILD_PRESENT(KernelGraphicsManager, 1),
+    GPU_CHILD_PRESENT(KernelVbios, 1),
     GPU_CHILD_PRESENT(KernelRc, 1),
     GPU_CHILD_PRESENT(Intr, 1),
     GPU_CHILD_PRESENT(NvDebugDump, 1),
@@ -82,10 +87,13 @@ static const GPUCHILDPRESENT gpuChildrenPresent_GB202[] =
     GPU_CHILD_PRESENT(Spdm, 1),
     GPU_CHILD_PRESENT(ConfidentialCompute, 1),
     GPU_CHILD_PRESENT(KernelFsp, 1),
+    GPU_CHILD_PRESENT(OBJGRIDDISPLAYLESS, 1),
     GPU_CHILD_PRESENT(KernelGsp, 1),
     GPU_CHILD_PRESENT(KernelSec2, 1),
     GPU_CHILD_PRESENT(KernelGsplite, 4),
     GPU_CHILD_PRESENT(KernelCcu, 1),
+    GPU_CHILD_PRESENT(TdispMgr, 1),
+    GPU_CHILD_PRESENT(KernelOob, 1),
 };
 
 const GPUCHILDPRESENT*
@@ -179,43 +187,6 @@ gpuWritePcieConfigCycle_GB202
     return NV_OK;
 }
 
-//
-// Workaround for Bug 5041782.
-//
-// This function is not created through HAL infrastructure. It needs to be
-// called when OBJGPU is not created. HAL infrastructure can't be used for
-// this case, so it has been added manually. It will be invoked directly by
-// gpumgrWaitForBarFirewall() after checking the GPU devId.
-//
-// See kfspWaitForSecureBoot_GH100
-#define GPU_FSP_BOOT_COMPLETION_TIMEOUT_US 4000000
-NvBool gpuWaitForBarFirewall_GB202(NvU32 domain, NvU8 bus, NvU8 device, NvU8 function)
-{
-    NvU32 data;
-    NvU32 timeUs = 0;
-    void *hPci = osPciInitHandle(domain, bus, device, function, NULL, NULL);
-
-    while (timeUs < GPU_FSP_BOOT_COMPLETION_TIMEOUT_US)
-    {
-        data = osPciReadDword(hPci,
-            NV_EP_PCFG_GPU_VSEC_DEBUG_SEC_2);
-
-        // Firewall is lowered if 0
-        if (DRF_VAL(_EP_PCFG_GPU,
-                    _VSEC_DEBUG_SEC_2,
-                    _BAR_FIREWALL_ENGAGE,
-                    data) == 0)
-        {
-            return NV_TRUE;
-        }
-
-        osDelayUs(1000);
-        timeUs += 1000;
-    }
-
-    return NV_FALSE;
-}
-
 /*!
  * @brief        Handle SEC_FAULT
  *
@@ -240,6 +211,8 @@ gpuHandleSecFault_GB202
 
     MODS_ARCH_ERROR_PRINTF("NV_EP_PCFG_GPU_VSEC_DEBUG_SEC_1:0x%x NV_EP_PCFG_GPU_VSEC_DEBUG_SEC_2:0x%x\n",
                             secDebug1, secDebug2);
+    MODS_REPORT_BUS_ERROR(pGpu, MODSDRV_ERROR_SEVERITY_FATAL,
+                          MODSDRV_BUS_ERROR_CODE_VSEC_DEBUG_SEC_REGISTER, 0, secDebug1);
     NV_PRINTF(LEVEL_FATAL, "SEC_FAULT lockdown detected. This is fatal. "
                             "RM will now shut down. NV_EP_PCFG_GPU_VSEC_DEBUG_SEC_1: 0x%x"
                             "NV_EP_PCFG_GPU_VSEC_DEBUG_SEC_2: 0x%x\n", secDebug1, secDebug2);
@@ -256,6 +229,8 @@ gpuHandleSecFault_GB202
     if (DRF_VAL(_SYSCTRL, _SEC_FAULT_BIT_POSITION, field, secDebug1) != 0) \
     { \
         MODS_ARCH_ERROR_PRINTF("NV_EP_PCFG_GPU_VSEC_DEBUG_SEC_1" #field "\n"); \
+        MODS_REPORT_BUS_ERROR(pGpu, MODSDRV_ERROR_SEVERITY_FATAL, \
+                              MODSDRV_BUS_ERROR_CODE_VSEC_DEBUG_SEC_REGISTER, 0, secDebug1); \
         NV_PRINTF(LEVEL_FATAL, "SEC_FAULT type: " #field "\n"); \
         nvErrorLog_va((void *)(pGpu), SEC_FAULT_ERROR, \
                       "SEC_FAULT: " #field ); \
@@ -295,6 +270,8 @@ gpuHandleSecFault_GB202
     if (DRF_VAL(_EP_PCFG_GPU, _VSEC_DEBUG_SEC_2, _BAR_FIREWALL_ENGAGE, secDebug2) != 0)
     {
         MODS_ARCH_ERROR_PRINTF("NV_EP_PCFG_GPU_VSEC_DEBUG_SEC _BAR_FIREWALL_ENGAGE\n");
+        MODS_REPORT_BUS_ERROR(pGpu, MODSDRV_ERROR_SEVERITY_FATAL,
+                              MODSDRV_BUS_ERROR_CODE_VSEC_DEBUG_SEC_REGISTER, 0, secDebug2);
         NV_PRINTF(LEVEL_FATAL, "SEC_FAULT type: _BAR_FIREWALL_ENGAGE\n");
         nvErrorLog_va((void *)(pGpu), SEC_FAULT_ERROR,
                       "SEC_FAULT: _BAR_FIREWALL_ENGAGE" );
@@ -305,6 +282,8 @@ gpuHandleSecFault_GB202
     if (data != 0)
     {
         MODS_ARCH_ERROR_PRINTF("NV_EP_PCFG_GPU_VSEC_DEBUG_SEC_2_IFF_POS value: 0x%x\n", data);
+        MODS_REPORT_BUS_ERROR(pGpu, MODSDRV_ERROR_SEVERITY_FATAL,
+                              MODSDRV_BUS_ERROR_CODE_VSEC_DEBUG_SEC_REGISTER, 0, data);
         NV_PRINTF(LEVEL_FATAL, "SEC_2_FAULT type: _IFF_POS value: 0x%x\n", data);
         nvErrorLog_va((void *)(pGpu), SEC_FAULT_ERROR,
                       "SEC_2_FAULT: _IFF_POS value: 0x%x", data);
@@ -316,7 +295,7 @@ gpuHandleSecFault_GB202
     // handleGpuLost first to setGpuDisconnectedProperties so that another reg read does not
     // happen when the notifier is sent below.
     //
-    osHandleGpuLost(pGpu);
+    osHandleGpuLost(pGpu, NV_FALSE);
 
     //
     // Send SEC_FAULT notification. This should tells any MODS test testing for this
@@ -347,7 +326,7 @@ gpuGetFirstAsyncLce_GB202
     NV_STATUS status = NV_OK;
     NvU32 pCeInstance;
 
-    status = ceutilsGetFirstAsyncCe(NULL, pGpu, 0, 0, &pCeInstance, NV_TRUE);
+    status = ceutilsGetFirstCe(pGpu, 0, 0, &pCeInstance, NV_TRUE, NV_TRUE);
     if (status != NV_OK)
     {
         return NV2080_ENGINE_TYPE_NULL;
@@ -394,50 +373,47 @@ gpuIsInternalSkuFuseEnabled_GB202
 }
 
 /*!
- * @brief Check if GRCE that is present is required or not
+ * @brief Check if GRCE presence is required or not
  *
- * @param[in]  pGpu            OBJGPU pointer
- * @param[in]  engDesc
+ * @param[in]  pGpu                OBJGPU pointer
+ * @param[in]  engDesc             Engine Descriptor
+ * @param[out] pIsEngineRequired   Boolean to indicate whether the presence of the GRCE engine is required
  *
- * @return NV_TRUE if GRCE that is present is required, NV_FALSE otherwise
+ * @return NV_OK on success, NV_ERR_NOT_SUPPORTED otherwise
  */
-NvBool
+NV_STATUS
 gpuRequireGrCePresence_GB202
 (
     OBJGPU *pGpu,
-    ENGDESCRIPTOR  engDesc
+    ENGDESCRIPTOR  engDesc,
+    NvBool *pIsEngineRequired
 )
 {
     KernelFifo *pKernelFifo  = GPU_GET_KERNEL_FIFO(pGpu);
     NvBool    bSupported;
+    NV_ASSERT_OR_RETURN(pKernelFifo != NULL, NV_ERR_NOT_SUPPORTED);
+    // Check if GRCE actually exists
+    NvBool bCheckEnginePresence = (kfifoCheckEngine_HAL(pGpu, pKernelFifo,
+                                                        engDesc,
+                                                        &bSupported) == NV_OK &&
+                                   bSupported);
+    // check for partnered GR
+    *pIsEngineRequired = bCheckEnginePresence && ceIsCeGrce(pGpu, RM_ENGINE_TYPE_COPY(GET_CE_IDX(engDesc)));
+    return NV_OK;
+}
 
-    NV_ASSERT_OR_RETURN(pKernelFifo != NULL, NV_FALSE);
-
-    NvBool isEnginePresent = (kfifoCheckEngine_HAL(pGpu, pKernelFifo,
-                                         engDesc,
-                                         &bSupported) == NV_OK &&
-                                         bSupported);
-
-    RM_ENGINE_TYPE   rmCeEngineType = RM_ENGINE_TYPE_COPY(GET_CE_IDX(engDesc));
-
-    if (isEnginePresent)
-    {
-        // NOTE: This is a temporary WAR. This will be updated with a generic fix by finding partnered GR.
-        if ((rmCeEngineType == RM_ENGINE_TYPE_COPY1 && !(kfifoCheckEngine_HAL(pGpu, pKernelFifo,
-                                     ENG_GR(1),
-                                     &bSupported) == NV_OK &&
-               bSupported)) ||
-           (rmCeEngineType == RM_ENGINE_TYPE_COPY2 && !(kfifoCheckEngine_HAL(pGpu, pKernelFifo,
-                                     ENG_GR(2),
-                                     &bSupported) == NV_OK &&
-               bSupported)) ||
-           (rmCeEngineType == RM_ENGINE_TYPE_COPY3 && !(kfifoCheckEngine_HAL(pGpu, pKernelFifo,
-                                     ENG_GR(3),
-                                     &bSupported) == NV_OK &&
-               bSupported)))
-        {
-            isEnginePresent = NV_FALSE;
-        }
-    }
-    return isEnginePresent;
+/*!
+ *  @brief Get XTL base address
+ *
+ *  @param[in]  pGpu    GPU object pointer
+ *
+ *  @return NV_XTL_BASE_ADDRESS
+ */
+NvU32
+gpuGetXtlBaseAddr_GB202
+(
+    OBJGPU *pGpu
+)
+{
+    return NV_XTL_BASE_ADDRESS;
 }

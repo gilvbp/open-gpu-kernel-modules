@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2015-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2015-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -105,6 +105,14 @@ void objAddChild_IMPL(Object *pObj, Object *pChild)
     pChild->pParent = pObj;
     pChild->childTree.pSibling = pObj->childTree.pChild;
     pObj->childTree.pChild = pChild;
+
+    //
+    // Event bus propagation:
+    // If the child did not set its own event bus during construction, inherit
+    // the parent's bus when the object is attached to the ownership tree.
+    //
+    if (pChild->pEventBus == NULL)
+        pChild->pEventBus = pObj->pEventBus;
 }
 
 void objRemoveChild_IMPL(Object *pObj, Object *pChild)
@@ -142,25 +150,6 @@ Object *objGetDirectParent_IMPL(Object *pObj)
 {
     NV_ASSERT(pObj != NULL);
     return pObj->pParent;
-}
-
-NV_STATUS __nvoc_handleObjCreateMemAlloc(NvU32 createFlags, NvU32 allocSize, void **ppLocalPtr, void **ppThis)
-{
-    if (allocSize == 0 || ppThis == NULL || ppLocalPtr == NULL)
-        return NV_ERR_INVALID_PARAMETER;
-
-    if (createFlags & NVOC_OBJ_CREATE_FLAGS_IN_PLACE_CONSTRUCT)
-    {
-        *ppLocalPtr = *ppThis;
-    }
-    else
-    {
-        *ppLocalPtr = portMemAllocNonPaged(allocSize);
-        if (*ppLocalPtr == NULL)
-            return NV_ERR_NO_MEMORY;
-    }
-
-    return NV_OK;
 }
 
 //! Internal backing method for objDelete.
@@ -241,6 +230,18 @@ NV_STATUS __nvoc_objCreateDynamic(
     }
     else if (pClassDef->objCreatefn == NULL)
     {
+        //
+        // A NULL objCreatefn means the class is abstract: it has (or inherits)
+        // pure virtual functions with no implementation, so NVOC generated no
+        // constructor for it. The comment above the class's __nvoc_class_def_*
+        // definition in the generated g_*_nvoc.c file lists the exact pure
+        // virtual functions that make the class non-instantiable.
+        //
+#if NV_PRINTF_STRINGS_ALLOWED
+        portDbgPrintf("NVOC: %s: class '%s' is abstract (has unimplemented pure virtual functions) and cannot be instantiated. "
+                      "See the comment above __nvoc_class_def_%s in the generated g_*_nvoc.c file for details.\n",
+                      __FUNCTION__, pClassInfo->name, pClassInfo->name);
+#endif // NV_PRINTF_STRINGS_ALLOWED
         return NV_ERR_INVALID_CLASS;
     }
 

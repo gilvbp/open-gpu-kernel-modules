@@ -16,17 +16,17 @@
 
 
 #ifdef DEBUG
-char __nvoc_class_id_uniqueness_check__0xb356e7 = 1;
+char __nvoc_class_id_uniqueness_check__b356e7 = 1;
 #endif
 
 extern const struct NVOC_CLASS_DEF __nvoc_class_def_OBJHOSTENG;
 
 // Forward declarations for OBJHOSTENG
-void __nvoc_init__OBJHOSTENG(OBJHOSTENG*);
-void __nvoc_init_funcTable_OBJHOSTENG(OBJHOSTENG*);
-NV_STATUS __nvoc_ctor_OBJHOSTENG(OBJHOSTENG*);
-void __nvoc_init_dataField_OBJHOSTENG(OBJHOSTENG*);
-void __nvoc_dtor_OBJHOSTENG(OBJHOSTENG*);
+void __nvoc_init__OBJHOSTENG(OBJHOSTENG*, GpuHalspecOwner *pGpuhalspecowner);
+void __nvoc_init_funcTable_OBJHOSTENG(OBJHOSTENG*, GpuHalspecOwner *pGpuhalspecowner);
+NV_STATUS __nvoc_ctor_OBJHOSTENG(OBJHOSTENG*, GpuHalspecOwner *pGpuhalspecowner);
+void __nvoc_init_dataField_OBJHOSTENG(OBJHOSTENG*, GpuHalspecOwner *pGpuhalspecowner);
+void __nvoc_dtor_OBJHOSTENG(Dynamic*);
 
 // Structures used within RTTI (run-time type information)
 extern const struct NVOC_CASTINFO __nvoc_castinfo__OBJHOSTENG;
@@ -36,27 +36,27 @@ extern const struct NVOC_EXPORT_INFO __nvoc_export_info__OBJHOSTENG;
 
 // Up-thunk(s) to bridge OBJHOSTENG methods to ancestors (if any)
 
+// Class-specific details for OBJHOSTENG
 // Not instantiable because it's not derived from class "Object"
 const struct NVOC_CLASS_DEF __nvoc_class_def_OBJHOSTENG = 
 {
-    /*classInfo=*/ {
-        /*size=*/               sizeof(OBJHOSTENG),
-        /*classId=*/            classId(OBJHOSTENG),
-        /*providerId=*/         &__nvoc_rtti_provider,
+    .classInfo.size =               sizeof(OBJHOSTENG),
+    .classInfo.classId =            classId(OBJHOSTENG),
+    .classInfo.visibility =         NVOC_EVENT_VISIBILITY_NONEVENT,
+    .classInfo.providerId =         &__nvoc_rtti_provider,
 #if NV_PRINTF_STRINGS_ALLOWED
-        /*name=*/               "OBJHOSTENG",
+    .classInfo.name =               "OBJHOSTENG",
 #endif
-    },
-    /*objCreatefn=*/        (NVOC_DYNAMIC_OBJ_CREATE) NULL,
-    /*pCastInfo=*/          &__nvoc_castinfo__OBJHOSTENG,
-    /*pExportInfo=*/        &__nvoc_export_info__OBJHOSTENG
+    .objCreatefn =        NULL,
+    .pCastInfo =          &__nvoc_castinfo__OBJHOSTENG,
+    .pExportInfo =        &__nvoc_export_info__OBJHOSTENG
 };
 
 
 // Metadata with per-class RTTI and vtable
 static const struct NVOC_METADATA__OBJHOSTENG __nvoc_metadata__OBJHOSTENG = {
     .rtti.pClassDef = &__nvoc_class_def_OBJHOSTENG,    // (hosteng) this
-    .rtti.dtor      = (NVOC_DYNAMIC_DTOR) &__nvoc_dtor_OBJHOSTENG,
+    .rtti.dtor      = &__nvoc_dtor_OBJHOSTENG,
     .rtti.offset    = 0,
 
     .vtable.__hostengHaltAndReset__ = &hostengHaltAndReset_IMPL,    // virtual
@@ -73,41 +73,70 @@ const struct NVOC_CASTINFO __nvoc_castinfo__OBJHOSTENG = {
 
 const struct NVOC_EXPORT_INFO __nvoc_export_info__OBJHOSTENG = 
 {
-    /*numEntries=*/     0,
-    /*pExportEntries=*/  0
+    .numEntries=     0,
+    .pExportEntries= 0
 };
 
-void __nvoc_dtor_OBJHOSTENG(OBJHOSTENG *pThis) {
+
+// Destruct OBJHOSTENG object.
+void __nvoc_dtor_OBJHOSTENG(Dynamic* pThis) {
+
+    OBJHOSTENG *__nvoc_this = (OBJHOSTENG *) pThis;
+    PORT_UNREFERENCED_VARIABLE(__nvoc_this);
+}
+void __nvoc_init_dataField_OBJHOSTENG(OBJHOSTENG *pThis, GpuHalspecOwner *pGpuhalspecowner) {
+    ChipHal *chipHal = &pGpuhalspecowner->chipHal;
+    const unsigned long chipHal_HalVarIdx = (unsigned long)chipHal->__nvoc_HalVarIdx;
     PORT_UNREFERENCED_VARIABLE(pThis);
+    PORT_UNREFERENCED_VARIABLE(pGpuhalspecowner);
+    PORT_UNREFERENCED_VARIABLE(chipHal);
+    PORT_UNREFERENCED_VARIABLE(chipHal_HalVarIdx);
+
+    // NVOC Property Hal field -- PDB_PROP_HOSTENG_ENSURE_HALT_SUCCEEDS_BEFORE_RESET
+    if (( ((chipHal_HalVarIdx >> 5) == 1UL) && ((1UL << (chipHal_HalVarIdx & 0x1f)) & 0xfc000000UL) ) ||
+        ( ((chipHal_HalVarIdx >> 5) == 2UL) && ((1UL << (chipHal_HalVarIdx & 0x1f)) & 0x000060ffUL) )) /* ChipHal: GH100 | GB100 | GB102 | GB10B | GB10C | GB110 | GB112 | GB202 | GB203 | GB205 | GB206 | GB207 | GB20B | GB20C | GR100 | GR102 */ 
+    {
+        pThis->setProperty(pThis, PDB_PROP_HOSTENG_ENSURE_HALT_SUCCEEDS_BEFORE_RESET, NV_TRUE);
+    }
+    // default
+    else
+    {
+        pThis->setProperty(pThis, PDB_PROP_HOSTENG_ENSURE_HALT_SUCCEEDS_BEFORE_RESET, NV_FALSE);
+    }
 }
 
-void __nvoc_init_dataField_OBJHOSTENG(OBJHOSTENG *pThis) {
-    PORT_UNREFERENCED_VARIABLE(pThis);
-}
 
-NV_STATUS __nvoc_ctor_OBJHOSTENG(OBJHOSTENG *pThis) {
+// Construct OBJHOSTENG object.
+NV_STATUS __nvoc_ctor_OBJHOSTENG(OBJHOSTENG *pThis, GpuHalspecOwner *pGpuhalspecowner) {
     NV_STATUS status = NV_OK;
-    __nvoc_init_dataField_OBJHOSTENG(pThis);
+
+    // Initialize data fields.
+    __nvoc_init_dataField_OBJHOSTENG(pThis, pGpuhalspecowner);
     goto __nvoc_ctor_OBJHOSTENG_exit; // Success
 
+    // Unwind on error.
 __nvoc_ctor_OBJHOSTENG_exit:
-
     return status;
 }
 
 // Vtable initialization
-static void __nvoc_init_funcTable_OBJHOSTENG_1(OBJHOSTENG *pThis) {
+static void __nvoc_init_funcTable_OBJHOSTENG_1(OBJHOSTENG *pThis, GpuHalspecOwner *pGpuhalspecowner) {
+    ChipHal *chipHal = &pGpuhalspecowner->chipHal;
+    const unsigned long chipHal_HalVarIdx = (unsigned long)chipHal->__nvoc_HalVarIdx;
     PORT_UNREFERENCED_VARIABLE(pThis);
+    PORT_UNREFERENCED_VARIABLE(pGpuhalspecowner);
+    PORT_UNREFERENCED_VARIABLE(chipHal);
+    PORT_UNREFERENCED_VARIABLE(chipHal_HalVarIdx);
 } // End __nvoc_init_funcTable_OBJHOSTENG_1
 
 
 // Initialize vtable(s) for 1 virtual method(s).
-void __nvoc_init_funcTable_OBJHOSTENG(OBJHOSTENG *pThis) {
-    __nvoc_init_funcTable_OBJHOSTENG_1(pThis);
+void __nvoc_init_funcTable_OBJHOSTENG(OBJHOSTENG *pThis, GpuHalspecOwner *pGpuhalspecowner) {
+    __nvoc_init_funcTable_OBJHOSTENG_1(pThis, pGpuhalspecowner);
 }
 
 // Initialize newly constructed object.
-void __nvoc_init__OBJHOSTENG(OBJHOSTENG *pThis) {
+void __nvoc_init__OBJHOSTENG(OBJHOSTENG *pThis, GpuHalspecOwner *pGpuhalspecowner) {
 
     // Initialize pointers to inherited data.
     pThis->__nvoc_pbase_OBJHOSTENG = pThis;    // (hosteng) this
@@ -116,6 +145,6 @@ void __nvoc_init__OBJHOSTENG(OBJHOSTENG *pThis) {
     pThis->__nvoc_metadata_ptr = &__nvoc_metadata__OBJHOSTENG;    // (hosteng) this
 
     // Initialize per-object vtables.
-    __nvoc_init_funcTable_OBJHOSTENG(pThis);
+    __nvoc_init_funcTable_OBJHOSTENG(pThis, pGpuhalspecowner);
 }
 

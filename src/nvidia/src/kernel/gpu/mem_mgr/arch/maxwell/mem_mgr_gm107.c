@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2006-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2006-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -22,6 +22,7 @@
  */
 
 #include "core/core.h"
+#include "core/locks.h"
 #include "gpu/gpu.h"
 #include "os/os.h"
 #include "gpu/mem_mgr/mem_mgr.h"
@@ -49,134 +50,12 @@
 
 #include "vgpu/rpc.h"
 #include "vgpu/vgpu_events.h"
+#include "nvdevid.h"
 
 //
 // statics
 //
 static NV_STATUS memmgrComputeAndSetVgaDisplayMemoryBase_GM107(OBJGPU *, NvU64);
-
-static NvU32
-memmgrGetParentGpuZbcSurfaces
-(
-    OBJGPU *pGpu,
-    MemoryManager *pMemoryManager
-)
-{
-    return GPU_GET_MEMORY_MANAGER(gpumgrGetParentGPU(pGpu))->zbcSurfaces;
-}
-
-static NvU32
-memmgrIncParentGpuZbcSurfaces
-(
-    OBJGPU *pGpu,
-    MemoryManager *pMemoryManager
-)
-{
-    return ++(GPU_GET_MEMORY_MANAGER(gpumgrGetParentGPU(pGpu))->zbcSurfaces);
-}
-
-static NvU32
-memmgrDecParentGpuZbcSurfaces
-(
-    OBJGPU *pGpu,
-    MemoryManager *pMemoryManager
-)
-{
-    return --(GPU_GET_MEMORY_MANAGER(gpumgrGetParentGPU(pGpu))->zbcSurfaces);
-}
-
-NvU32
-memmgrChooseKindCompressC_GM107
-(
-    OBJGPU                 *pGpu,
-    MemoryManager          *pMemoryManager,
-    FB_ALLOC_PAGE_FORMAT   *pFbAllocPageFormat)
-{
-    NvU32  kind         = NV_MMU_PTE_KIND_PITCH;
-    NvU32  attrdepth    = DRF_VAL(OS32, _ATTR, _DEPTH, pFbAllocPageFormat->attr);
-    NvU32  aasamples    = DRF_VAL(OS32, _ATTR, _AA_SAMPLES, pFbAllocPageFormat->attr);
-    NvBool prefer_zbc   = !FLD_TEST_DRF(OS32, _ATTR2, _ZBC, _PREFER_NO_ZBC, pFbAllocPageFormat->attr2);
-
-    switch (attrdepth)
-    {
-        case NVOS32_ATTR_DEPTH_UNKNOWN:
-        case NVOS32_ATTR_DEPTH_8:
-        case NVOS32_ATTR_DEPTH_16:
-            kind = NV_MMU_PTE_KIND_GENERIC_16BX2;
-            break;
-        case NVOS32_ATTR_DEPTH_32:
-            switch (aasamples)
-            {
-                case NVOS32_ATTR_AA_SAMPLES_1:
-                    kind = NV_MMU_PTE_KIND_C32_2CRA;
-                    break;
-                case NVOS32_ATTR_AA_SAMPLES_2:
-                    kind = memmgrChooseKindCompressCForMS2_HAL(pGpu, pMemoryManager, attrdepth);
-                    break;
-                case NVOS32_ATTR_AA_SAMPLES_4:
-                case NVOS32_ATTR_AA_SAMPLES_4_ROTATED:
-                case NVOS32_ATTR_AA_SAMPLES_4_VIRTUAL_8:
-                case NVOS32_ATTR_AA_SAMPLES_4_VIRTUAL_16:
-                    kind = prefer_zbc? NV_MMU_PTE_KIND_C32_MS4_2CBR : NV_MMU_PTE_KIND_C32_MS4_2BRA;
-                    break;
-                case NVOS32_ATTR_AA_SAMPLES_8:
-                case NVOS32_ATTR_AA_SAMPLES_16:
-                case NVOS32_ATTR_AA_SAMPLES_8_VIRTUAL_16:
-                case NVOS32_ATTR_AA_SAMPLES_8_VIRTUAL_32:
-                    kind = NV_MMU_PTE_KIND_C32_MS8_MS16_2CRA;
-                    break;
-            }
-            break;
-        case NVOS32_ATTR_DEPTH_64:
-            switch (aasamples)
-            {
-                case NVOS32_ATTR_AA_SAMPLES_1:
-                    kind = NV_MMU_PTE_KIND_C64_2CRA;
-                    break;
-                case NVOS32_ATTR_AA_SAMPLES_2:
-                    kind = memmgrChooseKindCompressCForMS2_HAL(pGpu, pMemoryManager, attrdepth);
-                    break;
-                case NVOS32_ATTR_AA_SAMPLES_4:
-                case NVOS32_ATTR_AA_SAMPLES_4_ROTATED:
-                case NVOS32_ATTR_AA_SAMPLES_4_VIRTUAL_8:
-                case NVOS32_ATTR_AA_SAMPLES_4_VIRTUAL_16:
-                    kind = prefer_zbc? NV_MMU_PTE_KIND_C64_MS4_2CBR : NV_MMU_PTE_KIND_C64_MS4_2BRA;
-                    break;
-                case NVOS32_ATTR_AA_SAMPLES_8:
-                case NVOS32_ATTR_AA_SAMPLES_16:
-                case NVOS32_ATTR_AA_SAMPLES_8_VIRTUAL_16:
-                case NVOS32_ATTR_AA_SAMPLES_8_VIRTUAL_32:
-                    kind = NV_MMU_PTE_KIND_C64_MS8_MS16_2CRA;
-                    break;
-            }
-            break;
-        case NVOS32_ATTR_DEPTH_128:
-            switch (aasamples)
-            {
-                case NVOS32_ATTR_AA_SAMPLES_1:
-                    kind = NV_MMU_PTE_KIND_C128_2CR;
-                    break;
-                case NVOS32_ATTR_AA_SAMPLES_2:
-                    kind = NV_MMU_PTE_KIND_C128_MS2_2CR;
-                    break;
-                case NVOS32_ATTR_AA_SAMPLES_4:
-                case NVOS32_ATTR_AA_SAMPLES_4_ROTATED:
-                case NVOS32_ATTR_AA_SAMPLES_4_VIRTUAL_8:
-                case NVOS32_ATTR_AA_SAMPLES_4_VIRTUAL_16:
-                    kind = NV_MMU_PTE_KIND_C128_MS4_2CR;
-                    break;
-                case NVOS32_ATTR_AA_SAMPLES_8:
-                case NVOS32_ATTR_AA_SAMPLES_16:
-                case NVOS32_ATTR_AA_SAMPLES_8_VIRTUAL_16:
-                case NVOS32_ATTR_AA_SAMPLES_8_VIRTUAL_32:
-                    kind = NV_MMU_PTE_KIND_C128_MS8_MS16_2CR;
-                    break;
-            }
-            break;
-    }
-
-    return kind;
-}
 
 NV_STATUS
 memmgrAllocDetermineAlignment_GM107
@@ -290,7 +169,7 @@ memmgrAllocDetermineAlignment_GM107
     return NV_OK;
 }
 
-static void
+static NV_STATUS
 memmgrSetZbcReferenced
 (
     OBJGPU *pGpu,
@@ -300,22 +179,105 @@ memmgrSetZbcReferenced
 )
 {
     RM_API *pRmApi = GPU_GET_PHYSICAL_RMAPI(pGpu);
-    NV2080_CTRL_INTERNAL_MEMSYS_SET_ZBC_REFERENCED_PARAMS params = {0};
+    NV0080_CTRL_INTERNAL_MEMSYS_SET_ZBC_REFERENCED_PARAMS params = {0};
+    NvBool bLockAcquired = NV_FALSE;
+    NV_STATUS status = NV_OK;
 
     // Allocations are RPCed to host, so they are counted there
     if (IS_VIRTUAL_WITHOUT_SRIOV(pGpu))
-        return;
+        return status;
+
+    //
+    // For lockless sysmem, tegra and tegra-PCIE support ZBC on sysmem and need
+    // the GPU lock in order to make the RPC.
+    // Conditionally acquire it in case the caller already has the lock
+    // (always the case for vidmem currently)
+    //
+    if (RMCFG_FEATURE_RM_BASIC_LOCK_MODEL)
+    {
+        if (!rmDeviceGpuLockIsOwner(pGpu->gpuInstance) && !rmGpuLockIsOwner())
+        {
+            status = rmDeviceGpuLocksAcquire(pGpu, GPUS_LOCK_FLAGS_NONE,
+                                               RM_LOCK_MODULES_MEM);
+
+            NV_ASSERT_OK_OR_RETURN(status);
+
+            bLockAcquired = NV_TRUE;
+        }
+    }
 
     params.bZbcSurfacesExist = bZbcSurfacesExist;
 
-    NV_ASSERT_OK(
-        pRmApi->Control(
-            pRmApi,
-            hClient,
-            hDevice,
-            NV0080_CTRL_CMD_INTERNAL_MEMSYS_SET_ZBC_REFERENCED,
-            &params,
-            sizeof(params)));
+    status = pRmApi->Control(pRmApi,
+                             hClient,
+                             hDevice,
+                             NV0080_CTRL_CMD_INTERNAL_MEMSYS_SET_ZBC_REFERENCED,
+                             &params,
+                             sizeof(params));
+
+    NV_ASSERT_OK(status);
+
+    if (bLockAcquired)
+    {
+        // UNLOCK: release GPUs lock
+        rmDeviceGpuLocksRelease(pGpu, GPUS_LOCK_FLAGS_NONE, NULL);
+    }
+
+    return status;
+}
+
+/*!
+ * Get the ZBC surfaces index for the given client and device.
+ * For non-SMG, return 0
+ * Else, return the GR index owned by the client
+ */
+NV_STATUS
+_memmgrGetZbcSurfacesIndex
+(
+    OBJGPU *pGpu,
+    NvHandle hClient,
+    NvHandle hDevice,
+    NvU32 *pGrIdx
+)
+{
+    NV_STATUS                   status;
+    RM_ENGINE_TYPE              globalRmEngineType;
+    MIG_INSTANCE_REF            ref;
+    RsClient                   *pClient;
+    Device                     *pDevice;
+    KernelMIGManager           *pKernelMIGManager = GPU_GET_KERNEL_MIG_MANAGER(pGpu);
+
+    *pGrIdx = 0;
+
+    if (IS_MIG_IN_USE(pGpu))
+    {
+        NV_ASSERT_OK_OR_RETURN(serverGetClientUnderLock(&g_resServ, hClient, &pClient));
+
+        // hDevice can be either Device or Subdevice
+        status = deviceGetByHandle(pClient, hDevice, &pDevice);
+        if (status != NV_OK)
+        {
+            Subdevice *pSubdevice;
+
+            NV_ASSERT_OK_OR_RETURN(
+                subdeviceGetByHandle(pClient, hDevice, &pSubdevice));
+
+            pDevice = GPU_RES_GET_DEVICE(pSubdevice);
+        }
+
+        NV_ASSERT_OK_OR_RETURN(kmigmgrGetInstanceRefFromDevice(pGpu, pKernelMIGManager, pDevice, &ref));
+
+        NV_ASSERT_OR_RETURN(ref.pKernelMIGGpuInstance != NULL, NV_ERR_INVALID_STATE);
+        NV_ASSERT_OR_RETURN(ref.pMIGComputeInstance != NULL, NV_ERR_INVALID_STATE);
+        if(ref.pMIGComputeInstance->resourceAllocation.gfxGpcCount > 0)
+        {
+            NV_ASSERT_OK_OR_RETURN(
+                kmigmgrGetLocalToGlobalEngineType(pGpu, pKernelMIGManager, ref, RM_ENGINE_TYPE_GR(0), &globalRmEngineType));
+            *pGrIdx = RM_ENGINE_TYPE_GR_IDX(globalRmEngineType);
+        }
+    }
+
+    return NV_OK;
 }
 
 //
@@ -332,9 +294,9 @@ memmgrAllocHal_GM107
 {
     KernelMemorySystem *pKernelMemorySystem   = GPU_GET_KERNEL_MEMORY_SYSTEM(pGpu);
     NV_STATUS           status                = NV_OK;
-    NvU32               comprAttr, zcullAttr, type;
+    NvU32               zcullAttr;
     NvU32               cacheAttr;
-    NvU32               format, kind, bAlignPhase;
+    NvU32               kind, bAlignPhase;
     NvU32               retAttr               = pFbAllocInfo->retAttr;
     NvU32               retAttr2              = pFbAllocInfo->retAttr2;
     NV_ADDRESS_SPACE    addrSpace;
@@ -343,29 +305,13 @@ memmgrAllocHal_GM107
         kmemsysGetStaticConfig(pGpu, pKernelMemorySystem);
 
     // get the specified attribute values
-    comprAttr     = DRF_VAL(OS32, _ATTR, _COMPR, pFbAllocInfo->pageFormat->attr);
     zcullAttr     = DRF_VAL(OS32, _ATTR, _ZCULL, pFbAllocInfo->pageFormat->attr);
-    format        = DRF_VAL(OS32, _ATTR, _FORMAT, pFbAllocInfo->pageFormat->attr);
     cacheAttr     = DRF_VAL(OS32, _ATTR2, _GPU_CACHEABLE, pFbAllocInfo->pageFormat->attr2);
-    type          = pFbAllocInfo->pageFormat->type;
     addrSpace     = memmgrAllocGetAddrSpace(pMemoryManager, pFbAllocInfo->pageFormat->flags, retAttr);
 
     bAlignPhase = !!(pFbAllocInfo->pageFormat->flags & NVOS32_ALLOC_FLAGS_SKIP_RESOURCE_ALLOC);
 
-    //
-    // errorcheck specified attributes
-    // NOTE: With the new macro, the distinction between 32-bit colour
-    // compression and Z compression is in the value of 'type' - DEPTH or IMAGE
-    // So the caller is urged to verify integrity.
-    //
-    if (
-        // check the value of compression attribute
-        // attributes verification for compressed surfaces
-        !(memmgrVerifyComprAttrs_HAL(pMemoryManager, type, format, comprAttr)) ||
-        // depth buffer attribute verification
-        !(memmgrVerifyDepthSurfaceAttrs_HAL(pMemoryManager, type, format))
-        || (zcullAttr == NVOS32_ATTR_ZCULL_REQUIRED) || (zcullAttr == NVOS32_ATTR_ZCULL_SHARED)
-        )
+    if ((zcullAttr == NVOS32_ATTR_ZCULL_REQUIRED) || (zcullAttr == NVOS32_ATTR_ZCULL_SHARED))
     {
         return NV_ERR_INVALID_ARGUMENT;
     }
@@ -499,21 +445,23 @@ memmgrAllocHal_GM107
     //
     if (FLD_TEST_DRF(OS32, _ATTR2, _ZBC_SKIP_ZBCREFCOUNT, _NO, pFbAllocInfo->pageFormat->attr2))
     {
-        if (
-            memmgrIsKind_HAL(pMemoryManager, FB_IS_KIND_ZBC, pFbAllocInfo->pageFormat->kind) &&
+        if (memmgrIsKind_HAL(pMemoryManager, FB_IS_KIND_ZBC, pFbAllocInfo->pageFormat->kind) &&
             !(pFbAllocInfo->pageFormat->flags & NVOS32_ALLOC_FLAGS_VIRTUAL))
         {
             retAttr2 = FLD_SET_DRF(OS32, _ATTR2, _ZBC, _PREFER_ZBC, retAttr2);
             if (!bAlignPhase)
             {
-                NvU32 zbcSurfaces = memmgrIncParentGpuZbcSurfaces(pGpu, pMemoryManager);
+                NvU32 zbcTableIndex;
 
+                NV_ASSERT_OK_OR_RETURN(_memmgrGetZbcSurfacesIndex(pGpu, pFbAllocInfo->hClient, pFbAllocInfo->hDevice, &zbcTableIndex));
+
+                pMemoryManager->zbcSurfaces[zbcTableIndex]++;
                 NV_PRINTF(LEVEL_INFO,
-                          "zbcSurfaces = 0x%x, hwResId = 0x%x\n",
-                          zbcSurfaces, pFbAllocInfo->hwResId);
+                          "zbcSurfaces[%d] = 0x%x, hwResId = 0x%x\n",
+                          zbcTableIndex, pMemoryManager->zbcSurfaces[zbcTableIndex], pFbAllocInfo->hwResId);
 
-                if (zbcSurfaces == 1)
-                    memmgrSetZbcReferenced(pGpu, pFbAllocInfo->hClient, pFbAllocInfo->hDevice, NV_TRUE);
+                if (pMemoryManager->zbcSurfaces[zbcTableIndex] == 1)
+                    NV_ASSERT_OK_OR_RETURN(memmgrSetZbcReferenced(pGpu, pFbAllocInfo->hClient, pFbAllocInfo->hDevice, NV_TRUE));
             }
         }
         else
@@ -570,23 +518,17 @@ memmgrFreeHal_GM107
     if (FLD_TEST_DRF(OS32, _ATTR2, _ZBC_SKIP_ZBCREFCOUNT, _NO, pFbAllocInfo->pageFormat->attr2) &&
         memmgrIsKind_HAL(pMemoryManager, FB_IS_KIND_ZBC, pFbAllocInfo->format))
     {
-        NvU32 zbcSurfaces = memmgrGetParentGpuZbcSurfaces(pGpu, pMemoryManager);
+        NvU32 zbcTableIndex;
 
-        //
-        // For vGPU, ZBC is used by the guest application. So for vGPU use case zbcsurface can
-        // be 0. Hence this ASSERT is not relevant for the VGPU HOST.
-        // For the long term fix, we will have to save the flags that are set at the time of
-        // object allocation and then while Free we will have to add assert based on the flags.
-        //
-        if (!pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_VIRTUALIZATION_MODE_HOST_VGPU))
-            NV_ASSERT(zbcSurfaces !=0 );
+        NV_ASSERT_OK_OR_RETURN(_memmgrGetZbcSurfacesIndex(pGpu, pFbAllocInfo->hClient, pFbAllocInfo->hDevice, &zbcTableIndex));
 
-        if (zbcSurfaces != 0)
+        NV_ASSERT(pMemoryManager->zbcSurfaces[zbcTableIndex] != 0);
+        if (pMemoryManager->zbcSurfaces[zbcTableIndex] != 0)
         {
-            zbcSurfaces = memmgrDecParentGpuZbcSurfaces(pGpu, pMemoryManager);
+            pMemoryManager->zbcSurfaces[zbcTableIndex]--;
 
-            if (zbcSurfaces == 0)
-                memmgrSetZbcReferenced(pGpu, pFbAllocInfo->hClient, pFbAllocInfo->hDevice, NV_FALSE);
+            if (pMemoryManager->zbcSurfaces[zbcTableIndex] == 0)
+                NV_ASSERT_OK(memmgrSetZbcReferenced(pGpu, pFbAllocInfo->hClient, pFbAllocInfo->hDevice, NV_FALSE));
         }
 
         NV_PRINTF(LEVEL_INFO,
@@ -594,7 +536,8 @@ memmgrFreeHal_GM107
                   pFbAllocInfo->hwResId, pFbAllocInfo->offset,
                   pFbAllocInfo->size);
 
-        NV_PRINTF(LEVEL_INFO, "[2] zbcSurfaces = 0x%x\n", zbcSurfaces);
+        NV_PRINTF(LEVEL_INFO, "[2] zbcSurfaces[%d] = 0x%x\n", zbcTableIndex,
+                  pMemoryManager->zbcSurfaces[zbcTableIndex]);
     }
 
     return NV_OK;
@@ -616,6 +559,7 @@ memmgrGetBAR1InfoForDevice_GM107
     OBJEHEAP      *pVASHeap;
     NV_RANGE       bar1VARange = NV_RANGE_EMPTY;
     RsClient      *pClient = RES_GET_CLIENT(pDevice);
+    KernelMIGManager *pKernelMIGManager = GPU_GET_KERNEL_MIG_MANAGER(pGpu);
 
     /*
      * For legacy vGPU and SRIOV heavy, get BAR1 information from vGPU plugin.
@@ -666,54 +610,60 @@ memmgrGetBAR1InfoForDevice_GM107
         bar1Info->bar1AvailSize = 0;
         bar1Info->bar1MaxContigAvailSize = 0;
 
-        if (!kbusIsStaticBar1Enabled(pGpu, pKernelBus))
+        if (pVASHeap != NULL)
         {
-            // normal non-static BAR1 case
-            if (pVASHeap != NULL)
+            pVASHeap->eheapInfoForRange(pVASHeap, bar1VARange, NULL, &largestFreeSize, NULL, &freeSize);
+
+            // In the case of static BAR1, this is the best-effort max from the dynamic region
+            bar1Info->bar1MaxContigAvailSize = (NvU32)(largestFreeSize / 1024);
+
+            if ((!kbusIsStaticBar1Enabled(pGpu, pKernelBus)) ||
+                ((pKernelMIGManager != NULL) && kmigmgrIsMIGMemPartitioningEnabled(pGpu, pKernelMIGManager) && !kmigmgrIsDeviceUsingDeviceProfiling(pGpu, pKernelMIGManager, pDevice) ))
             {
-                pVASHeap->eheapInfoForRange(pVASHeap, bar1VARange, NULL, &largestFreeSize, NULL, &freeSize);
+                // normal non-static BAR1 case
+                // If VGPU, then the partitionable range falls outside of static BAR1 range
                 bar1Info->bar1AvailSize = (NvU32)(freeSize / 1024);
-                bar1Info->bar1MaxContigAvailSize = (NvU32)(largestFreeSize / 1024);
             }
-        }
-        else
-        {
-            //
-            // Actual BAR1 usage isn't interesting in static BAR1 because all the
-            // client BAR1 is already mapped. Also BAR1 >= client FB size.
-            // So free BAR1 that can stil be used is reported as
-            // bar1Size - FB in-use size
-            //
-            NV2080_CTRL_FB_GET_INFO_V2_PARAMS fbInfoParams = {0};
-            Subdevice *pSubdevice;
-            RM_API *pRmApi = rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL);
+            else
+            {
+                //
+                // Actual BAR1 usage isn't interesting in static BAR1 because all the
+                // client BAR1 is already mapped. Also BAR1 >= client FB size.
+                // Get the real amount. Add back the bar1MapSize to account for the
+                // static mapping and subtract off how much of that is in use
+                // actual avail = eheap_freeSize + static_bar1_size - (FB in use)
+                //
+                // The last non-2MB aligned FB chunk will show up as consuming BAR1,
+                // but it doesn't. With this heuristic, we can't underflow or go over the
+                // BAR1 reported size.
+                //
+                NvU32 gfid;
+                NvU32 fbInUse;
+                Subdevice *pSubdevice;
 
-            NvU32 fbInUse;
+                NV_ASSERT_OK_OR_RETURN(vgpuGetCallingContextGfid(pGpu, &gfid));
 
-            NV_ASSERT_OK_OR_RETURN(
-                subdeviceGetByInstance(pClient,
-                                       RES_GET_HANDLE(pDevice),
-                                       gpumgrGetSubDeviceInstanceFromGpu(pGpu),
-                                       &pSubdevice));
+                NV2080_CTRL_FB_GET_INFO_V2_PARAMS fbInfoParams = {0};
 
-            fbInfoParams.fbInfoList[0].index = NV2080_CTRL_FB_INFO_INDEX_HEAP_SIZE;
-            fbInfoParams.fbInfoList[1].index = NV2080_CTRL_FB_INFO_INDEX_HEAP_FREE;
+                fbInfoParams.fbInfoList[0].index = NV2080_CTRL_FB_INFO_INDEX_HEAP_SIZE;
+                fbInfoParams.fbInfoList[1].index = NV2080_CTRL_FB_INFO_INDEX_HEAP_FREE;
+                fbInfoParams.fbInfoListSize = 2;
 
-            fbInfoParams.fbInfoListSize = 2;
+                NV_ASSERT_OK_OR_RETURN(
+                    subdeviceGetByInstance(pClient,
+                                           RES_GET_HANDLE(pDevice),
+                                           gpumgrGetSubDeviceInstanceFromGpu(pGpu),
+                                           &pSubdevice));
 
-            NV_ASSERT_OK_OR_RETURN(
-                pRmApi->Control(pRmApi, pClient->hClient, RES_GET_HANDLE(pSubdevice),
-                                NV2080_CTRL_CMD_FB_GET_INFO_V2,
-                                &fbInfoParams,
-                                sizeof(fbInfoParams)));
+                // subdevice retrieval for this function is a bit circuitous here
+                NV_ASSERT_OK_OR_RETURN(subdeviceCtrlCmdFbGetInfoV2(pSubdevice, &fbInfoParams));
 
-            fbInUse = fbInfoParams.fbInfoList[0].data -
-                      fbInfoParams.fbInfoList[1].data;
+                fbInUse = fbInfoParams.fbInfoList[0].data -
+                          fbInfoParams.fbInfoList[1].data;
 
-            bar1Info->bar1AvailSize = bar1Info->bar1Size - fbInUse;
+                bar1Info->bar1AvailSize = ((freeSize + pKernelBus->bar1[gfid].staticBar1.size) / 1024) - fbInUse;
 
-            // Bug 4087553: we're requeted to return 0 for now
-            bar1Info->bar1MaxContigAvailSize = 0;
+            }
         }
     }
     else
@@ -911,12 +861,10 @@ memmgrInitReservedMemory_GM107
 )
 {
     NvU64                  tmpAddr          = 0;
-    NvU32                  i;
-    NvBool                 bRsvdRegionIsValid = NV_FALSE;
-    NvU32                  rsvdRegion       = 0;
     NvU64                  rsvdTopOfMem     = 0;
-    NvU64                  rsvdAlignment    = 0;
-    NvBool                 bMemoryProtectionEnabled = NV_FALSE;
+    NvU64                  rsvdAlignment    = RM_PAGE_SIZE_64K;
+    NvBool                 bCprMemEnabled = NV_FALSE;
+    PFB_REGION_DESCRIPTOR  pRsvdRegion      = NULL;
 
     if (!IS_VIRTUAL(pGpu) && !IS_GSP_CLIENT(pGpu))
     {
@@ -928,160 +876,123 @@ memmgrInitReservedMemory_GM107
         }
     }
 
-    bMemoryProtectionEnabled = gpuIsCCFeatureEnabled(pGpu);
+    bCprMemEnabled = gpuIsCCFeatureEnabled(pGpu);
+    bCprMemEnabled =
+        bCprMemEnabled || gpuIsTdispFeatureEnabled(pGpu);
 
     memmgrStateInitReservedMemory(pGpu, pMemoryManager);
 
     // Align reserved memory to 64K granularity
-    pMemoryManager->rsvdMemorySize = NV_ALIGN_UP(pMemoryManager->rsvdMemorySize, 0x10000);
+    pMemoryManager->rsvdMemorySize = NV_ALIGN_UP(pMemoryManager->rsvdMemorySize, rsvdAlignment);
 
     NV_PRINTF(LEVEL_INFO, "Final reserved memory size = 0x%llx\n", pMemoryManager->rsvdMemorySize);
 
-    if (!IS_VIRTUAL(pGpu))
+    if (pMemoryManager->rsvdMemorySize != 0)
     {
-        //
-        // Reserved memory must fit in BAR0 window - well compression backing is after this.
-        // Does not matter for GSP itself as BAR0 is not used.
-        //
-        NV_ASSERT_OR_RETURN(RMCFG_FEATURE_PLATFORM_GSP ||
-            memmgrCheckReservedMemorySize_HAL(pGpu, pMemoryManager) == NV_OK, NV_ERR_INSUFFICIENT_RESOURCES);
-    }
-
-    NV_PRINTF(LEVEL_INFO, "RESERVED Memory size: 0x%llx\n", pMemoryManager->rsvdMemorySize);
-
-    // ***************************************************************
-    // Done sizing reserved memory
-    // ***************************************************************
-
-    if (pMemoryManager->Ram.numFBRegions > 0)
-    {
-        //
-        // Find the last region in memory which is not already reserved or
-        // protected.  RM's reserved memory will then be carved out of it below
-        // (once the final size and address are determined).
-        // RM internal data like BAR2 page tables, BAR1/2 instance blocks, etc should
-        // always be in protected memory whenever memory protection is enabled using Hopper
-        // Confidential Compute. For uses outside Hopper Confidential Compute, RM internal
-        // data should always be in unprotected video memory.
-        //
-        for (i = 0; i < pMemoryManager->Ram.numFBRegions; i++)
+        NV_ASSERT_OR_RETURN(!pGpu->getProperty(pGpu, PDB_PROP_GPU_BROKEN_FB), NV_ERR_INVALID_STATE);
+        if (!IS_VIRTUAL(pGpu))
         {
-            if (pMemoryManager->Ram.fbRegion[i].bRsvdRegion ||
-                (bMemoryProtectionEnabled && !pMemoryManager->Ram.fbRegion[i].bProtected) ||
-                (!bMemoryProtectionEnabled && pMemoryManager->Ram.fbRegion[i].bProtected))
+            //
+            // Reserved memory must fit in BAR0 window - well compression backing is after this.
+            // Does not matter for GSP itself as BAR0 is not used.
+            //
+            NV_ASSERT_OR_RETURN(RMCFG_FEATURE_PLATFORM_GSP ||
+                memmgrCheckReservedMemorySize_HAL(pGpu, pMemoryManager) == NV_OK, NV_ERR_INSUFFICIENT_RESOURCES);
+        }
+
+        NV_PRINTF(LEVEL_INFO, "RESERVED Memory size: 0x%llx\n", pMemoryManager->rsvdMemorySize);
+
+        // ***************************************************************
+        // Done sizing reserved memory
+        // ***************************************************************
+
+        if (pMemoryManager->Ram.numFBRegions > 0)
+        {
+            //
+            // Find the last region in memory which is not already reserved or
+            // protected.  RM's reserved memory will then be carved out of it below
+            // (once the final size and address are determined).
+            // RM internal data like BAR2 page tables, BAR1/2 instance blocks, etc should
+            // always be in protected memory whenever memory protection is enabled using Hopper
+            // Confidential Compute. For uses outside Hopper Confidential Compute, RM internal
+            // data should always be in unprotected video memory.
+            //
+            pRsvdRegion = memmgrGetLastUsableFbRegion(pGpu, pMemoryManager,
+                                                      &bCprMemEnabled, NV_FALSE);
+        }
+
+        NV_ASSERT_OR_RETURN(pRsvdRegion != NULL, NV_ERR_INVALID_STATE);
+
+        //
+        // Generate the FB physical offset of reserved mem.
+        //
+        // In L2 cache only mode, base this off the size of L2 cache
+        // If reserved memory at top of FB, base this off the size of FB
+        //
+        if (gpuIsCacheOnlyModeEnabled(pGpu) || !pMemoryManager->bReservedMemAtBottom)
+        {
+            const MEMORY_SYSTEM_STATIC_CONFIG *pMemorySystemConfig =
+                kmemsysGetStaticConfig(pGpu, GPU_GET_KERNEL_MEMORY_SYSTEM(pGpu));
+
+            if (gpuIsCacheOnlyModeEnabled(pGpu))
             {
-                continue;
+                rsvdTopOfMem = pMemorySystemConfig->l2CacheSize;
             }
+            else
+            {
+                rsvdTopOfMem = pRsvdRegion->limit + 1;
+            }
+            tmpAddr = rsvdTopOfMem - pMemoryManager->rsvdMemorySize;
+            pMemoryManager->rsvdMemoryBase = RM_ALIGN_DOWN(tmpAddr, rsvdAlignment);
+            pMemoryManager->rsvdMemorySize = rsvdTopOfMem - pMemoryManager->rsvdMemoryBase;
 
-            bRsvdRegionIsValid = NV_TRUE;
-            rsvdRegion = i;
+            // make sure we didn't just blindly truncate that...
+            NV_ASSERT(0 == NvU64_HI32(rsvdTopOfMem - pMemoryManager->rsvdMemoryBase));
         }
-    }
-
-
-    // No need to create a reserved region for vGPU.
-    // For vGPU, memory required for the host will be reserved separately.
-    //
-    if (IS_VIRTUAL(pGpu))
-    {
-        bRsvdRegionIsValid = NV_FALSE;
-    }
-
-    rsvdAlignment = RM_PAGE_SIZE;
-
-    //
-    // Generate the FB physical offset of reserved mem.
-    //
-    // In L2 cache only mode, base this off the size of L2 cache
-    // If reserved memory at top of FB, base this off the size of FB
-    //
-    if (gpuIsCacheOnlyModeEnabled(pGpu) || !pMemoryManager->bReservedMemAtBottom)
-    {
-        const MEMORY_SYSTEM_STATIC_CONFIG *pMemorySystemConfig =
-            kmemsysGetStaticConfig(pGpu, GPU_GET_KERNEL_MEMORY_SYSTEM(pGpu));
-
-        if (gpuIsCacheOnlyModeEnabled(pGpu))
-        {
-            rsvdTopOfMem = pMemorySystemConfig->l2CacheSize;
-        }
+        // Reserved memory located at bottom of FB, base this at start of FB
         else
         {
-            rsvdTopOfMem = pMemoryManager->Ram.fbAddrSpaceSizeMb << 20;
-
-            //
-            // We are assuming that subheap is at the end of guest FB. We place
-            // the guest RM reserved region at the end of the guest client owned
-            // portion of the guest FB (total guest FB minus the subheap). The
-            // guest FB is partitioned in the following way (Addresses increasing
-            // from left to right).
-            //
-            //    Region 0                  Region 1                 Region 2
-            // [Guest client owned FB] [Guest RM reserved region] [Guest subheap]
-            //
-            // Guest heap is created only for Region 0.
-            //
-            if (IS_VIRTUAL_WITH_SRIOV(pGpu))
-                rsvdTopOfMem -= memmgrGetFbTaxSize_HAL(pGpu, pMemoryManager);
-
-            if (bRsvdRegionIsValid)
-            {
-                rsvdTopOfMem = NV_MIN(pMemoryManager->Ram.fbRegion[rsvdRegion].limit + 1, rsvdTopOfMem);
-            }
+            tmpAddr = pRsvdRegion->base;
+            pMemoryManager->rsvdMemoryBase = RM_ALIGN_UP(tmpAddr, rsvdAlignment);
+            pMemoryManager->rsvdMemorySize = RM_PAGE_ALIGN_UP(pMemoryManager->rsvdMemorySize);
         }
-        tmpAddr = rsvdTopOfMem - pMemoryManager->rsvdMemorySize;
-        pMemoryManager->rsvdMemoryBase = RM_ALIGN_DOWN(tmpAddr, rsvdAlignment);
-        pMemoryManager->rsvdMemorySize = rsvdTopOfMem - pMemoryManager->rsvdMemoryBase;
 
-        // make sure we didn't just blindly truncate that...
-        NV_ASSERT(0 == NvU64_HI32(rsvdTopOfMem - pMemoryManager->rsvdMemoryBase));
-    }
-    // Reserved memory located at bottom of FB, base this at start of FB
-    else
-    {
-        tmpAddr = 0;
-        if (bRsvdRegionIsValid)
-        {
-            tmpAddr = NV_MAX(pMemoryManager->Ram.fbRegion[rsvdRegion].base, tmpAddr);
-        }
-        pMemoryManager->rsvdMemoryBase = RM_ALIGN_UP(tmpAddr, rsvdAlignment);
-        pMemoryManager->rsvdMemorySize = RM_PAGE_ALIGN_UP(pMemoryManager->rsvdMemorySize);
-    }
-
-    if (!pGpu->getProperty(pGpu, PDB_PROP_GPU_BROKEN_FB))
-    {
         NV_ASSERT(pMemoryManager->Ram.fbUsableMemSize >= pMemoryManager->rsvdMemorySize);
         pMemoryManager->Ram.fbUsableMemSize -= RM_PAGE_ALIGN_UP(pMemoryManager->rsvdMemorySize);
-    }
 
-    // Now update the region table to remove rsvd memory
-    if (bRsvdRegionIsValid && pMemoryManager->rsvdMemorySize)
-    {
-        FB_REGION_DESCRIPTOR   rsvdFbRegion;
-        portMemSet(&rsvdFbRegion, 0, sizeof(rsvdFbRegion));
-
-        // Add a new region that is a hole for reserved memory
-        rsvdFbRegion.bRsvdRegion = NV_TRUE;
-        rsvdFbRegion.base = pMemoryManager->rsvdMemoryBase;
-        rsvdFbRegion.limit =
-            pMemoryManager->rsvdMemoryBase + pMemoryManager->rsvdMemorySize - 1;
-        rsvdFbRegion.performance = 0;
-        rsvdFbRegion.bSupportCompressed = NV_FALSE;
-        rsvdFbRegion.bSupportISO = NV_FALSE;
-        rsvdFbRegion.rsvdSize = pMemoryManager->rsvdMemorySize;
-        rsvdFbRegion.bProtected = bMemoryProtectionEnabled;
-        rsvdFbRegion.bInternalHeap = NV_TRUE;
-
-        if (RMCFG_FEATURE_PLATFORM_GSP)
+        // Now update the region table to remove rsvd memory
+        if (pRsvdRegion != NULL && pMemoryManager->rsvdMemorySize)
         {
-            rsvdFbRegion.bPreserveOnSuspend = NV_TRUE;
-        }
-        else
-        {
-            // Reserved region is explicitly saved as before/after Bar2 PTE region.
-            rsvdFbRegion.bLostOnSuspend = NV_TRUE;
-        }
+            FB_REGION_DESCRIPTOR   rsvdFbRegion;
+            portMemSet(&rsvdFbRegion, 0, sizeof(rsvdFbRegion));
 
-        memmgrInsertFbRegion(pGpu, pMemoryManager, &rsvdFbRegion);
+            // Add a new region that is a hole for reserved memory
+            rsvdFbRegion.bRsvdRegion = NV_TRUE;
+            rsvdFbRegion.base = pMemoryManager->rsvdMemoryBase;
+            rsvdFbRegion.limit =
+                pMemoryManager->rsvdMemoryBase + pMemoryManager->rsvdMemorySize - 1;
+            rsvdFbRegion.performance = 0;
+            rsvdFbRegion.bSupportCompressed = NV_FALSE;
+            rsvdFbRegion.bSupportISO = NV_FALSE;
+            rsvdFbRegion.rsvdSize = pMemoryManager->rsvdMemorySize;
+            rsvdFbRegion.bProtected = bCprMemEnabled;
+            rsvdFbRegion.bInternalHeap = NV_TRUE;
+            rsvdFbRegion.regionTag = (RMCFG_FEATURE_PLATFORM_GSP)?
+                                      NV2080_FB_REGION_TAG_GSP_RM_RESERVED :
+                                      NV2080_FB_REGION_TAG_CPU_RM_RESERVED;
+
+            if (RMCFG_FEATURE_PLATFORM_GSP)
+            {
+                rsvdFbRegion.bPreserveOnSuspend = NV_TRUE;
+            }
+            else
+            {
+                // Reserved region is explicitly saved as before/after Bar2 PTE region.
+                rsvdFbRegion.bLostOnSuspend = NV_TRUE;
+            }
+
+            NV_ASSERT_OK_OR_RETURN(memmgrInsertFbRegion(pGpu, pMemoryManager, &rsvdFbRegion, NULL));
+        }
     }
 
     // Add above reserved FB region base to reserved memory
@@ -1260,13 +1171,10 @@ memmgrSetMemDescPageSize_GM107
 
     if (ADDR_SYSMEM == addrSpace)
     {
-        NvU64 sysmemPageSize = RMCFG_FEATURE_PLATFORM_UNIX ? osGetPageSize() : pMemoryManager->sysmemPageSize;
+        NvU64 sysmemPageSize = osGetPageSize();
         RmPhysAddr physAddr = memdescGetPte(pMemDesc, addressTranslation, 0);
         switch (pageSizeAttr)
         {
-            case RM_ATTR_PAGE_SIZE_INVALID:
-                NV_PRINTF(LEVEL_ERROR, "invalid page size attr\n");
-                return NV_ERR_INVALID_ARGUMENT;
             case RM_ATTR_PAGE_SIZE_DEFAULT:
                 newPageSize = _memmgrGetOptimalSysmemPageSize(physAddr,
                         pMemDesc, kgmmuGetBigPageSize_HAL(pKernelGmmu),
@@ -1299,6 +1207,9 @@ memmgrSetMemDescPageSize_GM107
                 NV_ASSERT_OR_RETURN(0 == (physAddr & (RM_PAGE_SIZE_256G - 1)), NV_ERR_INVALID_OFFSET);
                 newPageSize = RM_PAGE_SIZE_256G;
                 break;
+            case RM_ATTR_PAGE_SIZE_INVALID:
+                NV_PRINTF(LEVEL_ERROR, "invalid page size attr\n");
+                return NV_ERR_INVALID_ARGUMENT;
         }
     }
     else if (ADDR_FBMEM == addrSpace)
@@ -1306,9 +1217,6 @@ memmgrSetMemDescPageSize_GM107
         RmPhysAddr physAddr = memdescGetPte(pMemDesc, addressTranslation, 0);
         switch (pageSizeAttr)
         {
-            case RM_ATTR_PAGE_SIZE_INVALID:
-                NV_PRINTF(LEVEL_ERROR, "invalid page size attr\n");
-                return NV_ERR_INVALID_ARGUMENT;
             case RM_ATTR_PAGE_SIZE_DEFAULT:
             {
                 NvBool bUseDefaultHugePagesize = NV_TRUE;
@@ -1359,6 +1267,9 @@ memmgrSetMemDescPageSize_GM107
                 NV_ASSERT_OR_RETURN(0 == (physAddr & (RM_PAGE_SIZE_256G - 1)), NV_ERR_INVALID_OFFSET);
                 newPageSize = RM_PAGE_SIZE_256G;
                 break;
+            case RM_ATTR_PAGE_SIZE_INVALID:
+                NV_PRINTF(LEVEL_ERROR, "invalid page size attr\n");
+                return NV_ERR_INVALID_ARGUMENT;
         }
     }
 
@@ -1428,14 +1339,36 @@ memmgrGetRsvdSizeForSr_GM107
     MemoryManager *pMemoryManager
 )
 {
+    //
+    // Temporary WAR to override WDDM S/R buffer for specific skus
+    // Bug 5327051
+    //
+    static const NvU16 gb20x_devid[] = { 0x2B8C };
+    NvU32  pciDeviceID = DRF_VAL(_PCI, _DEVID, _DEVICE, pGpu->idInfo.PCIDeviceID);
+    NvBool overrideFbsrRsvdBufferSize = NV_FALSE;
+
+    for (NvU32 i = 0; i < NV_ARRAY_ELEMENTS(gb20x_devid); i++)
+    {
+        if (pciDeviceID == gb20x_devid[i])
+        {
+            overrideFbsrRsvdBufferSize = NV_TRUE;
+            break;
+        }
+    }
+
     if (((pMemoryManager->Ram.fbTotalMemSizeMb >> 10) >= 31) || IS_GSP_CLIENT(pGpu))
     {
         //
         // We need to reserve more memory for S/R if
-        // 1. FB size is > 32GB  Bug Id: 2468357
+        // 1. FB size is >= 31GB  Bug Id: 2468357
         // 2. Or GSP is enabled  Bug Id: 4312881
         //
         return 512 * 1024 * 1024;
+    }
+    else if (overrideFbsrRsvdBufferSize)
+    {
+        // Bug 5327051: WAR to override WDDM S/R buffer for specific skus
+        return 300 * 1024 * 1024;
     }
     else
     {
@@ -1765,17 +1698,6 @@ memmgrGetBlackListPagesForHeap_GM107
     return NV_OK;
 }
 
-NvU32
-memmgrGetFBEndReserveSizeEstimate_GM107
-(
-    OBJGPU *pGpu,
-    MemoryManager *pMemoryManager
-)
-{
-    const NvU32 ESTIMATED_RESERVE_FB = 0x200000;
-
-    return ESTIMATED_RESERVE_FB;
-}
 
 /*!
  *  @brief Calculate the reserved memory requirement
@@ -1871,12 +1793,16 @@ memmgrCalcReservedFbSpaceHal_GM107
         *rsvdFastSize += 30 * 1024 * 1024;
     }
 
-    attribBufferSize = memmgrGetGrHeapReservationSize_HAL(pGpu, pMemoryManager);
-
-    // Fast: Attribute buffer
-    NV_FB_RSVD_BLOCK_LOG_ENTRY_ADD(status, pMemoryManager, NV_FB_ALLOC_RM_INTERNAL_OWNER_ATTR_BUFFER,
-                         attribBufferSize);
-    *rsvdFastSize += attribBufferSize;
+    // Skip reservation for attribute buffer on GSP in non-vGPU cases.
+    // Attribute buffer is usually allocated in Kernel RM. It's allocated in GSP only in vGPU case.
+    if (!RMCFG_FEATURE_PLATFORM_GSP || IS_VGPU_GSP_PLUGIN_OFFLOAD_ENABLED(pGpu))
+    {
+        attribBufferSize = memmgrGetGrHeapReservationSize_HAL(pGpu, pMemoryManager);
+        // Fast: Attribute buffer
+        NV_FB_RSVD_BLOCK_LOG_ENTRY_ADD(status, pMemoryManager, NV_FB_ALLOC_RM_INTERNAL_OWNER_ATTR_BUFFER,
+            attribBufferSize);
+        *rsvdFastSize += attribBufferSize;
+    }
 
     // Fast: Circular buffer & fudge
     NV_FB_RSVD_BLOCK_LOG_ENTRY_ADD(status, pMemoryManager, NV_FB_ALLOC_RM_INTERNAL_OWNER_CIRCULAR_BUFFER,
@@ -1887,6 +1813,11 @@ memmgrCalcReservedFbSpaceHal_GM107
     {
         // smallPagePte = FBSize /4k * 8 (Small page PTE for whole FB)
         smallPagePte = NV_ROUNDUP((pMemoryManager->Ram.fbUsableMemSize / FERMI_SMALL_PAGESIZE) * 8, RM_PAGE_SIZE);
+
+        if (pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_VIRTUALIZATION_MODE_HOST_VGPU) &&  IsADAorBetter(pGpu))
+        {
+            smallPagePte = NV_ROUNDUP (smallPagePte / 8, RM_PAGE_SIZE);
+        }
 
         // bigPagePte = FBSize /bigPageSize * 8 (Big page PTE for whole FB)
         bigPagePte = NV_ROUNDUP((pMemoryManager->Ram.fbUsableMemSize / (kgmmuGetMaxBigPageSize_HAL(pKernelGmmu))) * 8,
@@ -1971,6 +1902,17 @@ memmgrCalcReservedFbSpaceHal_GM107
         *rsvdSlowSize = 0;
     }
 
+    if (pMemoryManager->rsvdHeapSizeOverride != 0)
+    {
+        NV_PRINTF(LEVEL_INFO,
+                  "Internal heap size set by regkey: computed 0x%llx bytes, regkey override 0x%llx bytes\n",
+                  *rsvdFastSize + *rsvdSlowSize + *rsvdISOSize, pMemoryManager->rsvdHeapSizeOverride);
+
+        *rsvdFastSize = pMemoryManager->rsvdHeapSizeOverride;
+        *rsvdSlowSize = 0;
+        *rsvdISOSize  = 0;
+    }
+
     //
     // Memory should be blocked off with 64K granularity.  This makes PMA and
     // and VA space management more efficient.
@@ -2010,7 +1952,7 @@ memmgrPreInitReservedMemory_GM107
     // vbios image / workspace area
     // ***************************************************************
 
-    if (IS_GSP_CLIENT(pGpu) && pKernelDisplay != NULL)
+    if (IS_GSP_CLIENT(pGpu) && pKernelDisplay != NULL && !pGpu->getProperty(pGpu, PDB_PROP_GPU_BROKEN_FB))
     {
         // TODO: Determine the correct size of display instance memory
         // via instmemGetSize_HAL(), as well as other parameters.
@@ -2061,6 +2003,58 @@ memmgrPreInitReservedMemory_GM107
     pMemoryManager->rsvdMemorySize = tmpAddr;
 
     NV_PRINTF(LEVEL_INFO, "Calculated size of reserved memory = 0x%llx. Size finalized in StateInit.\n", pMemoryManager->rsvdMemorySize);
+
+    return status;
+}
+
+/*!
+ * Allocate console region in CPU-RM based on region table passed from Physical RM
+ */
+NV_STATUS
+memmgrAllocateConsoleRegion_GM107
+(
+    OBJGPU *pGpu,
+    MemoryManager *pMemoryManager
+)
+{
+
+    NV_STATUS status     = NV_OK;
+    NvU32     consoleRegionId = (pMemoryManager->bReserveZeroFbAddressAsRegion ? 0x1 : 0x0);
+    NvU64     regionSize, base, limit;
+
+    if (pMemoryManager->Ram.ReservedConsoleDispMemSize > 0)
+    {
+        // No need to save/restore legacy text console.
+        pMemoryManager->Ram.fbRegion[consoleRegionId].bLostOnSuspend = pMemoryManager->bIsConsoleVga;
+        pMemoryManager->Ram.fbRegion[consoleRegionId].bPreserveOnSuspend = !pMemoryManager->bIsConsoleVga;
+
+        base = pMemoryManager->Ram.fbRegion[consoleRegionId].base;
+        limit = pMemoryManager->Ram.fbRegion[consoleRegionId].limit;
+
+        regionSize = limit - base + 1;
+
+        // Once the console is reserved, we don't expect to reserve it again
+        NV_ASSERT_OR_RETURN(pMemoryManager->pReservedConsoleMemDesc == NULL,
+                        NV_ERR_STATE_IN_USE);
+
+        status = memdescCreate(&pMemoryManager->pReservedConsoleMemDesc, pGpu,
+                            regionSize, RM_PAGE_SIZE_64K, NV_TRUE, ADDR_FBMEM,
+                            NV_MEMORY_UNCACHED,
+                            MEMDESC_FLAGS_SKIP_RESOURCE_COMPUTE);
+        if (status != NV_OK)
+        {
+            return status;
+        }
+
+        memdescDescribe(pMemoryManager->pReservedConsoleMemDesc, ADDR_FBMEM,
+                        base, regionSize);
+        memdescSetPageSize(pMemoryManager->pReservedConsoleMemDesc,
+                    AT_GPU, RM_PAGE_SIZE);
+
+
+        NV_PRINTF(LEVEL_INFO, "Allocating console region of size: %llx, at base : %llx \n ",
+                        regionSize, base);
+    }
 
     return status;
 }

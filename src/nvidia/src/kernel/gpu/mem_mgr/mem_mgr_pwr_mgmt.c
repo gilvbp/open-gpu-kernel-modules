@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -23,6 +23,7 @@
 
 #include "gpu/mem_mgr/mem_mgr.h"
 #include "gpu/mem_mgr/heap.h"
+#include "gpu/mem_mgr/phys_mem_allocator/phys_mem_allocator.h"
 #include "gpu/mem_mgr/fbsr.h"
 #include "gpu/mem_sys/kern_mem_sys.h"
 #include "gpu/bus/kern_bus.h"
@@ -30,9 +31,43 @@
 #include "os/nv_memory_type.h"
 #include "gpu/gsp/kernel_gsp.h"
 #include "gpu/gsp/gsp_static_config.h"
+#include "nvos.h"
+#include "class/cl003e.h"
 
 static NV_STATUS _memmgrWalkHeap(OBJGPU *pGpu, MemoryManager *pMemoryManager, OBJFBSR *pFbsr);
 static NV_STATUS _memmgrAllocFbsrReservedRanges(OBJGPU *pGpu, MemoryManager *pMemoryManager);
+
+static NV_STATUS
+_memmgrRunFbsrOperation
+(
+    OBJGPU        *pGpu,
+    MemoryManager *pMemoryManager,
+    OBJFBSR       *pFbsr,
+    FBSR_OP_TYPE   op
+)
+{
+    NV_STATUS status;
+    NV_STATUS endStatus;
+
+    status = fbsrBegin_HAL(pGpu, pFbsr, op);
+    if (status != NV_OK)
+    {
+        return status;
+    }
+
+    if (op != FBSR_OP_DESTROY)
+    {
+        status = _memmgrWalkHeap(pGpu, pMemoryManager, pFbsr);
+        if (status != NV_OK)
+        {
+            pFbsr->bOperationFailed = NV_TRUE;
+        }
+    }
+
+    endStatus = fbsrEnd_HAL(pGpu, pFbsr);
+
+    return (status != NV_OK) ? status : endStatus;
+}
 
 /*!
  * Save video memory
@@ -48,6 +83,18 @@ memmgrSavePowerMgmtState_KERNEL
     NvU32     i;
     OBJFBSR  *pFbsr;
     NV_STATUS rmStatus = NV_OK;
+
+    if (pGpu->pGpuArch->bGpuArchIsZeroFb ||
+        pGpu->getProperty(pGpu, PDB_PROP_GPU_BROKEN_FB))
+    {
+        if (pGpu->getProperty(pGpu, PDB_PROP_GPU_SC7_SUPPORTED) &&
+            IS_GSP_CLIENT(pGpu))
+        {
+            NV_PRINTF(LEVEL_INFO, "Init SC7 SR\n");
+            return (memmgrSc7SrInitGsp_HAL(pGpu, pMemoryManager));
+        }
+        return NV_OK;
+    }
 
     if (pMemoryManager->pActiveFbsr)
     {
@@ -82,11 +129,11 @@ memmgrSavePowerMgmtState_KERNEL
 
         if (pGpu->getProperty(pGpu, PDB_PROP_GPU_GCOFF_STATE_ENTERING))
         {
-            rmStatus = pmaBuildAllocatedBlocksList(&pHeap->pmaObject, &pSaveList);
+            rmStatus = pmaBuildAllocatedBlocksList(pHeap->pPmaObject, &pSaveList);
         }
         else
         {
-            rmStatus = pmaBuildPersistentList(&pHeap->pmaObject, &pSaveList);
+            rmStatus = pmaBuildPersistentList(pHeap->pPmaObject, &pSaveList);
         }
 
         if (rmStatus == NV_OK)
@@ -117,11 +164,11 @@ memmgrSavePowerMgmtState_KERNEL
 
         if (pGpu->getProperty(pGpu, PDB_PROP_GPU_GCOFF_STATE_ENTERING))
         {
-            pmaFreeAllocatedBlocksList(&pHeap->pmaObject, &pSaveList);
+            pmaFreeAllocatedBlocksList(pHeap->pPmaObject, &pSaveList);
         }
         else
         {
-            pmaFreePersistentList(&pHeap->pmaObject, &pSaveList);
+            pmaFreePersistentList(pHeap->pPmaObject, &pSaveList);
         }
     }
 
@@ -154,17 +201,8 @@ memmgrSavePowerMgmtState_KERNEL
         //
         // Determine size of buffer needed
         //
-        if (fbsrBegin_HAL(pGpu, pFbsr, FBSR_OP_SIZE_BUF) != NV_OK)
-        {
-            continue;
-        }
-
-        if (_memmgrWalkHeap(pGpu, pMemoryManager, pFbsr) != NV_OK)
-        {
-            continue;
-        }
-
-        if (fbsrEnd_HAL(pGpu, pFbsr) != NV_OK)
+        if (_memmgrRunFbsrOperation(pGpu, pMemoryManager, pFbsr,
+                                    FBSR_OP_SIZE_BUF) != NV_OK)
         {
             continue;
         }
@@ -172,17 +210,8 @@ memmgrSavePowerMgmtState_KERNEL
         //
         // Perform the copy
         //
-        if (fbsrBegin_HAL(pGpu, pFbsr, FBSR_OP_SAVE) != NV_OK)
-        {
-            continue;
-        }
-
-        if (_memmgrWalkHeap(pGpu, pMemoryManager, pFbsr) != NV_OK)
-        {
-            continue;
-        }
-
-        if (fbsrEnd_HAL(pGpu, pFbsr) != NV_OK)
+        if (_memmgrRunFbsrOperation(pGpu, pMemoryManager, pFbsr,
+                                    FBSR_OP_SAVE) != NV_OK)
         {
             continue;
         }
@@ -190,6 +219,13 @@ memmgrSavePowerMgmtState_KERNEL
         pFbsr->bValid = NV_TRUE;
         pMemoryManager->pActiveFbsr = pFbsr; // Restore will restore from active fbsr.
         break;
+    }
+
+    if (pMemoryManager->pActiveFbsr == NULL)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+                  "FBSR: all methods failed, aborting power management\n");
+        rmStatus = NV_ERR_INSUFFICIENT_RESOURCES;
     }
 
     if (rmStatus != NV_OK)
@@ -203,7 +239,7 @@ memmgrSavePowerMgmtState_KERNEL
 /*!
  * Restore video memory
  */
-static volatile NvS32 concurrentfbRestorePowerMgmtStateAccess[NV_MAX_DEVICES] = { 0 };
+static PORT_ATOMIC NvS32 concurrentfbRestorePowerMgmtStateAccess[NV_MAX_DEVICES] = { 0 };
 NV_STATUS
 memmgrRestorePowerMgmtState_KERNEL
 (
@@ -214,6 +250,13 @@ memmgrRestorePowerMgmtState_KERNEL
     OBJFBSR     *pFbsr         = pMemoryManager->pActiveFbsr;
     NV_STATUS    status        = NV_OK;
     NvBool       bIsGpuLost    = NV_FALSE;
+    RM_API      *pRmApi        = rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL);
+
+    if (pGpu->pGpuArch->bGpuArchIsZeroFb ||
+        pGpu->getProperty(pGpu, PDB_PROP_GPU_BROKEN_FB))
+    {
+        return NV_OK;
+    }
 
     if (portAtomicIncrementS32(&concurrentfbRestorePowerMgmtStateAccess[pGpu->gpuInstance]) != 1)
     {
@@ -235,19 +278,16 @@ memmgrRestorePowerMgmtState_KERNEL
         bIsGpuLost = NV_TRUE;
     }
 
-    NV_CHECK_OK_OR_GOTO(status, LEVEL_ERROR,
-                        fbsrBegin_HAL(pGpu, pFbsr, bIsGpuLost ? FBSR_OP_DESTROY : FBSR_OP_RESTORE),
-                        done);
-    if (!bIsGpuLost)
-    {
-        NV_CHECK_OK_OR_GOTO(status, LEVEL_ERROR,
-                            _memmgrWalkHeap(pGpu, pMemoryManager, pFbsr), done);
-    }
-    NV_CHECK_OK_OR_GOTO(status, LEVEL_ERROR, fbsrEnd_HAL(pGpu, pFbsr), done);
-
-done:
+    status = _memmgrRunFbsrOperation(pGpu, pMemoryManager, pFbsr,
+                                     bIsGpuLost ? FBSR_OP_DESTROY : FBSR_OP_RESTORE);
 
     // Cleanup
+    if (pMemoryManager->hGspHeapSysMemHandle)
+    {
+        pRmApi->Free(pRmApi, pMemoryManager->hClient, pMemoryManager->hGspHeapSysMemHandle);
+        pMemoryManager->hGspHeapSysMemHandle = NV01_NULL_OBJECT;
+    }
+
     memmgrFreeFbsrMemory_HAL(pGpu, pMemoryManager);
     pFbsr->bValid = NV_FALSE;
 
@@ -299,7 +339,7 @@ _memmgrAllocFbsrReservedRanges
                         bar2CpuVisiblePteEnd, size);
     }
 
-    if (pMemoryManager->fbsrReservedRanges[FBSR_RESERVED_INST_MEMORY_GSP_HEAP] == NULL)
+    if (pMemoryManager->hGspHeapSysMemHandle == NV01_NULL_OBJECT)
     {
         /*
          * Allocate memdesc for AFTER_BAR2PTE and GSP WPR regions.
@@ -307,25 +347,26 @@ _memmgrAllocFbsrReservedRanges
          */
         if (IS_GSP_CLIENT(pGpu))
         {
-            KernelGsp    *pKernelGsp = GPU_GET_KERNEL_GSP(pGpu);
-            GspFwWprMeta *pWprMeta   = pKernelGsp->pWprMeta;
+            KernelGsp *pKernelGsp = GPU_GET_KERNEL_GSP(pGpu);
+            NV_MEMORY_ALLOCATION_PARAMS memAllocParams;
+            RM_API *pRmApi = rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL);
 
             /*
              * Calculate sysmem required to save all GSP allocations
              * This is sum of GSP Heap, GSP non WPR and VGA workspace regions
              * This will also include CBC region if the corresponding flag is set
              *
-             * SYSMEM required for GSP allocations will be created and allocated
-             * into fbsrReservedRanges[FBSR_RESERVED_INST_MEMORY_GSP_HEAP]
+             * SYSMEM required for GSP allocations will be allocated through
+             * pMemoryManager->hGspHeapSysMemHandle
              *
              * TODO: Query GSP for size of its allocation instead of this calculation
              */
-            NvU64 size = ((pWprMeta->nonWprHeapOffset + pWprMeta->nonWprHeapSize) - rsvdMemEnd) + // GSP Heap start to end of NON WPR region
-                         pWprMeta->vgaWorkspaceSize;                                              // VGA Workspace
+            NvU64 size = ((pKernelGsp->srRegionsInfo.nonWprHeapOffset +
+                           pKernelGsp->srRegionsInfo.nonWprHeapSize) - rsvdMemEnd) + // GSP Heap start to end of NON WPR region
+                         pKernelGsp->srRegionsInfo.vgaWorkspaceSize;                 // VGA Workspace
 
             // Check if CBC region needs to be saved
-            if (GPU_GET_KERNEL_MEMORY_SYSTEM(pGpu)->bPreserveComptagBackingStoreOnSuspend ||
-                pGpu->getProperty(pGpu, PDB_PROP_GPU_RTD3_GCOFF_SUPPORTED))
+            if (GPU_GET_KERNEL_MEMORY_SYSTEM(pGpu)->bPreserveComptagBackingStoreOnSuspend)
             {
                 NV0080_CTRL_FB_GET_COMPBIT_STORE_INFO_PARAMS compbitStoreInfoParams;
                 RM_API *pRmApi = GPU_GET_PHYSICAL_RMAPI(pGpu);
@@ -340,26 +381,33 @@ _memmgrAllocFbsrReservedRanges
                                                      sizeof(compbitStoreInfoParams)),
                                      fail);
 
-                size += compbitStoreInfoParams.Size;
+                size += compbitStoreInfoParams.cbcRegionSize;
             }
 
-            // Create memdesc to save GSP allocations
-            NV_ASSERT_OK_OR_GOTO(status,
-                                 memdescCreate(&pMemoryManager->fbsrReservedRanges[FBSR_RESERVED_INST_MEMORY_GSP_HEAP],
-                                                pGpu, size, 0, NV_FALSE,
-                                                ADDR_SYSMEM, NV_MEMORY_UNCACHED, MEMDESC_FLAGS_NONE),
-                                 fail);
+            // Allocate the System memory
+            portMemSet(&memAllocParams, 0, sizeof(memAllocParams));
+            memAllocParams.owner         = HEAP_OWNER_RM_CLIENT_GENERIC;
+            memAllocParams.type          = NVOS32_TYPE_IMAGE;
+            memAllocParams.size          = size;
+            memAllocParams.attr          = DRF_DEF(OS32, _ATTR, _LOCATION,  _PCI) | 
+                                           DRF_DEF(OS32, _ATTR, _COHERENCY, _UNCACHED);
+            memAllocParams.attr2         = DRF_DEF(OS32, _ATTR2, _REGISTER_MEMDESC_TO_PHYS_RM, _TRUE);
+            memAllocParams.flags         = 0;
+            memAllocParams.internalflags = 0;
 
-            // Allocate sysmem
-            status = memdescAlloc(pMemoryManager->fbsrReservedRanges[FBSR_RESERVED_INST_MEMORY_GSP_HEAP]);
+            status = pRmApi->Alloc(pRmApi,
+                                   pMemoryManager->hClient,
+                                   pMemoryManager->hDevice,
+                                   &pMemoryManager->hGspHeapSysMemHandle,
+                                   NV01_MEMORY_SYSTEM,
+                                   &memAllocParams,
+                                   sizeof(memAllocParams));
+
             if (status != NV_OK)
             {
-                NV_ASSERT(status == NV_OK);
-                memdescDestroy(pMemoryManager->fbsrReservedRanges[FBSR_RESERVED_INST_MEMORY_GSP_HEAP]);
-                pMemoryManager->fbsrReservedRanges[FBSR_RESERVED_INST_MEMORY_GSP_HEAP] = NULL;
+                NV_PRINTF(LEVEL_ERROR, "Failed to allocate FBSR memory for GSP heap: %d\n", status);
                 goto fail;
             }
-
         }
     }
     return status;
@@ -374,12 +422,8 @@ fail:
     if (pMemoryManager->fbsrReservedRanges[FBSR_RESERVED_INST_MEMORY_AFTER_BAR2PTE] != NULL)
         memdescDestroy(pMemoryManager->fbsrReservedRanges[FBSR_RESERVED_INST_MEMORY_AFTER_BAR2PTE]);
 
-    if (pMemoryManager->fbsrReservedRanges[FBSR_RESERVED_INST_MEMORY_GSP_HEAP] != NULL)
-        memdescDestroy(pMemoryManager->fbsrReservedRanges[FBSR_RESERVED_INST_MEMORY_GSP_HEAP]);
-
     pMemoryManager->fbsrReservedRanges[FBSR_RESERVED_INST_MEMORY_BEFORE_BAR2PTE] = NULL;
     pMemoryManager->fbsrReservedRanges[FBSR_RESERVED_INST_MEMORY_AFTER_BAR2PTE]  = NULL;
-    pMemoryManager->fbsrReservedRanges[FBSR_RESERVED_INST_MEMORY_GSP_HEAP]       = NULL;
 
     return status;
 }
@@ -408,6 +452,11 @@ _memmgrWalkHeap(OBJGPU *pGpu, MemoryManager *pMemoryManager, OBJFBSR *pFbsr)
     while (pMemNode)
     {
         fbsrCopyMemoryMemDesc_HAL(pGpu, pFbsr, pMemNode->pMemDesc);
+        if (pFbsr->bOperationFailed)
+        {
+            status = NV_ERR_GENERIC;
+            goto done;
+        }
         pMemNode = pMemNode->pNext;
     }
 
@@ -444,6 +493,10 @@ _memmgrWalkHeap(OBJGPU *pGpu, MemoryManager *pMemoryManager, OBJFBSR *pFbsr)
                                   pMemoryManager->fbsrReservedRanges[FBSR_RESERVED_INST_MEMORY_BEFORE_BAR2PTE]);
     }
 done:
+    if ((status == NV_OK) && pFbsr->bOperationFailed)
+    {
+        status = NV_ERR_GENERIC;
+    }
     return status;
 }
 
@@ -478,17 +531,15 @@ memmgrAddMemNode_IMPL
 
     pNode->pNext = NULL;
     pNode->pMemDesc = pMemDesc;
-    pNode->bFreeDescriptor = bFreeDescriptor;
     //
     // Hold this memory descriptor till we fully restore all GPUs.
     // This is needed for a few RM allocations to prevent them from
     // being freed after adding them to this list
     // Note: Allocated flag is set only for RM internal allocations.
     //
-    if (pMemDesc->Allocated)
+    if (!bFreeDescriptor)
     {
         memdescAddRef(pMemDesc);
-        pMemDesc->Allocated++;
     }
 
     if (pMemoryManager->pMemHeadNode == NULL)
@@ -599,16 +650,8 @@ void memmgrRemoveMemNodes_IMPL
         // to prevent them from being freed till resume completes
         // Free such allocations now to avoid leaks
         //
-        if (pMemNodeTmp->pMemDesc->Allocated)
-        {
-            memdescFree(pMemNodeTmp->pMemDesc);
-            memdescDestroy(pMemNodeTmp->pMemDesc);
-        }
-        else if (pMemNodeTmp->bFreeDescriptor)
-        {
-            // Temporary descriptor -- free it
-            memdescDestroy(pMemNodeTmp->pMemDesc);
-        }
+        memdescFree(pMemNodeTmp->pMemDesc);
+        memdescDestroy(pMemNodeTmp->pMemDesc);
         portMemFree(pMemNodeTmp);
     }
 

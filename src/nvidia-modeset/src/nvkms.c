@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2015 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2015-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -47,7 +47,9 @@
 #include "nvkms-headsurface-ioctl.h"
 #include "nvkms-headsurface-swapgroup.h"
 #include "nvkms-flip.h" /* nvFlipEvo */
-#include "nvkms-vrr.h"
+
+
+#include "class/clcb70.h" /* NVCB70_DISPLAY */
 
 #include "dp/nvdp-connector.h"
 
@@ -73,6 +75,9 @@
  * nvKmsIoctl(ALLOC_DEVICE), and freed during nvKmsIoctl(FREE_DEVICE).
  */
 
+
+#define NVKMS_USER_SPACE_DISALLOWED_EVENTS_MASK \
+     (1 << NVKMS_EVENT_TYPE_DPY_CP_TOPOLOGY_CHANGED)
 
 /*
  * When the NVKMS device file is opened, the per-open structure could
@@ -143,25 +148,27 @@ struct NvKmsPerOpenFrameLock {
 struct NvKmsPerOpenDisp {
     NVDispEvoPtr                 pDispEvo;
     NvKmsDispHandle              nvKmsApiHandle;
-    NvKmsFrameLockHandle         frameLockHandle;
-    NVEvoApiHandlesRec           connectorHandles;
-    struct NvKmsPerOpenConnector connector[NVKMS_MAX_CONNECTORS_PER_DISP];
-    NVEvoApiHandlesRec           vblankSyncObjectHandles[NVKMS_MAX_HEADS_PER_DISP];
-    NVEvoApiHandlesRec           vblankCallbackHandles[NVKMS_MAX_HEADS_PER_DISP];
-    NVEvoApiHandlesRec           vblankSemControlHandles;
 };
 
 struct NvKmsPerOpenDev {
     NVDevEvoPtr                  pDevEvo;
     NvKmsDeviceHandle            nvKmsApiHandle;
     NVEvoApiHandlesRec           dispHandles;
+    NVEvoApiHandlesRec           connectorHandles;
     NVEvoApiHandlesRec           surfaceHandles;
+    NvKmsFrameLockHandle         frameLockHandle;
     struct NvKmsFlipPermissions  flipPermissions;
     struct NvKmsModesetPermissions modesetPermissions;
     struct NvKmsPerOpenDisp      disp[NVKMS_MAX_SUBDEVICES];
+    struct NvKmsPerOpenConnector connector[NVKMS_MAX_CONNECTORS_PER_DISP];
     NvBool                       isPrivileged;
     NVEvoApiHandlesRec           deferredRequestFifoHandles;
     NVEvoApiHandlesRec           swapGroupHandles;
+    NvU32                        openedGpuId;
+    NVEvoApiHandlesRec           vblankSyncObjectHandles[NVKMS_MAX_HEADS_PER_DISP];
+    NVEvoApiHandlesRec           vblankCallbackHandles[NVKMS_MAX_HEADS_PER_DISP];
+    NVEvoApiHandlesRec           vblankSemControlHandles;
+    NVEvoApiHandlesRec           vblankIntrCallbackHandles[NVKMS_MAX_HEADS_PER_DISP];
 };
 
 struct NvKmsPerOpenEventListEntry {
@@ -214,7 +221,7 @@ struct NvKmsPerOpen {
 
                 struct {
                     NvKmsGenericHandle       hCallback;
-                    struct NvKmsPerOpenDisp *pOpenDisp;
+                    struct NvKmsPerOpenDev  *pOpenDev;
                     NvU32                    apiHead;
                 } vblankNotification;
             } e;
@@ -275,102 +282,57 @@ static struct NvKmsPerOpenDev *GetPerOpenDev(
 
 
 /*!
- * Get the NvKmsPerOpenDev and NvKmsPerOpenDisp described by
- * NvKmsPerOpen + deviceHandle + dispHandle.
+ * Get the NVDispEvoPtr described by NvKmsPerOpen + deviceHandle.
  */
-static NvBool GetPerOpenDevAndDisp(
+static NVDispEvoPtr GetDispEvo(
     const struct NvKmsPerOpen *pOpen,
-    const NvKmsDeviceHandle deviceHandle,
-    const NvKmsDispHandle dispHandle,
-    struct NvKmsPerOpenDev **ppOpenDev,
-    struct NvKmsPerOpenDisp **ppOpenDisp)
+    const NvKmsDeviceHandle deviceHandle)
 {
-    struct NvKmsPerOpenDev *pOpenDev;
-    struct NvKmsPerOpenDisp *pOpenDisp;
-
-    pOpenDev = GetPerOpenDev(pOpen, deviceHandle);
-
-    if (pOpenDev == NULL) {
-        return FALSE;
-    }
-
-    pOpenDisp = nvEvoGetPointerFromApiHandle(&pOpenDev->dispHandles,
-                                             dispHandle);
-
-    if (pOpenDisp == NULL) {
-        return FALSE;
-    }
-
-    *ppOpenDev = pOpenDev;
-    *ppOpenDisp = pOpenDisp;
-
-    return TRUE;
-}
-
-
-/*!
- * Get the NvKmsPerOpenDisp described by NvKmsPerOpen + deviceHandle +
- * dispHandle.
- */
-static struct NvKmsPerOpenDisp *GetPerOpenDisp(
-    const struct NvKmsPerOpen *pOpen,
-    const NvKmsDeviceHandle deviceHandle,
-    const NvKmsDispHandle dispHandle)
-{
-    struct NvKmsPerOpenDev *pOpenDev;
-
-    pOpenDev = GetPerOpenDev(pOpen, deviceHandle);
+    struct NvKmsPerOpenDev *pOpenDev = GetPerOpenDev(pOpen, deviceHandle);
 
     if (pOpenDev == NULL) {
         return NULL;
     }
 
-    return nvEvoGetPointerFromApiHandle(&pOpenDev->dispHandles, dispHandle);
+    return pOpenDev->pDevEvo->pDispEvo[0];
 }
-
 
 /*!
  * Get the NvKmsPerOpenConnector described by NvKmsPerOpen +
- * deviceHandle + dispHandle + connectorHandle.
+ * deviceHandle + connectorHandle.
  */
 static struct NvKmsPerOpenConnector *GetPerOpenConnector(
     const struct NvKmsPerOpen *pOpen,
     const NvKmsDeviceHandle deviceHandle,
-    const NvKmsDispHandle dispHandle,
     const NvKmsConnectorHandle connectorHandle)
 {
-    struct NvKmsPerOpenDisp *pOpenDisp;
+    struct NvKmsPerOpenDev *pOpenDev;
 
-    pOpenDisp = GetPerOpenDisp(pOpen, deviceHandle, dispHandle);
+    pOpenDev = GetPerOpenDev(pOpen, deviceHandle);
 
-    if (pOpenDisp == NULL) {
+    if (pOpenDev == NULL) {
         return NULL;
     }
 
-    return nvEvoGetPointerFromApiHandle(&pOpenDisp->connectorHandles,
+    return nvEvoGetPointerFromApiHandle(&pOpenDev->connectorHandles,
                                         connectorHandle);
 }
 
 
 /*!
- * Get the NVDpyEvoRec described by NvKmsPerOpen + deviceHandle +
- * dispHandle + dpyId.
+ * Get the NVDpyEvoRec described by NvKmsPerOpen + deviceHandle + dpyId.
  */
 static NVDpyEvoRec *GetPerOpenDpy(
     const struct NvKmsPerOpen *pOpen,
     const NvKmsDeviceHandle deviceHandle,
-    const NvKmsDispHandle dispHandle,
     const NVDpyId dpyId)
 {
-    struct NvKmsPerOpenDisp *pOpenDisp;
-
-    pOpenDisp = GetPerOpenDisp(pOpen, deviceHandle, dispHandle);
-
-    if (pOpenDisp == NULL) {
+    NVDispEvoPtr pDispEvo = GetDispEvo(pOpen, deviceHandle);
+    if (pDispEvo == NULL) {
         return NULL;
     }
 
-    return nvGetDpyEvoFromDispEvo(pOpenDisp->pDispEvo, dpyId);
+    return nvGetDpyEvoFromDispEvo(pDispEvo, dpyId);
 }
 
 
@@ -389,19 +351,19 @@ static struct NvKmsPerOpenFrameLock *GetPerOpenFrameLock(
 
 
 /*!
- * Free the NvKmsPerOpenFrameLock associated with this NvKmsPerOpenDisp.
+ * Free the NvKmsPerOpenFrameLock associated with this NvKmsPerOpenDev.
  *
- * Multiple disps can be assigned to the same framelock object, so
+ * Multiple devices can be assigned to the same framelock object, so
  * NvKmsPerOpenFrameLock is reference counted: the object is freed
- * once all NvKmsPerOpenDisps remove their reference to it.
+ * once all NvKmsPerOpenDevs remove their reference to it.
  *
  * \param[in,out]  pOpen      The per-open data, to which the
  *                            NvKmsPerOpenFrameLock is assigned.
- * \param[in,out]  pOpenDisp  The NvKmsPerOpenDisp whose corresponding
+ * \param[in,out]  pOpenDev   The NvKmsPerOpenDev whose corresponding
  *                            NvKmsPerOpenFrameLock should be freed.
  */
 static void FreePerOpenFrameLock(struct NvKmsPerOpen *pOpen,
-                                 struct NvKmsPerOpenDisp *pOpenDisp)
+                                 struct NvKmsPerOpenDev *pOpenDev)
 {
     struct NvKmsPerOpenFrameLock *pOpenFrameLock;
 
@@ -409,12 +371,12 @@ static void FreePerOpenFrameLock(struct NvKmsPerOpen *pOpen,
 
     pOpenFrameLock =
         nvEvoGetPointerFromApiHandle(&pOpen->ioctl.frameLockHandles,
-                                     pOpenDisp->frameLockHandle);
+                                     pOpenDev->frameLockHandle);
     if (pOpenFrameLock == NULL) {
         return;
     }
 
-    pOpenDisp->frameLockHandle = 0;
+    pOpenDev->frameLockHandle = 0;
 
     pOpenFrameLock->refCnt--;
 
@@ -431,26 +393,27 @@ static void FreePerOpenFrameLock(struct NvKmsPerOpen *pOpen,
 /*!
  * Allocate and initialize an NvKmsPerOpenFrameLock.
  *
- * If the disp described by the specified NvKmsPerOpenDisp has a
+ * If the device described by the specified NvKmsPerOpenDev has a
  * framelock object, allocate an NvKmsPerOpenFrameLock for it.
  *
- * Multiple disps can be assigned to the same framelock object, so
+ * Multiple devices can be assigned to the same framelock object, so
  * NvKmsPerOpenFrameLock is reference counted: we first look to see if
- * an NvKmsPerOpenFrameLock for this disp's framelock object already
+ * an NvKmsPerOpenFrameLock for this device's framelock object already
  * exists.  If so, we increment its reference count.  Otherwise, we
  * allocate a new NvKmsPerOpenFrameLock.
  *
  * \param[in,out]  pOpen      The per-open data, to which the
  *                            new NvKmsPerOpenFrameLock should be assigned.
- * \param[in,out]  pOpenDisp  The NvKmsPerOpenDisp whose corresponding
+ * \param[in,out]  pOpenDev   The NvKmsPerOpenDev whose corresponding
  *                            NvKmsPerOpenFrameLock should be allocated.
  */
 static NvBool AllocPerOpenFrameLock(
     struct NvKmsPerOpen *pOpen,
-    struct NvKmsPerOpenDisp *pOpenDisp)
+    struct NvKmsPerOpenDev *pOpenDev)
 {
     struct NvKmsPerOpenFrameLock *pOpenFrameLock;
-    NVDispEvoPtr pDispEvo = pOpenDisp->pDispEvo;
+    NVDevEvoPtr pDevEvo = pOpenDev->pDevEvo;
+    NVDispEvoPtr pDispEvo = pDevEvo->pDispEvo[0];
     NVFrameLockEvoPtr pFrameLockEvo = pDispEvo->pFrameLockEvo;
     NvKmsGenericHandle handle;
 
@@ -483,7 +446,7 @@ static NvBool AllocPerOpenFrameLock(
     }
 
 done:
-    pOpenDisp->frameLockHandle = pOpenFrameLock->nvKmsApiHandle;
+    pOpenDev->frameLockHandle = pOpenFrameLock->nvKmsApiHandle;
     pOpenFrameLock->refCnt++;
     return TRUE;
 }
@@ -491,25 +454,24 @@ done:
 
 /*!
  * Get the NvKmsConnectorHandle that corresponds to the given
- * NVConnectorEvoRec on the NvKmsPerOpen + deviceHandle + dispHandle.
+ * NVConnectorEvoRec on the NvKmsPerOpen + deviceHandle.
  */
 static NvKmsConnectorHandle ConnectorEvoToConnectorHandle(
     const struct NvKmsPerOpen *pOpen,
     const NvKmsDeviceHandle deviceHandle,
-    const NvKmsDispHandle dispHandle,
     const NVConnectorEvoRec *pConnectorEvo)
 {
-    struct NvKmsPerOpenDisp *pOpenDisp;
+    struct NvKmsPerOpenDev *pOpenDev;
     struct NvKmsPerOpenConnector *pOpenConnector;
     NvKmsGenericHandle connector;
 
-    pOpenDisp = GetPerOpenDisp(pOpen, deviceHandle, dispHandle);
+    pOpenDev = GetPerOpenDev(pOpen, deviceHandle);
 
-    if (pOpenDisp == NULL) {
+    if (pOpenDev == NULL) {
         return 0;
     }
 
-    FOR_ALL_POINTERS_IN_EVO_API_HANDLES(&pOpenDisp->connectorHandles,
+    FOR_ALL_POINTERS_IN_EVO_API_HANDLES(&pOpenDev->connectorHandles,
                                         pOpenConnector, connector) {
         if (pOpenConnector->pConnectorEvo == pConnectorEvo) {
             return pOpenConnector->nvKmsApiHandle;
@@ -521,14 +483,13 @@ static NvKmsConnectorHandle ConnectorEvoToConnectorHandle(
 
 
 /*!
- * Get the NvKmsDeviceHandle and NvKmsDispHandle that corresponds to
- * the given NVDispEvoRec on the NvKmsPerOpen.
+ * Get the NvKmsDeviceHandle that corresponds to the given NVDispEvoRec on the
+ * NvKmsPerOpen.
  */
-static NvBool DispEvoToDevAndDispHandles(
+static NvBool DispEvoToDevHandle(
     const struct NvKmsPerOpen *pOpen,
     const NVDispEvoRec *pDispEvo,
-    NvKmsDeviceHandle *pDeviceHandle,
-    NvKmsDispHandle *pDispHandle)
+    NvKmsDeviceHandle *pDeviceHandle)
 {
     NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
     struct NvKmsPerOpenDev *pOpenDev;
@@ -539,24 +500,13 @@ static NvBool DispEvoToDevAndDispHandles(
     FOR_ALL_POINTERS_IN_EVO_API_HANDLES(&pOpen->ioctl.devHandles,
                                         pOpenDev, dev) {
 
-        struct NvKmsPerOpenDisp *pOpenDisp;
-        NvKmsGenericHandle disp;
-
         if (pOpenDev->pDevEvo != pDevEvo) {
             continue;
         }
 
-        FOR_ALL_POINTERS_IN_EVO_API_HANDLES(&pOpenDev->dispHandles,
-                                            pOpenDisp, disp) {
-            if (pOpenDisp->pDispEvo != pDispEvo) {
-                continue;
-            }
+        *pDeviceHandle = pOpenDev->nvKmsApiHandle;
 
-            *pDeviceHandle = pOpenDev->nvKmsApiHandle;
-            *pDispHandle = pOpenDisp->nvKmsApiHandle;
-
-            return TRUE;
-        }
+        return TRUE;
     }
 
     return FALSE;
@@ -617,15 +567,15 @@ static NvBool FrameLockEvoToFrameLockHandle(
 /*!
  * Clear the specified NvKmsPerOpenConnector.
  *
- * \param[in,out]  pOpenDisp       The NvKmsPerOpenDisp to which the
+ * \param[in,out]  pOpenDev        The NvKmsPerOpenDev to which the
  *                                 NvKmsPerOpenConnector is assigned.
  * \param[in,out]  pOpenConnector  The NvKmsPerOpenConnector to be cleared.
  */
 static void ClearPerOpenConnector(
-    struct NvKmsPerOpenDisp *pOpenDisp,
+    struct NvKmsPerOpenDev *pOpenDev,
     struct NvKmsPerOpenConnector *pOpenConnector)
 {
-    nvEvoDestroyApiHandle(&pOpenDisp->connectorHandles,
+    nvEvoDestroyApiHandle(&pOpenDev->connectorHandles,
                           pOpenConnector->nvKmsApiHandle);
     nvkms_memset(pOpenConnector, 0, sizeof(*pOpenConnector));
 }
@@ -634,7 +584,7 @@ static void ClearPerOpenConnector(
 /*!
  * Initialize an NvKmsPerOpenConnector.
  *
- * \param[in,out]  pOpenDisp       The NvKmsPerOpenDisp to which the
+ * \param[in,out]  pOpenDev        The NvKmsPerOpenDev to which the
  *                                 NvKmsPerOpenConnector is assigned.
  * \param[in,out]  pOpenConnector  The NvKmsPerOpenConnector to initialize.
  * \param[in]      pConnectorEvo   The connector that the NvKmsPerOpenConnector
@@ -644,12 +594,12 @@ static void ClearPerOpenConnector(
  *          return TRUE.  Otherwise, return FALSE.
  */
 static NvBool InitPerOpenConnector(
-    struct NvKmsPerOpenDisp *pOpenDisp,
+    struct NvKmsPerOpenDev *pOpenDev,
     struct NvKmsPerOpenConnector *pOpenConnector,
     NVConnectorEvoPtr pConnectorEvo)
 {
     pOpenConnector->nvKmsApiHandle =
-        nvEvoCreateApiHandle(&pOpenDisp->connectorHandles, pOpenConnector);
+        nvEvoCreateApiHandle(&pOpenDev->connectorHandles, pOpenConnector);
 
     if (pOpenConnector->nvKmsApiHandle == 0) {
         goto fail;
@@ -660,7 +610,7 @@ static NvBool InitPerOpenConnector(
     return TRUE;
 
 fail:
-    ClearPerOpenConnector(pOpenDisp, pOpenConnector);
+    ClearPerOpenConnector(pOpenDev, pOpenConnector);
     return FALSE;
 }
 
@@ -676,34 +626,6 @@ static void ClearPerOpenDisp(
     struct NvKmsPerOpenDev *pOpenDev,
     struct NvKmsPerOpenDisp *pOpenDisp)
 {
-    struct NvKmsPerOpenConnector *pOpenConnector;
-    NvKmsGenericHandle connector;
-
-    NVVBlankCallbackPtr pCallbackData;
-    NvKmsGenericHandle callback;
-
-    FreePerOpenFrameLock(pOpen, pOpenDisp);
-
-    FOR_ALL_POINTERS_IN_EVO_API_HANDLES(&pOpenDisp->connectorHandles,
-                                        pOpenConnector, connector) {
-        ClearPerOpenConnector(pOpenDisp, pOpenConnector);
-    }
-
-    /* Destroy the API handle structures. */
-    nvEvoDestroyApiHandles(&pOpenDisp->connectorHandles);
-
-    for (NvU32 i = 0; i < NVKMS_MAX_HEADS_PER_DISP; i++) {
-        nvEvoDestroyApiHandles(&pOpenDisp->vblankSyncObjectHandles[i]);
-
-        FOR_ALL_POINTERS_IN_EVO_API_HANDLES(&pOpenDisp->vblankCallbackHandles[i],
-                                            pCallbackData, callback) {
-            nvRemoveUnicastEvent(pCallbackData->pUserData);
-        }
-        nvEvoDestroyApiHandles(&pOpenDisp->vblankCallbackHandles[i]);
-    }
-
-    nvEvoDestroyApiHandles(&pOpenDisp->vblankSemControlHandles);
-
     nvEvoDestroyApiHandle(&pOpenDev->dispHandles, pOpenDisp->nvKmsApiHandle);
 
     nvkms_memset(pOpenDisp, 0, sizeof(*pOpenDisp));
@@ -727,9 +649,6 @@ static NvBool InitPerOpenDisp(
     struct NvKmsPerOpenDisp *pOpenDisp,
     NVDispEvoPtr pDispEvo)
 {
-    NVConnectorEvoPtr pConnectorEvo;
-    NvU32 connector;
-
     pOpenDisp->nvKmsApiHandle =
         nvEvoCreateApiHandle(&pOpenDev->dispHandles, pOpenDisp);
 
@@ -738,58 +657,6 @@ static NvBool InitPerOpenDisp(
     }
 
     pOpenDisp->pDispEvo = pDispEvo;
-
-    if (nvListCount(&pDispEvo->connectorList) >=
-        ARRAY_LEN(pOpenDisp->connector)) {
-        nvAssert(!"More connectors on this disp than NVKMS can handle.");
-        goto fail;
-    }
-
-    if (!nvEvoInitApiHandles(&pOpenDisp->connectorHandles,
-                             ARRAY_LEN(pOpenDisp->connector))) {
-        goto fail;
-    }
-
-    connector = 0;
-    FOR_ALL_EVO_CONNECTORS(pConnectorEvo, pDispEvo) {
-        if (!InitPerOpenConnector(pOpenDisp, &pOpenDisp->connector[connector],
-                                  pConnectorEvo)) {
-            goto fail;
-        }
-        connector++;
-    }
-
-    /* Initialize the vblankSyncObjectHandles for each head. */
-    for (NvU32 i = 0; i < NVKMS_MAX_HEADS_PER_DISP; i++) {
-        if (!nvEvoInitApiHandles(&pOpenDisp->vblankSyncObjectHandles[i],
-                                 NVKMS_MAX_VBLANK_SYNC_OBJECTS_PER_HEAD)) {
-            goto fail;
-        }
-    }
-
-    /* Initialize the vblankCallbackHandles for each head.
-     *
-     * The initial value of VBLANK_SYNC_OBJECTS_PER_HEAD doesn't really apply
-     * here, but we need something. */
-    for (NvU32 i = 0; i < NVKMS_MAX_HEADS_PER_DISP; i++) {
-        if (!nvEvoInitApiHandles(&pOpenDisp->vblankCallbackHandles[i],
-                                 NVKMS_MAX_VBLANK_SYNC_OBJECTS_PER_HEAD)) {
-            goto fail;
-        }
-    }
-
-    /* Initialize the vblankSemControlHandles.
-     *
-     * The initial value of VBLANK_SYNC_OBJECTS_PER_HEAD doesn't really apply
-     * here, but we need something. */
-    if (!nvEvoInitApiHandles(&pOpenDisp->vblankSemControlHandles,
-                             NVKMS_MAX_VBLANK_SYNC_OBJECTS_PER_HEAD)) {
-        goto fail;
-    }
-
-    if (!AllocPerOpenFrameLock(pOpen, pOpenDisp)) {
-        goto fail;
-    }
 
     return TRUE;
 
@@ -829,62 +696,50 @@ static NvBool ValidateNvKmsPermissions(
     enum NvKmsClientType clientType)
 {
     if (pPermissions->type == NV_KMS_PERMISSIONS_TYPE_FLIPPING) {
-        NvU32 d, h;
+        NvU32 h;
 
-        for (d = 0; d < ARRAY_LEN(pPermissions->flip.disp); d++) {
-            for (h = 0; h < ARRAY_LEN(pPermissions->flip.disp[d].head); h++) {
+        for (h = 0; h < ARRAY_LEN(pPermissions->flip.head); h++) {
 
-                NvU8 layerMask = pPermissions->flip.disp[d].head[h].layerMask;
+            NvU8 layerMask = pPermissions->flip.head[h].layerMask;
 
-                if (layerMask == 0) {
-                    continue;
-                }
+            if (layerMask == 0) {
+                continue;
+            }
 
-                if (nvHasBitAboveMax(layerMask, pDevEvo->apiHead[h].numLayers)) {
-                    return FALSE;
-                }
+            if (nvHasBitAboveMax(layerMask, pDevEvo->apiHead[h].numLayers)) {
+                return FALSE;
+            }
 
-                /*
-                 * If the above blocks didn't 'continue', then there
-                 * are permissions specified for this disp+head.  Is
-                 * the specified disp+head in range for the current
-                 * configuration?
-                 */
-                if (d >= pDevEvo->nDispEvo) {
-                    return FALSE;
-                }
-
-                if (h >= pDevEvo->numApiHeads) {
-                    return FALSE;
-                }
+            /*
+             * If the above blocks didn't 'continue', then there
+             * are permissions specified for this head.  Is
+             * the specified head in range for the current
+             * configuration?
+             */
+            if (h >= pDevEvo->numApiHeads) {
+                return FALSE;
             }
         }
     } else if (pPermissions->type == NV_KMS_PERMISSIONS_TYPE_MODESET) {
-        NvU32 d, h;
+        NvU32 h;
 
-        for (d = 0; d < ARRAY_LEN(pPermissions->flip.disp); d++) {
-            for (h = 0; h < ARRAY_LEN(pPermissions->flip.disp[d].head); h++) {
+        for (h = 0; h < ARRAY_LEN(pPermissions->modeset.head); h++) {
 
-                NVDpyIdList dpyIdList =
-                    pPermissions->modeset.disp[d].head[h].dpyIdList;
+            NVDpyIdList dpyIdList =
+                pPermissions->modeset.head[h].dpyIdList;
 
-                if (nvDpyIdListIsEmpty(dpyIdList)) {
-                    continue;
-                }
+            if (nvDpyIdListIsEmpty(dpyIdList)) {
+                continue;
+            }
 
-                /*
-                 * If the above blocks didn't 'continue', then there
-                 * are permissions specified for this disp+head.  Is
-                 * the specified disp+head in range for the current
-                 * configuration?
-                 */
-                if (d >= pDevEvo->nDispEvo) {
-                    return FALSE;
-                }
-
-                if (h >= pDevEvo->numApiHeads) {
-                    return FALSE;
-                }
+            /*
+             * If the above blocks didn't 'continue', then there
+             * are permissions specified for this head.  Is
+             * the specified head in range for the current
+             * configuration?
+             */
+            if (h >= pDevEvo->numApiHeads) {
+                return FALSE;
             }
         }
     } else if (pPermissions->type == NV_KMS_PERMISSIONS_TYPE_SUB_OWNER) {
@@ -909,15 +764,13 @@ static void AssignFullNvKmsFlipPermissions(
     const NVDevEvoRec *pDevEvo,
     struct NvKmsFlipPermissions *pPermissions)
 {
-    NvU32 dispIndex, apiHead;
+    NvU32 apiHead;
 
     nvkms_memset(pPermissions, 0, sizeof(*pPermissions));
 
-    for (dispIndex = 0; dispIndex < pDevEvo->nDispEvo; dispIndex++) {
-        for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
-            pPermissions->disp[dispIndex].head[apiHead].layerMask =
-                NVBIT(pDevEvo->apiHead[apiHead].numLayers) - 1;
-        }
+    for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
+        pPermissions->head[apiHead].layerMask =
+            NVBIT(pDevEvo->apiHead[apiHead].numLayers) - 1;
     }
 }
 
@@ -925,15 +778,12 @@ static void AssignFullNvKmsModesetPermissions(
     const NVDevEvoRec *pDevEvo,
     struct NvKmsModesetPermissions *pPermissions)
 {
-    NvU32 dispIndex, apiHead;
+    NvU32 apiHead;
 
     nvkms_memset(pPermissions, 0, sizeof(*pPermissions));
 
-    for (dispIndex = 0; dispIndex < pDevEvo->nDispEvo; dispIndex++) {
-        for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
-            pPermissions->disp[dispIndex].head[apiHead].dpyIdList =
-                nvAllDpyIdList();
-        }
+    for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
+        pPermissions->head[apiHead].dpyIdList = nvAllDpyIdList();
     }
 }
 
@@ -974,7 +824,7 @@ static NvBool GrabModesetOwnership(struct NvKmsPerOpenDev *pOpenDev)
     }
 
     pDevEvo->modesetOwner = pOpenDev;
-    pDevEvo->modesetOwnerChanged = TRUE;
+    pDevEvo->modesetOwnerOrSubOwnerChanged = TRUE;
 
     AssignFullNvKmsPermissions(pOpenDev);
     return TRUE;
@@ -987,21 +837,17 @@ static NvBool GrabModesetOwnership(struct NvKmsPerOpenDev *pOpenDev)
 static NvBool RemoveFlipPermissions(struct NvKmsFlipPermissions *pFlip,
                                     const struct NvKmsFlipPermissions *pRemoveFlip)
 {
-    NvU32 d, h, dLen, hLen;
+    NvU32 h, hLen;
     NvBool remainingPermissions = FALSE;
 
-    dLen = ARRAY_LEN(pFlip->disp);
-    for (d = 0; d < dLen; d++) {
-        hLen = ARRAY_LEN(pFlip->disp[d].head);
-        for (h = 0; h < hLen; h++) {
+    hLen = ARRAY_LEN(pFlip->head);
+    for (h = 0; h < hLen; h++) {
 
-            if (pRemoveFlip) {
-                pFlip->disp[d].head[h].layerMask &=
-                    ~pRemoveFlip->disp[d].head[h].layerMask;
-            }
-
-            remainingPermissions |= (pFlip->disp[d].head[h].layerMask != 0);
+        if (pRemoveFlip) {
+            pFlip->head[h].layerMask &= ~pRemoveFlip->head[h].layerMask;
         }
+
+        remainingPermissions |= (pFlip->head[h].layerMask != 0);
     }
 
     return remainingPermissions;
@@ -1014,23 +860,20 @@ static NvBool RemoveFlipPermissions(struct NvKmsFlipPermissions *pFlip,
 static NvBool RemoveModesetPermissions(struct NvKmsModesetPermissions *pModeset,
                                        const struct NvKmsModesetPermissions *pRemoveModeset)
 {
-    NvU32 d, h, dLen, hLen;
+    NvU32 h, hLen;
     NvBool remainingPermissions = FALSE;
 
-    dLen = ARRAY_LEN(pModeset->disp);
-    for (d = 0; d < dLen; d++) {
-        hLen = ARRAY_LEN(pModeset->disp[d].head);
-        for (h = 0; h < hLen; h++) {
+    hLen = ARRAY_LEN(pModeset->head);
+    for (h = 0; h < hLen; h++) {
 
-            if (pRemoveModeset) {
-                pModeset->disp[d].head[h].dpyIdList = nvDpyIdListMinusDpyIdList(
-                    pModeset->disp[d].head[h].dpyIdList,
-                    pRemoveModeset->disp[d].head[h].dpyIdList);
-            }
-
-            remainingPermissions |=
-                !nvDpyIdListIsEmpty(pModeset->disp[d].head[h].dpyIdList);
+        if (pRemoveModeset) {
+            pModeset->head[h].dpyIdList = nvDpyIdListMinusDpyIdList(
+                pModeset->head[h].dpyIdList,
+                pRemoveModeset->head[h].dpyIdList);
         }
+
+        remainingPermissions |=
+            !nvDpyIdListIsEmpty(pModeset->head[h].dpyIdList);
     }
 
     return remainingPermissions;
@@ -1080,6 +923,7 @@ static void RevokePermissionsInternal(
                 (typeBitmask & NVBIT(NV_KMS_PERMISSIONS_TYPE_SUB_OWNER))) {
                 FreeSwapGroups(pOpenDev);
                 pDevEvo->modesetSubOwner = NULL;
+                pDevEvo->modesetOwnerOrSubOwnerChanged = TRUE;
             }
 
             /*
@@ -1107,8 +951,8 @@ static void RestoreConsole(NVDevEvoPtr pDevEvo)
 {
     // Try to issue a modeset and flip to the framebuffer console surface.
     const NvBool bFail = nvkms_test_fail_alloc_core_channel(
-                     FAIL_ALLOC_CORE_CHANNEL_RESTORE_CONSOLE);
-    
+                     NVKMS_FAIL_ALLOC_CORE_CHANNEL_RESTORE_CONSOLE);
+
     if (bFail || !nvEvoRestoreConsole(pDevEvo, TRUE /* allowMST */)) {
         // If that didn't work, free the core channel to trigger RM's console
         // restore code.
@@ -1148,7 +992,7 @@ static NvBool ReleaseModesetOwnership(struct NvKmsPerOpenDev *pOpenDev)
     FreeSwapGroups(pOpenDev);
 
     pDevEvo->modesetOwner = NULL;
-    pDevEvo->modesetOwnerChanged = TRUE;
+    pDevEvo->modesetOwnerOrSubOwnerChanged = TRUE;
     pDevEvo->handleConsoleHotplugs = TRUE;
 
     RestoreConsole(pDevEvo);
@@ -1169,8 +1013,14 @@ static NvBool ReleaseModesetOwnership(struct NvKmsPerOpenDev *pOpenDev)
 void nvFreePerOpenDev(struct NvKmsPerOpen *pOpen,
                       struct NvKmsPerOpenDev *pOpenDev)
 {
+    struct NvKmsPerOpenConnector *pOpenConnector;
+    NvKmsGenericHandle connector;
+
     struct NvKmsPerOpenDisp *pOpenDisp;
     NvKmsGenericHandle disp;
+
+    NVVBlankCallbackPtr pCallbackData;
+    NvKmsGenericHandle callback;
 
     nvAssert(pOpen->type == NvKmsPerOpenTypeIoctl);
 
@@ -1178,12 +1028,47 @@ void nvFreePerOpenDev(struct NvKmsPerOpen *pOpen,
         return;
     }
 
+    if (pOpenDev->openedGpuId != NV0000_CTRL_GPU_INVALID_ID) {
+        nvkms_close_gpu(pOpenDev->openedGpuId, NV_FALSE /* reset_aware */);
+    }
+
     nvEvoDestroyApiHandles(&pOpenDev->surfaceHandles);
+
+    FreePerOpenFrameLock(pOpen, pOpenDev);
+
+    for (NvU32 i = 0; i < NVKMS_MAX_HEADS_PER_DISP; i++) {
+        NVRgInterruptCallbackRec *pCallback;
+
+        nvEvoDestroyApiHandles(&pOpenDev->vblankSyncObjectHandles[i]);
+
+        FOR_ALL_POINTERS_IN_EVO_API_HANDLES(&pOpenDev->vblankCallbackHandles[i],
+                                            pCallbackData, callback) {
+            nvRemoveUnicastEvent(pCallbackData->pUserData);
+        }
+        nvEvoDestroyApiHandles(&pOpenDev->vblankCallbackHandles[i]);
+
+        FOR_ALL_POINTERS_IN_EVO_API_HANDLES(&pOpenDev->vblankIntrCallbackHandles[i],
+                                            pCallback, callback) {
+            nvApiHeadUnregisterRgInterruptCallback(pOpenDev->pDevEvo->pDispEvo[0],
+                                                   pCallback);
+        }
+        nvEvoDestroyApiHandles(&pOpenDev->vblankIntrCallbackHandles[i]);
+    }
+
+    nvEvoDestroyApiHandles(&pOpenDev->vblankSemControlHandles);
 
     FOR_ALL_POINTERS_IN_EVO_API_HANDLES(&pOpenDev->dispHandles,
                                         pOpenDisp, disp) {
         ClearPerOpenDisp(pOpen, pOpenDev, pOpenDisp);
     }
+
+    FOR_ALL_POINTERS_IN_EVO_API_HANDLES(&pOpenDev->connectorHandles,
+                                        pOpenConnector, connector) {
+        ClearPerOpenConnector(pOpenDev, pOpenConnector);
+    }
+
+    /* Destroy the API handle structures. */
+    nvEvoDestroyApiHandles(&pOpenDev->connectorHandles);
 
     nvEvoDestroyApiHandles(&pOpenDev->dispHandles);
 
@@ -1214,8 +1099,9 @@ struct NvKmsPerOpenDev *nvAllocPerOpenDev(struct NvKmsPerOpen *pOpen,
                                           NVDevEvoPtr pDevEvo, NvBool isPrivileged)
 {
     struct NvKmsPerOpenDev *pOpenDev = nvCalloc(1, sizeof(*pOpenDev));
-    NVDispEvoPtr pDispEvo;
-    NvU32 disp;
+    NVConnectorEvoPtr pConnectorEvo;
+    NvU32 connector;
+    NVDispEvoPtr pDispEvo = pDevEvo->pDispEvo[0];
 
     nvAssert(pOpen->type == NvKmsPerOpenTypeIoctl);
 
@@ -1223,6 +1109,7 @@ struct NvKmsPerOpenDev *nvAllocPerOpenDev(struct NvKmsPerOpen *pOpen,
         goto fail;
     }
 
+    pOpenDev->openedGpuId = NV0000_CTRL_GPU_INVALID_ID;
     pOpenDev->nvKmsApiHandle =
         nvEvoCreateApiHandle(&pOpen->ioctl.devHandles, pOpenDev);
 
@@ -1242,10 +1129,65 @@ struct NvKmsPerOpenDev *nvAllocPerOpenDev(struct NvKmsPerOpen *pOpen,
         goto fail;
     }
 
-    FOR_ALL_EVO_DISPLAYS(pDispEvo, disp, pDevEvo) {
-        if (!InitPerOpenDisp(pOpen, pOpenDev, &pOpenDev->disp[disp], pDispEvo)) {
+    if (nvListCount(&pDispEvo->connectorList) >=
+        ARRAY_LEN(pOpenDev->connector)) {
+        nvAssert(!"More connectors on this device than NVKMS can handle.");
+        goto fail;
+    }
+
+    if (!nvEvoInitApiHandles(&pOpenDev->connectorHandles,
+                             ARRAY_LEN(pOpenDev->connector))) {
+        goto fail;
+    }
+
+    connector = 0;
+    FOR_ALL_EVO_CONNECTORS(pConnectorEvo, pDispEvo) {
+        if (!InitPerOpenConnector(pOpenDev, &pOpenDev->connector[connector],
+                                  pConnectorEvo)) {
             goto fail;
         }
+        connector++;
+    }
+
+    /* Initialize the vblankSyncObjectHandles for each head. */
+    for (NvU32 i = 0; i < NVKMS_MAX_HEADS_PER_DISP; i++) {
+        if (!nvEvoInitApiHandles(&pOpenDev->vblankSyncObjectHandles[i],
+                                 NVKMS_MAX_VBLANK_SYNC_OBJECTS_PER_HEAD)) {
+            goto fail;
+        }
+    }
+
+    /* Initialize the vblankCallbackHandles for each head.
+     *
+     * The initial value of VBLANK_SYNC_OBJECTS_PER_HEAD doesn't really apply
+     * here, but we need something. */
+    for (NvU32 i = 0; i < NVKMS_MAX_HEADS_PER_DISP; i++) {
+        if (!nvEvoInitApiHandles(&pOpenDev->vblankCallbackHandles[i],
+                                 NVKMS_MAX_VBLANK_SYNC_OBJECTS_PER_HEAD)) {
+            goto fail;
+        }
+
+        if (!nvEvoInitApiHandles(&pOpenDev->vblankIntrCallbackHandles[i],
+                                 NVKMS_MAX_VBLANK_SYNC_OBJECTS_PER_HEAD)) {
+            goto fail;
+        }
+    }
+
+    /* Initialize the vblankSemControlHandles.
+     *
+     * The initial value of VBLANK_SYNC_OBJECTS_PER_HEAD doesn't really apply
+     * here, but we need something. */
+    if (!nvEvoInitApiHandles(&pOpenDev->vblankSemControlHandles,
+                             NVKMS_MAX_VBLANK_SYNC_OBJECTS_PER_HEAD)) {
+        goto fail;
+    }
+
+    if (!AllocPerOpenFrameLock(pOpen, pOpenDev)) {
+        goto fail;
+    }
+
+    if (!InitPerOpenDisp(pOpen, pOpenDev, &pOpenDev->disp[0], pDispEvo)) {
+        goto fail;
     }
 
     if (!nvEvoInitApiHandles(&pOpenDev->surfaceHandles, 32)) {
@@ -1263,6 +1205,18 @@ struct NvKmsPerOpenDev *nvAllocPerOpenDev(struct NvKmsPerOpen *pOpen,
 
     if (!nvEvoInitApiHandles(&pOpenDev->swapGroupHandles, 4)) {
         goto fail;
+    }
+
+    if (pOpen->clientType != NVKMS_CLIENT_KERNEL_SPACE) {
+        /*
+         * Increment the RM refcount on the GPU. The pDevEvo already holds a
+         * reference, but this one is needed to tell Resman that the GPU is in
+         * use by a non-reset-aware client.
+         */
+        if (!nvkms_open_gpu(pDevEvo->openedGpuIds[0], NV_FALSE /* reset_aware */)) {
+            goto fail;
+        }
+        pOpenDev->openedGpuId = pDevEvo->openedGpuIds[0];
     }
 
     return pOpenDev;
@@ -1392,11 +1346,6 @@ static NvBool AllocDevice(struct NvKmsPerOpen *pOpen,
             return FALSE;
         }
     } else {
-        if (!pParams->request.tryInferSliMosaicFromExistingDevice &&
-            (pDevEvo->sli.mosaic != pParams->request.sliMosaic)) {
-            pParams->reply.status = NVKMS_ALLOC_DEVICE_STATUS_BAD_REQUEST;
-            return FALSE;
-        }
         pDevEvo->allocRefCnt++;
     }
 
@@ -1415,10 +1364,18 @@ static NvBool AllocDevice(struct NvKmsPerOpen *pOpen,
     }
 
     pParams->reply.deviceHandle = pOpenDev->nvKmsApiHandle;
-    pParams->reply.subDeviceMask =
-        NV_TWO_N_MINUS_ONE(pDevEvo->numSubDevices);
     pParams->reply.numHeads = pDevEvo->numApiHeads;
     pParams->reply.numDisps = pDevEvo->nDispEvo;
+
+    /*
+     * SoC products whose display is driven by the dGPU-style display class
+     * and needs the resume connector re-probe workaround (bug 6422321;
+     * removal tracked by bug 6556017).  NVCC70_DISPLAY-based products may
+     * need to be added here later.  The reply is zero-initialized above, so
+     * the field is false on builds without this display class.
+     */
+    pParams->reply.isSocDgpuDisplayNeedingWar =
+        (pDevEvo->dispClass == NVCB70_DISPLAY);
 
     ct_assert(ARRAY_LEN(pParams->reply.dispHandles) ==
               ARRAY_LEN(pOpenDev->disp));
@@ -1426,8 +1383,6 @@ static NvBool AllocDevice(struct NvKmsPerOpen *pOpen,
     for (disp = 0; disp < ARRAY_LEN(pParams->reply.dispHandles); disp++) {
         pParams->reply.dispHandles[disp] = pOpenDev->disp[disp].nvKmsApiHandle;
     }
-
-    pParams->reply.inputLutAppliesToBase = pDevEvo->caps.inputLutAppliesToBase;
 
     ct_assert(ARRAY_LEN(pParams->reply.layerCaps) ==
               ARRAY_LEN(pDevEvo->caps.layerCaps));
@@ -1444,17 +1399,12 @@ static NvBool AllocDevice(struct NvKmsPerOpen *pOpen,
     pParams->reply.olutCaps = pDevEvo->caps.olut;
 
     pParams->reply.surfaceAlignment  = NV_EVO_SURFACE_ALIGNMENT;
-    pParams->reply.requiresVrrSemaphores = !pDevEvo->hal->caps.supportsDisplayRate;
-
-    pParams->reply.nIsoSurfacesInVidmemOnly =
-        !!NV5070_CTRL_SYSTEM_GET_CAP(pDevEvo->capsBits,
-            NV5070_CTRL_SYSTEM_CAPS_BUG_644815_DNISO_VIDMEM_ONLY);
 
     pParams->reply.requiresAllAllocationsInSysmem =
         pDevEvo->requiresAllAllocationsInSysmem;
     pParams->reply.supportsHeadSurface = pDevEvo->isHeadSurfaceSupported;
 
-    pParams->reply.validNIsoFormatMask = pDevEvo->caps.validNIsoFormatMask;
+    pParams->reply.validNIsoFormatMask = (1 << NVKMS_NISO_FORMAT_FOUR_WORD_NVDISPLAY);
 
     pParams->reply.maxWidthInBytes   = pDevEvo->caps.maxWidthInBytes;
     pParams->reply.maxWidthInPixels  = pDevEvo->caps.maxWidthInPixels;
@@ -1485,13 +1435,17 @@ static NvBool AllocDevice(struct NvKmsPerOpen *pOpen,
     pParams->reply.supportsVblankSyncObjects =
         pDevEvo->hal->caps.supportsVblankSyncObjects;
 
-    pParams->reply.supportsVblankSemControl = pDevEvo->supportsVblankSemControl;
+    pParams->reply.supportsColorPassthrough =
+        pDevEvo->hal->caps.supportsColorPassthrough;
 
-    pParams->reply.supportsInputColorSpace =
-        pDevEvo->hal->caps.supportsInputColorSpace;
+    pParams->reply.supportsFlipSynchronizedInfoframes =
+        pDevEvo->supportsFlipSynchronizedInfoframes;
 
-    pParams->reply.supportsInputColorRange =
-        pDevEvo->hal->caps.supportsInputColorRange;
+    pParams->reply.supportsGenericSharedInfoFrames =
+        pDevEvo->caps.supportsGenericSharedInfoFrames;
+
+    pParams->reply.supportsVirtualRefreshRate =
+        pDevEvo->caps.supportsVirtualRefreshRate;
 
     if (pOpen->clientType == NVKMS_CLIENT_KERNEL_SPACE) {
         pParams->reply.vtFbBaseAddress = pDevEvo->vtFbInfo.baseAddress;
@@ -1531,11 +1485,14 @@ static void DisableAndCleanVblankSyncObject(NVDispEvoRec *pDispEvo,
 static void DisableRemainingVblankSyncObjects(struct NvKmsPerOpen *pOpen,
                                               struct NvKmsPerOpenDev *pOpenDev)
 {
-    struct NvKmsPerOpenDisp *pOpenDisp;
-    NvKmsGenericHandle disp;
     NVVblankSyncObjectRec *pVblankSyncObject;
     NvKmsVblankSyncObjectHandle handle;
     NvU32 apiHead = 0;
+    /*
+     * A single update state can handle changes across multiple heads, so use a
+     * single update.
+     */
+    NVEvoUpdateState updateState = { };
 
     nvAssert(pOpen->type == NvKmsPerOpenTypeIoctl);
 
@@ -1543,42 +1500,34 @@ static void DisableRemainingVblankSyncObjects(struct NvKmsPerOpen *pOpen,
         return;
     }
 
-    /* For each pOpenDisp: */
-    FOR_ALL_POINTERS_IN_EVO_API_HANDLES(&pOpenDev->dispHandles,
-                                        pOpenDisp, disp) {
+    NVDevEvoPtr pDevEvo = pOpenDev->pDevEvo;
+    NVDispEvoPtr pDispEvo = pDevEvo->pDispEvo[0];
+
+    /* For each head: */
+    for (apiHead = 0; apiHead < ARRAY_LEN(pOpenDev->vblankSyncObjectHandles); apiHead++) {
+        NVEvoApiHandlesRec *pHandles =
+            &pOpenDev->vblankSyncObjectHandles[apiHead];
+
+        /* For each still-active vblank sync object: */
+        FOR_ALL_POINTERS_IN_EVO_API_HANDLES(pHandles,
+                                            pVblankSyncObject, handle) {
+            DisableAndCleanVblankSyncObject(pDispEvo, apiHead,
+                                            pVblankSyncObject,
+                                            &updateState);
+            /* Remove the handle from the map. */
+            nvEvoDestroyApiHandle(pHandles, handle);
+        }
+    }
+
+    if (!nvIsUpdateStateEmpty(pDevEvo, &updateState)) {
         /*
-         * A single update state can handle changes across multiple heads on a
-         * given Disp.
+         * Instruct hardware to execute the staged commands from the
+         * ConfigureVblankSyncObject() calls (inherent in
+         * DisableAndCleanVblankSyncObject()) above. This will set up
+         * and wait for a notification that the hardware execution
+         * has completed.
          */
-        NVEvoUpdateState updateState = { };
-
-        /* For each head: */
-        for (apiHead = 0; apiHead < ARRAY_LEN(pOpenDisp->vblankSyncObjectHandles); apiHead++) {
-            NVEvoApiHandlesRec *pHandles =
-                &pOpenDisp->vblankSyncObjectHandles[apiHead];
-
-            /* For each still-active vblank sync object: */
-            FOR_ALL_POINTERS_IN_EVO_API_HANDLES(pHandles,
-                                                pVblankSyncObject, handle) {
-                DisableAndCleanVblankSyncObject(pOpenDisp->pDispEvo, apiHead,
-                                                pVblankSyncObject,
-                                                &updateState);
-                /* Remove the handle from the map. */
-                nvEvoDestroyApiHandle(pHandles, handle);
-            }
-        }
-
-        if (!nvIsUpdateStateEmpty(pOpenDisp->pDispEvo->pDevEvo, &updateState)) {
-            /*
-             * Instruct hardware to execute the staged commands from the
-             * ConfigureVblankSyncObject() calls (inherent in
-             * DisableAndCleanVblankSyncObject()) above. This will set up
-             * and wait for a notification that the hardware execution
-             * has completed.
-             */
-            nvEvoUpdateAndKickOff(pOpenDisp->pDispEvo, TRUE, &updateState,
-                                  TRUE);
-        }
+        nvEvoUpdateAndKickOff(pDispEvo, TRUE, &updateState, TRUE);
     }
 }
 
@@ -1586,31 +1535,20 @@ static void DisableRemainingVblankSemControls(
     struct NvKmsPerOpen *pOpen,
     struct NvKmsPerOpenDev *pOpenDev)
 {
-    struct NvKmsPerOpenDisp *pOpenDisp;
-    NvKmsGenericHandle dispHandle;
     NVDevEvoPtr pDevEvo = pOpenDev->pDevEvo;
+    NVVblankSemControl *pVblankSemControl;
+    NvKmsGenericHandle vblankSemControlHandle;
 
     nvAssert(pOpen->type == NvKmsPerOpenTypeIoctl);
 
-    FOR_ALL_POINTERS_IN_EVO_API_HANDLES(&pOpenDev->dispHandles,
-                                        pOpenDisp,
-                                        dispHandle) {
+    FOR_ALL_POINTERS_IN_EVO_API_HANDLES(&pOpenDev->vblankSemControlHandles,
+                                        pVblankSemControl,
+                                        vblankSemControlHandle) {
 
-        NVVblankSemControl *pVblankSemControl;
-        NvKmsGenericHandle vblankSemControlHandle;
+        nvEvoDisableVblankSemControl(pDevEvo, pVblankSemControl);
 
-        FOR_ALL_POINTERS_IN_EVO_API_HANDLES(&pOpenDisp->vblankSemControlHandles,
-                                            pVblankSemControl,
-                                            vblankSemControlHandle) {
-            NvBool ret =
-                nvEvoDisableVblankSemControl(pDevEvo, pVblankSemControl);
-
-            if (!ret) {
-                nvAssert(!"implicit disable of vblank sem control failed.");
-            }
-            nvEvoDestroyApiHandle(&pOpenDisp->vblankSemControlHandles,
-                                  vblankSemControlHandle);
-        }
+        nvEvoDestroyApiHandle(&pOpenDev->vblankSemControlHandles,
+                              vblankSemControlHandle);
     }
 }
 
@@ -1642,6 +1580,7 @@ static void FreeDeviceReference(struct NvKmsPerOpen *pOpen,
         // If this pOpenDev is the modeset sub-owner, implicitly release it.
         if (pOpenDev->pDevEvo->modesetSubOwner == pOpenDev) {
             pOpenDev->pDevEvo->modesetSubOwner = NULL;
+            pOpenDev->pDevEvo->modesetOwnerOrSubOwnerChanged = TRUE;
         }
     }
 
@@ -1677,21 +1616,19 @@ static NvBool QueryDisp(struct NvKmsPerOpen *pOpen,
                         void *pParamsVoid)
 {
     struct NvKmsQueryDispParams *pParams = pParamsVoid;
-    struct NvKmsPerOpenDisp *pOpenDisp;
     const NVEvoSubDeviceRec *pSubDevice;
-    NVDispEvoPtr pDispEvo;
     NvU32 connector;
 
-    pOpenDisp = GetPerOpenDisp(pOpen,
-                               pParams->request.deviceHandle,
-                               pParams->request.dispHandle);
-    if (pOpenDisp == NULL) {
+    struct NvKmsPerOpenDev *pOpenDev =
+        GetPerOpenDev(pOpen, pParams->request.deviceHandle);
+    if (pOpenDev == NULL) {
         return FALSE;
     }
 
     nvkms_memset(&pParams->reply, 0, sizeof(pParams->reply));
 
-    pDispEvo = pOpenDisp->pDispEvo;
+    NVDevEvoPtr pDevEvo = pOpenDev->pDevEvo;
+    NVDispEvoPtr pDispEvo = pDevEvo->pDispEvo[0];
 
     // Don't include dynamic displays in validDpys.  The data returned here is
     // supposed to be static for the lifetime of the pDispEvo.
@@ -1700,19 +1637,19 @@ static NvBool QueryDisp(struct NvKmsPerOpen *pOpen,
                                   pDispEvo->dynamicDpyIds);
     pParams->reply.bootDpys        = pDispEvo->bootDisplays;
     pParams->reply.muxDpys         = pDispEvo->muxDisplays;
-    pParams->reply.frameLockHandle = pOpenDisp->frameLockHandle;
+    pParams->reply.frameLockHandle = pOpenDev->frameLockHandle;
     pParams->reply.numConnectors   = nvListCount(&pDispEvo->connectorList);
 
     ct_assert(ARRAY_LEN(pParams->reply.connectorHandles) ==
-              ARRAY_LEN(pOpenDisp->connector));
+              ARRAY_LEN(pOpenDev->connector));
 
     for (connector = 0; connector < ARRAY_LEN(pParams->reply.connectorHandles);
          connector++) {
         pParams->reply.connectorHandles[connector] =
-            pOpenDisp->connector[connector].nvKmsApiHandle;
+            pOpenDev->connector[connector].nvKmsApiHandle;
     }
 
-    pSubDevice = pDispEvo->pDevEvo->pSubDevices[pDispEvo->displayOwner];
+    pSubDevice = pDevEvo->pSubDevices[pDispEvo->displayOwner];
     if (pSubDevice != NULL) {
         ct_assert(sizeof(pParams->reply.gpuString) >=
                   sizeof(pSubDevice->gpuString));
@@ -1737,7 +1674,6 @@ static NvBool QueryConnectorStaticData(struct NvKmsPerOpen *pOpen,
 
     pOpenConnector = GetPerOpenConnector(pOpen,
                                          pParams->request.deviceHandle,
-                                         pParams->request.dispHandle,
                                          pParams->request.connectorHandle);
     if (pOpenConnector == NULL) {
         return FALSE;
@@ -1783,7 +1719,6 @@ static NvBool QueryConnectorDynamicData(struct NvKmsPerOpen *pOpen,
 
     pOpenConnector = GetPerOpenConnector(pOpen,
                                          pParams->request.deviceHandle,
-                                         pParams->request.dispHandle,
                                          pParams->request.connectorHandle);
     if (pOpenConnector == NULL) {
         return FALSE;
@@ -1826,7 +1761,6 @@ static NvBool QueryDpyStaticData(struct NvKmsPerOpen *pOpen,
 
     pDpyEvo = GetPerOpenDpy(pOpen,
                             pParams->request.deviceHandle,
-                            pParams->request.dispHandle,
                             pParams->request.dpyId);
     if (pDpyEvo == NULL) {
         return FALSE;
@@ -1837,7 +1771,6 @@ static NvBool QueryDpyStaticData(struct NvKmsPerOpen *pOpen,
     pParams->reply.connectorHandle =
         ConnectorEvoToConnectorHandle(pOpen,
                                       pParams->request.deviceHandle,
-                                      pParams->request.dispHandle,
                                       pDpyEvo->pConnectorEvo);
     /*
      * All pConnectorEvos should have corresponding pOpenConnectors,
@@ -1857,6 +1790,7 @@ static NvBool QueryDpyStaticData(struct NvKmsPerOpen *pOpen,
     pParams->reply.mobileInternal = pDpyEvo->internal;
     pParams->reply.isDpMST = nvDpyEvoIsDPMST(pDpyEvo);
     pParams->reply.headMask = nvDpyGetPossibleApiHeadsMask(pDpyEvo);
+    pParams->reply.isHDRCapable = nvDpyIsHDRCapable(pDpyEvo);
 
     return TRUE;
 }
@@ -1874,7 +1808,6 @@ static NvBool QueryDpyDynamicData(struct NvKmsPerOpen *pOpen,
 
     pDpyEvo = GetPerOpenDpy(pOpen,
                             pParams->request.deviceHandle,
-                            pParams->request.dispHandle,
                             pParams->request.dpyId);
     if (pDpyEvo == NULL) {
         return FALSE;
@@ -2004,7 +1937,6 @@ static NvBool ValidateModeIndex(struct NvKmsPerOpen *pOpen,
 
     pDpyEvo = GetPerOpenDpy(pOpen,
                             pParams->request.deviceHandle,
-                            pParams->request.dispHandle,
                             pParams->request.dpyId);
     if (pDpyEvo == NULL) {
         return FALSE;
@@ -2058,7 +1990,6 @@ static NvBool ValidateMode(struct NvKmsPerOpen *pOpen,
 
     pDpyEvo = GetPerOpenDpy(pOpen,
                             pParams->request.deviceHandle,
-                            pParams->request.dispHandle,
                             pParams->request.dpyId);
     if (pDpyEvo == NULL) {
         return FALSE;
@@ -2243,19 +2174,14 @@ static NvBool SetCursorImage(struct NvKmsPerOpen *pOpen,
                              void *pParamsVoid)
 {
     struct NvKmsSetCursorImageParams *pParams = pParamsVoid;
-    struct NvKmsPerOpenDev *pOpenDev;
-    struct NvKmsPerOpenDisp *pOpenDisp;
-    NVDispEvoPtr pDispEvo;
 
-    if (!GetPerOpenDevAndDisp(pOpen,
-                              pParams->request.deviceHandle,
-                              pParams->request.dispHandle,
-                              &pOpenDev,
-                              &pOpenDisp)) {
+    struct NvKmsPerOpenDev *pOpenDev =
+        GetPerOpenDev(pOpen, pParams->request.deviceHandle);
+    if (pOpenDev == NULL) {
         return FALSE;
     }
 
-    pDispEvo = pOpenDisp->pDispEvo;
+    NVDispEvoPtr pDispEvo = pOpenDev->pDevEvo->pDispEvo[0];
 
     if (!nvApiHeadIsActive(pDispEvo, pParams->request.head)) {
         return FALSE;
@@ -2275,17 +2201,11 @@ static NvBool MoveCursor(struct NvKmsPerOpen *pOpen,
                          void *pParamsVoid)
 {
     struct NvKmsMoveCursorParams *pParams = pParamsVoid;
-    struct NvKmsPerOpenDisp *pOpenDisp;
-    NVDispEvoPtr pDispEvo;
 
-    pOpenDisp = GetPerOpenDisp(pOpen,
-                               pParams->request.deviceHandle,
-                               pParams->request.dispHandle);
-    if (pOpenDisp == NULL) {
+    NVDispEvoPtr pDispEvo = GetDispEvo(pOpen, pParams->request.deviceHandle);
+    if (pDispEvo == NULL) {
         return FALSE;
     }
-
-    pDispEvo = pOpenDisp->pDispEvo;
 
     if (!nvApiHeadIsActive(pDispEvo, pParams->request.head)) {
         return FALSE;
@@ -2339,28 +2259,22 @@ static NvBool SetLut(struct NvKmsPerOpen *pOpen,
                      void *pParamsVoid)
 {
     struct NvKmsSetLutParams *pParams = pParamsVoid;
-    struct NvKmsPerOpenDev *pOpenDev;
-    struct NvKmsPerOpenDisp *pOpenDisp;
-    NVDevEvoPtr pDevEvo;
-    NVDispEvoPtr pDispEvo;
     NvU8 allLayersMask;
 
-    if (!GetPerOpenDevAndDisp(pOpen,
-                              pParams->request.deviceHandle,
-                              pParams->request.dispHandle,
-                              &pOpenDev,
-                              &pOpenDisp)) {
+    struct NvKmsPerOpenDev *pOpenDev =
+        GetPerOpenDev(pOpen, pParams->request.deviceHandle);
+    if (pOpenDev == NULL) {
         return FALSE;
     }
 
-    pDevEvo = pOpenDev->pDevEvo;
-    pDispEvo = pOpenDisp->pDispEvo;
+    NVDevEvoPtr pDevEvo = pOpenDev->pDevEvo;
+    NVDispEvoPtr pDispEvo = pDevEvo->pDispEvo[0];
 
     if (!nvApiHeadIsActive(pDispEvo, pParams->request.head)) {
         return FALSE;
     }
 
-    if (!nvValidateSetLutCommonParams(pDispEvo->pDevEvo,
+    if (!nvValidateSetLutCommonParams(pDevEvo,
                                       &pParams->request.common)) {
         return FALSE;
     }
@@ -2368,7 +2282,6 @@ static NvBool SetLut(struct NvKmsPerOpen *pOpen,
     /* Changing the LUTs requires permission to alter all layers. */
     allLayersMask = NVBIT(pDevEvo->apiHead[pParams->request.head].numLayers) - 1;
     if (!nvCheckLayerPermissions(pOpenDev, pDevEvo,
-                                 pDispEvo->displayOwner,
                                  pParams->request.head,
                                  allLayersMask)) {
         return FALSE;
@@ -2377,36 +2290,6 @@ static NvBool SetLut(struct NvKmsPerOpen *pOpen,
     nvEvoSetLut(pDispEvo,
                 pParams->request.head, TRUE /* kickoff */,
                 &pParams->request.common);
-
-    return TRUE;
-}
-
-static NvBool CheckLutNotifier(struct NvKmsPerOpen *pOpen,
-                               void *pParamsVoid)
-{
-    struct NvKmsCheckLutNotifierParams *pParams = pParamsVoid;
-    struct NvKmsPerOpenDisp *pOpenDisp;
-    NVDispEvoPtr pDispEvo;
-
-    pOpenDisp = GetPerOpenDisp(pOpen,
-                               pParams->request.deviceHandle,
-                               pParams->request.dispHandle);
-    if (pOpenDisp == NULL) {
-        return FALSE;
-    }
-
-    pDispEvo = pOpenDisp->pDispEvo;
-
-    if (!nvApiHeadIsActive(pDispEvo, pParams->request.head)) {
-        return FALSE;
-    }
-
-    if (pParams->request.waitForCompletion) {
-        nvEvoWaitForLUTNotifier(pDispEvo, pParams->request.head);
-    }
-
-    pParams->reply.complete = nvEvoIsLUTNotifierComplete(pDispEvo,
-                                                         pParams->request.head);
 
     return TRUE;
 }
@@ -2646,7 +2529,7 @@ static NvBool FlipDoneUser(
 
 /*!
  * For each entry in the array pointed to by 'pFlipHead', of length
- * 'numFlipHeads', verify that the sd and head values specified are within
+ * 'numFlipHeads', verify that the head values specified are within
  * bounds and that there are no duplicates.
  */
 static NvBool ValidateFlipHeads(
@@ -2656,22 +2539,18 @@ static NvBool ValidateFlipHeads(
 {
     NvU32 i;
     ct_assert(NVKMS_MAX_HEADS_PER_DISP <= 8);
-    NvU8 apiHeadsUsed[NVKMS_MAX_SUBDEVICES] = { };
+    NvU8 apiHeadsUsed = 0;
 
     for (i = 0; i < numFlipHeads; i++) {
-        const NvU32 sd = pFlipHead[i].sd;
         const NvU32 apiHead = pFlipHead[i].head;
 
-        if (sd >= pDevEvo->numSubDevices) {
-            return FALSE;
-        }
         if (apiHead >= pDevEvo->numApiHeads) {
             return FALSE;
         }
-        if ((apiHeadsUsed[sd] & (1 << apiHead)) != 0) {
+        if ((apiHeadsUsed & (1 << apiHead)) != 0) {
             return FALSE;
         }
-        apiHeadsUsed[sd] |= (1 << apiHead);
+        apiHeadsUsed |= (1 << apiHead);
     }
 
     return TRUE;
@@ -3088,7 +2967,6 @@ static NvBool SetDpyAttribute(struct NvKmsPerOpen *pOpen,
 
     pDpyEvo = GetPerOpenDpy(pOpen,
                             pParams->request.deviceHandle,
-                            pParams->request.dispHandle,
                             pParams->request.dpyId);
     if (pDpyEvo == NULL) {
         return FALSE;
@@ -3109,7 +2987,6 @@ static NvBool GetDpyAttribute(struct NvKmsPerOpen *pOpen,
 
     pDpyEvo = GetPerOpenDpy(pOpen,
                             pParams->request.deviceHandle,
-                            pParams->request.dispHandle,
                             pParams->request.dpyId);
     if (pDpyEvo == NULL) {
         return FALSE;
@@ -3130,7 +3007,6 @@ static NvBool GetDpyAttributeValidValues(struct NvKmsPerOpen *pOpen,
 
     pDpyEvo = GetPerOpenDpy(pOpen,
                             pParams->request.deviceHandle,
-                            pParams->request.dispHandle,
                             pParams->request.dpyId);
     if (pDpyEvo == NULL) {
         return FALSE;
@@ -3147,16 +3023,13 @@ static NvBool SetDispAttribute(struct NvKmsPerOpen *pOpen,
                                void *pParamsVoid)
 {
     struct NvKmsSetDispAttributeParams *pParams = pParamsVoid;
-    struct NvKmsPerOpenDisp *pOpenDisp;
 
-    pOpenDisp = GetPerOpenDisp(pOpen,
-                               pParams->request.deviceHandle,
-                               pParams->request.dispHandle);
-    if (pOpenDisp == NULL) {
+    NVDispEvoPtr pDispEvo = GetDispEvo(pOpen, pParams->request.deviceHandle);
+    if (pDispEvo == NULL) {
         return FALSE;
     }
 
-    return nvSetDispAttributeEvo(pOpenDisp->pDispEvo, pParams);
+    return nvSetDispAttributeEvo(pDispEvo, pParams);
 }
 
 
@@ -3167,16 +3040,13 @@ static NvBool GetDispAttribute(struct NvKmsPerOpen *pOpen,
                                void *pParamsVoid)
 {
     struct NvKmsGetDispAttributeParams *pParams = pParamsVoid;
-    struct NvKmsPerOpenDisp *pOpenDisp;
 
-    pOpenDisp = GetPerOpenDisp(pOpen,
-                               pParams->request.deviceHandle,
-                               pParams->request.dispHandle);
-    if (pOpenDisp == NULL) {
+    NVDispEvoPtr pDispEvo = GetDispEvo(pOpen, pParams->request.deviceHandle);
+    if (pDispEvo == NULL) {
         return FALSE;
     }
 
-    return nvGetDispAttributeEvo(pOpenDisp->pDispEvo, pParams);
+    return nvGetDispAttributeEvo(pDispEvo, pParams);
 }
 
 
@@ -3188,16 +3058,12 @@ static NvBool GetDispAttributeValidValues(struct NvKmsPerOpen *pOpen,
 {
     struct NvKmsGetDispAttributeValidValuesParams *pParams = pParamsVoid;
 
-    struct NvKmsPerOpenDisp *pOpenDisp;
-
-    pOpenDisp = GetPerOpenDisp(pOpen,
-                               pParams->request.deviceHandle,
-                               pParams->request.dispHandle);
-    if (pOpenDisp == NULL) {
+    NVDispEvoPtr pDispEvo = GetDispEvo(pOpen, pParams->request.deviceHandle);
+    if (pDispEvo == NULL) {
         return FALSE;
     }
 
-    return nvGetDispAttributeValidValuesEvo(pOpenDisp->pDispEvo, pParams);
+    return nvGetDispAttributeValidValuesEvo(pDispEvo, pParams);
 }
 
 
@@ -3342,6 +3208,11 @@ static NvBool DeclareEventInterest(struct NvKmsPerOpen *pOpen,
     struct NvKmsDeclareEventInterestParams *pParams = pParamsVoid;
 
     nvAssert(pOpen->type == NvKmsPerOpenTypeIoctl);
+
+    if ((pOpen->clientType == NVKMS_CLIENT_USER_SPACE) &&
+        (pParams->request.interestMask & NVKMS_USER_SPACE_DISALLOWED_EVENTS_MASK)) {
+        return FALSE;
+    } 
 
     pOpen->ioctl.eventInterestMask = pParams->request.interestMask;
 
@@ -3489,29 +3360,23 @@ static NvBool AcquirePermissions(struct NvKmsPerOpen *pOpen, void *pParamsVoid)
     pPermissionsNew = &pOpenFd->grantPermissions.permissions;
 
     if (type == NV_KMS_PERMISSIONS_TYPE_FLIPPING) {
-        NvU32 d, h;
+        NvU32 h;
 
-        for (d = 0; d < ARRAY_LEN(pOpenDev->flipPermissions.disp); d++) {
-            for (h = 0; h < ARRAY_LEN(pOpenDev->flipPermissions.
-                                      disp[d].head); h++) {
-                pOpenDev->flipPermissions.disp[d].head[h].layerMask |=
-                    pPermissionsNew->flip.disp[d].head[h].layerMask;
-            }
+        for (h = 0; h < ARRAY_LEN(pOpenDev->flipPermissions.head); h++) {
+            pOpenDev->flipPermissions.head[h].layerMask |=
+                pPermissionsNew->flip.head[h].layerMask;
         }
 
         pParams->reply.permissions.flip = pOpenDev->flipPermissions;
 
     } else if (type == NV_KMS_PERMISSIONS_TYPE_MODESET) {
-        NvU32 d, h;
+        NvU32 h;
 
-        for (d = 0; d < ARRAY_LEN(pOpenDev->modesetPermissions.disp); d++) {
-            for (h = 0; h < ARRAY_LEN(pOpenDev->modesetPermissions.
-                                      disp[d].head); h++) {
-                pOpenDev->modesetPermissions.disp[d].head[h].dpyIdList =
-                    nvAddDpyIdListToDpyIdList(
-                        pOpenDev->modesetPermissions.disp[d].head[h].dpyIdList,
-                        pPermissionsNew->modeset.disp[d].head[h].dpyIdList);
-            }
+        for (h = 0; h < ARRAY_LEN(pOpenDev->modesetPermissions.head); h++) {
+            pOpenDev->modesetPermissions.head[h].dpyIdList =
+                nvAddDpyIdListToDpyIdList(
+                    pOpenDev->modesetPermissions.head[h].dpyIdList,
+                    pPermissionsNew->modeset.head[h].dpyIdList);
         }
 
         pParams->reply.permissions.modeset = pOpenDev->modesetPermissions;
@@ -3524,6 +3389,7 @@ static NvBool AcquirePermissions(struct NvKmsPerOpen *pOpen, void *pParamsVoid)
         }
 
         pOpenDev->pDevEvo->modesetSubOwner = pOpenDev;
+        pOpenDev->pDevEvo->modesetOwnerOrSubOwnerChanged = TRUE;
         AssignFullNvKmsPermissions(pOpenDev);
 
     } else {
@@ -3627,8 +3493,7 @@ static NvBool IsHeadRevoked(const NVDispEvoRec *pDispEvo,
 {
     const struct NvKmsPermissions *pPermissions = pData;
 
-    return !nvDpyIdListIsEmpty(
-        pPermissions->modeset.disp[pDispEvo->displayOwner].head[apiHead].dpyIdList);
+    return !nvDpyIdListIsEmpty(pPermissions->modeset.head[apiHead].dpyIdList);
 }
 
 static void DisableStereoPin(struct NvKmsPerOpenDev *pOpenDev,
@@ -3641,7 +3506,7 @@ static void DisableStereoPin(struct NvKmsPerOpenDev *pOpenDev,
     FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pOpenDev->pDevEvo) {
         for (apiHead = 0; apiHead < pOpenDev->pDevEvo->numApiHeads; apiHead++) {
             const NVDpyIdList dpyIdList =
-                pModeset->disp[dispIndex].head[apiHead].dpyIdList;
+                pModeset->head[apiHead].dpyIdList;
             if (!nvDpyIdListIsEmpty(dpyIdList)) {
                 stereoEnabled = nvGetStereo(pDispEvo, apiHead);
 
@@ -3833,25 +3698,20 @@ static NvBool QueryDpyCRC32(struct NvKmsPerOpen *pOpen,
                             void *pParamsVoid)
 {
     struct NvKmsQueryDpyCRC32Params *pParams = pParamsVoid;
-    struct NvKmsPerOpenDev *pOpenDev;
-    struct NvKmsPerOpenDisp *pOpenDisp;
-    NVDispEvoPtr pDispEvo;
     CRC32NotifierCrcOut crcOut;
 
-    if (!GetPerOpenDevAndDisp(pOpen,
-                              pParams->request.deviceHandle,
-                              pParams->request.dispHandle,
-                              &pOpenDev,
-                              &pOpenDisp)) {
+    struct NvKmsPerOpenDev *pOpenDev =
+        GetPerOpenDev(pOpen, pParams->request.deviceHandle);
+    if (pOpenDev == NULL) {
         return FALSE;
     }
+
+    NVDispEvoPtr pDispEvo = pOpenDev->pDevEvo->pDispEvo[0];
 
     if (!nvKmsOpenDevHasSubOwnerPermissionOrBetter(pOpenDev)) {
         // Only a current owner can query CRC32 values.
         return FALSE;
     }
-
-    pDispEvo = pOpenDisp->pDispEvo;
 
     if (!nvApiHeadIsActive(pDispEvo, pParams->request.head)) {
         return FALSE;
@@ -4300,7 +4160,7 @@ static NvBool SwitchMux(
     struct NvKmsPerOpenDev *pOpenDev;
     NVDpyEvoPtr pDpyEvo;
 
-    pDpyEvo = GetPerOpenDpy(pOpen, r->deviceHandle, r->dispHandle, r->dpyId);
+    pDpyEvo = GetPerOpenDpy(pOpen, r->deviceHandle, r->dpyId);
     if (pDpyEvo == NULL) {
         return FALSE;
     }
@@ -4334,7 +4194,7 @@ static NvBool GetMuxState(
     const struct NvKmsGetMuxStateRequest *r = &pParams->request;
     NVDpyEvoPtr pDpyEvo;
 
-    pDpyEvo = GetPerOpenDpy(pOpen, r->deviceHandle, r->dispHandle, r->dpyId);
+    pDpyEvo = GetPerOpenDpy(pOpen, r->deviceHandle, r->dpyId);
     if (pDpyEvo == NULL) {
         return FALSE;
     }
@@ -4342,22 +4202,6 @@ static NvBool GetMuxState(
     pParams->reply.state = nvRmMuxState(pDpyEvo);
 
     return pParams->reply.state != MUX_STATE_GET;
-}
-
-static NvBool ExportVrrSemaphoreSurface(
-    struct NvKmsPerOpen *pOpen,
-    void *pParamsVoid)
-{
-    struct NvKmsExportVrrSemaphoreSurfaceParams *pParams = pParamsVoid;
-    const struct NvKmsExportVrrSemaphoreSurfaceRequest *req = &pParams->request;
-    const struct NvKmsPerOpenDev *pOpenDev =
-        GetPerOpenDev(pOpen, pParams->request.deviceHandle);
-
-    if (pOpenDev == NULL) {
-        return FALSE;
-    }
-
-    return nvExportVrrSemaphoreSurface(pOpenDev->pDevEvo, req->memFd);
 }
 
 static void EnableAndSetupVblankSyncObject(NVDispEvoRec *pDispEvo,
@@ -4394,10 +4238,7 @@ static void EnableAndSetupVblankSyncObject(NVDispEvoRec *pDispEvo,
 
 static void EnableAndSetupVblankSyncObjectForAllOpens(NVDevEvoRec *pDevEvo)
 {
-    /*
-     * An NVEvoUpdateState has disp-scope, and we will only have
-     * one disp when programming syncpts.
-     */
+    NVDispEvoPtr pDispEvo = pDevEvo->pDispEvo[0];
     NVEvoUpdateState updateState = { };
     struct NvKmsPerOpen *pOpen;
 
@@ -4406,43 +4247,31 @@ static void EnableAndSetupVblankSyncObjectForAllOpens(NVDevEvoRec *pDevEvo)
         return;
     }
 
-    /* If Syncpts are supported, we're on Orin, which only has one display. */
-    nvAssert(pDevEvo->nDispEvo == 1);
-
     nvListForEachEntry(pOpen, &perOpenIoctlList, perOpenIoctlListEntry) {
         struct NvKmsPerOpenDev *pOpenDev = DevEvoToOpenDev(pOpen, pDevEvo);
-        struct NvKmsPerOpenDisp *pOpenDisp;
-        NvKmsGenericHandle disp;
 
         if (pOpenDev == NULL) {
             continue;
         }
 
-        FOR_ALL_POINTERS_IN_EVO_API_HANDLES(&pOpenDev->dispHandles,
-                                            pOpenDisp, disp) {
+        for (NvU32 apiHead = 0; apiHead <
+                ARRAY_LEN(pOpenDev->vblankSyncObjectHandles); apiHead++) {
+            NVEvoApiHandlesRec *pHandles =
+                &pOpenDev->vblankSyncObjectHandles[apiHead];
+            NVVblankSyncObjectRec *pVblankSyncObject;
+            NvKmsVblankSyncObjectHandle handle;
 
-            nvAssert(pOpenDisp->pDispEvo == pDevEvo->pDispEvo[0]);
-
-            for (NvU32 apiHead = 0; apiHead <
-                    ARRAY_LEN(pOpenDisp->vblankSyncObjectHandles); apiHead++) {
-                NVEvoApiHandlesRec *pHandles =
-                    &pOpenDisp->vblankSyncObjectHandles[apiHead];
-                NVVblankSyncObjectRec *pVblankSyncObject;
-                NvKmsVblankSyncObjectHandle handle;
-
-                FOR_ALL_POINTERS_IN_EVO_API_HANDLES(pHandles,
-                                                    pVblankSyncObject, handle) {
-                    EnableAndSetupVblankSyncObject(pOpenDisp->pDispEvo, apiHead,
-                                                   pVblankSyncObject,
-                                                   &updateState);
-                }
+            FOR_ALL_POINTERS_IN_EVO_API_HANDLES(pHandles,
+                                                pVblankSyncObject, handle) {
+                EnableAndSetupVblankSyncObject(pDispEvo, apiHead,
+                                               pVblankSyncObject,
+                                               &updateState);
             }
         }
     }
 
     if (!nvIsUpdateStateEmpty(pDevEvo, &updateState)) {
-        nvEvoUpdateAndKickOff(pDevEvo->pDispEvo[0], TRUE, &updateState,
-                              TRUE);
+        nvEvoUpdateAndKickOff(pDispEvo, TRUE, &updateState, TRUE);
     }
 }
 
@@ -4451,7 +4280,7 @@ static NvBool EnableVblankSyncObject(
     void *pParamsVoid)
 {
     struct NvKmsEnableVblankSyncObjectParams *pParams = pParamsVoid;
-    struct NvKmsPerOpenDisp* pOpenDisp = NULL;
+    struct NvKmsPerOpenDev* pOpenDev = NULL;
     NVDispApiHeadStateEvoRec *pApiHeadState = NULL;
     NVDevEvoPtr pDevEvo = NULL;
     NvKmsVblankSyncObjectHandle vblankHandle = 0;
@@ -4462,15 +4291,14 @@ static NvBool EnableVblankSyncObject(
     NVEvoUpdateState updateState = { };
 
     /* Obtain the Head State. */
-    pOpenDisp = GetPerOpenDisp(pOpen, pParams->request.deviceHandle,
-                               pParams->request.dispHandle);
-    if (pOpenDisp == NULL) {
-        nvEvoLogDebug(EVO_LOG_ERROR, "Unable to GetPerOpenDisp.");
+    pOpenDev = GetPerOpenDev(pOpen, pParams->request.deviceHandle);
+    if (pOpenDev == NULL) {
+        nvEvoLogDebug(EVO_LOG_ERROR, "Unable to GetPerOpenDev.");
         return FALSE;
     }
 
-    pDispEvo = pOpenDisp->pDispEvo;
-    pDevEvo = pDispEvo->pDevEvo;
+    pDevEvo = pOpenDev->pDevEvo;
+    pDispEvo = pDevEvo->pDispEvo[0];
 
     /* Ensure Vblank Sync Object API is supported on this chip. */
     if (!pDevEvo->supportsSyncpts ||
@@ -4506,7 +4334,7 @@ static NvBool EnableVblankSyncObject(
 
     /* Save the created vblank handle if it is valid. */
     vblankHandle =
-        nvEvoCreateApiHandle(&pOpenDisp->vblankSyncObjectHandles[apiHead],
+        nvEvoCreateApiHandle(&pOpenDev->vblankSyncObjectHandles[apiHead],
                              &vblankSyncObjects[freeVblankSyncObjectIdx]);
     if (vblankHandle == 0) {
         nvEvoLogDebug(EVO_LOG_ERROR, "Unable to create vblank handle.");
@@ -4516,7 +4344,7 @@ static NvBool EnableVblankSyncObject(
     EnableAndSetupVblankSyncObject(pDispEvo, apiHead,
                                    &vblankSyncObjects[freeVblankSyncObjectIdx],
                                    &updateState);
-    if (!nvIsUpdateStateEmpty(pOpenDisp->pDispEvo->pDevEvo, &updateState)) {
+    if (!nvIsUpdateStateEmpty(pDevEvo, &updateState)) {
         nvEvoUpdateAndKickOff(pDispEvo, TRUE, &updateState, TRUE);
     }
 
@@ -4564,10 +4392,7 @@ static void DisableAndCleanVblankSyncObject(NVDispEvoRec *pDispEvo,
 
 static void DisableAndCleanVblankSyncObjectForAllOpens(NVDevEvoRec *pDevEvo)
 {
-    /*
-     * An NVEvoUpdateState has disp-scope, and we will only have
-     * one disp when programming syncpts.
-     */
+    NVDispEvoPtr pDispEvo = pDevEvo->pDispEvo[0];
     NVEvoUpdateState updateState = { };
     struct NvKmsPerOpen *pOpen;
 
@@ -4581,37 +4406,29 @@ static void DisableAndCleanVblankSyncObjectForAllOpens(NVDevEvoRec *pDevEvo)
 
     nvListForEachEntry(pOpen, &perOpenIoctlList, perOpenIoctlListEntry) {
         struct NvKmsPerOpenDev *pOpenDev = DevEvoToOpenDev(pOpen, pDevEvo);
-        struct NvKmsPerOpenDisp *pOpenDisp;
-        NvKmsGenericHandle disp;
 
         if (pOpenDev == NULL) {
             continue;
         }
 
-        FOR_ALL_POINTERS_IN_EVO_API_HANDLES(&pOpenDev->dispHandles,
-                                            pOpenDisp, disp) {
+        for (NvU32 apiHead = 0; apiHead <
+                ARRAY_LEN(pOpenDev->vblankSyncObjectHandles); apiHead++) {
+            NVEvoApiHandlesRec *pHandles =
+                &pOpenDev->vblankSyncObjectHandles[apiHead];
+            NVVblankSyncObjectRec *pVblankSyncObject;
+            NvKmsVblankSyncObjectHandle handle;
 
-            nvAssert(pOpenDisp->pDispEvo == pDevEvo->pDispEvo[0]);
-
-            for (NvU32 apiHead = 0; apiHead <
-                    ARRAY_LEN(pOpenDisp->vblankSyncObjectHandles); apiHead++) {
-                NVEvoApiHandlesRec *pHandles =
-                    &pOpenDisp->vblankSyncObjectHandles[apiHead];
-                NVVblankSyncObjectRec *pVblankSyncObject;
-                NvKmsVblankSyncObjectHandle handle;
-
-                FOR_ALL_POINTERS_IN_EVO_API_HANDLES(pHandles,
-                                                    pVblankSyncObject, handle) {
-                    DisableAndCleanVblankSyncObject(pOpenDisp->pDispEvo, apiHead,
-                                                    pVblankSyncObject,
-                                                    &updateState);
-                }
+            FOR_ALL_POINTERS_IN_EVO_API_HANDLES(pHandles,
+                                                pVblankSyncObject, handle) {
+                DisableAndCleanVblankSyncObject(pDispEvo, apiHead,
+                                                pVblankSyncObject,
+                                                &updateState);
             }
         }
     }
 
     if (!nvIsUpdateStateEmpty(pDevEvo, &updateState)) {
-        nvEvoUpdateAndKickOff(pDevEvo->pDispEvo[0], TRUE, &updateState,
+        nvEvoUpdateAndKickOff(pDispEvo, TRUE, &updateState,
                               TRUE);
     }
 }
@@ -4621,20 +4438,21 @@ static NvBool DisableVblankSyncObject(
     void *pParamsVoid)
 {
     struct NvKmsDisableVblankSyncObjectParams *pParams = pParamsVoid;
-    struct NvKmsPerOpenDisp* pOpenDisp =
-        GetPerOpenDisp(pOpen, pParams->request.deviceHandle,
-                       pParams->request.dispHandle);
+    struct NvKmsPerOpenDev* pOpenDev =
+        GetPerOpenDev(pOpen, pParams->request.deviceHandle);
     NVVblankSyncObjectRec *pVblankSyncObject = NULL;
     NvU32 apiHead = pParams->request.head;
     NVDevEvoPtr pDevEvo = NULL;
+    NVDispEvoPtr pDispEvo = NULL;
     NVEvoUpdateState updateState = { };
 
-    if (pOpenDisp == NULL) {
-        nvEvoLogDebug(EVO_LOG_ERROR, "Unable to GetPerOpenDisp.");
+    if (pOpenDev == NULL) {
+        nvEvoLogDebug(EVO_LOG_ERROR, "Unable to GetPerOpenDev.");
         return FALSE;
     }
 
-    pDevEvo = pOpenDisp->pDispEvo->pDevEvo;
+    pDevEvo = pOpenDev->pDevEvo;
+    pDispEvo = pDevEvo->pDispEvo[0];
 
     /* Ensure Vblank Sync Object API is supported on this chip. */
     if (!pDevEvo->supportsSyncpts ||
@@ -4645,14 +4463,14 @@ static NvBool DisableVblankSyncObject(
     }
 
     /* Validate requested head because it comes from user input. */
-    if (apiHead >= ARRAY_LEN(pOpenDisp->pDispEvo->apiHeadState)) {
+    if (apiHead >= ARRAY_LEN(pDispEvo->apiHeadState)) {
         nvEvoLogDebug(EVO_LOG_ERROR, "Invalid head requested, head=%d.", apiHead);
         return FALSE;
     }
 
     /* Mark the indicated object as free. */
     pVblankSyncObject =
-        nvEvoGetPointerFromApiHandle(&pOpenDisp->vblankSyncObjectHandles[apiHead],
+        nvEvoGetPointerFromApiHandle(&pOpenDev->vblankSyncObjectHandles[apiHead],
                                      pParams->request.vblankHandle);
     if (pVblankSyncObject == NULL) {
         nvEvoLogDebug(EVO_LOG_ERROR, "unable to find object with provided "
@@ -4660,21 +4478,21 @@ static NvBool DisableVblankSyncObject(
         return FALSE;
     }
 
-    DisableAndCleanVblankSyncObject(pOpenDisp->pDispEvo, apiHead,
+    DisableAndCleanVblankSyncObject(pDispEvo, apiHead,
                                     pVblankSyncObject, &updateState);
 
-    if (!nvIsUpdateStateEmpty(pOpenDisp->pDispEvo->pDevEvo, &updateState)) {
+    if (!nvIsUpdateStateEmpty(pDevEvo, &updateState)) {
         /*
          * Instruct hardware to execute the staged commands from the
          * ConfigureVblankSyncObject() call inside of the
          * DisableAndCleanVblankSyncObject() call above. This will set up and
          * wait for a notification that the hardware execution has completed.
          */
-        nvEvoUpdateAndKickOff(pOpenDisp->pDispEvo, TRUE, &updateState, TRUE);
+        nvEvoUpdateAndKickOff(pDispEvo, TRUE, &updateState, TRUE);
     }
 
     /* Remove the handle from the map. */
-    nvEvoDestroyApiHandle(&pOpenDisp->vblankSyncObjectHandles[apiHead],
+    nvEvoDestroyApiHandle(&pOpenDev->vblankSyncObjectHandles[apiHead],
                           pParams->request.vblankHandle);
 
     return TRUE;
@@ -4701,15 +4519,15 @@ static NvBool NotifyVblank(
     struct NvKmsNotifyVblankParams *pParams = pParamsVoid;
     struct NvKmsPerOpen *pEventOpenFd = NULL;
     NVVBlankCallbackPtr pCallbackData = NULL;
-    struct NvKmsPerOpenDisp* pOpenDisp =
-        GetPerOpenDisp(pOpen, pParams->request.deviceHandle,
-                       pParams->request.dispHandle);
+    struct NvKmsPerOpenDev* pOpenDev =
+        GetPerOpenDev(pOpen, pParams->request.deviceHandle);
 
-    if (pOpenDisp == NULL) {
+    if (pOpenDev == NULL) {
         return NV_FALSE;
     }
-    
+
     const NvU32 apiHead = pParams->request.head;
+    NVDispEvoPtr pDispEvo = pOpenDev->pDevEvo->pDispEvo[0];
 
     pEventOpenFd = nvkms_get_per_open_data(pParams->request.unicastEvent.fd);
 
@@ -4723,7 +4541,7 @@ static NvBool NotifyVblank(
 
     pEventOpenFd->type = NvKmsPerOpenTypeUnicastEvent;
 
-    pCallbackData = nvApiHeadRegisterVBlankCallback(pOpenDisp->pDispEvo,
+    pCallbackData = nvApiHeadRegisterVBlankCallback(pDispEvo,
                                                     apiHead,
                                                     NotifyVblankCallback,
                                                     pEventOpenFd,
@@ -4733,14 +4551,14 @@ static NvBool NotifyVblank(
     }
 
     pEventOpenFd->unicastEvent.type = NvKmsUnicastEventTypeVblankNotification;
-    pEventOpenFd->unicastEvent.e.vblankNotification.pOpenDisp = pOpenDisp;
+    pEventOpenFd->unicastEvent.e.vblankNotification.pOpenDev = pOpenDev;
     pEventOpenFd->unicastEvent.e.vblankNotification.apiHead = apiHead;
     pEventOpenFd->unicastEvent.e.vblankNotification.hCallback
-        = nvEvoCreateApiHandle(&pOpenDisp->vblankCallbackHandles[apiHead],
+        = nvEvoCreateApiHandle(&pOpenDev->vblankCallbackHandles[apiHead],
                                pCallbackData);
 
     if (pEventOpenFd->unicastEvent.e.vblankNotification.hCallback == 0) {
-        nvApiHeadUnregisterVBlankCallback(pOpenDisp->pDispEvo, pCallbackData);
+        nvApiHeadUnregisterVBlankCallback(pDispEvo, pCallbackData);
         return NV_FALSE;
     }
 
@@ -4770,7 +4588,7 @@ static NvBool SetFlipLockGroup(
         NvU32 dispIndex;
         NvU32 i;
 
-        if (pRequestDev->requestedDispsBitMask == 0) {
+        if (pRequestDev->deviceHandle == 0) {
             break;
         }
 
@@ -4794,16 +4612,10 @@ static NvBool SetFlipLockGroup(
             }
         }
 
-        /* Check for invalid disps in requestedDispsBitMask. */
-        if (nvHasBitAboveMax(pRequestDev->requestedDispsBitMask,
-                             pDevEvo[dev]->nDispEvo)) {
-            return FALSE;
-        }
-
         /* Check for invalid heads in requestedHeadsBitMask. */
         FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo[dev]) {
             const NvU32 requestedHeadsBitMask =
-                pRequestDev->disp[dispIndex].requestedHeadsBitMask;
+                pRequestDev->requestedHeadsBitMask;
             NvU32 apiHead;
 
             if (requestedHeadsBitMask == 0) {
@@ -4842,24 +4654,18 @@ static NvBool EnableVblankSemControl(
     void *pParamsVoid)
 {
     struct NvKmsEnableVblankSemControlParams *pParams = pParamsVoid;
-    struct NvKmsPerOpenDev *pOpenDev;
-    struct NvKmsPerOpenDisp *pOpenDisp;
-    NVDevEvoPtr pDevEvo;
-    NVDispEvoRec *pDispEvo;
     NVSurfaceEvoPtr pSurfaceEvo;
     NVVblankSemControl *pVblankSemControl;
     NvKmsVblankSemControlHandle vblankSemControlHandle;
 
-    if (!GetPerOpenDevAndDisp(pOpen,
-                              pParams->request.deviceHandle,
-                              pParams->request.dispHandle,
-                              &pOpenDev,
-                              &pOpenDisp)) {
+    struct NvKmsPerOpenDev *pOpenDev =
+        GetPerOpenDev(pOpen, pParams->request.deviceHandle);
+    if (pOpenDev == NULL) {
         return FALSE;
     }
 
-    pDevEvo = pOpenDev->pDevEvo;
-    pDispEvo = pOpenDisp->pDispEvo;
+    NVDevEvoPtr pDevEvo = pOpenDev->pDevEvo;
+    NVDispEvoPtr pDispEvo = pDevEvo->pDispEvo[0];
 
     pSurfaceEvo =
         nvEvoGetSurfaceFromHandleNoHWAccess(
@@ -4882,11 +4688,11 @@ static NvBool EnableVblankSemControl(
     }
 
     vblankSemControlHandle =
-        nvEvoCreateApiHandle(&pOpenDisp->vblankSemControlHandles,
+        nvEvoCreateApiHandle(&pOpenDev->vblankSemControlHandles,
                              pVblankSemControl);
 
     if (vblankSemControlHandle == 0) {
-        (void)nvEvoDisableVblankSemControl(pDevEvo, pVblankSemControl);
+        nvEvoDisableVblankSemControl(pDevEvo, pVblankSemControl);
         return FALSE;
     }
 
@@ -4900,37 +4706,29 @@ static NvBool DisableVblankSemControl(
     void *pParamsVoid)
 {
     const struct NvKmsDisableVblankSemControlParams *pParams = pParamsVoid;
-    struct NvKmsPerOpenDev *pOpenDev;
-    struct NvKmsPerOpenDisp *pOpenDisp;
-    NVDevEvoPtr pDevEvo;
     NVVblankSemControl *pVblankSemControl;
-    NvBool ret;
 
-    if (!GetPerOpenDevAndDisp(pOpen,
-                              pParams->request.deviceHandle,
-                              pParams->request.dispHandle,
-                              &pOpenDev,
-                              &pOpenDisp)) {
+    struct NvKmsPerOpenDev *pOpenDev =
+        GetPerOpenDev(pOpen, pParams->request.deviceHandle);
+    if (pOpenDev == NULL) {
         return FALSE;
     }
 
-    pDevEvo = pOpenDev->pDevEvo;
+    NVDevEvoPtr pDevEvo = pOpenDev->pDevEvo;
 
     pVblankSemControl =
-        nvEvoGetPointerFromApiHandle(&pOpenDisp->vblankSemControlHandles,
+        nvEvoGetPointerFromApiHandle(&pOpenDev->vblankSemControlHandles,
                                      pParams->request.vblankSemControlHandle);
     if (pVblankSemControl == NULL) {
         return FALSE;
     }
 
-    ret = nvEvoDisableVblankSemControl(pDevEvo, pVblankSemControl);
+    nvEvoDisableVblankSemControl(pDevEvo, pVblankSemControl);
 
-    if (ret) {
-        nvEvoDestroyApiHandle(&pOpenDisp->vblankSemControlHandles,
-                              pParams->request.vblankSemControlHandle);
-    }
+    nvEvoDestroyApiHandle(&pOpenDev->vblankSemControlHandles,
+                          pParams->request.vblankSemControlHandle);
 
-    return ret;
+    return TRUE;
 }
 
 static NvBool AccelVblankSemControls(
@@ -4938,47 +4736,25 @@ static NvBool AccelVblankSemControls(
     void *pParamsVoid)
 {
     const struct NvKmsAccelVblankSemControlsParams *pParams = pParamsVoid;
-    struct NvKmsPerOpenDev *pOpenDev;
-    struct NvKmsPerOpenDisp *pOpenDisp;
-    NVDevEvoPtr pDevEvo;
-    NVDispEvoRec *pDispEvo;
 
-    if (!GetPerOpenDevAndDisp(pOpen,
-                              pParams->request.deviceHandle,
-                              pParams->request.dispHandle,
-                              &pOpenDev,
-                              &pOpenDisp)) {
+    struct NvKmsPerOpenDev *pOpenDev =
+        GetPerOpenDev(pOpen, pParams->request.deviceHandle);
+    if (pOpenDev == NULL) {
         return FALSE;
     }
+
+    NVDevEvoPtr pDevEvo = pOpenDev->pDevEvo;
+    NVDispEvoPtr pDispEvo = pDevEvo->pDispEvo[0];
 
     if (!nvKmsOpenDevHasSubOwnerPermissionOrBetter(pOpenDev)) {
         return FALSE;
     }
 
-    pDevEvo = pOpenDev->pDevEvo;
-    pDispEvo = pOpenDisp->pDispEvo;
+    nvEvoAccelVblankSemControls(
+        pDevEvo,
+        pDispEvo,
+        pParams->request.headMask);
 
-    return nvEvoAccelVblankSemControls(
-                pDevEvo,
-                pDispEvo,
-                pParams->request.headMask);
-}
-
-static NvBool VrrSignalSemaphore(
-    struct NvKmsPerOpen *pOpen,
-    void *pParamsVoid)
-{
-    struct NvKmsPerOpenDev *pOpenDev;
-
-    const struct NvKmsVrrSignalSemaphoreParams *pParams = pParamsVoid;
-    NvS32 vrrSemaphoreIndex = pParams->request.vrrSemaphoreIndex;
-
-    pOpenDev = GetPerOpenDev(pOpen, pParams->request.deviceHandle);
-    if (pOpenDev == NULL) {
-        return FALSE;
-    }
-
-    nvVrrSignalSemaphore(pOpenDev->pDevEvo, vrrSemaphoreIndex);
     return TRUE;
 }
 
@@ -5003,6 +4779,91 @@ static NvBool FramebufferConsoleDisabled(
     }
 
     nvRmUnmapFbConsoleMemory(pOpenDev->pDevEvo);
+    return TRUE;
+}
+
+static NvBool RegisterVblankIntrCallback(struct NvKmsPerOpen *pOpen,
+                                         void *pParamsVoid)
+{
+    NvKmsVblankIntrCallbackHandle callbackHandle;
+    struct NvKmsRegisterVblankIntrCallbackParams *pParams = pParamsVoid;
+    struct NvKmsPerOpenDev* pOpenDev =
+            GetPerOpenDev(pOpen, pParams->request.deviceHandle);
+
+    if (pOpenDev == NULL) {
+        return FALSE;
+    }
+
+    NVDispEvoPtr pDispEvo = pOpenDev->pDevEvo->pDispEvo[0];
+
+    /*
+     * This IOCTL involves passing a kernel callback pointer as a parameter,
+     * so it should only be callable by kernel clients to prevent userspace
+     * clients from crashing the kernel with a malformed callback pointer.
+     */
+    if (pOpen->clientType != NVKMS_CLIENT_KERNEL_SPACE) {
+        return FALSE;
+    }
+
+    NVRgInterruptCallbackRec *pCallback =
+        nvApiHeadRegisterRgInterruptCallback(pDispEvo,
+                                             pParams->request.head,
+                                             pParams->request.pCallback,
+                                             pParams->request.param);
+
+    if (pCallback == NULL) {
+        return FALSE;
+    }
+
+    callbackHandle = nvEvoCreateApiHandle(
+        &pOpenDev->vblankIntrCallbackHandles[pParams->request.head],
+        pCallback);
+    if (callbackHandle == 0) {
+        nvApiHeadUnregisterRgInterruptCallback(pDispEvo, pCallback);
+        return FALSE;
+    }
+
+    pParams->reply.callbackHandle = callbackHandle;
+    return TRUE;
+}
+
+static NvBool UnregisterVblankIntrCallback(struct NvKmsPerOpen *pOpen,
+                                           void *pParamsVoid)
+{
+    struct NvKmsUnregisterVblankIntrCallbackParams *pParams = pParamsVoid;
+    struct NvKmsPerOpenDev* pOpenDev =
+            GetPerOpenDev(pOpen, pParams->request.deviceHandle);
+    const NvU32 apiHead = pParams->request.head;
+    NVRgInterruptCallbackRec *pCallback;
+
+    if (pOpenDev == NULL) {
+        return FALSE;
+    }
+
+    /*
+     * This IOCTL should only be callable by kernel clients, matching the
+     * requirement for RegisterVblankIntrCallback.
+     */
+    if (pOpen->clientType != NVKMS_CLIENT_KERNEL_SPACE) {
+        return FALSE;
+    }
+
+    if (apiHead >= ARRAY_LEN(pOpenDev->vblankIntrCallbackHandles)) {
+        return FALSE;
+    }
+
+    pCallback = nvEvoGetPointerFromApiHandle(
+        &pOpenDev->vblankIntrCallbackHandles[apiHead],
+        pParams->request.callbackHandle);
+    if (pCallback == NULL) {
+        return FALSE;
+    }
+
+    nvApiHeadUnregisterRgInterruptCallback(pOpenDev->pDevEvo->pDispEvo[0],
+                                           pCallback);
+    nvEvoDestroyApiHandle(&pOpenDev->vblankIntrCallbackHandles[apiHead],
+                          pParams->request.callbackHandle);
+
     return TRUE;
 }
 
@@ -5077,7 +4938,6 @@ NvBool nvKmsIoctl(
         ENTRY(NVKMS_IOCTL_SET_CURSOR_IMAGE, SetCursorImage),
         ENTRY(NVKMS_IOCTL_MOVE_CURSOR, MoveCursor),
         ENTRY_CUSTOM_USER(NVKMS_IOCTL_SET_LUT, SetLut),
-        ENTRY(NVKMS_IOCTL_CHECK_LUT_NOTIFIER, CheckLutNotifier),
         ENTRY(NVKMS_IOCTL_IDLE_BASE_CHANNEL, IdleBaseChannel),
         ENTRY_CUSTOM_USER(NVKMS_IOCTL_FLIP, Flip),
         ENTRY(NVKMS_IOCTL_DECLARE_DYNAMIC_DPY_INTEREST,
@@ -5124,7 +4984,6 @@ NvBool nvKmsIoctl(
         ENTRY(NVKMS_IOCTL_RELEASE_SWAP_GROUP, ReleaseSwapGroup),
         ENTRY(NVKMS_IOCTL_SWITCH_MUX, SwitchMux),
         ENTRY(NVKMS_IOCTL_GET_MUX_STATE, GetMuxState),
-        ENTRY(NVKMS_IOCTL_EXPORT_VRR_SEMAPHORE_SURFACE, ExportVrrSemaphoreSurface),
         ENTRY(NVKMS_IOCTL_ENABLE_VBLANK_SYNC_OBJECT, EnableVblankSyncObject),
         ENTRY(NVKMS_IOCTL_DISABLE_VBLANK_SYNC_OBJECT, DisableVblankSyncObject),
         ENTRY(NVKMS_IOCTL_NOTIFY_VBLANK, NotifyVblank),
@@ -5132,8 +4991,9 @@ NvBool nvKmsIoctl(
         ENTRY(NVKMS_IOCTL_ENABLE_VBLANK_SEM_CONTROL, EnableVblankSemControl),
         ENTRY(NVKMS_IOCTL_DISABLE_VBLANK_SEM_CONTROL, DisableVblankSemControl),
         ENTRY(NVKMS_IOCTL_ACCEL_VBLANK_SEM_CONTROLS, AccelVblankSemControls),
-        ENTRY(NVKMS_IOCTL_VRR_SIGNAL_SEMAPHORE, VrrSignalSemaphore),
         ENTRY(NVKMS_IOCTL_FRAMEBUFFER_CONSOLE_DISABLED, FramebufferConsoleDisabled),
+        ENTRY(NVKMS_IOCTL_REGISTER_VBLANK_INTR_CALLBACK, RegisterVblankIntrCallback),
+        ENTRY(NVKMS_IOCTL_UNREGISTER_VBLANK_INTR_CALLBACK, UnregisterVblankIntrCallback),
     };
 
     struct NvKmsPerOpen *pOpen = pOpenVoid;
@@ -5342,7 +5202,7 @@ fail:
 
 extern const char *const pNV_KMS_ID;
 
-#if NVKMS_PROCFS_ENABLE
+#if NVKMS_PROCFS_OBJECT_DUMP
 
 static const char *ProcFsPerOpenTypeString(
     enum NvKmsPerOpenType type)
@@ -5459,55 +5319,51 @@ ProcFsPrintClients(
                 pDevEvo->deviceId.rmDeviceId, pDevEvo);
 
             nvEvoLogInfoString(&infoString,
-                "  PermissionsType            : %s",
+                "  PermissionsType           : %s",
                 ProcFsPermissionsTypeString(pPerms->type));
 
             if (pPerms->type == NV_KMS_PERMISSIONS_TYPE_FLIPPING) {
-                NvU32 d, h;
+                NvU32 h;
 
-                for (d = 0; d < ARRAY_LEN(pPerms->flip.disp); d++) {
-                    for (h = 0; h < ARRAY_LEN(pPerms->flip.disp[d].head); h++) {
+                for (h = 0; h < ARRAY_LEN(pPerms->flip.head); h++) {
 
-                        const NvU8 layerMask =
-                            pPerms->flip.disp[d].head[h].layerMask;
+                    const NvU8 layerMask =
+                        pPerms->flip.head[h].layerMask;
 
-                        if (layerMask == 0) {
-                            continue;
-                        }
-
-                        nvEvoLogInfoString(&infoString,
-                            "    disp:%02d, head:%02d        : 0x%08x", d, h,
-                            layerMask);
+                    if (layerMask == 0) {
+                        continue;
                     }
+
+                    nvEvoLogInfoString(&infoString,
+                        "    head:%02d                 : 0x%08x", h,
+                        layerMask);
                 }
             } else if (pPerms->type == NV_KMS_PERMISSIONS_TYPE_MODESET) {
-                NvU32 d, h;
+                NvU32 h;
 
-                for (d = 0; d < ARRAY_LEN(pPerms->flip.disp); d++) {
-                    for (h = 0; h < ARRAY_LEN(pPerms->flip.disp[d].head); h++) {
+                for (h = 0; h < ARRAY_LEN(pPerms->modeset.head); h++) {
 
-                        NVDpyIdList dpyIdList =
-                            pPerms->modeset.disp[d].head[h].dpyIdList;
-                        NVDispEvoPtr pDispEvo;
-                        char *dpys;
+                    NVDpyIdList dpyIdList =
+                        pPerms->modeset.head[h].dpyIdList;
+                    NVDispEvoPtr pDispEvo;
+                    char *dpys;
 
-                        if (nvDpyIdListIsEmpty(dpyIdList)) {
-                            continue;
-                        }
-
-                        pDispEvo = pDevEvo->pDispEvo[d];
-
-                        dpys = nvGetDpyIdListStringEvo(pDispEvo, dpyIdList);
-
-                        if (dpys == NULL) {
-                            continue;
-                        }
-
-                        nvEvoLogInfoString(&infoString,
-                            "    disp:%02d, head:%02d        : %s", d, h, dpys);
-
-                        nvFree(dpys);
+                    if (nvDpyIdListIsEmpty(dpyIdList)) {
+                        continue;
                     }
+
+                    pDispEvo = pDevEvo->pDispEvo[0];
+
+                    dpys = nvGetDpyIdListStringEvo(pDispEvo, dpyIdList);
+
+                    if (dpys == NULL) {
+                        continue;
+                    }
+
+                    nvEvoLogInfoString(&infoString,
+                            "    head:%02d                 : %s", h, dpys);
+
+                    nvFree(dpys);
                 }
             }
         } else if (pOpen->type == NvKmsPerOpenTypeGrantSwapGroup) {
@@ -5606,8 +5462,6 @@ static void PrintSurface(
     const NVSurfaceEvoRec *pSurfaceEvo,
     const NVDevEvoRec *pDevEvo)
 {
-    NvU32 sd;
-
     nvEvoLogInfoString(pInfoString,
         "pSurfaceEvo                 : %p", pSurfaceEvo);
     nvEvoLogInfoString(pInfoString,
@@ -5645,12 +5499,10 @@ static void PrintSurface(
 
     PrintSurfaceClients(pInfoString, pSurfaceEvo, pDevEvo);
 
-    for (sd = 0; sd < pDevEvo->numSubDevices; sd++) {
-        if (pSurfaceEvo->cpuAddress[sd] != NULL) {
-            nvEvoLogInfoString(pInfoString,
-                "  cpuAddress[%02d]            : %p",
-                sd, pSurfaceEvo->cpuAddress[sd]);
-        }
+    if (pSurfaceEvo->cpuAddress[0] != NULL) {
+        nvEvoLogInfoString(pInfoString,
+            "  cpuAddress                : %p",
+            pSurfaceEvo->cpuAddress[0]);
     }
 
     nvEvoLogInfoString(pInfoString, "");
@@ -5705,44 +5557,6 @@ ProcFsPrintSurfaces(
                         pSurfaceEvo->procFsFlag = FALSE;
                     }
                 }
-            }
-        }
-    }
-}
-
-static void
-ProcFsPrintHeadSurface(
-    void *data,
-    char *buffer,
-    size_t size,
-    nvkms_procfs_out_string_func_t *outString)
-{
-    NVDevEvoPtr pDevEvo;
-    NVDispEvoPtr pDispEvo;
-    NvU32 dispIndex, apiHead;
-    NVEvoInfoStringRec infoString;
-
-    FOR_ALL_EVO_DEVS(pDevEvo) {
-
-        nvInitInfoString(&infoString, buffer, size);
-        nvEvoLogInfoString(&infoString,
-                           "pDevEvo (deviceId:%02d)         : %p",
-                           pDevEvo->deviceId.rmDeviceId, pDevEvo);
-        outString(data, buffer);
-
-        FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
-
-            nvInitInfoString(&infoString, buffer, size);
-            nvEvoLogInfoString(&infoString,
-                               " pDispEvo (dispIndex:%02d)      : %p",
-                               dispIndex, pDispEvo);
-            outString(data, buffer);
-
-            for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
-                nvInitInfoString(&infoString, buffer, size);
-                nvHsProcFs(&infoString, pDevEvo, dispIndex, apiHead);
-                nvEvoLogInfoString(&infoString, "");
-                outString(data, buffer);
             }
         }
     }
@@ -5939,6 +5753,50 @@ ProcFsPrintDeferredRequestFifos(
     }
 }
 
+
+#endif /* NVKMS_PROCFS_OBJECT_DUMP */
+
+#if NVKMS_HEADSURFACE_STATS
+static void
+ProcFsPrintHeadSurface(
+    void *data,
+    char *buffer,
+    size_t size,
+    nvkms_procfs_out_string_func_t *outString)
+{
+    NVDevEvoPtr pDevEvo;
+    NVDispEvoPtr pDispEvo;
+    NvU32 dispIndex, apiHead;
+    NVEvoInfoStringRec infoString;
+
+    FOR_ALL_EVO_DEVS(pDevEvo) {
+
+        nvInitInfoString(&infoString, buffer, size);
+        nvEvoLogInfoString(&infoString,
+                           "pDevEvo (deviceId:%02d)         : %p",
+                           pDevEvo->deviceId.rmDeviceId, pDevEvo);
+        outString(data, buffer);
+
+        FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
+
+            nvInitInfoString(&infoString, buffer, size);
+            nvEvoLogInfoString(&infoString,
+                               " pDispEvo (dispIndex:%02d)      : %p",
+                               dispIndex, pDispEvo);
+            outString(data, buffer);
+
+            for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
+                nvInitInfoString(&infoString, buffer, size);
+                nvHsProcFs(&infoString, pDevEvo, dispIndex, apiHead);
+                nvEvoLogInfoString(&infoString, "");
+                outString(data, buffer);
+            }
+        }
+    }
+}
+#endif /* NVKMS_HEADSURFACE_STATS */
+
+#if NVKMS_PROCFS_CRCS
 static void
 ProcFsPrintDpyCrcs(
     void *data,
@@ -6021,34 +5879,126 @@ ProcFsPrintDpyCrcs(
         }
     }
 }
+#endif /* NVKMS_PROCFS_CRCS */
 
 static const char *
-SignalFormatString(NvKmsConnectorSignalFormat signalFormat)
+SignalFormatString(const enum nvKmsTimingsProtocol protocol)
 {
-    switch (signalFormat) {
-    case NVKMS_CONNECTOR_SIGNAL_FORMAT_VGA:     return "VGA";
-    case NVKMS_CONNECTOR_SIGNAL_FORMAT_LVDS:    return "LVDS";
-    case NVKMS_CONNECTOR_SIGNAL_FORMAT_TMDS:    return "TMDS";
-    case NVKMS_CONNECTOR_SIGNAL_FORMAT_DP:      return "DP";
-    case NVKMS_CONNECTOR_SIGNAL_FORMAT_DSI:     return "DSI";
-    case NVKMS_CONNECTOR_SIGNAL_FORMAT_UNKNOWN: break;
+    switch (protocol) {
+    case NVKMS_PROTOCOL_SOR_SINGLE_TMDS_A:
+    case NVKMS_PROTOCOL_SOR_SINGLE_TMDS_B:
+        return "TMDS";
+
+    case NVKMS_PROTOCOL_SOR_DUAL_TMDS:
+        return "Dual TMDS";
+
+    case NVKMS_PROTOCOL_SOR_DP_A:
+    case NVKMS_PROTOCOL_SOR_DP_B:
+        return "DP";
+
+    case NVKMS_PROTOCOL_SOR_LVDS_CUSTOM:
+        return "LVDS";
+
+    case NVKMS_PROTOCOL_SOR_HDMI_FRL:
+        return "HDMI FRL";
+
+    case NVKMS_PROTOCOL_DSI:
+        return "DSI";
+
+    case NVKMS_PROTOCOL_PIOR_EXT_TMDS_ENC:
+        return "EXT TMDS";
     }
 
     return "unknown";
+}
+
+static const char*
+DscString(enum NVDscInfoEvoType dscInfoType)
+{
+    switch (dscInfoType) {
+    case NV_DSC_INFO_EVO_TYPE_HDMI: /* fall through */
+    case NV_DSC_INFO_EVO_TYPE_DP:
+        return " (DSC)";
+    case NV_DSC_INFO_EVO_TYPE_DISABLED:
+        break;
+    }
+
+    return "";
 }
 
 static const char *
 PixelDepthString(enum nvKmsPixelDepth pixelDepth)
 {
     switch (pixelDepth) {
-    case NVKMS_PIXEL_DEPTH_18_444: return "18bpp 4:4:4";
-    case NVKMS_PIXEL_DEPTH_24_444: return "24bpp 4:4:4";
-    case NVKMS_PIXEL_DEPTH_30_444: return "30bpp 4:4:4";
-    case NVKMS_PIXEL_DEPTH_20_422: return "20bpp 4:2:2";
-    case NVKMS_PIXEL_DEPTH_16_422: return "16bpp 4:2:2";
+    case NVKMS_PIXEL_DEPTH_18_444: return "18";
+    case NVKMS_PIXEL_DEPTH_24_444: return "24";
+    case NVKMS_PIXEL_DEPTH_30_444: return "30";
+    case NVKMS_PIXEL_DEPTH_36_444: return "36";
+    case NVKMS_PIXEL_DEPTH_16_422: return "16";
+    case NVKMS_PIXEL_DEPTH_20_422: return "20";
+    case NVKMS_PIXEL_DEPTH_24_422: return "24";
     }
 
-    return "unknown";
+    return "";
+}
+
+static const char *
+PixelFormatString(enum nvKmsPixelDepth pixelDepth,
+                  enum NvYuv420Mode yuv420Mode)
+{
+    
+    switch (yuv420Mode) {
+    case NV_YUV420_MODE_NONE:
+        switch (pixelDepth) {
+        case NVKMS_PIXEL_DEPTH_18_444: 
+        case NVKMS_PIXEL_DEPTH_24_444:
+        case NVKMS_PIXEL_DEPTH_30_444:
+        case NVKMS_PIXEL_DEPTH_36_444:
+            return "4:4:4";
+        case NVKMS_PIXEL_DEPTH_16_422:
+        case NVKMS_PIXEL_DEPTH_20_422:
+        case NVKMS_PIXEL_DEPTH_24_422:
+            return "4:2:2";
+        }
+        break;
+    case NV_YUV420_MODE_SW:
+        return "4:2:0 (sw)";
+    case NV_YUV420_MODE_HW:
+        return "4:2:0 (hw)";
+    }
+
+    return "";
+}
+
+static const char *DpyVrrTypeToString(enum NvKmsDpyVRRType type)
+{
+    switch (type) {
+    case NVKMS_DPY_VRR_TYPE_NONE:
+        return "None";
+    case NVKMS_DPY_VRR_TYPE_GSYNC_V2:
+        return "G-SYNC Pulsar";
+    case NVKMS_DPY_VRR_TYPE_GSYNC:
+        return "G-SYNC";
+    case NVKMS_DPY_VRR_TYPE_ADAPTIVE_SYNC_DEFAULTLISTED:
+    case NVKMS_DPY_VRR_TYPE_ADAPTIVE_SYNC_NON_DEFAULTLISTED:
+        return "AdaptiveSync";
+    }
+
+    return "Unknown";
+}
+
+static const char *CurrentVrrTypeToString(enum NvKmsCurrentVrrType vrrType)
+{
+    switch (vrrType) {
+        case NVKMS_VRR_TYPE_NONE:
+            return "None";
+        case NVKMS_VRR_TYPE_GAMING:
+            return "Gaming";
+        case NVKMS_VRR_TYPE_MEDIA:
+            return "Media";
+    }
+
+    return "Unknown";
 }
 
 static void
@@ -6067,27 +6017,24 @@ ProcFsPrintHeads(
 
         nvInitInfoString(&infoString, buffer, size);
         nvEvoLogInfoString(&infoString,
-                "pDevEvo (deviceId:%02d)         : %p",
-                pDevEvo->deviceId.rmDeviceId, pDevEvo);
+                "deviceId                     : %02d",
+                pDevEvo->deviceId.rmDeviceId);
         outString(data, buffer);
 
         FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
             const NVLockGroup *pLockGroup = pDispEvo->pLockGroup;
 
-            nvInitInfoString(&infoString, buffer, size);
-            nvEvoLogInfoString(&infoString,
-                    " pDispEvo (dispIndex:%02d)      : %p",
-                    dispIndex, pDispEvo);
             if (pLockGroup != NULL) {
                 const NvBool flipLocked = nvIsLockGroupFlipLocked(pLockGroup);
+                nvInitInfoString(&infoString, buffer, size);
                 nvEvoLogInfoString(&infoString,
-                        "  pLockGroup                    : %p",
+                        " pLockGroup                  : %p",
                         pLockGroup);
                 nvEvoLogInfoString(&infoString,
-                        "   flipLock                     : %s",
+                        "  flipLock                   : %s",
                         flipLocked ? "yes" : "no");
+                outString(data, buffer);
             }
-            outString(data, buffer);
 
             if (pDevEvo->coreInitMethodsPending) {
                 /* If the core channel has been allocated but no mode has yet
@@ -6095,7 +6042,7 @@ ProcFsPrintHeads(
                  * driven by the console, but data like the mode timings will
                  * be bogus. */
                 nvInitInfoString(&infoString, buffer, size);
-                nvEvoLogInfoString(&infoString, "  (not yet initialized)");
+                nvEvoLogInfoString(&infoString, " (not yet initialized)");
                 outString(data, buffer);
                 continue;
             }
@@ -6111,30 +6058,51 @@ ProcFsPrintHeads(
                 nvInitInfoString(&infoString, buffer, size);
                 if (pConnectorEvo == NULL) {
                     nvEvoLogInfoString(&infoString,
-                            "  head %d                      : inactive",
+                            " head %d                      : inactive",
                             head);
                 } else {
-                    const NvU32 refreshRate10kHz =
-                        nvGetRefreshRate10kHz(pHwModeTimings);
+                    const NvU32 refreshRatex10K =
+                        nvGetRefreshRatex10K(pHwModeTimings);
+                    const NVDpyEvoRec *pDpyEvo;
+
+                    /* Find the dpy driven by this head.  Multiple heads may be
+                     * driving the same dpy with 2head1or, but a head should
+                     * only drive one dpy at a time. */
+                    FOR_ALL_EVO_DPYS(pDpyEvo, pDispEvo->validDisplays, pDispEvo) {
+                        const NvU32 apiHead = pDpyEvo->apiHead;
+                        if (apiHead == NV_INVALID_HEAD) {
+                            continue;
+                        }
+                        if (pDispEvo->apiHeadState[apiHead].hwHeadsMask &
+                            NVBIT(head)) {
+                            nvEvoLogInfoString(&infoString,
+                                    " head %d                      : %s",
+                                    head, pDpyEvo->name);
+                            break;
+                        }
+                    }
 
                     nvEvoLogInfoString(&infoString,
-                            "  head %d                      : %s",
-                            head, pConnectorEvo->name);
+                            "  protocol                   : %s%s",
+                            SignalFormatString(pHwModeTimings->protocol),
+                            DscString(pHeadState->dscInfo.type));
 
                     nvEvoLogInfoString(&infoString,
-                            "   protocol                   : %s",
-                            SignalFormatString(pConnectorEvo->signalFormat));
-
-                    nvEvoLogInfoString(&infoString,
-                            "   mode                       : %u x %u @ %u.%04u Hz",
+                            "  mode                       : %u x %u @ %u.%04u Hz",
                             nvEvoVisibleWidth(pHwModeTimings),
                             nvEvoVisibleHeight(pHwModeTimings),
-                            refreshRate10kHz / 10000,
-                            refreshRate10kHz % 10000);
+                            refreshRatex10K / 10000,
+                            refreshRatex10K % 10000);
 
                     nvEvoLogInfoString(&infoString,
-                            "   depth                      : %s",
-                            PixelDepthString(pHeadState->pixelDepth));
+                            "  depth                      : %sbpp %s",
+                            PixelDepthString(pHeadState->pixelDepth),
+                            PixelFormatString(pHeadState->pixelDepth,
+                                              pHwModeTimings->yuv420Mode));
+
+                    nvEvoLogInfoString(&infoString,
+                            "  vrr mode                   : %s",
+                            CurrentVrrTypeToString(pHwModeTimings->vrr.type));
                 }
                 outString(data, buffer);
             }
@@ -6142,25 +6110,119 @@ ProcFsPrintHeads(
     }
 }
 
-#endif /* NVKMS_PROCFS_ENABLE */
+/*
+ * Dump all dpys for all devices, grouped by connector.
+ * With DP MST there may be multiple dpys on the same connector.
+ */
+static void
+ProcFsPrintDpys(
+    void *data,
+    char *buffer,
+    size_t size,
+    nvkms_procfs_out_string_func_t *outString)
+{
+    const NVDevEvoRec *pDevEvo;
+    const NVDispEvoRec *pDispEvo;
+    NvU32 dispIndex;
+    NVEvoInfoStringRec infoString;
+
+    FOR_ALL_EVO_DEVS(pDevEvo) {
+
+        nvInitInfoString(&infoString, buffer, size);
+        nvEvoLogInfoString(&infoString,
+                "deviceId                     : %02d",
+                pDevEvo->deviceId.rmDeviceId);
+        outString(data, buffer);
+
+        FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
+
+            const NVConnectorEvoRec *pConnectorEvo;
+
+            FOR_ALL_EVO_CONNECTORS(pConnectorEvo, pDispEvo) {
+                const NVDpyEvoRec *pDpyEvo;
+
+                nvInitInfoString(&infoString, buffer, size);
+                nvEvoLogInfoString(&infoString,
+                        " connector                   : %s",
+                        pConnectorEvo->name);
+                outString(data, buffer);
+
+                FOR_ALL_EVO_DPYS(pDpyEvo, pDispEvo->validDisplays, pDispEvo) {
+                    const char *name;
+
+                    if (pDpyEvo->pConnectorEvo != pConnectorEvo) {
+                        continue;
+                    }
+
+                    nvInitInfoString(&infoString, buffer, size);
+                    if (nvDpyIdIsInDpyIdList(pDpyEvo->id,
+                                             pDispEvo->connectedDisplays)) {
+
+                        name = pDpyEvo->name;
+                    } else {
+                        name = "(not connected)";
+                    }
+
+                    nvEvoLogInfoString(&infoString,
+                            "  dpy                        : %s", name);
+
+                    if (pDpyEvo->vrr.type != NVKMS_DPY_VRR_TYPE_NONE) {
+                        nvEvoLogInfoString(&infoString,
+                                "   vrr capability            : %s",
+                                DpyVrrTypeToString(pDpyEvo->vrr.type));
+                    }
+
+                    if (pDpyEvo->edid.length) {
+                        NvU32 i;
+                        const NvU8 *buf = pDpyEvo->edid.buffer;
+                        const char *descriptorName = "edid";
+
+                        if (pDpyEvo->edid.isNativeDID) {
+                            descriptorName = "native displayid";
+                        }
+
+                        nvEvoLogInfoStringRaw(&infoString,
+                            "   %-26s:", descriptorName);
+
+                        for (i = 0; i < pDpyEvo->edid.length; i++) {
+                            if (i % 16 == 0) {
+                                nvEvoLogInfoStringRaw(&infoString, "\n  ");
+                            }
+                            if (i % 8 == 0) {
+                                nvEvoLogInfoStringRaw(&infoString, " ");
+                            }
+                            nvEvoLogInfoStringRaw(&infoString, " %02x",
+                                                  buf[i]);
+                        }
+                        nvEvoLogInfoStringRaw(&infoString, "\n");
+                    }
+                    outString(data, buffer);
+                }
+            }
+        }
+    }
+}
 
 void nvKmsGetProcFiles(const nvkms_procfs_file_t **ppProcFiles)
 {
-#if NVKMS_PROCFS_ENABLE
     static const nvkms_procfs_file_t procFiles[] = {
+#if NVKMS_PROCFS_OBJECT_DUMP
         { "clients",                ProcFsPrintClients },
         { "surfaces",               ProcFsPrintSurfaces },
-        { "headsurface",            ProcFsPrintHeadSurface },
         { "deferred-request-fifos", ProcFsPrintDeferredRequestFifos },
+#endif
+#if NVKMS_HEADSURFACE_STATS
+        { "headsurface",            ProcFsPrintHeadSurface },
+#endif
+#if NVKMS_PROCFS_CRCS
         { "crcs",                   ProcFsPrintDpyCrcs },
+#endif
         { "heads",                  ProcFsPrintHeads },
+        { "dpys",                   ProcFsPrintDpys },
         { NULL, NULL },
     };
 
     *ppProcFiles = procFiles;
-#else
-    *ppProcFiles = NULL;
-#endif
 }
 
 static void FreeGlobalState(void)
@@ -6287,13 +6349,18 @@ static void ConsoleRestoreTimerFired(void *dataPtr, NvU32 dataU32)
  * \param[in]  eventType  The NVKMS_EVENT_TYPE_
  * \param[in]  attribute  The NvKmsDpyAttribute; only used for
  *                        NVKMS_EVENT_TYPE_DPY_ATTRIBUTE_CHANGED.
- * \param[in]  NvS64      The NvKmsDpyAttribute value; only used for
- *                        NVKMS_EVENT_TYPE_DPY_ATTRIBUTE_CHANGED.
+ * \param[in]  value      The NvKmsDpyAttribute value; only used for
+ *                        NVKMS_EVENT_TYPE_DPY_ATTRIBUTE_CHANGED and
+ *                        NVKMS_EVENT_TYPE_DPY_CONTENT_PROTECTION_CHANGED
+ * \param[in]  clear      Only valid for NVKMS_EVENT_TYPE_DPY_CP_TOPOLOGY_CHANGED.
+ *                        When set to NV_TRUE cp is considered disabled
+ *                        and topology will be cleared.
  */
 static void SendDpyEventEvo(const NVDpyEvoRec *pDpyEvo,
                             const NvU32 eventType,
                             const enum NvKmsDpyAttribute attribute,
-                            const NvS64 value)
+                            const NvS64 value,
+                            const NvBool clear)
 {
     struct NvKmsPerOpen *pOpen;
     const NVDispEvoRec *pDispEvo = pDpyEvo->pDispEvo;
@@ -6302,14 +6369,20 @@ static void SendDpyEventEvo(const NVDpyEvoRec *pDpyEvo,
 
         struct NvKmsEvent event = { 0 };
         NvKmsDeviceHandle deviceHandle;
-        NvKmsDispHandle dispHandle;
 
-        if (!DispEvoToDevAndDispHandles(pOpen, pDispEvo,
-                                        &deviceHandle, &dispHandle)) {
+        if (!DispEvoToDevHandle(pOpen, pDispEvo, &deviceHandle)) {
             continue;
         }
 
         if ((pOpen->ioctl.eventInterestMask & NVBIT(eventType)) == 0) {
+            continue;
+        }
+
+        // Block *_CP_TOPOLOGY_* event from userspace client as here we are 
+        // passing a pointer to kernel data struct which is meant for kernel
+        // space clients like nv-drm
+        if ((eventType == NVKMS_EVENT_TYPE_DPY_CP_TOPOLOGY_CHANGED) &&
+            (pOpen->clientType == NVKMS_CLIENT_USER_SPACE)) {
             continue;
         }
 
@@ -6319,25 +6392,38 @@ static void SendDpyEventEvo(const NVDpyEvoRec *pDpyEvo,
 
         case NVKMS_EVENT_TYPE_DPY_CHANGED:
             event.u.dpyChanged.deviceHandle = deviceHandle;
-            event.u.dpyChanged.dispHandle = dispHandle;
             event.u.dpyChanged.dpyId = pDpyEvo->id;
+            break;
+
+        case NVKMS_EVENT_TYPE_DPY_CONTENT_PROTECTION_CHANGED:
+            event.u.dpyCpChanged.deviceHandle = deviceHandle;
+            event.u.dpyCpChanged.dpyId = pDpyEvo->id;
+            event.u.dpyCpChanged.cp = (enum NvKmsContentProtection)(value);
+            break;
+
+        case NVKMS_EVENT_TYPE_DPY_CP_TOPOLOGY_CHANGED:
+            event.u.dpyCpTopologyChanged.deviceHandle = deviceHandle;
+            event.u.dpyCpTopologyChanged.dpyId = pDpyEvo->id;
+            event.u.dpyCpTopologyChanged.topology = (const void*)(pDpyEvo->pConnectorEvo->cpTopology);
+            if (clear) {
+                nvkms_memset(pDpyEvo->pConnectorEvo->cpTopology, 0, NVKMS_HDCP_TOPOLOGY_SIZE);
+            } else {
+                nvGetContentProtectionTopology(pDpyEvo->pConnectorEvo, pDpyEvo->pConnectorEvo->cpTopology);
+            }
             break;
 
         case NVKMS_EVENT_TYPE_DYNAMIC_DPY_CONNECTED:
             event.u.dynamicDpyConnected.deviceHandle = deviceHandle;
-            event.u.dynamicDpyConnected.dispHandle = dispHandle;
             event.u.dynamicDpyConnected.dpyId = pDpyEvo->id;
             break;
 
         case NVKMS_EVENT_TYPE_DYNAMIC_DPY_DISCONNECTED:
             event.u.dynamicDpyDisconnected.deviceHandle = deviceHandle;
-            event.u.dynamicDpyDisconnected.dispHandle = dispHandle;
             event.u.dynamicDpyDisconnected.dpyId = pDpyEvo->id;
             break;
 
         case NVKMS_EVENT_TYPE_DPY_ATTRIBUTE_CHANGED:
             event.u.dpyAttributeChanged.deviceHandle = deviceHandle;
-            event.u.dpyAttributeChanged.dispHandle = dispHandle;
             event.u.dpyAttributeChanged.dpyId = pDpyEvo->id;
             event.u.dpyAttributeChanged.attribute = attribute;
             event.u.dpyAttributeChanged.value = value;
@@ -6367,7 +6453,36 @@ void nvSendDpyEventEvo(const NVDpyEvoRec *pDpyEvo, const NvU32 eventType)
     nvAssert(eventType != NVKMS_EVENT_TYPE_DPY_ATTRIBUTE_CHANGED);
     SendDpyEventEvo(pDpyEvo, eventType,
                     0 /* attribute (unused) */,
-                    0 /* value (unused) */ );
+                    0 /* value (unused) */,
+                    NV_FALSE);
+}
+
+void nvSendDpyContentProtectionEventEvo(const NVDpyEvoRec *pDpyEvo,
+                                        /* only used if queryCp=false */
+                                        enum NvKmsContentProtection cp,
+                                        NvBool queryCp)
+{
+    NvS64 value;
+
+    if (queryCp) {
+        value = (NvS64)nvGetContentProtectionState(pDpyEvo);
+    } else {
+        value = (NvS64)cp;
+    }
+
+    SendDpyEventEvo(pDpyEvo, NVKMS_EVENT_TYPE_DPY_CONTENT_PROTECTION_CHANGED,
+                    0, /* attribute (unused) */
+                    value,
+                    NV_FALSE /* clear (unused) */);
+}
+
+void nvSendDpyContentProtectionTopologyEventEvo(const NVDpyEvoRec *pDpyEvo,
+                                                NvBool clear)
+{
+    SendDpyEventEvo(pDpyEvo, NVKMS_EVENT_TYPE_DPY_CP_TOPOLOGY_CHANGED,
+                    0, /* attribute (unused) */
+                    0, /* value (unused) */
+                    clear);
 }
 
 void nvSendDpyAttributeChangedEventEvo(const NVDpyEvoRec *pDpyEvo,
@@ -6376,7 +6491,7 @@ void nvSendDpyAttributeChangedEventEvo(const NVDpyEvoRec *pDpyEvo,
 {
     SendDpyEventEvo(pDpyEvo,
                     NVKMS_EVENT_TYPE_DPY_ATTRIBUTE_CHANGED,
-                    attribute, value);
+                    attribute, value, NV_FALSE);
 }
 
 void nvSendFrameLockAttributeChangedEventEvo(
@@ -6421,7 +6536,6 @@ void nvSendFlipOccurredEventEvo(const NVDispEvoRec *pDispEvo,
 
         struct NvKmsEvent event = { 0 };
         NvKmsDeviceHandle deviceHandle;
-        NvKmsDispHandle dispHandle;
 
         struct NvKmsPerOpenDev *pOpenDev;
         const struct NvKmsFlipPermissions *pFlipPermissions;
@@ -6438,19 +6552,16 @@ void nvSendFlipOccurredEventEvo(const NVDispEvoRec *pDispEvo,
 
         pFlipPermissions = &pOpenDev->flipPermissions;
 
-        if ((pFlipPermissions->disp[pDispEvo->displayOwner].
-                head[apiHead].layerMask & NVBIT(layer)) == 0x0) {
+        if ((pFlipPermissions->head[apiHead].layerMask & NVBIT(layer)) == 0x0) {
             continue;
         }
 
-        if (!DispEvoToDevAndDispHandles(pOpen, pDispEvo,
-                                        &deviceHandle, &dispHandle)) {
+        if (!DispEvoToDevHandle(pOpen, pDispEvo, &deviceHandle)) {
             continue;
         }
 
         event.eventType = eventType;
         event.u.flipOccurred.deviceHandle = deviceHandle;
-        event.u.flipOccurred.dispHandle = dispHandle;
         event.u.flipOccurred.head = apiHead;
         event.u.flipOccurred.layer = layer;
 
@@ -6475,7 +6586,7 @@ void nvRemoveUnicastEvent(struct NvKmsPerOpen *pOpen)
     NVDeferredRequestFifoPtr pDeferredRequestFifo;
     NvKmsGenericHandle callbackHandle;
     NVVBlankCallbackPtr pCallbackData;
-    struct NvKmsPerOpenDisp *pOpenDisp;
+    struct NvKmsPerOpenDev *pOpenDev;
     NvU32 apiHead;
 
     if (pOpen == NULL) {
@@ -6497,24 +6608,24 @@ void nvRemoveUnicastEvent(struct NvKmsPerOpen *pOpen)
             /* grab fields from the unicast fd */
             callbackHandle =
                 pOpen->unicastEvent.e.vblankNotification.hCallback;
-            pOpenDisp =
-                pOpen->unicastEvent.e.vblankNotification.pOpenDisp;
+            pOpenDev =
+                pOpen->unicastEvent.e.vblankNotification.pOpenDev;
             apiHead = pOpen->unicastEvent.e.vblankNotification.apiHead;
 
             /* Unregister the vblank callback */
             pCallbackData =
-                nvEvoGetPointerFromApiHandle(&pOpenDisp->vblankCallbackHandles[apiHead],
+                nvEvoGetPointerFromApiHandle(&pOpenDev->vblankCallbackHandles[apiHead],
                                              callbackHandle);
 
-            nvApiHeadUnregisterVBlankCallback(pOpenDisp->pDispEvo,
+            nvApiHeadUnregisterVBlankCallback(pOpenDev->pDevEvo->pDispEvo[0],
                                               pCallbackData);
 
-            nvEvoDestroyApiHandle(&pOpenDisp->vblankCallbackHandles[apiHead],
+            nvEvoDestroyApiHandle(&pOpenDev->vblankCallbackHandles[apiHead],
                                   callbackHandle);
 
             /* invalidate the pOpen data */
             pOpen->unicastEvent.e.vblankNotification.hCallback = 0;
-            pOpen->unicastEvent.e.vblankNotification.pOpenDisp = NULL;
+            pOpen->unicastEvent.e.vblankNotification.pOpenDev = NULL;
             pOpen->unicastEvent.e.vblankNotification.apiHead = NV_INVALID_HEAD;
             break;
         default:
@@ -6566,7 +6677,8 @@ static void AllocSurfaceCtxDmasForAllOpens(NVDevEvoRec *pDevEvo)
                             pSurfaceEvo->planes[planeIndex].rmHandle,
                             pSurfaceEvo->layout,
                             pSurfaceEvo->planes[planeIndex].rmObjectSizeInBytes - 1,
-                            &pSurfaceEvo->planes[planeIndex].surfaceDesc);
+                            &pSurfaceEvo->planes[planeIndex].surfaceDesc,
+                            pSurfaceEvo->mapToDisplayRm);
                 if (ret != NVOS_STATUS_SUCCESS) {
                     FreeSurfaceCtxDmasForAllOpens(pDevEvo);
                     nvAssert(!"Failed to re-allocate surface descriptor");
@@ -6813,6 +6925,44 @@ static void ServiceOneDeferredRequestFifo(
         get = (get + 1) % ARRAY_LEN(fifo->request);
     }
 
+
+    /*  
+    ARM weakly ordered memory model can cause the store on the "get"
+    of the deferred request fifo to be written before the items on the
+    fifo have actually been processed.
+    
+    To ensure this does not happens we need to add a barrier.
+    We chose "dmb oshst" as the minimal (most relaxed)  barrier that still
+    guarantees correct behaviour.
+    
+    Breaking down the barrier command by its parts:
+    dmb: Guarantees that all writes or loads (depending on a parameter) before
+         the barrier are completed before any writes or loads after the barrier are
+         executed (dsb would also work but those are a lot heavier barriers).
+    
+    osh: outer shareable scope, it means that the scope is the cpu's
+         (in linux the cpus that the kernel runs in SMP are an inner shareable domain)
+         and peripherals such as the gpu.
+         Full system would be a super set of what we need, while inner shareable
+         scope/domain won't be enough because it would exclude the gpu.
+    
+    st: store, meaning that the barriers would guarantee that all stores before the
+        barrier would have completed, before any stores after the barrier.
+        In our case here, the store that updates "get" at the end, which we care about
+        (i.e. all processing and variable modifications, that is stores,  
+        must have comploeted before we indicate such).
+
+
+    NOTE: This is an initial change, once a set of unified macros (which don't exist
+          yet) to handle barriers across the driver across architectures, then the
+          assembly code below should be changed to use such macros.
+    */
+
+
+#if NVCPU_IS_FAMILY_ARM
+    __asm__ __volatile__ ("dmb oshst" : : : "memory");
+#endif
+
     fifo->get = put;
 }
 
@@ -6853,7 +7003,6 @@ NvBool nvKmsGetBacklight(NvU32 display_id, void *drv_priv, NvU32 *brightness)
     NVDispEvoRec *pDispEvo = drv_priv;
     NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
 
-    params.subDeviceInstance = pDispEvo->displayOwner;
     params.displayId = display_id;
     params.brightnessType = NV0073_CTRL_SPECIFIC_BACKLIGHT_BRIGHTNESS_TYPE_PERCENT100;
 
@@ -6876,7 +7025,6 @@ NvBool nvKmsSetBacklight(NvU32 display_id, void *drv_priv, NvU32 brightness)
     NVDispEvoRec *pDispEvo = drv_priv;
     NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
 
-    params.subDeviceInstance = pDispEvo->displayOwner;
     params.displayId  = display_id;
     params.brightness = brightness;
     params.brightnessType = NV0073_CTRL_SPECIFIC_BACKLIGHT_BRIGHTNESS_TYPE_PERCENT100;

@@ -1,5 +1,5 @@
 /*******************************************************************************
-    Copyright (c) 2015-2025 NVIDIA Corporation
+    Copyright (c) 2015-2026 NVIDIA Corporation
 
     Permission is hereby granted, free of charge, to any person obtaining a copy
     of this software and associated documentation files (the "Software"), to
@@ -28,6 +28,7 @@
 #include "nvmisc.h"
 #include "uvm_types.h"
 #include "nv_uvm_types.h"
+#include "nv_uvm_user_types.h"
 #include "uvm_linux.h"
 #include "nv-kref.h"
 #include "uvm_common.h"
@@ -126,6 +127,22 @@ struct uvm_service_block_context_struct
     // Number of pages that can be read-duplicated. This is the same value as
     // the result of bitmap_weight(read_duplicate_count_mask)
     unsigned read_duplicate_count;
+
+    // SMMU/ATS faults on a present CPU PTE that already permits the access,
+    // according to the snapshot taken by
+    // uvm_hmm_ats_pte_fixup_check_and_record():
+    // access flag faults (software must set AF in the CPU PTE) or permission
+    // faults used for software dirty-bit tracking (DBM==0, so hardware does
+    // not auto-upgrade AP). The SMMU cannot perform those table updates, so
+    // handle_mm_fault() has to fix the CPU PTE once the va_block lock has
+    // been dropped.
+    uvm_page_mask_t ats_pte_fixup_mask;
+
+    // SMMU/ATS write faults on a present CPU PTE without write permission,
+    // for example CoW. Block servicing does not change the CPU PTE of a page
+    // it does not move, so the page is faulted in for write with
+    // hmm_range_fault() once the va_block lock has been dropped.
+    uvm_page_mask_t ats_pte_write_mask;
 
     //
     // Fields used by the CPU fault handling routine
@@ -237,6 +254,8 @@ typedef struct
             // aligned region of a SAM VMA.
             uvm_page_mask_t migrated_mask;
 
+            // Access counters notification buffer index.
+            NvU32 buffer_index;
         } access_counters;
     };
 
@@ -295,7 +314,7 @@ struct uvm_fault_service_batch_context_struct
     uvm_fault_buffer_entry_t **ordered_fault_cache;
 
     // Per uTLB fault information. Used for replay policies and fault
-    // cancellation on Pascal
+    // cancellation
     uvm_fault_utlb_info_t *utlbs;
 
     // Largest uTLB id seen in a GPU fault
@@ -464,6 +483,14 @@ typedef struct
 
         // Information required to invalidate stale ATS PTEs from the GPU TLBs
         uvm_ats_fault_invalidate_t ats_invalidate;
+
+        struct
+        {
+            // Not protected by any lock. Can only be set by one VA space at a
+            // time. When the VA space that set this unregisters this GPU, this
+            // is cleared.
+            atomic_t sleep_per_iteration_us;
+        } test;
     } non_replayable;
 
     // Flag that tells if prefetch faults are enabled in HW
@@ -612,23 +639,23 @@ typedef enum
 {
     UVM_GPU_LINK_INVALID = 0,
     UVM_GPU_LINK_PCIE,
+    UVM_GPU_LINK_PCIE_BAR1,
     UVM_GPU_LINK_NVLINK_1,
     UVM_GPU_LINK_NVLINK_2,
     UVM_GPU_LINK_NVLINK_3,
     UVM_GPU_LINK_NVLINK_4,
     UVM_GPU_LINK_NVLINK_5,
+    UVM_GPU_LINK_NVLINK_6,
     UVM_GPU_LINK_C2C,
     UVM_GPU_LINK_MAX
 } uvm_gpu_link_type_t;
 
 typedef enum
 {
-    // Peer copies can be disallowed for a variety of reasons. For example,
-    // P2P transfers are disabled in pre-Pascal GPUs because there is no
-    // compelling use case for direct peer migrations.
+    // Peer copies can be disallowed for a variety of reasons.
     UVM_GPU_PEER_COPY_MODE_UNSUPPORTED,
 
-    // Pascal+ GPUs support virtual addresses in P2P copies. Virtual peer copies
+    // Turing+ GPUs support virtual addresses in P2P copies. Virtual peer copies
     // require the creation of peer identity mappings.
     UVM_GPU_PEER_COPY_MODE_VIRTUAL,
 
@@ -638,6 +665,10 @@ typedef enum
 
     UVM_GPU_PEER_COPY_MODE_COUNT
 } uvm_gpu_peer_copy_mode_t;
+
+#if UVM_IS_CONFIG_HMM() || defined(NV_MEMORY_DEVICE_COHERENT_PRESENT)
+typedef struct uvm_pmm_gpu_devmem_struct uvm_pmm_gpu_devmem_t;
+#endif
 
 // In order to support SMC/MIG GPU partitions, we split UVM GPUs into two
 // parts: parent GPUs (uvm_parent_gpu_t) which represent unique PCIe devices
@@ -708,20 +739,7 @@ struct uvm_gpu_struct
             int node_id;
         } numa;
 
-        // Physical address of the start of statically mapped fb memory in BAR1
-        NvU64 static_bar1_start;
-
-        // Size of statically mapped fb memory in BAR1.
-        NvU64 static_bar1_size;
     } mem_info;
-
-    struct
-    {
-        // Big page size used by the internal UVM VA space
-        // Notably it may be different than the big page size used by a user's
-        // VA space in general.
-        NvU32 internal_size;
-    } big_page;
 
     // Mapped registers needed to obtain the current GPU timestamp
     struct
@@ -814,14 +832,6 @@ struct uvm_gpu_struct
         // Each bit in the bitlock protects a sysmem mapping.
         uvm_bit_locks_t bitlocks;
     } sysmem_mappings;
-
-    // Reverse lookup table used to query the user mapping associated with a
-    // sysmem (DMA) physical address.
-    //
-    // The system memory mapping information referred to by this field is
-    // different from that of sysmem_mappings, because it relates to user
-    // mappings (instead of kernel), and it is used in most configurations.
-    uvm_pmm_sysmem_mappings_t pmm_reverse_sysmem_mappings;
 
     struct
     {
@@ -933,11 +943,12 @@ struct uvm_gpu_struct
     // Placeholder for per-GPU performance heuristics information
     uvm_perf_module_data_desc_t perf_modules_data[UVM_PERF_MODULE_TYPE_COUNT];
 
+    // Dynamic Migration Threshold state. NULL when the feature is disabled or
+    // the GPU is not eligible.
+    uvm_perf_dynamic_threshold_t *dynamic_threshold;
+
     // Force pushbuffer's GPU VA to be >= 1TB; used only for testing purposes.
     bool uvm_test_force_upper_pushbuffer_segment;
-
-    // Have we initialised device p2p pages.
-    bool device_p2p_initialised;
 
     // Used to protect allocation of p2p_mem and assignment of the page
     // zone_device_data fields.
@@ -952,6 +963,8 @@ typedef struct
     bool isr_access_counters_alloc_stats_cpu;
     bool access_counters_batch_context_notifications;
     bool access_counters_batch_context_notification_cache;
+    bool disable_devmem;
+
 } uvm_test_parent_gpu_inject_error_t;
 
 // In order to support SMC/MIG GPU partitions, we split UVM GPUs into two
@@ -1009,9 +1022,30 @@ struct uvm_parent_gpu_struct
     // Total amount of physical memory available on the parent GPU.
     NvU64 max_allocatable_address;
 
-#if UVM_IS_CONFIG_HMM()
+    // Access bits buffer information
+    UvmGpuAccessBitsBufferAlloc vab_info;
+
+#if UVM_IS_CONFIG_HMM() || defined(NV_MEMORY_DEVICE_COHERENT_PRESENT)
     uvm_pmm_gpu_devmem_t *devmem;
 #endif
+
+    // Physical address of the start of statically mapped fb memory in BAR1
+    NvU64 static_bar1_start;
+
+    // Size of statically mapped fb memory in BAR1.
+    NvU64 static_bar1_size;
+
+    // Whether or not RM has iomapped the region write combined.
+    NvBool static_bar1_write_combined;
+
+    // Have we initialised device p2p pages.
+    bool device_p2p_initialised;
+
+    // Coherent Driver-based Memory Management (CDMM) is a mode that allows
+    // coherent GPU memory to be managed by the driver and not the OS. This
+    // is done by the driver not onlining the memory as NUMA nodes. CDMM as a
+    // property applies to the entire system.
+    bool cdmm_enabled;
 
     // The physical address range addressable by the GPU
     //
@@ -1045,34 +1079,18 @@ struct uvm_parent_gpu_struct
     // Virtualization mode of the GPU.
     UVM_VIRT_MODE virt_mode;
 
-    // Pascal+ GPUs can trigger faults on prefetch instructions. If false, this
-    // feature must be disabled at all times in GPUs of the given architecture.
-    // If true, the feature can be toggled at will by SW.
-    //
-    // The field should not be used unless the GPU supports replayable faults.
-    bool prefetch_fault_supported;
-
     // Number of membars required to flush out HSHUB following a TLB invalidate
     NvU32 num_hshub_tlb_invalidate_membars;
 
-    // Whether the channels can configure GPFIFO in vidmem
-    bool gpfifo_in_vidmem_supported;
-
-    bool replayable_faults_supported;
-
-    bool non_replayable_faults_supported;
-
     bool access_counters_supported;
 
-    // TODO: Bug 4637114: [UVM] Remove support for physical access counter
-    // notifications. Always set to false, until we remove the PMM reverse
-    // mapping code.
-    bool access_counters_can_use_physical_addresses;
+    // True when HW does not allow mixing different clear types concurrently.
+    bool access_counters_serialize_clear_ops_by_type;
 
-    bool fault_cancel_va_supported;
+    bool access_bits_supported;
 
-    // True if the GPU has hardware support for scoped atomics
-    bool scoped_atomics_supported;
+    // Whether adaptive thrashing lapse adjustment is supported.
+    bool thrashing_lapse_adjustment_supported;
 
     // If true, a HW method can be used to clear a faulted channel.
     // If false, then the GPU supports clearing faulted channels using registers
@@ -1087,27 +1105,17 @@ struct uvm_parent_gpu_struct
     // This value is only defined for GPUs that support non-replayable faults.
     bool has_clear_faulted_channel_sw_method;
 
-    bool sparse_mappings_supported;
+    // If true, the BAR0 decoupler blocks access to the registers used to clear
+    // a faulted channel, so a SW method must be used instead.
+    bool cant_access_fault_clear_register;
 
     // Ampere(GA100) requires map->invalidate->remap->invalidate for page size
     // promotion
     bool map_remap_larger_page_promotion;
 
-    bool plc_supported;
-
-    // If true, page_tree initialization pre-populates no_ats_ranges. It only
-    // affects ATS systems.
-    bool no_ats_range_required;
-
     // Parameters used by the TLB batching API
     struct
     {
-        // Is the targeted (single page) VA invalidate supported at all?
-        NvBool va_invalidate_supported;
-
-        // Is the VA range invalidate supported?
-        NvBool va_range_invalidate_supported;
-
         union
         {
             // Maximum (inclusive) number of single page invalidations before
@@ -1126,15 +1134,21 @@ struct uvm_parent_gpu_struct
     // Largest VA (exclusive) which Host can operate.
     NvU64 max_host_va;
 
-    // Indicates whether the GPU can map sysmem with pages larger than 4k
-    bool can_map_sysmem_with_large_pages;
-
     // An integrated GPU has no vidmem and coherent access to sysmem. Note
     // integrated GPUs have a write-back L2 cache (cf. discrete GPUs
     // write-through cache.)
     // TODO: Bug 5023085: this should be queried from RM instead of determined
     // by UVM.
     bool is_integrated_gpu;
+
+    // True if the GPU has sticky L2 coherent cache lines that prevent
+    // caching of system memory. GB10B experiences "sticky" lines.
+    // Bug 4577236 outlines the issue. Essentially normal eviction of coherent
+    // cache lines is prevented, causing "sticky" lines that persist until
+    // invalidate/snoop. This limits L2 cache availability and can cause
+    // cross-context interference. This is fixed in GB20B/GB20C. This field is
+    // set for specific GPU implementations that have this limitation i.e. GB10B.
+    bool sticky_l2_coherent_cache_lines;
 
     struct
     {
@@ -1149,11 +1163,9 @@ struct uvm_parent_gpu_struct
     //
     // The internal UVM VA is shared with RM by RM controlling some of the top
     // level PDEs and leaving the rest for UVM to control.
-    // On Pascal a single top level PDE covers 128 TB of VA and given that
+    // On Turing, a single top level PDE covers 128 TB of VA and given that
     // semaphores and other allocations limited to 40bit are currently allocated
     // through RM, RM needs to control the [0, 128TB) VA range at least for now.
-    // On Maxwell, limit RMs VA to [0, 128GB) that should easily fit
-    // all RM allocations and leave enough space for UVM.
     NvU64 rm_va_base;
     NvU64 rm_va_size;
 
@@ -1197,31 +1209,40 @@ struct uvm_parent_gpu_struct
     // Interrupt handling state and locks
     uvm_isr_info_t isr;
 
-    // This is only valid if supports_replayable_faults is set to true.
     uvm_fault_buffer_t fault_buffer;
 
     // PMM lazy free processing queue.
     // TODO: Bug 3881835: revisit whether to use nv_kthread_q_t or workqueue.
     nv_kthread_q_t lazy_free_q;
 
-    // This is only valid if supports_access_counters is set to true. This array
-    // has rm_info.accessCntrBufferCount entries.
-    uvm_access_counter_buffer_t *access_counter_buffer;
-    uvm_mutex_t access_counters_enablement_lock;
+    struct
+    {
+        // This is only valid if supports_access_counters is set to true. This
+        // array has rm_info.accessCntrBufferCount entries.
+        uvm_access_counter_buffer_t *buffer;
+        uvm_mutex_t enablement_lock;
 
-    // Tracker used to aggregate access counters clear operations, needed for
-    // GPU removal. It is only used when supports_access_counters is set.
-    uvm_tracker_t access_counters_clear_tracker;
-    uvm_mutex_t access_counters_clear_tracker_lock;
+        // Tracker used to aggregate access counters clear operations, needed
+        // for GPU removal. It is used when supports_access_counters is set.
+        uvm_tracker_t clear_tracker;
+        uvm_mutex_t clear_tracker_lock;
 
-    // Number of uTLBs per GPC. This information is only valid on Pascal+ GPUs.
+        // The following access_counters fields are used when
+        // access_counters_serialize_clear_ops_by_type is set.
+        // The serialize_clear_tracker is not the common case, its use is
+        // decoupled from the clear_tracker (above.)
+        uvm_tracker_t serialize_clear_tracker[UVM_ACCESS_COUNTER_CLEAR_OP_COUNT];
+        uvm_mutex_t serialize_clear_lock;
+    } access_counters;
+
+    // Number of uTLBs per GPC.
     NvU32 utlb_per_gpc_count;
 
     // In order to service GPU faults, UVM must be able to obtain the VA
     // space for each reported fault. The fault packet contains the
     // instance_ptr of the channel that was bound when the SMs triggered
     // the fault. On fault any instance pointer in the TSG may be
-    // reported. This is a problem on Volta, which allow different channels
+    // reported. This is a problem on Turing+, which allow different channels
     // in the TSG to be bound to different VA spaces in order to support
     // subcontexts. In order to be able to obtain the correct VA space, HW
     // provides the subcontext id (or VEID) in addition to the instance_ptr.
@@ -1294,10 +1315,6 @@ struct uvm_parent_gpu_struct
         // 47-bit fabric memory physical offset that peer gpus need to access
         // to read a peer's memory
         NvU64 fabric_memory_window_start;
-
-        // 47-bit fabric memory physical offset that peer gpus need to access
-        // to read remote EGM memory.
-        NvU64 egm_fabric_memory_window_start;
     } nvswitch_info;
 
     struct
@@ -1317,33 +1334,101 @@ struct uvm_parent_gpu_struct
         NvU64 memory_window_end;
     } system_bus;
 
-    // WAR to issue ATS TLB invalidation commands ourselves.
     struct
     {
-        uvm_mutex_t smmu_lock;
-        struct page *smmu_cmdq;
-        void __iomem *smmu_cmdqv_base;
-        unsigned long smmu_prod;
-        unsigned long smmu_cons;
-    } smmu_war;
+        // TODO: Bug 5013952: Add per-GPU PASID ATS fields in addition to the
+        //       global ones.
+
+        // Whether this GPU uses non-PASID ATS (aka serial ATS) to translate
+        // IOVAs to SPAs.
+        bool non_pasid_ats_enabled : 1;
+
+        // If true, page_tree initialization pre-populates no_ats_ranges. It
+        // only affects ATS systems.
+        bool no_ats_range_required : 1;
+
+        // Page tree initialization requires the initialization of the entire
+        // depth-0 allocated area, not only the HW supported entry count range.
+        // The GMMU page table walk cache operates at its own CL granularity
+        // (32B). We must have an allocated depth-0 page table of at least this
+        // size, regardless of how many entries are supported by HW.
+        // The allocation size is determined by MMU HAL allocation_size().
+        bool gmmu_pt_depth0_init_required : 1;
+
+        // See the comments on uvm_dma_map_invalidation_t
+        uvm_dma_map_invalidation_t dma_map_invalidation;
+
+        // WAR to issue ATS TLB invalidation commands ourselves.
+        struct
+        {
+            uvm_mutex_t smmu_lock;
+            struct page *smmu_cmdq;
+            void __iomem *smmu_cmdqv_base;
+            unsigned long smmu_prod;
+            unsigned long smmu_cons;
+        } smmu_war;
+    } ats;
 
     struct
     {
         // Is EGM support enabled on this GPU.
         bool enabled;
 
+        // Legacy EGM uses GPA GMMU mappings while non-legacy uses FLA.
+        bool legacy;
+
         // Local EGM peer ID. This ID is used to route EGM memory accesses to
-        // the local CPU socket.
+        // the local CPU socket. Only, valid/used for legacy EGM.
         NvU8 local_peer_id;
 
         // EGM base address of the EGM carveout for remote EGM accesses.
         // The base address is used when computing PTE PA address values for
         // accesses to the local CPU socket's EGM memory from other peer
         // GPUs.
-        NvU64 base_address;
+        // For non-legacy EGM, this is the base of the DMA mapping created
+        // by RM for the SYSMEM window of the NUMA node to which the GPU
+        // is attached.
+        dma_addr_t base_address;
+
+        // Size of EGM memory window. Effectively, this is the size of the
+        // DMA mapping created by RM.
+        size_t window_size;
+
+        // True if IOMMU is off or IOMMU_DOMAIN_IDENTITY type.
+        bool identity_iommu;
+
+        // 47-bit fabric memory physical offset that peer gpus need to access
+        // to read remote EGM memory.
+        // This field is also used for FLA mappings. It holds the base FLA
+        // address for each peer GPU.
+        NvU64 fabric_memory_window_start;
     } egm;
 
-    uvm_test_parent_gpu_inject_error_t test;
+    // Peer VIDMEM base offset used when creating GPA PTEs for
+    // peer mappings. RM will set this offset on systems where
+    // peer accesses are not zero-based (NVLINK 5+).
+    struct
+    {
+        // Is the GPU directly connected to peer GPUs.
+        bool is_nvlink_direct_connected;
+
+        // 48-bit fabric memory physical offset that peer gpus need in order
+        // access to be rounted to the correct peer.
+        // Each memory window is 4TB, so the upper 6 bits are used for rounting.
+        NvU64 peer_gpa_memory_window_start;
+    } peer_address_info;
+
+    struct
+    {
+        uvm_test_parent_gpu_inject_error_t inject_error;
+
+        // Channels whose instance pointers should never be observed in any
+        // fault notification. Synchronized using instance_ptr_table_lock.
+        struct list_head dead_channels;
+    } test;
+
+    // PASID ATS
+    bool ats_supported;
 };
 
 NvU64 uvm_parent_gpu_dma_addr_to_gpu_addr(uvm_parent_gpu_t *parent_gpu, NvU64 dma_addr);
@@ -1427,6 +1512,22 @@ typedef struct
     // valid if the peer GPU is EGM-enabled, i.e. egm_peer_id[0] is valid
     // iff max(gpu_id_1, gpu_id_2) is EGM-enabled.
     NvU8 egm_peer_ids[2];
+
+    // IOMMU/DMA mappings of the peer vidmem via bar1. Access to this window
+    // are routed to peer GPU vidmem. The values are provided by RM and RM is
+    // responsible for creating IOMMU mappings if such mappings are required.
+    // RM is also responsible for querying PCIe bus topology and determining
+    // if PCIe atomics are supported between the peers.
+    // These fields are valid for link type UVM_GPU_LINK_PCIE_BAR1, and the
+    // address is only valid if size > 0.
+    // bar1_p2p_dma_base_address[i] provides DMA window used by GPU[i] to
+    // access bar1 region of GPU[1-i].
+    NvU64 bar1_p2p_dma_base_address[2];
+    NvU64 bar1_p2p_dma_size[2];
+
+    // True if GPU[i] can use PCIe atomic operations when accessing BAR1
+    // region of GPU[i-1].
+    bool bar1_p2p_pcie_atomics_enabled[2];
 
     // The link type between the peer parent GPUs, currently either PCIe or
     // NVLINK.
@@ -1520,6 +1621,7 @@ uvm_parent_gpu_t *uvm_parent_gpu_get_by_uuid_locked(const NvProcessorUuid *gpu_u
 NV_STATUS uvm_gpu_retain_by_uuid(const NvProcessorUuid *gpu_uuid,
                                  const uvm_rm_user_object_t *user_rm_device,
                                  const uvm_test_parent_gpu_inject_error_t *parent_gpu_error,
+                                 bool enable_hmm,
                                  uvm_gpu_t **gpu_out);
 
 // Retain a gpu which is known to already be retained. Does NOT require the
@@ -1541,7 +1643,33 @@ static NvU64 uvm_gpu_retained_count(uvm_gpu_t *gpu)
 
 // Decrease the refcount on the parent GPU object, and actually delete the
 // object if the refcount hits zero.
-void uvm_parent_gpu_kref_put(uvm_parent_gpu_t *gpu);
+void uvm_parent_gpu_kref_put(uvm_parent_gpu_t *parent_gpu);
+
+// waiting for any unfinished trackers contained by the parent GPU.
+void uvm_parent_gpu_sync_trackers(uvm_parent_gpu_t *parent_gpu);
+
+static bool uvm_parent_gpu_supports_full_coherence(uvm_parent_gpu_t *parent_gpu)
+{
+    // TODO: Bug 5310178: Replace this with the value returned by RM to check
+    // if the GPU supports full coherence.
+    return parent_gpu->is_integrated_gpu;
+}
+
+// NUMA-attached and integrated GPUs don't support ZONE_DEVICE (devmem) memory,
+// so pageable memory which uses ZONE_DEVICE can only be migrated to GPUs which
+// have neither property.
+//
+// CDMM GPUs use a separate devmem mechanism that does not rely on HMM or
+// DEVICE_PRIVATE pages. Other GPUs only support devmem when HMM is enabled
+// system-wide and DEVICE_PRIVATE pages can be used.
+static bool uvm_gpu_supports_devmem(uvm_gpu_t *gpu)
+{
+    if (gpu->mem_info.numa.enabled || gpu->parent->is_integrated_gpu)
+        return false;
+
+    return gpu->parent->cdmm_enabled ||
+           (uvm_hmm_is_enabled_system_wide() && UVM_CAN_USE_DEVICE_PRIVATE_MEMREMAP_PAGES());
+}
 
 // Returns a GPU peer pair index in the range [0 .. UVM_MAX_UNIQUE_GPU_PAIRS).
 NvU32 uvm_gpu_pair_index(const uvm_gpu_id_t id0, const uvm_gpu_id_t id1);
@@ -1585,6 +1713,10 @@ NvU64 uvm_gpu_peer_ref_count(const uvm_gpu_t *gpu0, const uvm_gpu_t *gpu1);
 uvm_aperture_t uvm_gpu_egm_peer_aperture(uvm_parent_gpu_t *local_gpu, uvm_parent_gpu_t *remote_gpu);
 
 bool uvm_parent_gpus_are_nvswitch_connected(const uvm_parent_gpu_t *parent_gpu0, const uvm_parent_gpu_t *parent_gpu1);
+
+bool uvm_parent_gpus_are_bar1_peers(const uvm_parent_gpu_t *parent_gpu0, const uvm_parent_gpu_t *parent_gpu1);
+
+bool uvm_parent_gpus_are_nvlink_direct_connected(const uvm_parent_gpu_t *parent_gpu0, const uvm_parent_gpu_t *parent_gpu1);
 
 static bool uvm_gpus_are_smc_peers(const uvm_gpu_t *gpu0, const uvm_gpu_t *gpu1)
 {
@@ -1651,7 +1783,7 @@ static uvm_gpu_identity_mapping_t *uvm_gpu_get_peer_mapping(uvm_gpu_t *gpu, uvm_
 // Check whether the provided address points to peer memory:
 // * Physical address using one of the PEER apertures
 // * Physical address using SYS aperture that belongs to an exposed coherent
-//   memory
+//   memory, or a BAR1 P2P address
 // * Virtual address in the region [peer_va_base, peer_va_base + peer_va_size)
 bool uvm_gpu_address_is_peer(uvm_gpu_t *gpu, uvm_gpu_address_t address);
 
@@ -1693,8 +1825,65 @@ NV_STATUS uvm_gpu_check_nvlink_error_no_rm(uvm_gpu_t *gpu);
 // lifetime of that parent.
 NV_STATUS uvm_gpu_map_cpu_pages(uvm_gpu_t *gpu, struct page *page, size_t size, NvU64 *dma_address_out);
 
+// Like uvm_gpu_map_cpu_pages(), but skips issuing any GPU TLB invalidates
+// required by the architecture for invalid -> valid IOMMU transitions. It is
+// the caller's responsibility to perform those invalidates before accessing the
+// mappings, such as with uvm_mmu_tlb_invalidate_phys() or
+// uvm_hal_tlb_invalidate_phys().
+NV_STATUS uvm_gpu_map_cpu_pages_no_invalidate(uvm_gpu_t *gpu, struct page *page, size_t size, NvU64 *dma_address_out);
+
+// Create IOVA mappings for EGM accesses.
+// Please note that the GPU passed here is not the accessing GPU
+// but the routing GPU.
+// Note that this function take in a parent GPU unlike other mapping
+// functions.
+//
+// Locking: The needs to have retained the parent GPU. The block
+//          lock for the black that is being mapped should be held.
+NV_STATUS uvm_gpu_map_cpu_pages_for_egm(uvm_parent_gpu_t *parent_gpu,
+                                        struct page *page,
+                                        size_t size,
+                                        NvU64 *dma_address_out);
+
 // Unmap num_pages pages previously mapped with uvm_gpu_map_cpu_pages().
 void uvm_parent_gpu_unmap_cpu_pages(uvm_parent_gpu_t *parent_gpu, NvU64 dma_address, size_t size);
+
+static bool uvm_parent_gpu_egm_enabled(uvm_parent_gpu_t *parent_gpu)
+{
+    return parent_gpu->egm.enabled;
+}
+
+static bool uvm_parent_gpu_egm_iommu_is_identity(uvm_parent_gpu_t *parent_gpu)
+{
+    return parent_gpu->egm.identity_iommu;
+}
+
+static bool uvm_parent_gpu_egm_is_legacy(uvm_parent_gpu_t *parent_gpu)
+{
+    return parent_gpu->egm.legacy;
+}
+
+static dma_addr_t uvm_parent_gpu_egm_iova_address(uvm_parent_gpu_t *parent_gpu)
+{
+    return parent_gpu->egm.base_address;
+}
+
+static NvU64 uvm_parent_gpu_egm_fabric_address(uvm_parent_gpu_t *parent_gpu)
+{
+    return parent_gpu->egm.fabric_memory_window_start;
+}
+
+static size_t uvm_parent_gpu_egm_window_size(uvm_parent_gpu_t *parent_gpu)
+{
+    return parent_gpu->egm.window_size;
+}
+
+// Destroy IOVA mappings for EGM.
+// Just like with uvm_vapu_map_cpu_pages_for_egm(), the parent GPU
+// passed here is the routing GPU.
+//
+// Locking: Same as uvm_parent_gpu_map_cpu_pages_for_egm()
+void uvm_parent_gpu_unmap_cpu_pages_for_egm(uvm_parent_gpu_t *parent_gpu, NvU64 dma_address, size_t size);
 
 static NV_STATUS uvm_gpu_map_cpu_page(uvm_gpu_t *gpu, struct page *page, NvU64 *dma_address_out)
 {
@@ -1706,18 +1895,18 @@ static void uvm_parent_gpu_unmap_cpu_page(uvm_parent_gpu_t *parent_gpu, NvU64 dm
     uvm_parent_gpu_unmap_cpu_pages(parent_gpu, dma_address, PAGE_SIZE);
 }
 
-// Allocate and map a page of system DMA memory on the GPU for physical access
+// Allocate and map system DMA memory on the GPU for physical access
 //
 // Returns
 // - the address of allocated memory in CPU virtual address space.
-// - the address of the page that can be used to access them on
+// - the address of the page(s) that can be used to access them on
 //   the GPU in the dma_address_out parameter. This address is usable by any GPU
 //   under the same parent for the lifetime of that parent.
-NV_STATUS uvm_gpu_dma_alloc_page(uvm_gpu_t *gpu, gfp_t gfp_flags, void **cpu_addr_out, NvU64 *dma_address_out);
+NV_STATUS uvm_gpu_dma_alloc(NvU64 size, uvm_gpu_t *gpu, gfp_t gfp_flags, void **cpu_addr_out, NvU64 *dma_address_out);
 
 // Unmap and free size bytes of contiguous sysmem DMA previously allocated
 // with uvm_gpu_dma_alloc_page().
-void uvm_parent_gpu_dma_free_page(uvm_parent_gpu_t *parent_gpu, void *cpu_addr, NvU64 dma_address);
+void uvm_parent_gpu_dma_free(NvU64 size, uvm_parent_gpu_t *parent_gpu, void *cpu_addr, NvU64 dma_address);
 
 // Returns whether the given range is within the GPU's addressable VA ranges.
 // It requires the input 'addr' to be in canonical form for platforms compliant
@@ -1747,15 +1936,14 @@ static bool uvm_parent_gpu_is_coherent(const uvm_parent_gpu_t *parent_gpu)
     return parent_gpu->system_bus.memory_window_end > parent_gpu->system_bus.memory_window_start;
 }
 
+static bool uvm_parent_gpu_supports_ats(const uvm_parent_gpu_t *parent_gpu)
+{
+    return parent_gpu->ats_supported;
+}
+
 static bool uvm_parent_gpu_needs_pushbuffer_segments(uvm_parent_gpu_t *parent_gpu)
 {
     return parent_gpu->max_host_va > (1ull << 40);
-}
-
-static bool uvm_parent_gpu_supports_eviction(uvm_parent_gpu_t *parent_gpu)
-{
-    // Eviction is supported only if the GPU supports replayable faults
-    return parent_gpu->replayable_faults_supported;
 }
 
 static bool uvm_parent_gpu_is_virt_mode_sriov_heavy(const uvm_parent_gpu_t *parent_gpu)
@@ -1822,6 +2010,8 @@ typedef enum
 } uvm_gpu_buffer_flush_mode_t;
 
 // PCIe BAR containing static framebuffer memory mappings for PCIe P2P
-int uvm_device_p2p_static_bar(uvm_gpu_t *gpu);
+int uvm_device_p2p_static_bar(uvm_parent_gpu_t *gpu);
+
+NV_STATUS uvm_test_query_egm_state(UVM_TEST_QUERY_EGM_STATE_PARAMS *params, struct file *filp);
 
 #endif // __UVM_GPU_H__

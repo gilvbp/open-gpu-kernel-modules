@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2000-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2000-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -25,12 +25,37 @@
 #define NVPCIE_H
 
 
+#include "nvtypes.h"
 
 /**************** Resource Manager Defines and Structures ******************\
 *                                                                           *
 *       Private PCI Express related defines and structures.                 *
 *                                                                           *
 \***************************************************************************/
+
+typedef struct NBADDR
+{
+    NvU32  domain;
+    NvU8   bus;
+    NvU8   device;
+    NvU8   func;
+    NvU8   valid;
+    void  *handle;
+} NBADDR;
+
+typedef struct PORTDATA
+{
+    NBADDR  addr;
+    void   *vAddr;              // virtual address of the port, if it has been mapped . Not used starting with Win10 BuildXXXXX
+    NvU32   PCIECapPtr;         // offset of the PCIE capptr in the NB
+    // Capability register set in enhanced configuration space
+    //
+    NvU32   PCIEErrorCapPtr;    // offset of the Advanced Error Reporting Capability register set
+    NvU32   PCIEVCCapPtr;       // offset of the Virtual Channel (VC) Capability register set
+    NvU32   PCIEL1SsCapPtr;     // Offset of the L1 Substates Capabilities
+    NvU32   PCIEAcsCapPtr;      // Offset of the ACS redirect Capabilities
+    NvU16   DeviceID, VendorID; // device and vendor ID for port
+} PORTDATA;
 
 #define PCI_VENDOR_ID           0x00
 #ifndef PCI_DEVICE_ID
@@ -223,6 +248,20 @@
 #define NV_PCI_VIRTUAL_P2P_APPROVAL_CAP_1_RSVD                       31:23
 
 #define NV_PCI_VIRTUAL_P2P_APPROVAL_SIGNATURE                   0x00503250
+
+#define NV_PCI_VIRTUAL_CONFIG_BITS_CAP_0                        0x000000D4
+#define NV_PCI_VIRTUAL_CONFIG_BITS_CAP_0_ID                            7:0
+#define NV_PCI_VIRTUAL_CONFIG_BITS_CAP_0_NEXT                         15:8
+#define NV_PCI_VIRTUAL_CONFIG_BITS_CAP_0_LENGTH                      23:16
+#define NV_PCI_VIRTUAL_CONFIG_BITS_CAP_0_SIG_LO                      31:24
+#define NV_PCI_VIRTUAL_CONFIG_BITS_CAP_1                        0x000000D8
+#define NV_PCI_VIRTUAL_CONFIG_BITS_CAP_1_SIG_HI                       15:0
+#define NV_PCI_VIRTUAL_CONFIG_BITS_CAP_1_VALUE                       31:16
+
+#define NV_PCI_VIRTUAL_CONFIG_BITS_SIGNATURE                    0x00535442  //"BTS"
+
+// Allocation of _VALUE bits
+#define NV_PCI_VIRTUAL_CONFIG_BITS_PCI_EGRESS_POISON_ENABLE            0:0
 
 // Chipset-specific definitions.
 // Intel SantaRosa definitions
@@ -497,6 +536,8 @@ NV_STATUS Nvidia_RPC55_setupFunc(OBJGPU *, OBJCL*);
 NV_STATUS AMD_RP1480_setupFunc(OBJGPU *, OBJCL*);
 NV_STATUS AMD_RP1630_setupFunc(OBJGPU *, OBJCL*);
 NV_STATUS AMD_RP1483_setupFunc(OBJGPU *, OBJCL*);
+
+NV_STATUS Qualcomm_Snapdragon8cx_RP_setupFunc(OBJGPU *, OBJCL*);
 
 // Determines if the GPU is in a multi-GPU board based on devid checks
 NvBool gpuIsMultiGpuBoard(OBJGPU *);

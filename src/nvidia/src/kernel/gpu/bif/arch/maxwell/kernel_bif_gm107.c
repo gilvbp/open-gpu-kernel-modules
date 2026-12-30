@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2013-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2013-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -32,10 +32,8 @@
 #include "nvmisc.h"
 #include "kernel/gpu/mc/kernel_mc.h"
 #include "kernel/gpu/nvlink/kernel_nvlink.h"
-#include "gpu/mem_sys/kern_mem_sys.h"
 
-#include "published/maxwell/gm107/dev_boot.h"
-#include "published/maxwell/gm107/dev_nv_xp.h"
+#include "published/maxwell/gm107/dev_pmc.h"
 #include "published/maxwell/gm107/dev_nv_xve.h"
 #include "published/maxwell/gm107/dev_nv_xve_addendum.h"
 #include "published/maxwell/gm107/dev_nv_xve1.h"
@@ -1298,7 +1296,6 @@ kbifPrepareForFullChipReset_GM107
 {
     KernelBus    *pKernelBus                = GPU_GET_KERNEL_BUS(pGpu);
     KernelMc     *pKernelMc                 = GPU_GET_KERNEL_MC(pGpu);
-    KernelMemorySystem *pKernelMemorySystem = GPU_GET_KERNEL_MEMORY_SYSTEM(pGpu);
     KernelNvlink *pKernelNvlink             = GPU_GET_KERNEL_NVLINK(pGpu);
 
     pGpu->setProperty(pGpu, PDB_PROP_GPU_PREPARING_FULLCHIP_RESET, NV_TRUE);
@@ -1310,15 +1307,6 @@ kbifPrepareForFullChipReset_GM107
     if (kmcPrepareForXVEReset_HAL(pGpu, pKernelMc) != NV_OK)
     {
         NV_PRINTF(LEVEL_ERROR, "MC prepare for XVE reset failed.\n");
-
-        DBG_BREAKPOINT();
-    }
-
-    // Set FB_IFACE to disable
-    if (kmemsysPrepareForXVEReset_HAL(pGpu, pKernelMemorySystem) != NV_OK)
-    {
-        NV_PRINTF(LEVEL_ERROR,
-                  "FB_IFACE disable for fullchip reset failed.\n");
 
         DBG_BREAKPOINT();
     }
@@ -1407,7 +1395,7 @@ kbifGetMigrationBandwidth_GM107
     }
     else
     {
-        if (kbifIsPciBusFamily(pKernelBif))
+        if (gpuIsPciBusFamily(pGpu))
         {
             NV_CHECK_OK_OR_RETURN(LEVEL_ERROR, kbifControlGetPCIEInfo(pGpu, pKernelBif, &busInfo));
         }
@@ -1423,7 +1411,7 @@ kbifGetMigrationBandwidth_GM107
     busInfo.index = NV2080_CTRL_BUS_INFO_INDEX_PCIE_GPU_LINK_CTRL_STATUS;
     busInfo.data = 0;
 
-    if (kbifIsPciBusFamily(pKernelBif))
+    if (gpuIsPciBusFamily(pGpu))
     {
         NV_CHECK_OK_OR_RETURN(LEVEL_ERROR, kbifControlGetPCIEInfo(pGpu, pKernelBif, &busInfo));
     }
@@ -1458,124 +1446,6 @@ kbifDestruct_GM107
 
 
 
-
-/*!
- * @brief  Reset the chip.
- *
- * Use the XVE sw reset logic to reset as much of the chip as possible.
- *
- * @param[in]  pGpu       GPU object pointer
- * @param[in]  pKernelBif KernelBif object pointer
- *
- * @return  NV_STATUS
- */
-NV_STATUS
-kbifDoFullChipReset_GM107
-(
-    OBJGPU *pGpu,
-    KernelBif  *pKernelBif
-)
-{
-    OBJSYS *pSys  = SYS_GET_INSTANCE();
-    OBJCL *pCl = SYS_GET_CL(pSys);
-    NvU32  tempRegVal;
-    NvU32  oldPmc, newPmc;
-    NV_STATUS status;
-
-    // First Reset PMC
-    oldPmc = GPU_REG_RD32(pGpu, NV_PMC_ENABLE);
-    newPmc = oldPmc;
-
-    newPmc &= ~(DRF_DEF(_PMC, _ENABLE, _MSPPP, _ENABLE) |
-                DRF_DEF(_PMC, _ENABLE, _PMEDIA, _ENABLED) |
-                DRF_DEF(_PMC, _ENABLE, _CE0, _ENABLED) |
-                DRF_DEF(_PMC, _ENABLE, _CE1, _ENABLED) |
-                DRF_DEF(_PMC, _ENABLE, _PFIFO, _ENABLED) |
-                DRF_DEF(_PMC, _ENABLE, _PGRAPH, _ENABLED) |
-                DRF_DEF(_PMC, _ENABLE, _PWR, _ENABLED) |
-                DRF_DEF(_PMC, _ENABLE, _MSVLD, _ENABLED) |
-                DRF_DEF(_PMC, _ENABLE, _MSPDEC, _ENABLED) |
-                DRF_DEF(_PMC, _ENABLE, _PDISP, _ENABLED));
-
-    GPU_REG_WR32(pGpu, NV_PMC_ENABLE, newPmc);
-    GPU_REG_RD32(pGpu, NV_PMC_ENABLE);
-    GPU_REG_RD32(pGpu, NV_PMC_ENABLE);
-
-    //
-    // Before doing SW_RESET, init NV_XP_PL_CYA_1_BLOCK_HOST2XP_HOLD_LTSSM to 1.
-    // else when NV_XVE_SW_RESET to 0, host will try to do rom init and will assert
-    // HOST2XP_HOLD_LTSSM to 0 which will cause ltssm to goto detect.
-    //
-    tempRegVal = GPU_REG_RD32(pGpu, NV_XP_PL_CYA_1(0));
-    do
-    {
-        tempRegVal |= DRF_NUM(_XP, _PL_CYA_1, _BLOCK_HOST2XP_HOLD_LTSSM, 1);
-        GPU_REG_WR32(pGpu, NV_XP_PL_CYA_1(0), tempRegVal);
-        tempRegVal = GPU_REG_RD32(pGpu, NV_XP_PL_CYA_1(0));
-    } while ((tempRegVal & DRF_NUM(_XP, _PL_CYA_1, _BLOCK_HOST2XP_HOLD_LTSSM, 1)) == 0);
-
-    NV_ASSERT_OK_OR_RETURN(GPU_BUS_CFG_RD32(pGpu, NV_XVE_SW_RESET, &tempRegVal));
-    tempRegVal = FLD_SET_DRF(_XVE, _SW_RESET, _RESET, _ENABLE, tempRegVal);
-    clPcieWriteDword(pCl, gpuGetDomain(pGpu), gpuGetBus(pGpu),
-                     gpuGetDevice(pGpu), 0, NV_XVE_SW_RESET, tempRegVal);
-
-    pGpu->setProperty(pGpu, PDB_PROP_GPU_IN_FULLCHIP_RESET, NV_TRUE);
-
-    // wait a bit to make sure GPU is reset
-    osDelay(1);
-
-    //
-    // Come out of reset. Note that when SW/full-chip reset is triggered by the
-    // above write to NV_XVE_SW_RESET, BAR0 priv writes do not work and thus
-    // this write must be a PCI config bus write.
-    //
-    tempRegVal = FLD_SET_DRF(_XVE, _SW_RESET, _RESET, _DISABLE, tempRegVal);
-    clPcieWriteDword(pCl, gpuGetDomain(pGpu), gpuGetBus(pGpu),
-                     gpuGetDevice(pGpu), 0, NV_XVE_SW_RESET, tempRegVal);
-
-
-    //
-    // When bug 1511451 is present, SW_RESET will clear BAR3, and IO accesses
-    // will fail when legacy VBIOS is called. Apply the related SW WAR now.
-    //
-    status = kbifApplyWarForBug1511451_HAL(pGpu, pKernelBif);
-    if (status != NV_OK)
-    {
-        NV_PRINTF(LEVEL_ERROR, "Failed while applying WAR for Bug 1511451\n");
-        NV_ASSERT(0);
-    }
-
-    return status;
-}
-
-NV_STATUS
-kbifApplyWarForBug1511451_GM107
-(
-    OBJGPU    *pGpu,
-    KernelBif  *pKernelBif
-)
-{
-    NvU32      domain = gpuGetDomain(pGpu);
-    NvU8       bus    = gpuGetBus(pGpu);
-    NvU8       device = gpuGetDevice(pGpu);
-    NvU16      vendorId;
-    NvU16      deviceId;
-    void      *handle;
-
-    // If SBR is not supported, BAR3 will have not been saved and we are at risk.
-    if (!pKernelBif->getProperty(pKernelBif, PDB_PROP_KBIF_SECONDARY_BUS_RESET_SUPPORTED))
-    {
-        NV_PRINTF(LEVEL_ERROR,
-                  "SBR not supported so saved BAR3 is not valid, skipping restore!!!\n");
-        return NV_ERR_INVALID_STATE;
-    }
-
-    handle = osPciInitHandle(domain, bus, device, 0, &vendorId, &deviceId);
-
-    osPciWriteDword(handle, NV_XVE_BAR3, pKernelBif->cacheData.gpuBootConfigSpace[NV_XVE_BAR3/sizeof(NvU32)]);
-
-    return NV_OK;
-}
 
 /**
  *
@@ -1655,5 +1525,75 @@ kbifDoSecondaryBusHotReset_GM107
     return kbifWaitForConfigAccessAfterReset(pGpu, pKernelBif);
 }
 
+/*!
+ * @brief Set LTR enable
+ *
+ * @param[in] pGpu        GPU object pointer
+ * @param[in] pKernelBif  KernelBIF object pointer
+ * @param[in] bEnable     Enable/disable LTR
+ */
+NV_STATUS
+kbifSetLtrEnable_GM107
+(
+    OBJGPU    *pGpu,
+    KernelBif *pKernelBif,
+    NvBool     bEnable
+)
+{
+    NV_STATUS status = NV_OK;
+    NvU32     regVal;
 
+    status = GPU_BUS_CFG_RD32(pGpu, NV_XVE_DEVICE_CONTROL_STATUS_2, &regVal);
+    if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR, "Unable to read NV_XVE_DEVICE_CONTROL_STATUS_2\n");
+        return NV_ERR_GENERIC;
+    }
 
+    if (bEnable)
+    {
+        regVal = FLD_SET_DRF_NUM(_XVE, _DEVICE_CONTROL_STATUS_2, _LTR_ENABLE, 0x1, regVal);
+    }
+    else
+    {
+        regVal = FLD_SET_DRF_NUM(_XVE, _DEVICE_CONTROL_STATUS_2, _LTR_ENABLE, 0x0, regVal);
+    }
+
+    GPU_BUS_CFG_WR32(pGpu, NV_XVE_DEVICE_CONTROL_STATUS_2, regVal);
+
+    return status;
+}
+
+/*!
+ * @brief Get LTR enable state
+ *
+ * @param[in]  pGpu        GPU object pointer
+ * @param[in]  pKernelBif  KernelBIF object pointer
+ * @param[out] pBEnable    True if LTR is enabled
+ *
+ * @return NV_OK
+ */
+NV_STATUS
+kbifGetLtrEnable_GM107
+(
+    OBJGPU    *pGpu,
+    KernelBif *pKernelBif,
+    NvBool    *pBEnable
+)
+{
+    NvU32     regVal = 0;
+    NV_STATUS status = NV_OK;
+
+    status = GPU_BUS_CFG_RD32(pGpu, NV_XVE_DEVICE_CONTROL_STATUS_2, &regVal);
+    if (status != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR, "Unable to read NV_XVE_DEVICE_CONTROL_STATUS_2\n");
+        status    = NV_ERR_GENERIC;
+        *pBEnable = NV_FALSE;
+        return status;
+    }
+
+    *pBEnable = (NvBool) FLD_TEST_DRF(_XVE, _DEVICE_CONTROL_STATUS_2, _LTR_ENABLE, _ENABLED, regVal);
+
+    return status;
+}

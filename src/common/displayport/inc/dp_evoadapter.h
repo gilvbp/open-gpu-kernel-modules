@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -112,7 +112,8 @@ namespace DisplayPort
             timer(timer),
             displayId(provider->getDisplayId()),
             subdeviceIndex(provider->getSubdeviceIndex()),
-            devicePlugged(false)
+            devicePlugged(false),
+            gpuSupportedDpVersions(0)
         {
         }
 
@@ -121,7 +122,21 @@ namespace DisplayPort
                                    unsigned * pNakReason = NULL,
                                    NvU8 offset = 0, NvU8 nWriteTransactions = 0);
         virtual unsigned transactionSize();
+
+        virtual void setGpuDPSupportedVersions(NvU32 dpVersionsSupported);
+
+        virtual NvU32 getGpuDPSupportedVersions()
+        {
+            return gpuSupportedDpVersions;
+        }
+
+        virtual NvU32 getDpTunnelingDownstreamDpcdRev();
+
         virtual void setDevicePlugged(bool);
+        virtual bool isDevicePlugged()
+        {
+            return devicePlugged;
+        }
 
       private:
         EvoInterface * provider;
@@ -129,6 +144,7 @@ namespace DisplayPort
         NvU32 displayId;
         NvU32 subdeviceIndex;
         bool devicePlugged;
+        NvU32 gpuSupportedDpVersions;
     };
 
     class EvoMainLink : public MainLink
@@ -161,7 +177,11 @@ namespace DisplayPort
         bool _isMSTPCONCapsReadDisabled;
         bool _isDownspreadSupported;
         bool _bAvoidHBR3;
+        bool _bPollingEnabledForDpMstDetection;
+        bool _bPollingDpMstDisabledByRegkey;
         bool _bAvoidHBR3DisabledByRegkey;
+        bool _bIsDpTunnelingHwBugWarEnabled;
+        bool _bIsInternalDpTunnelingSupported;
         //
         // LTTPR count reported by RM, it might not be the same with DPLib probe
         // For example, some Intel LTTPR might not be ready to response 0xF0000 probe
@@ -180,6 +200,7 @@ namespace DisplayPort
             unsigned maxNumHztSlices;
             unsigned lineBufferBitDepth;
         }_DSC;
+        NV0073_CTRL_SPECIFIC_HDCP_CTRL_PARAMS paramsHdcpCtrl;
         void initializeRegkeyDatabase();
         void applyRegkeyOverrides();
 
@@ -276,6 +297,20 @@ namespace DisplayPort
             return _bAvoidHBR3 && !_bAvoidHBR3DisabledByRegkey;
         }
 
+        virtual bool isPollingEnabledForDpMstDetection()
+        {
+            return _bPollingEnabledForDpMstDetection && !_bPollingDpMstDisabledByRegkey;
+        }
+
+        virtual bool isDpTunnelingHwBugWarEnabled()
+        {
+            return _bIsDpTunnelingHwBugWarEnabled;
+        }
+
+        virtual bool isInternalDpTunnelingSupported()
+        {
+            return _bIsInternalDpTunnelingSupported;
+        }
         // Get GPU DSC capabilities
         virtual void getDscCaps(bool *pbDscSupported,
                                 unsigned *pEncoderColorFormatMask,
@@ -352,21 +387,29 @@ namespace DisplayPort
         virtual const DP_REGKEY_DATABASE& getRegkeyDatabase();
         virtual NvU32 getSorIndex();
         virtual bool isInbandStereoSignalingSupported();
-        virtual bool train(const LinkConfiguration & link, bool force, LinkTrainingType linkTrainingType,
-                           LinkConfiguration *retLink, bool bSkipLt = false, bool isPostLtAdjRequestGranted = false,
-                           unsigned phyRepeaterCount = 0);
+        virtual bool train(const LinkTrainParameters &trainParams);
         virtual bool retrieveRingBuffer(NvU8 dpRingBuffertype, NvU32 numRecords);
         virtual void getLinkConfig(unsigned & laneCount, NvU64 & linkRate);
         void getLinkConfigWithFEC(unsigned & laneCount, NvU64 & linkRate, bool &bFECEnabled);
         virtual bool getMaxLinkConfigFromUefi(NvU8 &linkRate, NvU8 &laneCount);
         virtual bool setDpMSAParameters(bool bStereoEnable, const NV0073_CTRL_CMD_DP_SET_MSA_PROPERTIES_PARAMS &msaparams);
         virtual bool setDpStereoMSAParameters(bool bStereoEnable, const NV0073_CTRL_CMD_DP_SET_MSA_PROPERTIES_PARAMS &msaparams);
+        using MainLink::setFlushMode;
+        using MainLink::clearFlushMode;
         bool setFlushMode();
         void clearFlushMode(unsigned headMask, bool testMode=false);
 
         virtual bool dscCrcTransaction(NvBool bEnable, gpuDscCrc *data, NvU16 *headIndex);
 
         void triggerACT();
+        void setDpWarFlag(NvU32 warId, bool bEnable);
+        void configureAndTriggerECF(NvU64 ecf, NvBool bForceClearEcf = NV_FALSE, NvBool bAddStreamBack = NV_FALSE); // This function program as well as trigger ECF on branch devices.
+        virtual void disableAlternateScramblerReset();
+        void configureHDCPDisableAuthentication();
+        void configureHDCPAbortAuthentication(AbortAuthReason abortAuthReason);
+        bool setStreamType(unsigned streamIndex, NvU8 streamType, bool * bNeedReNegotiate);
+        void configureHDCPValidateLink(HDCPValidateData &hdcpValidateData, NvU64 cN = HDCP_DUMMY_CN, NvU64 cKsv = HDCP_DUMMY_CKSV);
+        void forwardPendingKsvListReady(NvBool bKsvListReady);
         void configureHDCPRenegotiate(NvU64 cN = HDCP_DUMMY_CN, NvU64 cKsv = HDCP_DUMMY_CKSV, bool bForceReAuth = false,
                                       bool bRxIDMsgPending = false);
         void configureHDCPGetHDCPState(HDCPState &hdcpState);
@@ -437,6 +480,7 @@ namespace DisplayPort
         void configureTriggerAll(NvU32 head, bool enable);
         virtual bool configureLinkRateTable(const NvU16 *pLinkRateTable, LinkRates *pLinkRates);
         bool configureFec(const bool bEnableFec);
+        virtual void applyStuffDummySymbolWAR(NvU32 head, bool enable);
     };
 
 }

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2015-2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2015-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -28,7 +28,8 @@
 \***************************************************************************/
 
 /* ------------------------ Includes --------------------------------------- */
-#include "nvRmReg.h"
+#include "core/system.h"
+#include "nvrm_registry.h"
 #include "platform/platform_request_handler.h"
 #include "platform/platform_request_handler_utils.h"
 #include "platform/acpi_common.h"
@@ -36,7 +37,7 @@
 #include "os/os.h"
 #include "gpu/timer/objtmr.h"
 #include "core/locks.h"
-#include "gps.h"
+#include "pfmReqHndlr.h"
 #include "rmapi/client_resource.h"
 
 /* ------------------------ Datatypes -------------------------------------- */
@@ -302,7 +303,13 @@ pfmreqhndlrOperatingLimitUpdate_IMPL
     if (!pPlatformRequestHandler->sysControlData.bWorkItemPending)
     {
         status = osQueueWorkItem(pGpu,
-            _pfmreqhndlrUpdateSystemParamLimitWorkItem, NULL);
+                                 _pfmreqhndlrUpdateSystemParamLimitWorkItem,
+                                 NULL,
+                                 (OsQueueWorkItemFlags){
+                                     .bLockSema = NV_TRUE,
+                                     .apiLock = WORKITEM_FLAGS_API_LOCK_READ_WRITE,
+                                     .bLockGpus = NV_TRUE,
+                                     .bSetExpandedGpuVisibility = NV_TRUE});
 
         if (status != NV_OK)
         {
@@ -606,7 +613,7 @@ cliresCtrlCmdSystemPfmreqhndlrCtrl_IMPL
 
             if (pParams->cmd == NV0000_CTRL_PFM_REQ_HNDLR_CMD_TYPE_SET_CPU_PACKAGE_LIMITS)
             {
-                acpiParamsEx.pfmreqhndlrFunc = GPS_FUNC_SETPPL;
+                acpiParamsEx.pfmreqhndlrFunc = PFM_REQ_HNDLR_FUNC_SETPPL;
                 acpiParamsEx.input[NV0000_CTRL_PFM_REQ_HNDLR_PPL_ARGS_LIMIT1_IDX] =
                     pParams->input[NV0000_CTRL_PFM_REQ_HNDLR_CMD_TYPE_SET_CPU_PACKAGE_LIMITS_PL1];
                 acpiParamsEx.input[NV0000_CTRL_PFM_REQ_HNDLR_PPL_ARGS_LIMIT2_IDX] =
@@ -614,7 +621,7 @@ cliresCtrlCmdSystemPfmreqhndlrCtrl_IMPL
             }
             else
             {
-                acpiParamsEx.pfmreqhndlrFunc = GPS_FUNC_GETPPL;
+                acpiParamsEx.pfmreqhndlrFunc = PFM_REQ_HNDLR_FUNC_GETPPL;
             }
 
             status = pfmreqhndlrCallACPI_EX(pGpu, &acpiParamsEx);
@@ -650,13 +657,13 @@ cliresCtrlCmdSystemPfmreqhndlrCtrl_IMPL
 
             if (pParams->cmd == NV0000_CTRL_PFM_REQ_HNDLR_CMD_TYPE_SET_CPU_FREQ_LIMIT)
             {
-                acpiParamsEx.pfmreqhndlrFunc = GPS_FUNC_SETTRL;
+                acpiParamsEx.pfmreqhndlrFunc = PFM_REQ_HNDLR_FUNC_SETTRL;
                 acpiParamsEx.input[NV0000_CTRL_PFM_REQ_HNDLR_TRL_ARGS_FREQ_MHZ_IDX] =
                     pParams->input[NV0000_CTRL_PFM_REQ_HNDLR_CMD_TYPE_SET_CPU_FREQ_LIMIT_MHZ];
             }
             else
             {
-                acpiParamsEx.pfmreqhndlrFunc = GPS_FUNC_GETTRL;
+                acpiParamsEx.pfmreqhndlrFunc = PFM_REQ_HNDLR_FUNC_GETTRL;
                 acpiParamsEx.input[NV0000_CTRL_PFM_REQ_HNDLR_TRL_ARGS_FREQ_MHZ_IDX] = 0;
             }
 
@@ -723,7 +730,15 @@ cliresCtrlCmdSystemPfmreqhndlrCtrl_IMPL
             {
                 pPlatformRequestHandler->ppmData.ppmIdxRequested = clientPpmIdx;
                 // Create a workItem to change Platform Power Mode
-                status = osQueueWorkItem(pGpu, _pfmreqhndlrUpdatePlatformPowerModeWorkItem, NULL);
+                status = osQueueWorkItem(pGpu,
+                    _pfmreqhndlrUpdatePlatformPowerModeWorkItem,
+                    NULL,
+                    (OsQueueWorkItemFlags){
+                        .bLockSema = NV_TRUE,
+                        .apiLock = WORKITEM_FLAGS_API_LOCK_READ_WRITE,
+                        .bLockGpus = NV_TRUE,
+                        .bSetExpandedGpuVisibility = NV_TRUE});
+
                 if (status == NV_OK)
                 {
                     // Queing workitem succeeded, mark it as pending.
@@ -900,7 +915,7 @@ pfmreqhndlrCallACPI
 
             if ((rc = osCallACPI_DSM(pGpu,
                             pPlatformRequestHandler->dsmVersion,
-                            GPS_FUNC_SUPPORT,
+                            PFM_REQ_HNDLR_FUNC_SUPPORT,
                             pParams->output.result,
                             &paramSize)) != NV_OK)
             {
@@ -908,10 +923,10 @@ pfmreqhndlrCallACPI
                           "Unable to retrieve PFM_REQ_HNDLR_SUPPORT. Possibly not supported/enabled by "
                           "CPU/ACPI? rc = %x\n", rc);
                 status =  NV_ERR_NOT_SUPPORTED;
-                RMTRACE_SBIOS (_ACPI_DSM_ERROR, pGpu->gpuId, pPlatformRequestHandler->dsmVersion, GPS_FUNC_SUPPORT, 0, 0, 0, 0, 0);
+                RMTRACE_SBIOS (_ACPI_DSM_ERROR, pGpu->gpuId, pPlatformRequestHandler->dsmVersion, PFM_REQ_HNDLR_FUNC_SUPPORT, 0, 0, 0, 0, 0);
                 break;
             }
-            RMTRACE_SBIOS (_ACPI_DSM_METHOD, pGpu->gpuId, pPlatformRequestHandler->dsmVersion, GPS_FUNC_SUPPORT, pParams->output.result[0], pParams->output.result[1], 0, 0, 0);
+            RMTRACE_SBIOS (_ACPI_DSM_METHOD, pGpu->gpuId, pPlatformRequestHandler->dsmVersion, PFM_REQ_HNDLR_FUNC_SUPPORT, pParams->output.result[0], pParams->output.result[1], 0, 0, 0);
             break;
         }
         case NV0000_CTRL_PFM_REQ_HNDLR_CALL_ACPI_CMD_PCONTROL:
@@ -922,7 +937,7 @@ pfmreqhndlrCallACPI
 
             if ((rc = osCallACPI_DSM(pGpu,
                             pPlatformRequestHandler->dsmVersion,
-                            GPS_FUNC_PCONTROL,
+                            PFM_REQ_HNDLR_FUNC_PCONTROL,
                             (NvU32 *) &pParams->output.result[0],
                             &paramSize)) != NV_OK)
             {
@@ -930,10 +945,10 @@ pfmreqhndlrCallACPI
                           "Unable to retrieve PFM_REQ_HNDLR_PCONTROL. Possibly not supported/enabled by "
                           "CPU/ACPI? rc = %x\n", rc);
                 status =  NV_ERR_NOT_SUPPORTED;
-                RMTRACE_SBIOS (_ACPI_DSM_ERROR, pGpu->gpuId, pPlatformRequestHandler->dsmVersion, GPS_FUNC_PCONTROL, 0, 0, 0, 0, 0);
+                RMTRACE_SBIOS (_ACPI_DSM_ERROR, pGpu->gpuId, pPlatformRequestHandler->dsmVersion, PFM_REQ_HNDLR_FUNC_PCONTROL, 0, 0, 0, 0, 0);
                 break;
             }
-            RMTRACE_SBIOS (_ACPI_DSM_METHOD, pGpu->gpuId, pPlatformRequestHandler->dsmVersion, GPS_FUNC_PCONTROL, pParams->ctrl.input, pParams->output.result[0], 0, 0, 0);
+            RMTRACE_SBIOS (_ACPI_DSM_METHOD, pGpu->gpuId, pPlatformRequestHandler->dsmVersion, PFM_REQ_HNDLR_FUNC_PCONTROL, pParams->ctrl.input, pParams->output.result[0], 0, 0, 0);
             break;
         }
         case NV0000_CTRL_PFM_REQ_HNDLR_CALL_ACPI_CMD_PSHARESTATUS:
@@ -944,7 +959,7 @@ pfmreqhndlrCallACPI
 
             if ((rc = osCallACPI_DSM(pGpu,
                             pPlatformRequestHandler->dsmVersion,
-                            GPS_FUNC_PSHARESTATUS,
+                            PFM_REQ_HNDLR_FUNC_PSHARESTATUS,
                             &pParams->output.result[0],
                             &paramSize)) != NV_OK)
             {
@@ -952,10 +967,10 @@ pfmreqhndlrCallACPI
                           "Unable to retrieve PFM_REQ_HNDLR_PSHARESTATUS. Possibly not supported/enabled by"
                           " CPU/ACPI? rc = %x\n", rc);
                 status =  NV_ERR_NOT_SUPPORTED;
-                RMTRACE_SBIOS (_ACPI_DSM_ERROR, pGpu->gpuId, pPlatformRequestHandler->dsmVersion, GPS_FUNC_PSHARESTATUS, 0, 0, 0, 0, 0);
+                RMTRACE_SBIOS (_ACPI_DSM_ERROR, pGpu->gpuId, pPlatformRequestHandler->dsmVersion, PFM_REQ_HNDLR_FUNC_PSHARESTATUS, 0, 0, 0, 0, 0);
                 break;
             }
-            RMTRACE_SBIOS (_ACPI_DSM_METHOD, pGpu->gpuId, pPlatformRequestHandler->dsmVersion, GPS_FUNC_PSHARESTATUS, pParams->ctrl.input, pParams->output.result[0], 0, 0, 0);
+            RMTRACE_SBIOS (_ACPI_DSM_METHOD, pGpu->gpuId, pPlatformRequestHandler->dsmVersion, PFM_REQ_HNDLR_FUNC_PSHARESTATUS, pParams->ctrl.input, pParams->output.result[0], 0, 0, 0);
             break;
         }
         case NV0000_CTRL_PFM_REQ_HNDLR_CALL_ACPI_CMD_PSHAREPARAMS:
@@ -970,7 +985,7 @@ pfmreqhndlrCallACPI
 
             if ((rc = osCallACPI_DSM(pGpu,
                             pPlatformRequestHandler->dsmVersion,
-                            GPS_FUNC_PSHAREPARAMS,
+                            PFM_REQ_HNDLR_FUNC_PSHAREPARAMS,
                             (NvU32 *) pParams->output.pBuffer,
                             &pParams->output.bufferSz)) != NV_OK)
             {
@@ -978,10 +993,10 @@ pfmreqhndlrCallACPI
                           "Unable to retrieve PFM_REQ_HNDLR_PSHAREPARAMS. Possibly not supported/enabled by"
                           " CPU/ACPI? rc = %x\n", rc);
                 status =  NV_ERR_NOT_SUPPORTED;
-                RMTRACE_SBIOS (_ACPI_DSM_ERROR, pGpu->gpuId, pPlatformRequestHandler->dsmVersion, GPS_FUNC_PSHAREPARAMS, 0, 0, 0, 0, 0);
+                RMTRACE_SBIOS (_ACPI_DSM_ERROR, pGpu->gpuId, pPlatformRequestHandler->dsmVersion, PFM_REQ_HNDLR_FUNC_PSHAREPARAMS, 0, 0, 0, 0, 0);
                 break;
             }
-            RMTRACE_SBIOS (_ACPI_DSM_METHOD, pGpu->gpuId, pPlatformRequestHandler->dsmVersion, GPS_FUNC_PSHAREPARAMS, ((NvU32 *) pParams->output.pBuffer)[0], ((NvU32 *) pParams->output.pBuffer)[3], ((NvU32 *) pParams->output.pBuffer)[6], 0, 0);
+            RMTRACE_SBIOS (_ACPI_DSM_METHOD, pGpu->gpuId, pPlatformRequestHandler->dsmVersion, PFM_REQ_HNDLR_FUNC_PSHAREPARAMS, ((NvU32 *) pParams->output.pBuffer)[0], ((NvU32 *) pParams->output.pBuffer)[3], ((NvU32 *) pParams->output.pBuffer)[6], 0, 0);
             break;
         }
         case NV0000_CTRL_PFM_REQ_HNDLR_CALL_ACPI_CMD_GETEDPPLIMIT:
@@ -991,7 +1006,7 @@ pfmreqhndlrCallACPI
 
             if ((rc = osCallACPI_DSM(pGpu,
                         pPlatformRequestHandler->dsmVersion,
-                        GPS_FUNC_GETEDPPLIMIT,
+                        PFM_REQ_HNDLR_FUNC_GETEDPPLIMIT,
                         &pParams->output.result[0],
                         &paramSize)) != NV_OK)
             {
@@ -999,17 +1014,17 @@ pfmreqhndlrCallACPI
                           "Unable to retrieve PFM_REQ_HNDLR_FUNC_GETEDPPLIMIT. Possibly not supported/enabled by "
                           "ACPI? rc = %x\n", rc);
                 status = NV_ERR_NOT_SUPPORTED;
-                RMTRACE_SBIOS (_ACPI_DSM_ERROR, pGpu->gpuId, pPlatformRequestHandler->dsmVersion, GPS_FUNC_GETEDPPLIMIT, 0, 0, 0, 0, 0);
+                RMTRACE_SBIOS (_ACPI_DSM_ERROR, pGpu->gpuId, pPlatformRequestHandler->dsmVersion, PFM_REQ_HNDLR_FUNC_GETEDPPLIMIT, 0, 0, 0, 0, 0);
                 break;
             }
-            RMTRACE_SBIOS (_ACPI_DSM_METHOD, pGpu->gpuId, pPlatformRequestHandler->dsmVersion, GPS_FUNC_GETEDPPLIMIT, pParams->output.result[0], pParams->output.result[1], 0, 0, 0);
+            RMTRACE_SBIOS (_ACPI_DSM_METHOD, pGpu->gpuId, pPlatformRequestHandler->dsmVersion, PFM_REQ_HNDLR_FUNC_GETEDPPLIMIT, pParams->output.result[0], pParams->output.result[1], 0, 0, 0);
             break;
         }
         case NV0000_CTRL_PFM_REQ_HNDLR_CALL_ACPI_CMD_SETEDPPLIMITINFO:
         {
             if ((rc = osCallACPI_DSM(pGpu,
                         pPlatformRequestHandler->dsmVersion,
-                        GPS_FUNC_SETEDPPLIMITINFO,
+                        PFM_REQ_HNDLR_FUNC_SETEDPPLIMITINFO,
                         (NvU32 *) pParams->output.pBuffer,
                         &pParams->output.bufferSz)) != NV_OK)
             {
@@ -1017,10 +1032,10 @@ pfmreqhndlrCallACPI
                           "Unable to retrieve PFM_REQ_HNDLR_FUNC_SETEDPPLIMITINFO. Possibly not supported/enabled by "
                           "ACPI? rc = %x\n", rc);
                 status = NV_ERR_NOT_SUPPORTED;
-                RMTRACE_SBIOS (_ACPI_DSM_ERROR, pGpu->gpuId, pPlatformRequestHandler->dsmVersion, GPS_FUNC_SETEDPPLIMITINFO, 0, 0, 0, 0, 0);
+                RMTRACE_SBIOS (_ACPI_DSM_ERROR, pGpu->gpuId, pPlatformRequestHandler->dsmVersion, PFM_REQ_HNDLR_FUNC_SETEDPPLIMITINFO, 0, 0, 0, 0, 0);
                 break;
             }
-            RMTRACE_SBIOS (_ACPI_DSM_METHOD, pGpu->gpuId, pPlatformRequestHandler->dsmVersion, GPS_FUNC_SETEDPPLIMITINFO, pParams->output.result[0], pParams->output.result[1], 0, 0, 0);
+            RMTRACE_SBIOS (_ACPI_DSM_METHOD, pGpu->gpuId, pPlatformRequestHandler->dsmVersion, PFM_REQ_HNDLR_FUNC_SETEDPPLIMITINFO, pParams->output.result[0], pParams->output.result[1], 0, 0, 0);
             break;
         }
         default:
@@ -1107,10 +1122,15 @@ pfmreqhndlrInitSensors
     // Initialize a logical sw version based of ACPI dsm version
     //
     if ((pPlatformRequestHandler->getProperty(pPlatformRequestHandler, PDB_PROP_PFMREQHNDLR_IS_PLATFORM_LEGACY)) ||
-           (pPlatformRequestHandler->dsmVersion == ACPI_DSM_FUNCTION_GPS_2X))
+           (pPlatformRequestHandler->dsmVersion == ACPI_DSM_FUNCTION_PRH_2X))
     {
         pPfmreqhndlrData->PFMREQHNDLRACPIData.acpiVersionSw =
             NV0000_CTRL_PFM_REQ_HNDLR_ACPI_REVISION_SW_2X;
+    }
+    else
+    {
+        pPfmreqhndlrData->PFMREQHNDLRACPIData.acpiVersionSw =
+            NV0000_CTRL_PFM_REQ_HNDLR_ACPI_REVISION_SW_1X;
     }
 
     // Cache the current timestamp
@@ -1763,7 +1783,16 @@ pfmreqhndlrHandlePlatformSetEdppLimitInfo_IMPL
     {
         // Queue workitem to send the EDP limit info to platform
         status = osQueueWorkItem(pGpu,
-                    _pfmreqhndlrHandlePlatformSetEdppLimitInfoWorkItem, NULL);
+            _pfmreqhndlrHandlePlatformSetEdppLimitInfoWorkItem,
+            NULL,
+            (OsQueueWorkItemFlags){
+             .bLockSema = NV_TRUE,
+             .apiLock = WORKITEM_FLAGS_API_LOCK_READ_WRITE,
+             .bLockGpus = NV_TRUE,
+             .bSetExpandedGpuVisibility = NV_TRUE});
+
+        // Sema, API, and all GPUs with RM_LOCK_MODULES_PFM_REQ_HNDLR
+
         if(status == NV_OK)
         {
             pEdppLimit->bWorkItemPending = NV_TRUE;
@@ -2222,25 +2251,16 @@ _pfmreqhndlrUpdatePlatformPowerModeWorkItem
     OBJGPU                             *pGpu           = pfmreqhndlrGetGpu(pPlatformRequestHandler);
     NvU32                               status         = NV_OK;
     NV0000_CTRL_PFM_REQ_HNDLR_CALL_ACPI_PARAMS_EX acpiParamsEx   = {0};
-    NvU32                               gpuLockFlag    = GPUS_LOCK_FLAGS_NONE;
 
     if (FULL_GPU_SANITY_CHECK(pGpu))
     {
-        // Attempt to acquire locks/semaphore
-        if (pfmreqhndlrPassiveModeTransition(NV_TRUE, API_LOCK_FLAGS_NONE,
-                gpuLockFlag) != NV_OK)
-        {
-            NV_PRINTF(LEVEL_ERROR, "Failed to acquire the locks/semaphore!\n");
-            goto pfmreqhndlrUpdatePlatformPowerModeWorkItemExit;
-        }
-
         // Call ACPI to set the new platform power mode
         acpiParamsEx.inSize = NV0000_CTRL_PFM_REQ_HNDLR_PPM_ARGS_COUNT * sizeof(NvU32);
         acpiParamsEx.input[NV0000_CTRL_PFM_REQ_HNDLR_PPM_ARGS_VERSION_IDX] =
             FLD_SET_DRF(0000_CTRL_PFM_REQ_HNDLR, _PPM_ARG0_VERSION, _MAJOR, _V1,
                 acpiParamsEx.input[NV0000_CTRL_PFM_REQ_HNDLR_PPM_ARGS_VERSION_IDX]);
         acpiParamsEx.outSize = NV0000_CTRL_PFM_REQ_HNDLR_PPM_ARGS_COUNT * sizeof(NvU32);
-        acpiParamsEx.pfmreqhndlrFunc = GPS_FUNC_SETPPM;
+        acpiParamsEx.pfmreqhndlrFunc = PFM_REQ_HNDLR_FUNC_SETPPM;
         acpiParamsEx.input[NV0000_CTRL_PFM_REQ_HNDLR_PPM_ARGS_IDX] =
             FLD_SET_DRF_NUM(0000_CTRL_PFM_REQ_HNDLR, _PPM_ARGS, _INDEX,
                 pPlatformRequestHandler->ppmData.ppmIdxRequested, acpiParamsEx.input[NV0000_CTRL_PFM_REQ_HNDLR_PPM_ARGS_IDX]);
@@ -2266,12 +2286,8 @@ _pfmreqhndlrUpdatePlatformPowerModeWorkItem
 
             gpuNotifySubDeviceEvent(pGpu, NV2080_NOTIFIERS_PLATFORM_POWER_MODE_CHANGE, &params, sizeof(params), info32, 0);
         }
-
-        // Release locks/semaphore
-        pfmreqhndlrPassiveModeTransition(NV_FALSE, API_LOCK_FLAGS_NONE, gpuLockFlag);
     }
 
-pfmreqhndlrUpdatePlatformPowerModeWorkItemExit:
     // Reset on exit
     pPlatformRequestHandler->ppmData.ppmIdxRequested  = NV0000_CTRL_PFM_REQ_HNDLR_PPM_INDEX_INVALID;
     pPlatformRequestHandler->ppmData.bWorkItemPending = NV_FALSE;
@@ -2294,15 +2310,6 @@ _pfmreqhndlrUpdateSystemParamLimitWorkItem
     PlatformRequestHandler       *pPlatformRequestHandler    = SYS_GET_PFM_REQ_HNDLR(pSys);
     NvU32      id;
 
-    // Attempt to acquire locks/semaphore
-    if (pfmreqhndlrPassiveModeTransition(NV_TRUE, API_LOCK_FLAGS_NONE, GPUS_LOCK_FLAGS_NONE) != NV_OK)
-    {
-        NV_PRINTF(LEVEL_ERROR, "Failed to acquire the locks/semaphore!\n");
-
-        pPlatformRequestHandler->sysControlData.bWorkItemPending = NV_FALSE;
-        return;
-    }
-
     FOR_EACH_INDEX_IN_MASK(32, id,  pPlatformRequestHandler->sysControlData.queuedCounterMask)
     {
         _pfmreqhndlrUpdateSystemParamLimit(pPlatformRequestHandler, id);
@@ -2311,9 +2318,6 @@ _pfmreqhndlrUpdateSystemParamLimitWorkItem
 
     pPlatformRequestHandler->sysControlData.bWorkItemPending = NV_FALSE;
     pPlatformRequestHandler->sysControlData.queuedCounterMask = 0;
-
-    // Release locks/semaphore
-    pfmreqhndlrPassiveModeTransition(NV_FALSE, API_LOCK_FLAGS_NONE, GPUS_LOCK_FLAGS_NONE);
 }
 
 /*!
@@ -2821,8 +2825,6 @@ _pfmreqhndlrHandlePlatformSetEdppLimitInfoWorkItem
     PFM_REQ_HNDLR_EDPP_DATA *pEdppLimit              =
         &pPlatformRequestHandler->controlData.edppLimit;
     NvU32   status       = NV_OK;
-    NvU32   gpuLockFlag  = GPUS_LOCK_FLAGS_NONE;
-    NvBool lockAcquired  = NV_FALSE;
     NV0000_CTRL_PFM_REQ_HNDLR_CALL_ACPI_PARAMS
             acpiParams;
     NV0000_CTRL_PFM_REQ_HNDLR_EDPP_LIMIT_INFO_V1
@@ -2830,15 +2832,6 @@ _pfmreqhndlrHandlePlatformSetEdppLimitInfoWorkItem
 
     if (FULL_GPU_SANITY_CHECK(pGpu))
     {
-        // Attempt to acquire locks/semaphore
-        if (pfmreqhndlrPassiveModeTransition(NV_TRUE, API_LOCK_FLAGS_NONE,
-            gpuLockFlag) != NV_OK)
-        {
-            NV_PRINTF(LEVEL_ERROR, "Failed to acquire the locks/semaphore!\n");
-            goto _pfmreqhndlrHandlePlatformSetEdppLimitInfoWorkItem_exit;
-        }
-        lockAcquired = NV_TRUE;
-
         portMemSet((void*)&acpiParams, 0, sizeof(NV0000_CTRL_PFM_REQ_HNDLR_CALL_ACPI_PARAMS));
         portMemSet((void*)&edppLimitInfo, 0, sizeof(NV0000_CTRL_PFM_REQ_HNDLR_EDPP_LIMIT_INFO_V1));
 
@@ -2876,11 +2869,7 @@ _pfmreqhndlrHandlePlatformSetEdppLimitInfoWorkItem_exit:
 
     // Make workitem available
     pEdppLimit->bWorkItemPending = NV_FALSE;
-    if (lockAcquired)
-    {
-        // Release locks/semaphore
-        pfmreqhndlrPassiveModeTransition(NV_FALSE, API_LOCK_FLAGS_NONE, gpuLockFlag);
-    }
+
     return;
 }
 

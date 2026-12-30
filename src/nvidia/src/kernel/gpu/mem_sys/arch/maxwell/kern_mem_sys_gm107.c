@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2006-2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2006-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -31,7 +31,6 @@
 #include "published/maxwell/gm107/dev_fb.h"
 #include "published/maxwell/gm107/dev_bus.h"
 #include "published/maxwell/gm107/dev_flush.h"
-#include "published/maxwell/gm107/dev_fifo.h"
 
 // Based on busFlushSingle_GM107
 
@@ -157,48 +156,6 @@ kmemsysDoCacheOp_GM107
     return rmStatus;
 }
 
-void
-kmemsysWriteL2SysmemInvalidateReg_GM107
-(
-    OBJGPU             *pGpu,
-    KernelMemorySystem *pKernelMemorySystem,
-    NvU32               value
-)
-{
-    GPU_REG_WR32(pGpu, NV_UFLUSH_L2_SYSMEM_INVALIDATE, value);
-}
-
-NvU32
-kmemsysReadL2SysmemInvalidateReg_GM107
-(
-    OBJGPU             *pGpu,
-    KernelMemorySystem *pKernelMemorySystem
-)
-{
-    return GPU_REG_RD32(pGpu, NV_UFLUSH_L2_SYSMEM_INVALIDATE);
-}
-
-void
-kmemsysWriteL2PeermemInvalidateReg_GM107
-(
-    OBJGPU             *pGpu,
-    KernelMemorySystem *pKernelMemorySystem,
-    NvU32               value
-)
-{
-    GPU_REG_WR32(pGpu, NV_UFLUSH_L2_PEERMEM_INVALIDATE, value);
-}
-
-NvU32
-kmemsysReadL2PeermemInvalidateReg_GM107
-(
-    OBJGPU             *pGpu,
-    KernelMemorySystem *pKernelMemorySystem
-)
-{
-    return GPU_REG_RD32(pGpu, NV_UFLUSH_L2_PEERMEM_INVALIDATE);
-}
-
 /*!
  * @brief Initialize the sysmem flush buffer
  *
@@ -306,7 +263,8 @@ kmemsysInitFlushSysmemBuffer_GM107
         // If DMA address size modification ever becomes needed in more places,
         // making it a part of the memdesc APIs would be cleaner.
         //
-        if (gpuGetPhysAddrWidth_HAL(pGpu, ADDR_SYSMEM) > flushBufferDmaAddressSize)
+        NvU32 gpuSysPhysAddrWidth = gpuarchGetSystemPhysAddrWidth_HAL(gpuGetArch(pGpu));
+        if (gpuSysPhysAddrWidth > flushBufferDmaAddressSize)
         {
             memdescOverridePhysicalAddressWidthWindowsWAR(pGpu, pKernelMemorySystem->pSysmemFlushBufferMemDesc, flushBufferDmaAddressSize);
             osDmaSetAddressSize(pGpu->pOsGpuInfo, flushBufferDmaAddressSize);
@@ -316,9 +274,9 @@ kmemsysInitFlushSysmemBuffer_GM107
                         pKernelMemorySystem->pSysmemFlushBufferMemDesc);
 
         // Restore it back to what HW supports
-        if (gpuGetPhysAddrWidth_HAL(pGpu, ADDR_SYSMEM) > flushBufferDmaAddressSize)
+        if (gpuSysPhysAddrWidth > flushBufferDmaAddressSize)
         {
-            osDmaSetAddressSize(pGpu->pOsGpuInfo, gpuGetPhysAddrWidth_HAL(pGpu, ADDR_SYSMEM));
+            osDmaSetAddressSize(pGpu->pOsGpuInfo, gpuSysPhysAddrWidth);
         }
 
         if (status == NV_OK)
@@ -408,16 +366,22 @@ kmemsysProgramSysmemFlushBuffer_GM107
  * @param[in] pGpu                OBJGPU pointer
  * @param[in[ pKernelMemorySystem KernelMemorySystem pointer
  *
- * @returns void
+ * @returns NV_STATUS - NV_OK if sysmemFlushBuffer is valid otherwise NV_ERR_INVALID_STATE
  */
-void
+NV_STATUS
 kmemsysAssertSysmemFlushBufferValid_GM107
 (
     OBJGPU *pGpu,
     KernelMemorySystem *pKernelMemorySystem
 )
 {
-    NV_ASSERT(GPU_REG_RD_DRF(pGpu, _PFB, _NISO_FLUSH_SYSMEM_ADDR, _ADR_39_08) != 0);
+    NvU32 regPfbNisoFlushSysmemAddrVal = GPU_REG_RD_DRF(pGpu, _PFB, _NISO_FLUSH_SYSMEM_ADDR, _ADR_39_08);
+    if (regPfbNisoFlushSysmemAddrVal == 0)
+    {
+        return NV_ERR_INVALID_STATE;
+    }
+
+    return NV_OK;
 }
 
 NvU32
@@ -438,25 +402,4 @@ kmemsysGetMaximumBlacklistPages_GM107
 )
 {
     return NV2080_CTRL_FB_OFFLINED_PAGES_MAX_PAGES;
-}
-
-/*!
- * @brief  Do any operations to get ready for a XVE sw reset.
- *
- * Set the PFIFO_FB_IFACE to DISABLE
- *
- * @return NV_OK
- */
-NV_STATUS
-kmemsysPrepareForXVEReset_GM107
-(
-    OBJGPU             *pGpu,
-    KernelMemorySystem *pKernelMemorySystem
-)
-{
-    GPU_REG_WR32(pGpu, NV_PFIFO_FB_IFACE,
-                 DRF_DEF(_PFIFO, _FB_IFACE, _CONTROL, _DISABLE) |
-                 DRF_DEF(_PFIFO, _FB_IFACE, _STATUS, _DISABLED));
-
-    return NV_OK;
 }

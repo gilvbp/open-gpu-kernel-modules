@@ -1,5 +1,5 @@
 /*******************************************************************************
-    Copyright (c) 2016-2024 NVIDIA Corporation
+    Copyright (c) 2016-2025 NVIDIA Corporation
 
     Permission is hereby granted, free of charge, to any person obtaining a copy
     of this software and associated documentation files (the "Software"), to
@@ -162,13 +162,12 @@ static void grow_fault_granularity_if_no_thrashing(uvm_perf_prefetch_bitmap_tree
 }
 
 static void grow_fault_granularity(uvm_perf_prefetch_bitmap_tree_t *bitmap_tree,
-                                   NvU64 big_page_size,
                                    uvm_va_block_region_t big_pages_region,
                                    uvm_va_block_region_t max_prefetch_region,
                                    const uvm_page_mask_t *faulted_pages,
                                    const uvm_page_mask_t *thrashing_pages)
 {
-    uvm_page_index_t pages_per_big_page = big_page_size / PAGE_SIZE;
+    const uvm_page_index_t pages_per_big_page = UVM_BIG_PAGE_SIZE / PAGE_SIZE;
     uvm_page_index_t page_index;
 
     // Migrate whole block if no big pages and no page in it is thrashing
@@ -245,7 +244,6 @@ static void update_bitmap_tree_from_va_block(uvm_perf_prefetch_bitmap_tree_t *bi
                                              uvm_va_block_region_t max_prefetch_region)
 
 {
-    NvU64 big_page_size;
     uvm_va_block_region_t big_pages_region;
     uvm_va_space_t *va_space;
     const uvm_page_mask_t *thrashing_pages;
@@ -255,28 +253,15 @@ static void update_bitmap_tree_from_va_block(uvm_perf_prefetch_bitmap_tree_t *bi
 
     va_space = uvm_va_block_get_va_space(va_block);
 
-    // Get the big page size for the new residency.
-    // Assume 64K size if the new residency is the CPU or no GPU va space is
-    // registered in the current process for this GPU.
-    if (UVM_ID_IS_GPU(new_residency) &&
-        uvm_processor_mask_test(&va_space->registered_gpu_va_spaces, new_residency)) {
-        uvm_gpu_t *gpu = uvm_gpu_get(new_residency);
-
-        big_page_size = uvm_va_block_gpu_big_page_size(va_block, gpu);
-    }
-    else {
-        big_page_size = UVM_PAGE_SIZE_64K;
-    }
-
-    big_pages_region = uvm_va_block_big_page_region_subset(va_block, max_prefetch_region, big_page_size);
+    big_pages_region = uvm_va_block_big_page_region_subset(va_block, max_prefetch_region);
 
     // Adjust the prefetch tree to big page granularity to make sure that we
     // get big page-friendly prefetching hints
     if (big_pages_region.first - max_prefetch_region.first > 0) {
-        bitmap_tree->offset = big_page_size / PAGE_SIZE - (big_pages_region.first - max_prefetch_region.first);
+        bitmap_tree->offset = UVM_BIG_PAGE_SIZE / PAGE_SIZE - (big_pages_region.first - max_prefetch_region.first);
         bitmap_tree->leaf_count = uvm_va_block_region_num_pages(max_prefetch_region) + bitmap_tree->offset;
 
-        UVM_ASSERT(bitmap_tree->offset < big_page_size / PAGE_SIZE);
+        UVM_ASSERT(bitmap_tree->offset < UVM_BIG_PAGE_SIZE / PAGE_SIZE);
         UVM_ASSERT(bitmap_tree->leaf_count <= PAGES_PER_UVM_VA_BLOCK);
 
         uvm_page_mask_shift_left(&bitmap_tree->pages, &bitmap_tree->pages, bitmap_tree->offset);
@@ -289,7 +274,6 @@ static void update_bitmap_tree_from_va_block(uvm_perf_prefetch_bitmap_tree_t *bi
     // Assume big pages by default. Prefetch the rest of 4KB subregions within
     // the big page region unless there is thrashing.
     grow_fault_granularity(bitmap_tree,
-                           big_page_size,
                            big_pages_region,
                            max_prefetch_region,
                            faulted_pages,
@@ -316,6 +300,60 @@ static void compute_prefetch_mask(uvm_va_block_region_t faulted_region,
         if (region.outer == max_prefetch_region.outer)
             break;
     }
+}
+
+// Determine whether prefetching should be applied for the given migration.
+//
+// This function evaluates multiple conditions to decide if prefetching is
+// beneficial:
+//
+// 1. No preferred location policy: Always allow prefetching when no preferred
+//    location is set, as there are no policy constraints.
+//
+// 2. Moving to preferred location: Always allow prefetching when migrating
+//    toward the preferred location, as this aligns with the policy.
+//
+// 3. Confidential Computing exceptions: In CC environments, remote memory
+//    mapping is not always available, forcing memory migration. Allow
+//    prefetching out of the preferred location to facilitate these flows
+//    and improve performance:
+//    - DtoH transfers (migrating to CPU/sysmem)
+//    - HtoD transfers when pages are already resident on CPU
+//
+// Returns true if prefetching logic should be applied, false otherwise.
+static bool should_apply_prefetch_logic(const uvm_va_policy_t *policy,
+                                        uvm_processor_id_t new_residency,
+                                        uvm_va_block_t *va_block,
+                                        uvm_va_block_context_t *va_block_context,
+                                        const uvm_page_mask_t *faulted_pages)
+{
+    // No preferred location set - always allow prefetching
+    if (!UVM_ID_IS_VALID(policy->preferred_location))
+        return true;
+
+    // Moving to preferred location - always allow prefetching
+    if (uvm_id_equal(policy->preferred_location, new_residency))
+        return true;
+
+    // CC sysmem exception logic - allow prefetching out of preferred location
+    // for CC-related sysmem transfers when remote mapping is not available
+    if (!g_uvm_global.conf_computing_enabled)
+        return false;
+
+    // DtoH: migrating to CPU/sysmem
+    if (UVM_ID_IS_CPU(new_residency))
+        return true;
+
+    // HtoD: check if any faulted pages are currently resident on CPU
+    if (UVM_ID_IS_GPU(new_residency)) {
+        const uvm_page_mask_t *cpu_resident_mask = uvm_va_block_resident_mask_get(va_block, UVM_ID_CPU, NUMA_NO_NODE);
+        if (cpu_resident_mask && uvm_page_mask_intersects(faulted_pages, cpu_resident_mask))
+            return true;
+    }
+
+    // PPCIE, MPT CC (P2P access) can do remote mappings - no prefetching
+    // needed
+    return false;
 }
 
 // Within a block we only allow prefetching to a single processor. Therefore,
@@ -358,13 +396,16 @@ static NvU32 uvm_perf_prefetch_prenotify_fault_migrations(uvm_va_block_t *va_blo
     if (UVM_ID_IS_CPU(new_residency) || va_block->gpus[uvm_id_gpu_index(new_residency)] != NULL)
         resident_mask = uvm_va_block_resident_mask_get(va_block, new_residency, NUMA_NO_NODE);
 
-    // If this is a first-touch fault and the destination processor is the
-    // preferred location, populate the whole max_prefetch_region.
+    // - If this is a first-touch fault and the destination processor is the
+    //   preferred location, populate the whole max_prefetch_region.
+    // - Do not prefetch pages out of the preferred location (policy location
+    //   is valid and does not match the new residency), unless confidential
+    //   computing is enabled.
     if (uvm_processor_mask_empty(&va_block->resident) &&
         uvm_id_equal(new_residency, policy->preferred_location)) {
         uvm_page_mask_region_fill(prefetch_pages, max_prefetch_region);
     }
-    else {
+    else if (should_apply_prefetch_logic(policy, new_residency, va_block, va_block_context, faulted_pages)) {
         init_bitmap_tree_from_region(bitmap_tree, max_prefetch_region, resident_mask, faulted_pages);
 
         update_bitmap_tree_from_va_block(bitmap_tree,
@@ -476,28 +517,7 @@ void uvm_perf_prefetch_get_hint_va_block(uvm_va_block_t *va_block,
 
     if (va_block->prefetch_info.fault_migrations_to_last_proc >= g_uvm_perf_prefetch_min_faults &&
         pending_prefetch_pages > 0) {
-        bool changed = false;
-        uvm_range_group_range_t *rgr;
-
-        // Only prefetch in range group ranges which have pages that need to
-        // move.
-        uvm_range_group_for_each_range_in(rgr, va_space, va_block->start, va_block->end) {
-            uvm_va_block_region_t region = uvm_va_block_region_from_start_end(va_block,
-                                                                              max(rgr->node.start, va_block->start),
-                                                                              min(rgr->node.end, va_block->end));
-
-            if (uvm_page_mask_region_empty(faulted_pages, region) &&
-                !uvm_page_mask_region_empty(prefetch_pages, region)) {
-                uvm_page_mask_region_clear(prefetch_pages, region);
-                changed = true;
-            }
-        }
-
-        if (changed)
-            pending_prefetch_pages = uvm_page_mask_weight(prefetch_pages);
-
-        if (pending_prefetch_pages > 0)
-            out_hint->residency = va_block->prefetch_info.last_migration_proc_id;
+        out_hint->residency = va_block->prefetch_info.last_migration_proc_id;
     }
 }
 

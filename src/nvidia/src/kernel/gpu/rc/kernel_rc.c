@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -23,6 +23,7 @@
 
 #include "kernel/gpu/rc/kernel_rc.h"
 
+#include "containers/list.h"
 #include "kernel/core/locks.h"
 #include "kernel/core/system.h"
 #include "kernel/gpu/bif/kernel_bif.h"
@@ -52,9 +53,75 @@ krcConstructEngine_IMPL
 {
     _krcInitRegistryOverrides(pGpu, pKernelRc);
 
+    listInit(&pKernelRc->mmuExceptionCache, portMemAllocatorGetGlobalNonPaged());
+
     return NV_OK;
 }
 
+void
+krcStateDestroy_IMPL
+(
+    OBJGPU   *pGpu,
+    KernelRc *pKernelRc
+)
+{
+    listDestroy(&pKernelRc->mmuExceptionCache);
+}
+
+void
+krcChannelInfoFromChannelInfo_IMPL
+(
+    const FIFO_CHANNEL_INFO *pChannelInfo,
+    NvU32                  gfid,
+    RC_CHANNEL_INFO       *pRcChannelInfo
+)
+{
+    pRcChannelInfo->type = RC_CHANNEL_INFO_TYPE_CHANNEL_INFO;
+    pRcChannelInfo->gfid = gfid;
+    pRcChannelInfo->channelInfo = *pChannelInfo;
+}
+
+void
+krcChannelInfoFromInstblk_IMPL
+(
+    const INST_BLOCK_DESC *pInstblk,
+    RC_CHANNEL_INFO       *pRcChannelInfo
+)
+{
+    pRcChannelInfo->type = RC_CHANNEL_INFO_TYPE_INSTBLK;
+    pRcChannelInfo->gfid = pInstblk->gfid;
+    pRcChannelInfo->instblk.address = pInstblk->address;
+    pRcChannelInfo->instblk.aperture = pInstblk->aperture;
+}
+
+KernelChannel *
+krcGetKernelChannelFromInfo_IMPL
+(
+    OBJGPU                *pGpu,
+    const RC_CHANNEL_INFO *pRcChannelInfo
+)
+{
+    KernelFifo *pKernelFifo = GPU_GET_KERNEL_FIFO(pGpu);
+
+    if (pRcChannelInfo->type == RC_CHANNEL_INFO_TYPE_CHANNEL_INFO)
+    {
+        return kfifoKernelChannelFromInfo(pGpu, pKernelFifo, pRcChannelInfo->channelInfo);
+    }
+    else
+    {
+        KernelChannel *pKernelChannel = NULL;
+        INST_BLOCK_DESC instblk;
+
+        instblk.address  = pRcChannelInfo->instblk.address;
+        instblk.aperture = pRcChannelInfo->instblk.aperture;
+        instblk.gfid     = pRcChannelInfo->gfid;
+
+        if (kfifoConvertInstToKernelChannel_HAL(pGpu, pKernelFifo, &instblk, &pKernelChannel) == NV_OK)
+            return pKernelChannel;
+
+        return NULL;
+    }
+}
 
 void
 krcInitRegistryOverridesDelayed_IMPL
@@ -64,20 +131,20 @@ krcInitRegistryOverridesDelayed_IMPL
 )
 {
     KernelBif *pKernelBif = GPU_GET_KERNEL_BIF(pGpu);
+    KernelWatchdogState *pWatchdogState = NULL;
     NvU32 dword = 0;
     (void) dword;
 
+    if (GPU_GET_KERNEL_WATCHDOG(pGpu) != NULL)
+    {
+        pWatchdogState = &GPU_GET_KERNEL_WATCHDOG(pGpu)->watchdogState;
+    }
 
     dword = 0;
     if (osReadRegistryDword(pGpu, NV_REG_STR_RM_ROBUST_CHANNELS, &dword) !=
         NV_OK)
     {
-#if RMCFG_FEATURE_PLATFORM_WINDOWS || RMCFG_FEATURE_PLATFORM_GSP || \
-    RMCFG_FEATURE_PLATFORM_UNIX
         dword = NV_REG_STR_RM_ROBUST_CHANNELS_ENABLE;
-#else
-#error "unrecognized platform"
-#endif
     }
     pKernelRc->bRobustChannelsEnabled = (dword ==
                                          NV_REG_STR_RM_ROBUST_CHANNELS_ENABLE);
@@ -98,14 +165,15 @@ krcInitRegistryOverridesDelayed_IMPL
     // - When the system does not support CPU cache snooping (bugs 292461 and
     // 976485).
     //
-    if ((osReadRegistryDword(pGpu,
-                             NV_REG_STR_USE_UNCACHED_PCI_MAPPINGS,
-                             &dword) == NV_OK &&
-         dword != 0) ||
-        ((pKernelBif != NULL) &&
-         !kbifIsSnoopDmaCapable(pGpu, pKernelBif)))
+    if ((pWatchdogState != NULL) &&
+        ((osReadRegistryDword(pGpu,
+                              NV_REG_STR_USE_UNCACHED_PCI_MAPPINGS,
+                              &dword) == NV_OK &&
+          dword != 0) ||
+         ((pKernelBif != NULL) &&
+          !kbifIsSnoopDmaCapable(pGpu, pKernelBif))))
     {
-        pKernelRc->watchdog.flags |= WATCHDOG_FLAGS_ALLOC_UNCACHED_PCI;
+        pWatchdogState->flags |= WATCHDOG_FLAGS_ALLOC_UNCACHED_PCI;
     }
 }
 
@@ -125,6 +193,12 @@ _krcInitRegistryOverrides
     {
         dword = NV_REG_STR_RM_BREAK_ON_RC_DEFAULT;
     }
+    else
+    {
+        NV_PRINTF(LEVEL_INFO,
+            "BreakOnRc set by regkey " NV_REG_STR_RM_BREAK_ON_RC "= 0x%08x\n",
+            dword);
+    }
 
     pKernelRc->bBreakOnRc = (dword == NV_REG_STR_RM_BREAK_ON_RC_ENABLE);
 
@@ -132,53 +206,11 @@ _krcInitRegistryOverrides
     if (DRF_VAL(_DEBUG, _BREAK_FLAGS, _RC, SYS_GET_INSTANCE()->debugFlags) ==
         NV_DEBUG_BREAK_FLAGS_RC_ENABLE)
     {
+        NV_PRINTF(LEVEL_INFO,
+                  "BreakOnRc overridden by NV_DEBUG_BREAK_FLAGS_RC\n");
         pKernelRc->bBreakOnRc = NV_TRUE;
     }
-
-
-    if (osReadRegistryDword(pGpu,
-                            NV_REG_STR_RM_WATCHDOG_TIMEOUT,
-                            &pKernelRc->watchdogPersistent.timeoutSecs) !=
-            NV_OK ||
-        pKernelRc->watchdogPersistent.timeoutSecs == 0)
-    {
-        pKernelRc->watchdogPersistent.timeoutSecs =
-            NV_REG_STR_RM_WATCHDOG_TIMEOUT_DEFAULT;
-    }
-    if (osReadRegistryDword(pGpu,
-                            NV_REG_STR_RM_WATCHDOG_INTERVAL,
-                            &pKernelRc->watchdogPersistent.intervalSecs) !=
-            NV_OK ||
-        pKernelRc->watchdogPersistent.intervalSecs == 0)
-    {
-        pKernelRc->watchdogPersistent.intervalSecs =
-            NV_REG_STR_RM_WATCHDOG_INTERVAL_DEFAULT;
-    }
-
-    if (pKernelRc->watchdogPersistent.intervalSecs >
-        pKernelRc->watchdogPersistent.timeoutSecs)
-    {
-        pKernelRc->watchdogPersistent.intervalSecs =
-            pKernelRc->watchdogPersistent.timeoutSecs;
-    }
-
-
-    dword = 0;
-    if (osReadRegistryDword(pGpu, NV_REG_STR_RM_RC_WATCHDOG, &dword) == NV_OK)
-    {
-        if (dword == NV_REG_STR_RM_RC_WATCHDOG_DISABLE)
-        {
-            pKernelRc->watchdog.flags |= WATCHDOG_FLAGS_DISABLED;
-        }
-    }
-    else if (IS_EMULATION(pGpu) || IS_SIMULATION(pGpu))
-    {
-        pKernelRc->watchdog.flags |= WATCHDOG_FLAGS_DISABLED;
-    }
-    else if (gpuIsCCFeatureEnabled(pGpu))
-    {
-        pKernelRc->watchdog.flags |= WATCHDOG_FLAGS_DISABLED;
-    }
+    NV_PRINTF(LEVEL_INFO, "BreakOnRc = %d\n", pKernelRc->bBreakOnRc);
 
     dword = 0;
     if (osReadRegistryDword(pGpu, NV_REG_STR_RM_DO_LOG_RC_EVENTS, &dword) ==
@@ -188,10 +220,6 @@ _krcInitRegistryOverrides
         if (pKernelRc->bLogEvents)
         {
             NV_PRINTF(LEVEL_INFO, "RC Error Logging is enabled\n");
-#if defined(DEBUG)
-            // Don't print out the initialization log on a retail build
-            osErrorLog(pGpu, ROBUST_CHANNEL_RC_LOGGING_ENABLED, "");
-#endif
         }
     }
 
@@ -283,16 +311,19 @@ krcReportXid_IMPL
         NvU16          gpuPartitionId;
         NvU16          computeInstanceId;
         KernelChannel *pKernelChannel = krcGetChannelInError(pKernelRc);
-        char          *allocProcName = NULL;
         const char    *procName = NULL;
         char           pidStr[12] = "";
+
+        if (pKernelChannel == NULL && context.pChannelInfo != NULL)
+        {
+            KernelFifo *pKernelFifo = GPU_GET_KERNEL_FIFO(pGpu);
+            pKernelChannel = kfifoKernelChannelFromInfo(pGpu, pKernelFifo, *(FIFO_CHANNEL_INFO*)context.pChannelInfo);
+        }
 
         //
         // When the channel context is available, use the allocating process'
         // PID/name, which were populated when the channel was allocated.
-        // For errors without a channel context, use the current process
-        // information, if there's a Resource Server CALL_CONTEXT present
-        // in TLS, indicating we're servicing an RMAPI request.
+        // Omit PID/name for Xid not attributable to channel context.
         //
         if (pKernelChannel != NULL)
         {
@@ -308,19 +339,6 @@ krcReportXid_IMPL
             RmClient *pRmClient = dynamicCast(pClient, RmClient);
             procName = pRmClient->name;
             nvDbgSnprintf(pidStr, sizeof(pidStr), "%u", pKernelChannel->ProcessID);
-        }
-        else if (resservGetTlsCallContext() != NULL)
-        {
-            NvU32 currentPid = osGetCurrentProcess();
-
-            nvDbgSnprintf(pidStr, sizeof(pidStr), "%u", currentPid);
-
-            allocProcName = portMemAllocNonPaged(NV_PROC_NAME_MAX_LENGTH);
-            if (allocProcName != NULL)
-            {
-                osGetCurrentProcessName(allocProcName, NV_PROC_NAME_MAX_LENGTH);
-                procName = allocProcName;
-            }
         }
 
         _krcLogUuidOnce(pGpu, pKernelRc);
@@ -381,39 +399,8 @@ krcReportXid_IMPL
         }
 
         #undef XID_PRINT_WITH_ATTR
-
-        portMemFree(allocProcName);
     }
 }
-
-
-NvBool
-krcTestAllowAlloc_IMPL
-(
-    OBJGPU   *pGpu,
-    KernelRc *pKernelRc,
-    NvU32     failMask
-)
-{
-    if (pKernelRc->bRobustChannelsEnabled &&
-        (pKernelRc->watchdog.allocFailMask & failMask))
-    {
-        OBJTMR   *pTmr = GPU_GET_TIMER(pGpu);
-        NvU64     time;
-        NV_STATUS status = tmrGetCurrentTime(pTmr, &time);
-
-        //
-        // randomly fail this alloc based on NV timer
-        // assuming here that we don't get allocations within 128ns of each
-        // other
-        //
-        if (status == NV_OK && ((time & 0xff) > (0xffu / 2)))
-            return NV_FALSE;
-    }
-
-    return NV_TRUE;
-}
-
 
 NV_STATUS
 krcCheckBusError_KERNEL
@@ -429,9 +416,8 @@ krcCheckBusError_KERNEL
     NvU32             clDevCtrlStatus          = 0;
     PcieAerCapability clAer;
 
-
     // PCI-E provides extended error reporting
-    if (pKernelBif == NULL || kbifGetBusIntfType_HAL(pKernelBif) !=
+    if (pKernelBif == NULL || gpuGetBusIntfType_HAL(pGpu) !=
                                   NV2080_CTRL_BUS_INFO_TYPE_PCI_EXPRESS)
     {
         return NV_OK;
@@ -481,48 +467,48 @@ krcCheckBusError_KERNEL
 
     // Corelogic AER
     if (pCl != NULL && clPcieReadAerCapability(pGpu, pCl, &clAer) == NV_OK &&
-        (clAer.UncorrErrStatusReg != 0 || 
+        (clAer.UncorrErrStatusReg != 0 ||
          (clAer.RooErrStatus & ~CL_AER_ROOT_ERROR_STATUS_ERR_COR_SUBCLASS_MASK) != 0))
     {
-        NV_PRINTF(LEVEL_ERROR,
+        NV_PRINTF(LEVEL_NOTICE,
                   "PCI-E Advanced Error Reporting Corelogic Info:\n");
-        NV_PRINTF(LEVEL_ERROR,
+        NV_PRINTF(LEVEL_NOTICE,
                   "     Uncorr Error Status Register    : %08X\n",
                   clAer.UncorrErrStatusReg);
-        NV_PRINTF(LEVEL_ERROR,
+        NV_PRINTF(LEVEL_NOTICE,
                   "     Uncorr Error Mask Register      : %08X\n",
                   clAer.UncorrErrMaskReg);
-        NV_PRINTF(LEVEL_ERROR,
+        NV_PRINTF(LEVEL_NOTICE,
                   "     Uncorr Error Severity Register  : %08X\n",
                   clAer.UncorrErrSeverityReg);
-        NV_PRINTF(LEVEL_ERROR,
+        NV_PRINTF(LEVEL_NOTICE,
                   "     Corr Error Status Register      : %08X\n",
                   clAer.CorrErrStatusReg);
-        NV_PRINTF(LEVEL_ERROR,
+        NV_PRINTF(LEVEL_NOTICE,
                   "     Corr Error Mask Register        : %08X\n",
                   clAer.CorrErrMaskReg);
-        NV_PRINTF(LEVEL_ERROR,
+        NV_PRINTF(LEVEL_NOTICE,
                   "     Advanced Err Cap & Ctrl Register: %08X\n",
                   clAer.AEcapCrtlReg);
-        NV_PRINTF(LEVEL_ERROR,
+        NV_PRINTF(LEVEL_NOTICE,
                   "     Header Log [0-3]                : %08X\n",
                   clAer.HeaderLogReg.Header[0]);
-        NV_PRINTF(LEVEL_ERROR,
+        NV_PRINTF(LEVEL_NOTICE,
                   "     Header Log [4-7]                : %08X\n",
                   clAer.HeaderLogReg.Header[1]);
-        NV_PRINTF(LEVEL_ERROR,
+        NV_PRINTF(LEVEL_NOTICE,
                   "     Header Log [8-B]                : %08X\n",
                   clAer.HeaderLogReg.Header[2]);
-        NV_PRINTF(LEVEL_ERROR,
+        NV_PRINTF(LEVEL_NOTICE,
                   "     Header Log [C-F]                : %08X\n",
                   clAer.HeaderLogReg.Header[3]);
-        NV_PRINTF(LEVEL_ERROR,
+        NV_PRINTF(LEVEL_NOTICE,
                   "     Root Error Command Register     : %08X\n",
                   clAer.RootErrCmd);
-        NV_PRINTF(LEVEL_ERROR,
+        NV_PRINTF(LEVEL_NOTICE,
                   "     Root Error Status               : %08X\n",
                   clAer.RooErrStatus);
-        NV_PRINTF(LEVEL_ERROR,
+        NV_PRINTF(LEVEL_NOTICE,
                   "     Error Source ID Register        : %08X\n",
                   clAer.ErrSrcReg);
 
@@ -535,8 +521,13 @@ krcCheckBusError_KERNEL
 
     if (clDevCtrlStatusFlags_Org)
     {
-        // clear the corelogic status after we had a chance to examine it
-        clPcieClearDevCtrlStatus(pGpu, pCl, &clDevCtrlStatus);
+        // Do not clear the status if we have a fatal error.
+        if (!(clDevCtrlStatusFlags &
+            NV2080_CTRL_BUS_INFO_PCIE_LINK_ERRORS_FATAL_ERROR))
+        {
+            // clear the corelogic status after we had a chance to examine it
+            clPcieClearDevCtrlStatus(pGpu, pCl, &clDevCtrlStatus);
+        }
     }
 
     return NV_OK;
@@ -562,13 +553,12 @@ krcGetChannelInError_FWCLIENT
 static void
 _krcValidateAndDumpToKernelLog(NvU64 *lastXidTimestamp)
 {
-    NvU32 sec, usec;
+    NvU64 nowNs = osGetMonotonicTimeNs();
 
-    if (((osGetCurrentTime(&sec, &usec) == NV_OK) &&
-       ((((sec * 1000000) + usec) - *lastXidTimestamp) > 1000000)))
+    if ((nowNs - *lastXidTimestamp) > NSEC_PER_SEC)
     {
         nvlogDumpToKernelLog(NV_TRUE);
-        *lastXidTimestamp = ((NvU64)sec * 1000000) + usec;
+        *lastXidTimestamp = nowNs;
     }
 }
 #endif //!(DEBUG || DEVELOP)
@@ -633,4 +623,165 @@ void krcDumpNvLog(OBJGPU *pGpu,
         }
     }
 #endif //!(DEBUG || DEVELOP)
+}
+
+/*!
+ * !!!
+ * This function touches registers that usually only GSP-RM touches to halt all engines
+ * and should be called only when GSP is known to be in a bad state and isn't running.
+ * Otherwise, Kernel-RM and GSP-RM could get out of sync.
+ * !!!
+ *
+ * This function is called on critical FW crash to RC and notify an error code to
+ * all user-mode and (optionally) kernel-mode channels, allowing the user mode
+ * apps to fail deterministically.
+ *
+ * @param[in] exceptType           Error code to send to the RC notifiers
+ * @param[in] bSkipKernelChannels  Don't RC and notify kernel channels
+ *
+ */
+void
+krcRcAndNotifyAllChannels_IMPL
+(
+    OBJGPU   *pGpu,
+    KernelRc *pKernelRc,
+    NvU32     exceptType,
+    NvBool    bSkipKernelChannels
+)
+{
+    //
+    // Bug 4503046: UVM currently attributes all errors as global and fails
+    // operations on all GPUs, in addition to the current failing GPU. Right now, the only
+    // case where we should also RC kernel channels is when the GPU has fallen off the bus.
+    //
+
+    KernelFifo       *pKernelFifo = GPU_GET_KERNEL_FIFO(pGpu);
+    KernelChannel    *pKernelChannel;
+    CHANNEL_ITERATOR  chanIt;
+    RMTIMEOUT         timeout;
+
+    NV_ASSERT_OR_RETURN_VOID(pKernelFifo != NULL);
+
+    NV_PRINTF(LEVEL_ERROR, "RC all %schannels for critical error %d.\n",
+              bSkipKernelChannels ? MAKE_NV_PRINTF_STR("user ") : MAKE_NV_PRINTF_STR(""),
+              exceptType);
+
+    // Pass 1: halt all channels.
+    kfifoGetChannelIterator(pGpu, pKernelFifo, &chanIt, INVALID_RUNLIST_ID);
+    while (kfifoGetNextKernelChannel(pGpu, pKernelFifo, &chanIt, &pKernelChannel) == NV_OK)
+    {
+        if (kchannelCheckIsKernel(pKernelChannel) && bSkipKernelChannels)
+        {
+            continue;
+        }
+
+        kfifoStartChannelHalt(pGpu, pKernelFifo, pKernelChannel);
+    }
+
+    //
+    // Pass 2: Wait for the halts to complete, and RC notify the channels.
+    // The channel halts require a preemption, which may not be able to complete
+    // since the GSP is no longer servicing interrupts. Wait for up to the
+    // default GPU timeout value for the preemptions to complete.
+    //
+    gpuSetTimeout(pGpu, GPU_TIMEOUT_DEFAULT, &timeout, 0);
+    kfifoGetChannelIterator(pGpu, pKernelFifo, &chanIt, INVALID_RUNLIST_ID);
+    while (kfifoGetNextKernelChannel(pGpu, pKernelFifo, &chanIt, &pKernelChannel) == NV_OK)
+    {
+        if (kchannelCheckIsKernel(pKernelChannel) && bSkipKernelChannels)
+        {
+            continue;
+        }
+
+        kfifoCompleteChannelHalt(pGpu, pKernelFifo, pKernelChannel, &timeout);
+
+        NV_ASSERT_OK(
+            krcErrorSetNotifier(pGpu, pKernelRc,
+                                pKernelChannel,
+                                exceptType,
+                                kchannelGetEngineType(pKernelChannel),
+                                RC_NOTIFIER_SCOPE_CHANNEL));
+
+        NV_ASSERT_OK(
+            krcErrorNotifyClients_HAL(pGpu, pKernelRc,
+                                                      pKernelChannel,
+                                                      exceptType,
+                                                      RC_NOTIFIER_SCOPE_CHANNEL,
+                                                      0));
+    }
+}
+
+static NvU32
+krcNormalizeInstblkAperture(NvU32 aperture)
+{
+    if (aperture == INST_BLOCK_APERTURE_SYSTEM_COHERENT_MEMORY)
+        return INST_BLOCK_APERTURE_SYSTEM_NON_COHERENT_MEMORY;
+    return aperture;
+}
+
+MMU_EXCEPTION_CACHE_ENTRY *
+krcMmuExceptionCacheFindInstblk_IMPL
+(
+    KernelRc              *pKernelRc,
+    const INST_BLOCK_DESC *pInstblk
+)
+{
+    MMU_EXCEPTION_CACHE_ENTRY *pEntry;
+    NvU32 aperture = krcNormalizeInstblkAperture(pInstblk->aperture);
+
+    for (pEntry = listHead(&pKernelRc->mmuExceptionCache);
+         pEntry != NULL;
+         pEntry = listNext(&pKernelRc->mmuExceptionCache, pEntry))
+    {
+        if ((pEntry->inst.address  == pInstblk->address) &&
+            (krcNormalizeInstblkAperture(pEntry->inst.aperture) == aperture) &&
+            (pEntry->inst.gfid     == pInstblk->gfid))
+        {
+            return pEntry;
+        }
+    }
+    return NULL;
+}
+
+FIFO_MMU_EXCEPTION_DATA *
+krcMmuExceptionCacheInsert_IMPL
+(
+    KernelRc                      *pKernelRc,
+    const INST_BLOCK_DESC         *pInstblk,
+    const FIFO_MMU_EXCEPTION_DATA *pData
+)
+{
+    MMU_EXCEPTION_CACHE_ENTRY *pEntry;
+
+    pEntry = krcMmuExceptionCacheFindInstblk(pKernelRc, pInstblk);
+    if (pEntry != NULL)
+    {
+        portMemCopy(&pEntry->data, sizeof(pEntry->data), pData, sizeof(*pData));
+        return &pEntry->data;
+    }
+
+    pEntry = listAppendNew(&pKernelRc->mmuExceptionCache);
+    if (pEntry == NULL)
+        return NULL;
+
+    portMemCopy(&pEntry->inst, sizeof(pEntry->inst), pInstblk, sizeof(*pInstblk));
+    portMemCopy(&pEntry->data, sizeof(pEntry->data), pData, sizeof(*pData));
+
+    return &pEntry->data;
+}
+
+void
+krcMmuExceptionCacheDelete_IMPL
+(
+    KernelRc              *pKernelRc,
+    const INST_BLOCK_DESC *pInstblk
+)
+{
+    MMU_EXCEPTION_CACHE_ENTRY *pEntry;
+
+    pEntry = krcMmuExceptionCacheFindInstblk(pKernelRc, pInstblk);
+    if (pEntry != NULL)
+    {
+        listRemove(&pKernelRc->mmuExceptionCache, pEntry);
+    }
 }

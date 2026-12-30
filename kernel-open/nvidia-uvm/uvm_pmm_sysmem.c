@@ -1,5 +1,5 @@
 /*******************************************************************************
-    Copyright (c) 2017-2024 NVIDIA Corporation
+    Copyright (c) 2017-2025 NVIDIA Corporation
 
     Permission is hereby granted, free of charge, to any person obtaining a copy
     of this software and associated documentation files (the "Software"), to
@@ -27,19 +27,14 @@
 #include "uvm_va_block.h"
 #include "uvm_va_space.h"
 
+#define DMA_ADDR_INVALID (~(dma_addr_t)0)
+
 static int uvm_cpu_chunk_allocation_sizes = UVM_CPU_CHUNK_SIZES;
 module_param(uvm_cpu_chunk_allocation_sizes, uint, S_IRUGO | S_IWUSR);
 MODULE_PARM_DESC(uvm_cpu_chunk_allocation_sizes, "OR'ed value of all CPU chunk allocation sizes.");
 
-static struct kmem_cache *g_reverse_page_map_cache __read_mostly;
-
 NV_STATUS uvm_pmm_sysmem_init(void)
 {
-    g_reverse_page_map_cache = NV_KMEM_CACHE_CREATE("uvm_pmm_sysmem_page_reverse_map_t",
-                                                    uvm_reverse_map_t);
-    if (!g_reverse_page_map_cache)
-        return NV_ERR_NO_MEMORY;
-
     // Ensure that only supported CPU chunk sizes are enabled.
     uvm_cpu_chunk_allocation_sizes &= UVM_CPU_CHUNK_SIZES;
     if (!uvm_cpu_chunk_allocation_sizes || !(uvm_cpu_chunk_allocation_sizes & PAGE_SIZE)) {
@@ -54,387 +49,11 @@ NV_STATUS uvm_pmm_sysmem_init(void)
 
 void uvm_pmm_sysmem_exit(void)
 {
-    kmem_cache_destroy_safe(&g_reverse_page_map_cache);
-}
-
-NV_STATUS uvm_pmm_sysmem_mappings_init(uvm_gpu_t *gpu, uvm_pmm_sysmem_mappings_t *sysmem_mappings)
-{
-    memset(sysmem_mappings, 0, sizeof(*sysmem_mappings));
-
-    sysmem_mappings->gpu = gpu;
-
-    uvm_mutex_init(&sysmem_mappings->reverse_map_lock, UVM_LOCK_ORDER_LEAF);
-    uvm_init_radix_tree_preloadable(&sysmem_mappings->reverse_map_tree);
-
-    return NV_OK;
-}
-
-void uvm_pmm_sysmem_mappings_deinit(uvm_pmm_sysmem_mappings_t *sysmem_mappings)
-{
-    if (sysmem_mappings->gpu) {
-        UVM_ASSERT_MSG(radix_tree_empty(&sysmem_mappings->reverse_map_tree),
-                       "radix_tree not empty for GPU %s\n",
-                       uvm_gpu_name(sysmem_mappings->gpu));
-    }
-
-    sysmem_mappings->gpu = NULL;
-}
-
-// TODO: Bug 1995015: use a more efficient data structure for
-// physically-contiguous allocations.
-NV_STATUS uvm_pmm_sysmem_mappings_add_gpu_mapping(uvm_pmm_sysmem_mappings_t *sysmem_mappings,
-                                                  NvU64 dma_addr,
-                                                  NvU64 virt_addr,
-                                                  NvU64 region_size,
-                                                  uvm_va_block_t *va_block,
-                                                  uvm_processor_id_t owner)
-{
-    NV_STATUS status = NV_OK;
-    uvm_reverse_map_t *new_reverse_map;
-    NvU64 key;
-    const NvU64 base_key = dma_addr / PAGE_SIZE;
-    const NvU32 num_pages = region_size / PAGE_SIZE;
-    uvm_page_index_t page_index;
-
-    UVM_ASSERT(va_block);
-    UVM_ASSERT(!uvm_va_block_is_dead(va_block));
-    UVM_ASSERT(IS_ALIGNED(dma_addr, region_size));
-    UVM_ASSERT(IS_ALIGNED(virt_addr, region_size));
-    UVM_ASSERT(region_size <= UVM_VA_BLOCK_SIZE);
-    UVM_ASSERT(is_power_of_2(region_size));
-    UVM_ASSERT(uvm_va_block_contains_address(va_block, virt_addr));
-    UVM_ASSERT(uvm_va_block_contains_address(va_block, virt_addr + region_size - 1));
-    uvm_assert_mutex_locked(&va_block->lock);
-
-    if (!sysmem_mappings->gpu->parent->access_counters_can_use_physical_addresses)
-        return NV_OK;
-
-    new_reverse_map = nv_kmem_cache_zalloc(g_reverse_page_map_cache, NV_UVM_GFP_FLAGS);
-    if (!new_reverse_map)
-        return NV_ERR_NO_MEMORY;
-
-    page_index = uvm_va_block_cpu_page_index(va_block, virt_addr);
-
-    new_reverse_map->va_block = va_block;
-    new_reverse_map->region   = uvm_va_block_region(page_index, page_index + num_pages);
-    new_reverse_map->owner    = owner;
-
-    uvm_mutex_lock(&sysmem_mappings->reverse_map_lock);
-    for (key = base_key; key < base_key + num_pages; ++key) {
-        int ret = radix_tree_insert(&sysmem_mappings->reverse_map_tree, key, new_reverse_map);
-        if (ret != 0) {
-            NvU64 remove_key;
-
-            for (remove_key = base_key; remove_key < key; ++remove_key)
-                (void)radix_tree_delete(&sysmem_mappings->reverse_map_tree, remove_key);
-
-            kmem_cache_free(g_reverse_page_map_cache, new_reverse_map);
-            status = errno_to_nv_status(ret);
-            break;
-        }
-    }
-    uvm_mutex_unlock(&sysmem_mappings->reverse_map_lock);
-
-    // The assert is added for Coverity's sake. It is equivalent to adding
-    // assert(num_pages > 0) before the loop. However, Coverity is not able to
-    // deduce that the loop has to execute at least once from num_pages > 0.
-    UVM_ASSERT(key != base_key || status != NV_OK);
-
-    return status;
-}
-
-static void pmm_sysmem_mappings_remove_gpu_mapping(uvm_pmm_sysmem_mappings_t *sysmem_mappings,
-                                                   NvU64 dma_addr,
-                                                   bool check_mapping)
-{
-    uvm_reverse_map_t *reverse_map;
-    NvU64 key;
-    const NvU64 base_key = dma_addr / PAGE_SIZE;
-
-    if (!sysmem_mappings->gpu->parent->access_counters_can_use_physical_addresses)
-        return;
-
-    uvm_mutex_lock(&sysmem_mappings->reverse_map_lock);
-
-    reverse_map = radix_tree_delete(&sysmem_mappings->reverse_map_tree, base_key);
-    if (check_mapping)
-        UVM_ASSERT(reverse_map);
-
-    if (!reverse_map) {
-        uvm_mutex_unlock(&sysmem_mappings->reverse_map_lock);
-        return;
-    }
-
-    uvm_assert_mutex_locked(&reverse_map->va_block->lock);
-
-    for (key = base_key + 1; key < base_key + uvm_va_block_region_num_pages(reverse_map->region); ++key) {
-        uvm_reverse_map_t *curr_reverse_map = radix_tree_delete(&sysmem_mappings->reverse_map_tree, key);
-        UVM_ASSERT(curr_reverse_map == reverse_map);
-    }
-
-    uvm_mutex_unlock(&sysmem_mappings->reverse_map_lock);
-
-    kmem_cache_free(g_reverse_page_map_cache, reverse_map);
-}
-
-void uvm_pmm_sysmem_mappings_remove_gpu_mapping(uvm_pmm_sysmem_mappings_t *sysmem_mappings, NvU64 dma_addr)
-{
-    pmm_sysmem_mappings_remove_gpu_mapping(sysmem_mappings, dma_addr, true);
-}
-
-void uvm_pmm_sysmem_mappings_remove_gpu_mapping_on_eviction(uvm_pmm_sysmem_mappings_t *sysmem_mappings, NvU64 dma_addr)
-{
-    pmm_sysmem_mappings_remove_gpu_mapping(sysmem_mappings, dma_addr, false);
-}
-
-void uvm_pmm_sysmem_mappings_reparent_gpu_mapping(uvm_pmm_sysmem_mappings_t *sysmem_mappings,
-                                                  NvU64 dma_addr,
-                                                  uvm_va_block_t *va_block)
-{
-    NvU64 virt_addr;
-    uvm_reverse_map_t *reverse_map;
-    const NvU64 base_key = dma_addr / PAGE_SIZE;
-    uvm_page_index_t new_start_page;
-
-    UVM_ASSERT(PAGE_ALIGNED(dma_addr));
-    UVM_ASSERT(va_block);
-    UVM_ASSERT(!uvm_va_block_is_dead(va_block));
-
-    if (!sysmem_mappings->gpu->parent->access_counters_can_use_physical_addresses)
-        return;
-
-    uvm_mutex_lock(&sysmem_mappings->reverse_map_lock);
-
-    reverse_map = radix_tree_lookup(&sysmem_mappings->reverse_map_tree, base_key);
-    UVM_ASSERT(reverse_map);
-
-    // Compute virt address by hand since the old VA block may be messed up
-    // during split
-    virt_addr = reverse_map->va_block->start + reverse_map->region.first * PAGE_SIZE;
-    new_start_page = uvm_va_block_cpu_page_index(va_block, virt_addr);
-
-    reverse_map->region   = uvm_va_block_region(new_start_page,
-                                                new_start_page + uvm_va_block_region_num_pages(reverse_map->region));
-    reverse_map->va_block = va_block;
-
-    UVM_ASSERT(uvm_va_block_contains_address(va_block, uvm_reverse_map_start(reverse_map)));
-    UVM_ASSERT(uvm_va_block_contains_address(va_block, uvm_reverse_map_end(reverse_map)));
-
-    uvm_mutex_unlock(&sysmem_mappings->reverse_map_lock);
-}
-
-NV_STATUS uvm_pmm_sysmem_mappings_split_gpu_mappings(uvm_pmm_sysmem_mappings_t *sysmem_mappings,
-                                                     NvU64 dma_addr,
-                                                     NvU64 new_region_size)
-{
-    uvm_reverse_map_t *orig_reverse_map;
-    const NvU64 base_key = dma_addr / PAGE_SIZE;
-    const size_t num_pages = new_region_size / PAGE_SIZE;
-    size_t old_num_pages;
-    size_t subregion, num_subregions;
-    uvm_reverse_map_t **new_reverse_maps;
-
-    UVM_ASSERT(IS_ALIGNED(dma_addr, new_region_size));
-    UVM_ASSERT(new_region_size <= UVM_VA_BLOCK_SIZE);
-    UVM_ASSERT(is_power_of_2(new_region_size));
-
-    if (!sysmem_mappings->gpu->parent->access_counters_can_use_physical_addresses)
-        return NV_OK;
-
-    uvm_mutex_lock(&sysmem_mappings->reverse_map_lock);
-    orig_reverse_map = radix_tree_lookup(&sysmem_mappings->reverse_map_tree, base_key);
-    uvm_mutex_unlock(&sysmem_mappings->reverse_map_lock);
-
-    // We can access orig_reverse_map outside the tree lock because we hold the
-    // VA block lock so we cannot have concurrent modifications in the tree for
-    // the mappings of the chunks that belong to that VA block.
-    UVM_ASSERT(orig_reverse_map);
-    UVM_ASSERT(orig_reverse_map->va_block);
-    uvm_assert_mutex_locked(&orig_reverse_map->va_block->lock);
-    old_num_pages = uvm_va_block_region_num_pages(orig_reverse_map->region);
-    UVM_ASSERT(num_pages < old_num_pages);
-
-    num_subregions = old_num_pages / num_pages;
-
-    new_reverse_maps = uvm_kvmalloc_zero(sizeof(*new_reverse_maps) * (num_subregions - 1));
-    if (!new_reverse_maps)
-        return NV_ERR_NO_MEMORY;
-
-    // Allocate the descriptors for the new subregions
-    for (subregion = 1; subregion < num_subregions; ++subregion) {
-        uvm_reverse_map_t *new_reverse_map = nv_kmem_cache_zalloc(g_reverse_page_map_cache, NV_UVM_GFP_FLAGS);
-        uvm_page_index_t page_index = orig_reverse_map->region.first + num_pages * subregion;
-
-        if (new_reverse_map == NULL) {
-            // On error, free the previously-created descriptors
-            while (--subregion != 0)
-                kmem_cache_free(g_reverse_page_map_cache, new_reverse_maps[subregion - 1]);
-
-            uvm_kvfree(new_reverse_maps);
-            return NV_ERR_NO_MEMORY;
-        }
-
-        new_reverse_map->va_block = orig_reverse_map->va_block;
-        new_reverse_map->region   = uvm_va_block_region(page_index, page_index + num_pages);
-        new_reverse_map->owner    = orig_reverse_map->owner;
-
-        new_reverse_maps[subregion - 1] = new_reverse_map;
-    }
-
-    uvm_mutex_lock(&sysmem_mappings->reverse_map_lock);
-
-    for (subregion = 1; subregion < num_subregions; ++subregion) {
-        NvU64 key;
-
-        for (key = base_key + num_pages * subregion; key < base_key + num_pages * (subregion + 1); ++key) {
-            void **slot = radix_tree_lookup_slot(&sysmem_mappings->reverse_map_tree, key);
-            UVM_ASSERT(slot);
-            UVM_ASSERT(radix_tree_deref_slot(slot) == orig_reverse_map);
-
-            NV_RADIX_TREE_REPLACE_SLOT(&sysmem_mappings->reverse_map_tree, slot, new_reverse_maps[subregion - 1]);
-        }
-    }
-
-    orig_reverse_map->region = uvm_va_block_region(orig_reverse_map->region.first,
-                                                   orig_reverse_map->region.first + num_pages);
-
-    uvm_mutex_unlock(&sysmem_mappings->reverse_map_lock);
-
-    uvm_kvfree(new_reverse_maps);
-    return NV_OK;
-}
-
-void uvm_pmm_sysmem_mappings_merge_gpu_mappings(uvm_pmm_sysmem_mappings_t *sysmem_mappings,
-                                                NvU64 dma_addr,
-                                                NvU64 new_region_size)
-{
-    uvm_reverse_map_t *first_reverse_map;
-    uvm_page_index_t running_page_index;
-    NvU64 key;
-    const NvU64 base_key = dma_addr / PAGE_SIZE;
-    const size_t num_pages = new_region_size / PAGE_SIZE;
-    size_t num_mapping_pages;
-
-    UVM_ASSERT(IS_ALIGNED(dma_addr, new_region_size));
-    UVM_ASSERT(new_region_size <= UVM_VA_BLOCK_SIZE);
-    UVM_ASSERT(is_power_of_2(new_region_size));
-
-    if (!sysmem_mappings->gpu->parent->access_counters_can_use_physical_addresses)
-        return;
-
-    uvm_mutex_lock(&sysmem_mappings->reverse_map_lock);
-
-    // Find the first mapping in the region
-    first_reverse_map = radix_tree_lookup(&sysmem_mappings->reverse_map_tree, base_key);
-    UVM_ASSERT(first_reverse_map);
-    num_mapping_pages = uvm_va_block_region_num_pages(first_reverse_map->region);
-    UVM_ASSERT(num_pages >= num_mapping_pages);
-    UVM_ASSERT(IS_ALIGNED(base_key, num_mapping_pages));
-
-    // The region in the tree matches the size of the merged region, just return
-    if (num_pages == num_mapping_pages)
-        goto unlock_no_update;
-
-    // Otherwise update the rest of slots to point at the same reverse map
-    // descriptor
-    key = base_key + uvm_va_block_region_num_pages(first_reverse_map->region);
-    running_page_index = first_reverse_map->region.outer;
-    while (key < base_key + num_pages) {
-        uvm_reverse_map_t *reverse_map = NULL;
-        void **slot = radix_tree_lookup_slot(&sysmem_mappings->reverse_map_tree, key);
-        size_t slot_index;
-        UVM_ASSERT(slot);
-
-        reverse_map = radix_tree_deref_slot(slot);
-        UVM_ASSERT(reverse_map);
-        UVM_ASSERT(reverse_map != first_reverse_map);
-        UVM_ASSERT(reverse_map->va_block == first_reverse_map->va_block);
-        UVM_ASSERT(uvm_id_equal(reverse_map->owner, first_reverse_map->owner));
-        UVM_ASSERT(reverse_map->region.first == running_page_index);
-
-        NV_RADIX_TREE_REPLACE_SLOT(&sysmem_mappings->reverse_map_tree, slot, first_reverse_map);
-
-        num_mapping_pages = uvm_va_block_region_num_pages(reverse_map->region);
-        UVM_ASSERT(IS_ALIGNED(key, num_mapping_pages));
-        UVM_ASSERT(key + num_mapping_pages <= base_key + num_pages);
-
-        for (slot_index = 1; slot_index < num_mapping_pages; ++slot_index) {
-            slot = radix_tree_lookup_slot(&sysmem_mappings->reverse_map_tree, key + slot_index);
-            UVM_ASSERT(slot);
-            UVM_ASSERT(reverse_map == radix_tree_deref_slot(slot));
-
-            NV_RADIX_TREE_REPLACE_SLOT(&sysmem_mappings->reverse_map_tree, slot, first_reverse_map);
-        }
-
-        key += num_mapping_pages;
-        running_page_index = reverse_map->region.outer;
-
-        kmem_cache_free(g_reverse_page_map_cache, reverse_map);
-    }
-
-    // Grow the first mapping to cover the whole region
-    first_reverse_map->region.outer = first_reverse_map->region.first + num_pages;
-
-unlock_no_update:
-    uvm_mutex_unlock(&sysmem_mappings->reverse_map_lock);
-}
-
-size_t uvm_pmm_sysmem_mappings_dma_to_virt(uvm_pmm_sysmem_mappings_t *sysmem_mappings,
-                                           NvU64 dma_addr,
-                                           NvU64 region_size,
-                                           uvm_reverse_map_t *out_mappings,
-                                           size_t max_out_mappings)
-{
-    NvU64 key;
-    size_t num_mappings = 0;
-    const NvU64 base_key = dma_addr / PAGE_SIZE;
-    NvU32 num_pages = region_size / PAGE_SIZE;
-
-    UVM_ASSERT(region_size >= PAGE_SIZE);
-    UVM_ASSERT(PAGE_ALIGNED(region_size));
-    UVM_ASSERT(sysmem_mappings->gpu->parent->access_counters_can_use_physical_addresses);
-    UVM_ASSERT(max_out_mappings > 0);
-
-    uvm_mutex_lock(&sysmem_mappings->reverse_map_lock);
-
-    key = base_key;
-    do {
-        uvm_reverse_map_t *reverse_map = radix_tree_lookup(&sysmem_mappings->reverse_map_tree, key);
-
-        if (reverse_map) {
-            size_t num_chunk_pages = uvm_va_block_region_num_pages(reverse_map->region);
-            NvU32 page_offset = key & (num_chunk_pages - 1);
-            NvU32 num_mapping_pages = min(num_pages, (NvU32)num_chunk_pages - page_offset);
-
-            // Sysmem mappings are removed during VA block destruction.
-            // Therefore, we can safely retain the VA blocks as long as they
-            // are in the reverse map and we hold the reverse map lock.
-            uvm_va_block_retain(reverse_map->va_block);
-            out_mappings[num_mappings]               = *reverse_map;
-            out_mappings[num_mappings].region.first += page_offset;
-            out_mappings[num_mappings].region.outer  = out_mappings[num_mappings].region.first + num_mapping_pages;
-
-            if (++num_mappings == max_out_mappings)
-                break;
-
-            num_pages -= num_mapping_pages;
-            key       += num_mapping_pages;
-        }
-        else {
-            --num_pages;
-            ++key;
-        }
-    }
-    while (num_pages > 0);
-
-    uvm_mutex_unlock(&sysmem_mappings->reverse_map_lock);
-
-    return num_mappings;
 }
 
 uvm_chunk_sizes_mask_t uvm_cpu_chunk_get_allocation_sizes(void)
 {
-        return uvm_cpu_chunk_allocation_sizes & UVM_CPU_CHUNK_SIZES;
+    return uvm_cpu_chunk_allocation_sizes & UVM_CPU_CHUNK_SIZES;
 }
 
 static void uvm_cpu_chunk_set_size(uvm_cpu_chunk_t *chunk, uvm_chunk_size_t size)
@@ -547,6 +166,17 @@ static void chunk_inc_gpu_mapping(uvm_cpu_physical_chunk_t *chunk, uvm_parent_gp
     mapping->map_count++;
 }
 
+static void cpu_chunk_unmap_physical_egm(uvm_cpu_physical_chunk_t *chunk, uvm_parent_gpu_t *gpu)
+{
+    if (chunk->common.egm_dma_addr != DMA_ADDR_INVALID) {
+        UVM_ASSERT(uvm_parent_id_equal(chunk->egm_parent_id, gpu->id));
+        UVM_ASSERT(page_to_nid(chunk->common.page) == gpu->closest_cpu_numa_node);
+        uvm_parent_gpu_unmap_cpu_pages_for_egm(gpu, chunk->common.egm_dma_addr, uvm_cpu_chunk_get_size(&chunk->common));
+        chunk->common.egm_dma_addr = DMA_ADDR_INVALID;
+        chunk->egm_parent_id = UVM_PARENT_ID_INVALID;
+    }
+}
+
 static void chunk_dec_gpu_mapping(uvm_cpu_physical_chunk_t *chunk, uvm_parent_gpu_id_t id)
 {
     uvm_cpu_phys_mapping_t *mapping;
@@ -562,13 +192,20 @@ static void chunk_dec_gpu_mapping(uvm_cpu_physical_chunk_t *chunk, uvm_parent_gp
 
         uvm_parent_gpu_unmap_cpu_pages(parent_gpu, mapping->dma_addr, uvm_cpu_chunk_get_size(&chunk->common));
         mapping->dma_addr = 0;
+
+        if (UVM_PARENT_ID_IS_VALID(chunk->egm_parent_id)) {
+            parent_gpu = uvm_parent_gpu_get(chunk->egm_parent_id);
+            UVM_ASSERT(parent_gpu);
+            cpu_chunk_unmap_physical_egm(chunk, parent_gpu);
+        }
+
         if (chunk->gpu_mappings.max_entries > 1) {
             NvU32 num_active_entries = uvm_parent_processor_mask_get_gpu_count(&chunk->gpu_mappings.dma_addrs_mask);
             NvU32 array_index = compute_gpu_mappings_entry_index(&chunk->gpu_mappings.dma_addrs_mask, id);
 
             // Shift any GPU mappings above this one down in the mappings array.
             for (; array_index < num_active_entries - 1; array_index++)
-                chunk->gpu_mappings.dynamic_entries[array_index] = chunk->gpu_mappings.dynamic_entries[array_index+1];
+                chunk->gpu_mappings.dynamic_entries[array_index] = chunk->gpu_mappings.dynamic_entries[array_index + 1];
         }
 
         uvm_parent_processor_mask_clear(&chunk->gpu_mappings.dma_addrs_mask, id);
@@ -585,6 +222,8 @@ NvU64 uvm_cpu_chunk_get_gpu_phys_addr(uvm_cpu_chunk_t *chunk, uvm_gpu_t *gpu)
     if (uvm_cpu_chunk_is_logical(chunk)) {
         uvm_cpu_logical_chunk_t *logical_chunk = uvm_cpu_chunk_to_logical(chunk);
 
+        // For EGM, we don't care if the GPU is mapped. We know that the entire
+        // physical chunk is mapped, so we only need the offset.
         if (!uvm_processor_mask_test(&logical_chunk->mapped_gpus, gpu->id))
             return 0;
 
@@ -593,10 +232,38 @@ NvU64 uvm_cpu_chunk_get_gpu_phys_addr(uvm_cpu_chunk_t *chunk, uvm_gpu_t *gpu)
 
     uvm_mutex_lock(&phys_chunk->lock);
     mapping = chunk_phys_mapping_get(phys_chunk, gpu->parent->id);
-    if (mapping &&
-        (uvm_cpu_chunk_is_logical(chunk) ||
-         uvm_sub_processor_mask_test(&mapping->sub_processors, uvm_id_sub_processor_index(gpu->id))))
+    if (mapping && (uvm_cpu_chunk_is_logical(chunk) ||
+                    uvm_sub_processor_mask_test(&mapping->sub_processors, uvm_id_sub_processor_index(gpu->id)))) {
         dma_addr = mapping->dma_addr + (parent_offset * PAGE_SIZE);
+    }
+
+    uvm_mutex_unlock(&phys_chunk->lock);
+
+    return dma_addr;
+}
+
+NvU64 uvm_cpu_chunk_get_gpu_egm_phys_addr(uvm_cpu_chunk_t *chunk, uvm_parent_gpu_t *routing_gpu)
+{
+    uvm_cpu_physical_chunk_t *phys_chunk = get_physical_parent(chunk);
+    uvm_page_index_t parent_offset = 0;
+    uvm_cpu_logical_chunk_t *logical;
+    uvm_cpu_chunk_t *track_chunk;
+    NvU64 dma_addr = 0;
+
+    track_chunk = chunk;
+    uvm_mutex_lock(&phys_chunk->lock);
+    while (track_chunk->egm_dma_addr == DMA_ADDR_INVALID && uvm_cpu_chunk_is_logical(track_chunk)) {
+        logical = uvm_cpu_chunk_to_logical(track_chunk);
+        track_chunk = logical->parent;
+    }
+
+    if (track_chunk->egm_dma_addr == DMA_ADDR_INVALID) {
+        uvm_mutex_unlock(&phys_chunk->lock);
+        return 0;
+    }
+
+    parent_offset = (uvm_page_index_t)(chunk->page - track_chunk->page);
+    dma_addr = track_chunk->egm_dma_addr + (parent_offset * PAGE_SIZE);
     uvm_mutex_unlock(&phys_chunk->lock);
 
     return dma_addr;
@@ -630,7 +297,9 @@ static NV_STATUS cpu_chunk_map_gpu_phys(uvm_cpu_chunk_t *chunk, uvm_gpu_t *gpu)
         uvm_chunk_size_t chunk_size = uvm_cpu_chunk_get_size(&phys_chunk->common);
         NvU64 dma_addr;
 
-        status = uvm_gpu_map_cpu_pages(gpu, phys_chunk->common.page, chunk_size, &dma_addr);
+        // Skip invalidates to avoid synchronous operation. The caller is
+        // required to issue them if necessary.
+        status = uvm_gpu_map_cpu_pages_no_invalidate(gpu, phys_chunk->common.page, chunk_size, &dma_addr);
         if (status != NV_OK)
             goto done;
 
@@ -643,11 +312,12 @@ static NV_STATUS cpu_chunk_map_gpu_phys(uvm_cpu_chunk_t *chunk, uvm_gpu_t *gpu)
 
         mapping->dma_addr = dma_addr;
         mapping->map_count = 1;
+
         uvm_sub_processor_mask_zero(&mapping->sub_processors);
         if (!logical_chunk)
             uvm_sub_processor_mask_set(&mapping->sub_processors, uvm_id_sub_processor_index(gpu->id));
 
-        uvm_parent_processor_mask_set(&phys_chunk->gpu_mappings.dma_addrs_mask, parent_gpu->id);
+        uvm_parent_processor_mask_set(&phys_chunk->gpu_mappings.dma_addrs_mask, gpu->parent->id);
     }
     else {
         mapping = chunk_phys_mapping_get(phys_chunk, parent_gpu->id);
@@ -716,10 +386,68 @@ NV_STATUS uvm_cpu_chunk_map_gpu(uvm_cpu_chunk_t *chunk, uvm_gpu_t *gpu)
     return status;
 }
 
+NV_STATUS uvm_cpu_chunk_map_gpu_egm(uvm_cpu_chunk_t *chunk, uvm_parent_gpu_t *routing_gpu)
+{
+    uvm_cpu_physical_chunk_t *phys_chunk = get_physical_parent(chunk);
+    uvm_cpu_logical_chunk_t *logical;
+    NV_STATUS status = NV_OK;
+    dma_addr_t dma_addr;
+
+    UVM_ASSERT(page_to_nid(chunk->page) == routing_gpu->closest_cpu_numa_node);
+    uvm_mutex_lock(&phys_chunk->lock);
+
+    while (chunk->egm_dma_addr == DMA_ADDR_INVALID && uvm_cpu_chunk_is_logical(chunk)) {
+        logical = uvm_cpu_chunk_to_logical(chunk);
+        chunk = logical->parent;
+    }
+
+    if (chunk->egm_dma_addr == DMA_ADDR_INVALID) {
+        status = uvm_gpu_map_cpu_pages_for_egm(routing_gpu, chunk->page, uvm_cpu_chunk_get_size(chunk), &dma_addr);
+        // NV_ERR_NOT_SUPPORTED is returned if the kernel is
+        // < 6.17. In this cases, there will be no mappings
+        // mappings created, which will result in non-EGM accesses.
+        if (status == NV_ERR_NOT_SUPPORTED) {
+            status = NV_OK;
+            goto done;
+        }
+
+        if (status != NV_OK)
+            goto done;
+
+        // We already hold a map count on the chunk. All of the
+        // EGM mappings will be destroyed when the chunk is freed.
+        chunk->egm_dma_addr = dma_addr;
+        phys_chunk->egm_parent_id = routing_gpu->id;
+    }
+
+done:
+    uvm_mutex_unlock(&phys_chunk->lock);
+    return status;
+}
+
 void uvm_cpu_chunk_unmap_gpu(uvm_cpu_chunk_t *chunk, uvm_gpu_t *gpu)
 {
     cpu_chunk_unmap_gpu_phys(chunk, gpu->id);
+}
 
+void uvm_cpu_chunk_unmap_gpu_egm(uvm_cpu_chunk_t *chunk, uvm_parent_gpu_t *routing_gpu)
+{
+    uvm_cpu_physical_chunk_t *phys_chunk = get_physical_parent(chunk);
+
+    uvm_cpu_logical_chunk_t *logical;
+
+    uvm_mutex_lock(&phys_chunk->lock);
+    while (chunk->egm_dma_addr == DMA_ADDR_INVALID && uvm_cpu_chunk_is_logical(chunk)) {
+        logical = uvm_cpu_chunk_to_logical(chunk);
+        chunk = logical->parent;
+    }
+
+    if (uvm_cpu_chunk_is_physical(chunk))
+        cpu_chunk_unmap_physical_egm(phys_chunk, routing_gpu);
+    else
+        uvm_parent_gpu_unmap_cpu_pages_for_egm(routing_gpu, chunk->egm_dma_addr, uvm_cpu_chunk_get_size(chunk));
+
+    uvm_mutex_unlock(&phys_chunk->lock);
     // Note: there is no corresponding uvm_mmu_sysmem_unmap() for
     // uvm_mmu_sysmem_map().
 }
@@ -774,12 +502,6 @@ static void cpu_physical_chunk_release(uvm_cpu_chunk_t *chunk)
 
     if (phys_chunk->gpu_mappings.max_entries > 1)
         uvm_kvfree(phys_chunk->gpu_mappings.dynamic_entries);
-
-    if (uvm_cpu_chunk_get_size(chunk) > PAGE_SIZE &&
-        !bitmap_empty(phys_chunk->dirty_bitmap, uvm_cpu_chunk_num_pages(chunk)))
-        SetPageDirty(chunk->page);
-
-    uvm_kvfree(phys_chunk->dirty_bitmap);
 
     if (chunk->type != UVM_CPU_CHUNK_TYPE_HMM)
         put_page(chunk->page);
@@ -854,9 +576,6 @@ static struct page *uvm_cpu_chunk_alloc_page(uvm_chunk_size_t alloc_size,
     }
 
     if (page) {
-        if (alloc_flags & UVM_CPU_CHUNK_ALLOC_FLAGS_ZERO)
-            SetPageDirty(page);
-
         if (alloc_flags & UVM_CPU_CHUNK_ALLOC_FLAGS_STRICT)
             UVM_ASSERT(page_to_nid(page) == nid);
     }
@@ -876,13 +595,8 @@ static uvm_cpu_physical_chunk_t *uvm_cpu_chunk_create(uvm_chunk_size_t alloc_siz
     nv_kref_init(&chunk->common.refcount);
     uvm_mutex_init(&chunk->lock, UVM_LOCK_ORDER_LEAF);
     chunk->gpu_mappings.max_entries = 1;
-    if (alloc_size > PAGE_SIZE) {
-        chunk->dirty_bitmap = uvm_kvmalloc_zero(BITS_TO_LONGS(alloc_size / PAGE_SIZE) * sizeof(*chunk->dirty_bitmap));
-        if (!chunk->dirty_bitmap) {
-            uvm_kvfree(chunk);
-            return NULL;
-        }
-    }
+    chunk->egm_parent_id = UVM_PARENT_ID_INVALID;
+    chunk->common.egm_dma_addr = DMA_ADDR_INVALID;
 
     return chunk;
 }
@@ -1010,6 +724,7 @@ NV_STATUS uvm_cpu_chunk_split(uvm_cpu_chunk_t *chunk, uvm_cpu_chunk_t **new_chun
 
         new_chunk->common.type = UVM_CPU_CHUNK_TYPE_LOGICAL;
         new_chunk->common.page = chunk->page + (i * num_subchunk_pages);
+        new_chunk->common.egm_dma_addr = DMA_ADDR_INVALID;
         uvm_cpu_chunk_set_size(&new_chunk->common, new_size);
         nv_kref_init(&new_chunk->common.refcount);
         new_chunk->parent = chunk;
@@ -1147,92 +862,4 @@ uvm_cpu_chunk_t *uvm_cpu_chunk_merge(uvm_cpu_chunk_t **chunks)
         uvm_cpu_chunk_free(chunks[i]);
 
     return parent;
-}
-
-// Check the CPU PTE dirty bit and if set, clear it and fill the
-// physical chunk's dirty bitmap.
-static void check_cpu_dirty_flag(uvm_cpu_physical_chunk_t *chunk, uvm_page_index_t page_index)
-{
-    struct page *page;
-
-    uvm_assert_mutex_locked(&chunk->lock);
-
-    // Kernels prior to v4.5 used the flags within the individual pages even for
-    // compound pages. For those kernels, we don't necessarily need the bitmap
-    // but using it allows for a single implementation.
-    page = chunk->common.page + page_index;
-    if (TestClearPageDirty(page))
-        bitmap_fill(chunk->dirty_bitmap, uvm_cpu_chunk_num_pages(&chunk->common));
-}
-
-void uvm_cpu_chunk_mark_dirty(uvm_cpu_chunk_t *chunk, uvm_page_index_t page_index)
-{
-    uvm_cpu_physical_chunk_t *parent;
-
-    UVM_ASSERT(page_index < uvm_cpu_chunk_num_pages(chunk));
-    UVM_ASSERT(!uvm_cpu_chunk_is_hmm(chunk));
-
-    if (uvm_cpu_chunk_is_physical(chunk) && uvm_cpu_chunk_get_size(chunk) == PAGE_SIZE) {
-        SetPageDirty(chunk->page);
-        return;
-    }
-
-    parent = get_physical_parent(chunk);
-    if (uvm_cpu_chunk_is_logical(chunk)) {
-        uvm_cpu_logical_chunk_t *logical_chunk = uvm_cpu_chunk_to_logical(chunk);
-        page_index += cpu_chunk_get_phys_index(logical_chunk);
-    }
-
-    uvm_mutex_lock(&parent->lock);
-    set_bit(page_index, parent->dirty_bitmap);
-    uvm_mutex_unlock(&parent->lock);
-}
-
-void uvm_cpu_chunk_mark_clean(uvm_cpu_chunk_t *chunk, uvm_page_index_t page_index)
-{
-    uvm_cpu_physical_chunk_t *parent;
-
-    UVM_ASSERT(page_index < uvm_cpu_chunk_num_pages(chunk));
-    UVM_ASSERT(!uvm_cpu_chunk_is_hmm(chunk));
-
-    if (uvm_cpu_chunk_is_physical(chunk) && uvm_cpu_chunk_get_size(chunk) == PAGE_SIZE) {
-        ClearPageDirty(chunk->page);
-        return;
-    }
-
-    parent = get_physical_parent(chunk);
-    if (uvm_cpu_chunk_is_logical(chunk)) {
-        uvm_cpu_logical_chunk_t *logical_chunk = uvm_cpu_chunk_to_logical(chunk);
-        page_index += cpu_chunk_get_phys_index(logical_chunk);
-    }
-
-    uvm_mutex_lock(&parent->lock);
-    check_cpu_dirty_flag(parent, page_index);
-    clear_bit(page_index, parent->dirty_bitmap);
-    uvm_mutex_unlock(&parent->lock);
-}
-
-bool uvm_cpu_chunk_is_dirty(uvm_cpu_chunk_t *chunk, uvm_page_index_t page_index)
-{
-    uvm_cpu_physical_chunk_t *parent;
-    bool dirty;
-
-    UVM_ASSERT(page_index < uvm_cpu_chunk_num_pages(chunk));
-    UVM_ASSERT(!uvm_cpu_chunk_is_hmm(chunk));
-
-    if (uvm_cpu_chunk_is_physical(chunk) && uvm_cpu_chunk_get_size(chunk) == PAGE_SIZE)
-        return PageDirty(chunk->page);
-
-    parent = get_physical_parent(chunk);
-    if (uvm_cpu_chunk_is_logical(chunk)) {
-        uvm_cpu_logical_chunk_t *logical_chunk = uvm_cpu_chunk_to_logical(chunk);
-        page_index += cpu_chunk_get_phys_index(logical_chunk);
-    }
-
-    uvm_mutex_lock(&parent->lock);
-    check_cpu_dirty_flag(parent, page_index);
-    dirty = test_bit(page_index, parent->dirty_bitmap);
-    uvm_mutex_unlock(&parent->lock);
-
-    return dirty;
 }

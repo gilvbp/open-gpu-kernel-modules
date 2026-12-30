@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -60,7 +60,7 @@ typedef struct
     // Incremented under event list spinlock when a notification is pending for
     // this event, decremented for each notification sent (not under spinlock).
     //
-    volatile NvS32 pendingNotifyCount;
+    PORT_ATOMIC NvS32 pendingNotifyCount;
 } ENGINE_EVENT_NOTIFICATION;
 
 //
@@ -409,7 +409,7 @@ static NV_STATUS _gpuEngineEventNotificationListNotify
 
         while (pendingNotifyCount--)
             NV_ASSERT_OK_OR_CAPTURE_FIRST_ERROR(status,
-                osNotifyEvent(pGpu, pIter->pEventNotify, 0, 0, NV_OK));
+                osNotifyEvent(pGpu, pIter->pEventNotify, 0, 0, NV_OK, NV_FALSE));
 
         if (pIter == pTail)
             break;
@@ -607,7 +607,6 @@ eventGetEngineTypeFromSubNotifyIndex
         case NV2080_NOTIFIERS_NVENC2:
             *pRmEngineId = RM_ENGINE_TYPE_NVENC2;
             break;
-// Bug 4175886 - Use this new value for all chips once GB20X is released
         case NV2080_NOTIFIERS_NVENC3:
             *pRmEngineId = RM_ENGINE_TYPE_NVENC3;
             break;
@@ -754,7 +753,11 @@ free_entry:
                 hEvent, NV_TRUE, Data, &pTargetEvent);
 
         if (rmTmpStatus == NV_OK)
+        {
+            if (pTargetEvent->bUserOsEventHandle)
+                osDereferenceObjectCount(NvP64_VALUE(pTargetEvent->Data));
             portMemFree(pTargetEvent);
+        }
     }
 
 failed_insert:
@@ -948,6 +951,8 @@ NV_STATUS unregisterEventNotificationWithData
     }
 
 free_entry:
+    if (pTargetEvent->bUserOsEventHandle)
+        osDereferenceObjectCount(NvP64_VALUE(pTargetEvent->Data));
     portMemFree(pTargetEvent);
 
 error:
@@ -1014,9 +1019,6 @@ static NV_STATUS _removeEventNotification
             nextEvent->pTmrEvent = NULL;
         }
 
-        if (nextEvent->bUserOsEventHandle)
-            osDereferenceObjectCount(NvP64_VALUE(nextEvent->Data));
-
         *ppOldEvent = nextEvent;
     }
 
@@ -1070,13 +1072,13 @@ NV_STATUS notifyEvents
                         //
                         if (++NotifyEvent->NotifyTriggerCount == NumSubDevices(pGpu))
                         {
-                            rmStatus = osNotifyEvent(pGpu, NotifyEvent, Method, Data, Status);
+                            rmStatus = osNotifyEvent(pGpu, NotifyEvent, Method, Data, Status, NV_TRUE);
                             NotifyEvent->NotifyTriggerCount = 0x0;
                         }
                     }
                     else
                     {
-                        rmStatus = osNotifyEvent(pGpu, NotifyEvent, Method, Data, Status);
+                        rmStatus = osNotifyEvent(pGpu, NotifyEvent, Method, Data, Status, NV_TRUE);
                     }
                 }
             }

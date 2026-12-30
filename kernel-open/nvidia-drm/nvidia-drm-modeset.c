@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2015, NVIDIA CORPORATION. All rights reserved.
+ * Copyright (c) 2015-2026, NVIDIA CORPORATION. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -20,12 +20,13 @@
  * DEALINGS IN THE SOFTWARE.
  */
 
-#include "nvidia-drm-conftest.h" /* NV_DRM_ATOMIC_MODESET_AVAILABLE */
+#include "nvidia-drm-conftest.h" /* NV_DRM_AVAILABLE */
 
-#if defined(NV_DRM_ATOMIC_MODESET_AVAILABLE)
+#if defined(NV_DRM_AVAILABLE)
 
 #include "nvidia-drm-priv.h"
 #include "nvidia-drm-modeset.h"
+#include "nvidia-drm-connector.h"
 #include "nvidia-drm-crtc.h"
 #include "nvidia-drm-os-interface.h"
 #include "nvidia-drm-helper.h"
@@ -34,13 +35,11 @@
 #include <drm/drmP.h>
 #endif
 
-#if defined(NV_DRM_DRM_VBLANK_H_PRESENT)
 #include <drm/drm_vblank.h>
-#endif
-
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_crtc.h>
+#include <drm/drm_file.h>
 
 #if defined(NV_LINUX_NVHOST_H_PRESENT) && defined(CONFIG_TEGRA_GRHOST)
 #include <linux/nvhost.h>
@@ -48,27 +47,27 @@
 #include <linux/host1x-next.h>
 #endif
 
-#if defined(NV_DRM_FENCE_AVAILABLE)
-#include "nvidia-dma-fence-helper.h"
-#endif
+#include <linux/dma-fence.h>
 
 struct nv_drm_atomic_state {
     struct NvKmsKapiRequestedModeSetConfig config;
-    struct drm_atomic_state base;
+    nv_drm_atomic_state_base_t base;
 };
 
 static inline struct nv_drm_atomic_state *to_nv_atomic_state(
-    struct drm_atomic_state *state)
+    nv_drm_atomic_state_base_t *state)
 {
     return container_of(state, struct nv_drm_atomic_state, base);
 }
 
-struct drm_atomic_state *nv_drm_atomic_state_alloc(struct drm_device *dev)
+nv_drm_atomic_state_base_t *
+nv_drm_atomic_state_alloc(struct drm_device *dev)
 {
     struct nv_drm_atomic_state *nv_state =
             nv_drm_calloc(1, sizeof(*nv_state));
 
-    if (nv_state == NULL || drm_atomic_state_init(dev, &nv_state->base) < 0) {
+    if (nv_state == NULL ||
+        nv_drm_atomic_state_base_init(dev, &nv_state->base) < 0) {
         nv_drm_free(nv_state);
         return NULL;
     }
@@ -76,16 +75,16 @@ struct drm_atomic_state *nv_drm_atomic_state_alloc(struct drm_device *dev)
     return &nv_state->base;
 }
 
-void nv_drm_atomic_state_clear(struct drm_atomic_state *state)
+void nv_drm_atomic_state_clear(nv_drm_atomic_state_base_t *state)
 {
-    drm_atomic_state_default_clear(state);
+    nv_drm_atomic_state_base_default_clear(state);
 }
 
-void nv_drm_atomic_state_free(struct drm_atomic_state *state)
+void nv_drm_atomic_state_free(nv_drm_atomic_state_base_t *state)
 {
     struct nv_drm_atomic_state *nv_state =
                     to_nv_atomic_state(state);
-    drm_atomic_state_default_release(state);
+    nv_drm_atomic_state_base_default_release(state);
     nv_drm_free(nv_state);
 }
 
@@ -113,8 +112,11 @@ static bool __will_generate_flip_event(struct drm_crtc *crtc,
         return false;
     }
 
-    /* Find out whether primary & overlay flip done events will be generated. */
-    nv_drm_for_each_plane_in_state(old_crtc_state->state,
+    /*
+     * Find out whether primary & overlay flip done events will be generated.
+     * Only called after drm_atomic_helper_swap_state, so we use old state.
+     */
+    for_each_old_plane_in_state(old_crtc_state->state,
         plane, old_plane_state, i) {
         if (old_plane_state->crtc != crtc) {
            continue;
@@ -156,31 +158,30 @@ static int __nv_drm_put_back_post_fence_fd(
     return ret;
 }
 
-#if defined(NV_DRM_FENCE_AVAILABLE)
 struct nv_drm_plane_fence_cb_data {
-    nv_dma_fence_cb_t dma_fence_cb;
+    struct dma_fence_cb dma_fence_cb;
     struct nv_drm_device *nv_dev;
     NvU32 semaphore_index;
 };
 
 static void
 __nv_drm_plane_fence_cb(
-    nv_dma_fence_t *fence,
-    nv_dma_fence_cb_t *cb_data
+    struct dma_fence *fence,
+    struct dma_fence_cb *cb_data
 )
 {
     struct nv_drm_plane_fence_cb_data *fence_data =
         container_of(cb_data, typeof(*fence_data), dma_fence_cb);
     struct nv_drm_device *nv_dev = fence_data->nv_dev;
 
-    nv_dma_fence_put(fence);
+    dma_fence_put(fence);
     nvKms->signalDisplaySemaphore(nv_dev->pDevice, fence_data->semaphore_index);
     nv_drm_free(fence_data);
 }
 
 static int __nv_drm_convert_in_fences(
     struct nv_drm_device *nv_dev,
-    struct drm_atomic_state *state,
+    nv_drm_atomic_state_base_t *state,
     struct drm_crtc *crtc,
     struct drm_crtc_state *crtc_state)
 {
@@ -199,7 +200,7 @@ static int __nv_drm_convert_in_fences(
         return 0;
     }
 
-    nv_drm_for_each_new_plane_in_state(state, plane, plane_state, i) {
+    for_each_new_plane_in_state(state, plane, plane_state, i) {
         if ((plane->type == DRM_PLANE_TYPE_CURSOR) ||
             (plane_state->crtc != crtc) ||
             (plane_state->fence == NULL)) {
@@ -231,6 +232,12 @@ static int __nv_drm_convert_in_fences(
                     &plane_req_config->config.syncParams.u.syncpt.preSyncptValue);
             if (ret == 0) {
                 plane_req_config->config.syncParams.preSyncptSpecified = true;
+                continue;
+            }
+
+            if (dma_fence_is_signaled(plane_state->fence)) {
+                dma_fence_put(plane_state->fence);
+                plane_state->fence = NULL;
                 continue;
             }
 #endif
@@ -279,9 +286,9 @@ static int __nv_drm_convert_in_fences(
         fence_data->nv_dev = nv_dev;
         fence_data->semaphore_index = semaphore_index;
 
-        ret = nv_dma_fence_add_callback(plane_state->fence,
-                                        &fence_data->dma_fence_cb,
-                                        __nv_drm_plane_fence_cb);
+        ret = dma_fence_add_callback(plane_state->fence,
+                                     &fence_data->dma_fence_cb,
+                                     __nv_drm_plane_fence_cb);
 
         switch (ret) {
         case -ENOENT:
@@ -313,7 +320,6 @@ static int __nv_drm_convert_in_fences(
 
     return 0;
 }
-#endif /* defined(NV_DRM_FENCE_AVAILABLE) */
 
 static int __nv_drm_get_syncpt_data(
     struct nv_drm_device *nv_dev,
@@ -341,7 +347,8 @@ static int __nv_drm_get_syncpt_data(
 
     head_reply_config = &reply_config->headReplyConfig[nv_crtc->head];
 
-    nv_drm_for_each_plane_in_state(old_crtc_state->state, plane, old_plane_state, i) {
+    /* Use old state because this is only called after drm_atomic_helper_swap_state */
+    for_each_old_plane_in_state(old_crtc_state->state, plane, old_plane_state, i) {
         struct nv_drm_plane *nv_plane = to_nv_plane(plane);
 
         if (plane->type == DRM_PLANE_TYPE_CURSOR || old_plane_state->crtc != crtc) {
@@ -394,7 +401,7 @@ static int __nv_drm_get_syncpt_data(
  */
 static int
 nv_drm_atomic_apply_modeset_config(struct drm_device *dev,
-                                   struct drm_atomic_state *state,
+                                   nv_drm_atomic_state_base_t *state,
                                    bool commit)
 {
     struct nv_drm_device *nv_dev = to_nv_device(dev);
@@ -402,7 +409,7 @@ nv_drm_atomic_apply_modeset_config(struct drm_device *dev,
         &(to_nv_atomic_state(state)->config);
     struct NvKmsKapiModeSetReplyConfig reply_config = { };
     struct drm_crtc *crtc;
-    struct drm_crtc_state *crtc_state;
+    struct drm_crtc_state *old_crtc_state, *new_crtc_state;
     int i;
     int ret;
 
@@ -414,7 +421,6 @@ nv_drm_atomic_apply_modeset_config(struct drm_device *dev,
         return -EINVAL;
     }
 
-#if defined(NV_DRM_FRAMEBUFFER_OBJ_PRESENT)
     if (commit) {
         /*
          * This function does what is necessary to prepare the framebuffers
@@ -426,10 +432,6 @@ nv_drm_atomic_apply_modeset_config(struct drm_device *dev,
          * in the new state, prefering explicit sync fences when appropriate.
          * This must be done prior to converting the per-plane fences to
          * semaphore waits below.
-         *
-         * Note this only works when the drm_framebuffer:obj[] field is present
-         * and populated, so skip calling this function on kernels where that
-         * field is not present.
          */
         ret = drm_atomic_helper_prepare_planes(dev, state);
 
@@ -437,25 +439,22 @@ nv_drm_atomic_apply_modeset_config(struct drm_device *dev,
             return ret;
         }
     }
-#endif /* defined(NV_DRM_FRAMEBUFFER_OBJ_PRESENT) */
 
     memset(requested_config, 0, sizeof(*requested_config));
 
     /* Loop over affected crtcs and construct NvKmsKapiRequestedModeSetConfig */
-    nv_drm_for_each_crtc_in_state(state, crtc, crtc_state, i) {
-        /*
-         * When committing a state, the new state is already stored in
-         * crtc->state. When checking a proposed state, the proposed state is
-         * stored in crtc_state.
-         */
-        struct drm_crtc_state *new_crtc_state =
-                               commit ? crtc->state : crtc_state;
+    for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state, i) {
         struct nv_drm_crtc *nv_crtc = to_nv_crtc(crtc);
 
         if (commit) {
-            struct drm_crtc_state *old_crtc_state = crtc_state;
             struct nv_drm_crtc_state *nv_new_crtc_state =
                 to_nv_crtc_state(new_crtc_state);
+
+            if (nv_drm_vblank_module_param) {
+                if (!old_crtc_state->active && new_crtc_state->active) {
+                    drm_crtc_vblank_on(crtc);
+                }
+            }
 
             nv_new_crtc_state->nv_flip->event = new_crtc_state->event;
             nv_new_crtc_state->nv_flip->pending_events = 0;
@@ -466,13 +465,16 @@ nv_drm_atomic_apply_modeset_config(struct drm_device *dev,
              * then defer flip object processing to flip event from hardware.
              */
             if (__will_generate_flip_event(crtc, old_crtc_state)) {
+                if (nv_drm_vblank_module_param && nv_new_crtc_state->nv_flip->event != NULL) {
+                    drm_crtc_vblank_get(crtc);
+                }
+
                 nv_drm_crtc_enqueue_flip(nv_crtc,
                                          nv_new_crtc_state->nv_flip);
 
                 nv_new_crtc_state->nv_flip = NULL;
             }
 
-#if defined(NV_DRM_FENCE_AVAILABLE)
             ret = __nv_drm_convert_in_fences(nv_dev,
                                              state,
                                              crtc,
@@ -481,7 +483,6 @@ nv_drm_atomic_apply_modeset_config(struct drm_device *dev,
             if (ret != 0) {
                 return ret;
             }
-#endif /* defined(NV_DRM_FENCE_AVAILABLE) */
         }
 
         /*
@@ -506,51 +507,142 @@ nv_drm_atomic_apply_modeset_config(struct drm_device *dev,
                                    requested_config,
                                    &reply_config,
                                    commit)) {
-        if (commit || reply_config.flipResult != NV_KMS_FLIP_RESULT_IN_PROGRESS) {
-            return -EINVAL;
+        return -EINVAL;
+    }
+
+#ifdef NV_DRM_SUPPORT_CONTENT_PROTECTION_PROPERTY
+    if (commit) {
+        struct drm_connector *connector;
+        struct drm_connector_state *connector_state;
+        int j;
+
+        for_each_new_connector_in_state(state, connector, connector_state, j) {
+            if (connector->state->content_protection == DRM_MODE_CONTENT_PROTECTION_DESIRED) {
+                nv_drm_connector_update_content_protection(to_nv_connector(connector));
+            }
+        }
+    }
+#endif
+
+    if (commit && nv_drm_vblank_module_param) {
+        for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state, i) {
+            if (old_crtc_state->active && !new_crtc_state->active) {
+                drm_crtc_vblank_off(crtc);
+            }
         }
     }
 
     if (commit && nv_dev->supportsSyncpts) {
-        nv_drm_for_each_crtc_in_state(state, crtc, crtc_state, i) {
+        /* commit is true so we check old state */
+        for_each_old_crtc_in_state(state, crtc, old_crtc_state, i) {
             /*! loop over affected crtcs and get NvKmsKapiModeSetReplyConfig */
             ret = __nv_drm_get_syncpt_data(
-                      nv_dev, crtc, crtc_state, requested_config, &reply_config);
+                      nv_dev, crtc, old_crtc_state, requested_config, &reply_config);
             if (ret != 0) {
                 return ret;
             }
         }
     }
 
-    if (commit && nv_dev->requiresVrrSemaphores && reply_config.vrrFlip) {
-        nvKms->signalVrrSemaphore(nv_dev->pDevice, reply_config.vrrSemaphoreIndex);
-    }
-
     return 0;
 }
 
 int nv_drm_atomic_check(struct drm_device *dev,
-                        struct drm_atomic_state *state)
+                        nv_drm_atomic_state_base_t *state)
 {
     int ret = 0;
 
-#if defined(NV_DRM_COLOR_MGMT_AVAILABLE)
     struct drm_crtc *crtc;
     struct drm_crtc_state *crtc_state;
     int i;
 
-    nv_drm_for_each_crtc_in_state(state, crtc, crtc_state, i) {
+    struct drm_plane *plane;
+    struct drm_plane_state *plane_state;
+    int j;
+    bool cursor_surface_changed;
+    bool cursor_only_commit;
+
+    bool infoframe_changed;
+    for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
+
         /*
-         * if the color management changed on the crtc, we need to update the
-         * crtc's plane's CSC matrices, so add the crtc's planes to the commit
+         * Committing cursor surface change without any other plane change can
+         * cause cursor surface in use by HW to be freed prematurely. Add all
+         * planes to the commit to avoid this. This is a workaround for bug 4966645.
          */
-        if (crtc_state->color_mgmt_changed) {
+        cursor_surface_changed = false;
+        cursor_only_commit = true;
+        for_each_new_plane_in_state(crtc_state->state, plane, plane_state, j) {
+            if (plane->type == DRM_PLANE_TYPE_CURSOR) {
+                if (plane_state->fb != plane->state->fb) {
+                    cursor_surface_changed = true;
+                }
+            } else {
+                cursor_only_commit = false;
+                break;
+            }
+        }
+
+        /*
+         * Check if infoframe-related properties changed on any connector
+         * attached to this CRTC. If so, we need to serialize the flip
+         * to ensure infoframe updates are properly sequenced.
+         */
+        infoframe_changed = false;
+#if defined(NV_DRM_CONNECTOR_ATTACH_HDR_OUTPUT_METADATA_PROPERTY_PRESENT)
+        {
+
+            struct drm_connector *connector;
+            struct drm_connector_state *connector_state;
+            struct drm_connector_state *old_connector_state;
+            struct nv_drm_connector_state *nv_connector_state;
+            struct nv_drm_connector_state *nv_old_connector_state;
+            int k;
+            bool hdr_changed, colorspace_changed, vsif_metadata_changed;
+
+            for_each_new_connector_in_state(state, connector, connector_state, k) {
+                if (connector_state->crtc != crtc) {
+                    continue;
+                }
+
+                old_connector_state = drm_atomic_get_old_connector_state(state, connector);
+                nv_connector_state = to_nv_drm_connector_state(connector_state);
+                nv_old_connector_state = to_nv_drm_connector_state(old_connector_state);
+
+                hdr_changed = !drm_connector_atomic_hdr_metadata_equal(old_connector_state,
+                                                                       connector_state);
+                colorspace_changed = (old_connector_state->colorspace != connector_state->colorspace);
+                vsif_metadata_changed = !nv_drm_blobs_equal(nv_connector_state->hdmi_vsif_metadata,
+                                                            nv_old_connector_state->hdmi_vsif_metadata);
+
+                /* Check if HDR metadata or colorspace changed */
+                if (hdr_changed || colorspace_changed || vsif_metadata_changed) {
+                    NV_DRM_LOG_INFO("Infoframe changed on CRTC %d (hdr=%d colorspace=%d vsif=%d), adding planes on CRTC to atomic commit\n",
+                           to_nv_crtc(crtc)->head,
+                           hdr_changed,
+                           colorspace_changed,
+                           vsif_metadata_changed);
+                    infoframe_changed = true;
+                    break;
+                }
+            }
+        }
+#endif
+
+        /*
+         * If the color management changed on the crtc, we need to update the
+         * crtc's plane's CSC matrices and ILUTs, so add the crtc's planes to
+         * the commit. Similarly, if infoframe properties changed, add all
+         * planes to ensure the flip is serialized via flip_list.
+         */
+        if (crtc_state->color_mgmt_changed ||
+            (cursor_surface_changed && cursor_only_commit) ||
+            infoframe_changed) {
             if ((ret = drm_atomic_add_affected_planes(state, crtc)) != 0) {
                 goto done;
             }
         }
     }
-#endif /* NV_DRM_COLOR_MGMT_AVAILABLE */
 
     if ((ret = drm_atomic_helper_check(dev, state)) != 0) {
         goto done;
@@ -561,6 +653,52 @@ int nv_drm_atomic_check(struct drm_device *dev,
 
 done:
     return ret;
+}
+
+static void nv_drm_crtc_send_vblank_event(struct drm_crtc *crtc,
+                                          struct drm_pending_vblank_event *e)
+{
+    struct drm_device *dev = crtc->dev;
+    struct nv_drm_crtc *nv_crtc = to_nv_crtc(crtc);
+
+    /*
+     * Vblank callback registration is deferred to a workqueue to avoid
+     * deadlock calling NvKms with DRM locks held. If flip completion arrives
+     * before the first vblank interrupt fires, vblank->time is stale.
+     * Use jiffies-based timestamp as fallback until vblank_intr_fired is set.
+     */
+    if (nv_drm_vblank_module_param) {
+        unsigned long flags;
+
+        spin_lock_irqsave(&dev->vblank_time_lock, flags);
+
+        if (!nv_crtc->vblank_intr_fired) {
+            /*
+             * Mimic what drm_crtc_send_vblank_event() does with current time,
+             * We call this function only for flip events, so no need to handle
+             * DRM_EVENT_CRTC_SEQUENCE here.
+             *
+             */
+            NvU64 msec = nv_drm_get_time_since_boot_ms();
+
+            e->pipe = drm_crtc_index(crtc);
+            e->event.vbl.sequence = drm_crtc_vblank_count(crtc);
+            e->event.vbl.tv_sec = msec / 1000;
+            e->event.vbl.tv_usec = (msec % 1000) * 1000;
+
+            /* Callers already hold event_lock */
+            drm_send_event_locked(dev, &e->base);
+
+#if defined(NV_DRM_CRTC_FUNCS_HAS_GET_VBLANK_TIMESTAMP)
+            nv_crtc->last_vblank_time = msec * NSEC_PER_MSEC;
+#endif
+            spin_unlock_irqrestore(&dev->vblank_time_lock, flags);
+            return;
+        }
+        spin_unlock_irqrestore(&dev->vblank_time_lock, flags);
+    }
+
+    drm_crtc_send_vblank_event(crtc, e);
 }
 
 /**
@@ -587,7 +725,10 @@ static void __nv_drm_handle_flip_event(struct nv_drm_crtc *nv_crtc)
         struct nv_drm_flip *nv_deferred_flip, *nv_next_deferred_flip;
 
         if (nv_flip->event != NULL) {
-            drm_crtc_send_vblank_event(&nv_crtc->base, nv_flip->event);
+            nv_drm_crtc_send_vblank_event(&nv_crtc->base, nv_flip->event);
+            if (nv_drm_vblank_module_param) {
+                drm_crtc_vblank_put(&nv_crtc->base);
+            }
         }
 
         /*
@@ -599,8 +740,11 @@ static void __nv_drm_handle_flip_event(struct nv_drm_crtc *nv_crtc)
                                  &nv_flip->deferred_flip_list, list_entry) {
 
             if (nv_deferred_flip->event != NULL) {
-                drm_crtc_send_vblank_event(&nv_crtc->base,
-                                           nv_deferred_flip->event);
+                nv_drm_crtc_send_vblank_event(&nv_crtc->base,
+                                              nv_deferred_flip->event);
+                if (nv_drm_vblank_module_param) {
+                    drm_crtc_vblank_put(&nv_crtc->base);
+                }
             }
             list_del(&nv_deferred_flip->list_entry);
 
@@ -615,7 +759,7 @@ static void __nv_drm_handle_flip_event(struct nv_drm_crtc *nv_crtc)
 }
 
 int nv_drm_atomic_commit(struct drm_device *dev,
-                         struct drm_atomic_state *state,
+                         nv_drm_atomic_state_base_t *state,
                          bool nonblock)
 {
     int ret = -EBUSY;
@@ -636,77 +780,39 @@ int nv_drm_atomic_commit(struct drm_device *dev,
      * Our system already implements such a queue, but due to
      * bug 4054608, it is currently not used.
      */
-    nv_drm_for_each_crtc_in_state(state, crtc, crtc_state, i) {
-        struct nv_drm_crtc *nv_crtc = to_nv_crtc(crtc);
+    if (nonblock) {
+        for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
+            struct nv_drm_crtc *nv_crtc = to_nv_crtc(crtc);
 
-        /*
-         * Here you aren't required to hold nv_drm_crtc::flip_list_lock
-         * because:
-         *
-         * The core DRM driver acquires lock for all affected crtcs before
-         * calling into ->commit() hook, therefore it is not possible for
-         * other threads to call into ->commit() hook affecting same crtcs
-         * and enqueue flip objects into flip_list -
-         *
-         *   nv_drm_atomic_commit_internal()
-         *     |-> nv_drm_atomic_apply_modeset_config(commit=true)
-         *           |-> nv_drm_crtc_enqueue_flip()
-         *
-         * Only possibility is list_empty check races with code path
-         * dequeuing flip object -
-         *
-         *   __nv_drm_handle_flip_event()
-         *     |-> nv_drm_crtc_dequeue_flip()
-         *
-         * But this race condition can't lead list_empty() to return
-         * incorrect result. nv_drm_crtc_dequeue_flip() in the middle of
-         * updating the list could not trick us into thinking the list is
-         * empty when it isn't.
-         */
-        if (nonblock) {
+            /*
+             * Here you aren't required to hold nv_drm_crtc::flip_list_lock
+             * because:
+             *
+             * The core DRM driver acquires lock for all affected crtcs before
+             * calling into ->commit() hook, therefore it is not possible for
+             * other threads to call into ->commit() hook affecting same crtcs
+             * and enqueue flip objects into flip_list -
+             *
+             *   nv_drm_atomic_commit_internal()
+             *     |-> nv_drm_atomic_apply_modeset_config(commit=true)
+             *           |-> nv_drm_crtc_enqueue_flip()
+             *
+             * Only possibility is list_empty check races with code path
+             * dequeuing flip object -
+             *
+             *   __nv_drm_handle_flip_event()
+             *     |-> nv_drm_crtc_dequeue_flip()
+             *
+             * But this race condition can't lead list_empty() to return
+             * incorrect result. nv_drm_crtc_dequeue_flip() in the middle of
+             * updating the list could not trick us into thinking the list is
+             * empty when it isn't.
+             */
             if (!list_empty(&nv_crtc->flip_list)) {
                 return -EBUSY;
             }
-        } else {
-            if (wait_event_timeout(
-                    nv_dev->flip_event_wq,
-                    list_empty(&nv_crtc->flip_list),
-                    3 * HZ /* 3 second */) == 0) {
-                NV_DRM_DEV_LOG_ERR(
-                    nv_dev,
-                    "Flip event timeout on head %u", nv_crtc->head);
-            }
         }
-
-#if defined(NV_DRM_COLOR_MGMT_AVAILABLE)
-        /*
-         * If the legacy LUT needs to be updated, ensure that the previous LUT
-         * update is complete first.
-         */
-        if (crtc_state->color_mgmt_changed) {
-            NvBool complete = nvKms->checkLutNotifier(nv_dev->pDevice,
-                                                      nv_crtc->head,
-                                                      !nonblock /* waitForCompletion */);
-
-            /* If checking the LUT notifier failed, assume no LUT notifier is set. */
-            if (!complete) {
-                if (nonblock) {
-                    return -EBUSY;
-                } else {
-                    /*
-                     * checkLutNotifier should wait on the notifier in this
-                     * case, so we should only get here if the wait timed out.
-                     */
-                    NV_DRM_DEV_LOG_ERR(
-                        nv_dev,
-                        "LUT notifier timeout on head %u", nv_crtc->head);
-                }
-            }
-        }
-#endif
     }
-
-#if defined(NV_DRM_ATOMIC_HELPER_SWAP_STATE_HAS_STALL_ARG)
 
     /*
      * nv_drm_atomic_commit_internal()
@@ -718,18 +824,18 @@ int nv_drm_atomic_commit(struct drm_device *dev,
      * expected.
      */
 
-#if defined(NV_DRM_ATOMIC_HELPER_SWAP_STATE_RETURN_INT)
     ret = drm_atomic_helper_swap_state(state, false /* stall */);
     if (WARN_ON(ret != 0)) {
         return ret;
     }
-#else
-    drm_atomic_helper_swap_state(state, false /* stall */);
-#endif
 
-#else
-    drm_atomic_helper_swap_state(dev, state);
-#endif
+    /*
+     * Used to update legacy modeset state pointers to support UAPIs not updated
+     * by the core atomic modeset infrastructure.
+     *
+     * Example: /sys/class/drm/<card connector>/enabled
+     */
+    drm_atomic_helper_update_legacy_modeset_state(dev, state);
 
     /*
      * nv_drm_atomic_commit_internal() must not return failure after
@@ -747,7 +853,7 @@ int nv_drm_atomic_commit(struct drm_device *dev,
         goto done;
     }
 
-    nv_drm_for_each_crtc_in_state(state, crtc, crtc_state, i) {
+    for_each_old_crtc_in_state(state, crtc, crtc_state, i) {
         struct nv_drm_crtc *nv_crtc = to_nv_crtc(crtc);
         struct nv_drm_crtc_state *nv_new_crtc_state =
             to_nv_crtc_state(crtc->state);
@@ -770,6 +876,10 @@ int nv_drm_atomic_commit(struct drm_device *dev,
                     list_last_entry(&nv_crtc->flip_list,
                                     struct nv_drm_flip, list_entry);
 
+                if (nv_drm_vblank_module_param && nv_new_crtc_state->nv_flip->event != NULL) {
+                    drm_crtc_vblank_get(crtc);
+                }
+
                 list_add(&nv_new_crtc_state->nv_flip->list_entry,
                     &nv_last_flip->deferred_flip_list);
 
@@ -785,7 +895,7 @@ int nv_drm_atomic_commit(struct drm_device *dev,
              */
             if (nv_new_crtc_state->nv_flip->event != NULL) {
                 spin_lock(&dev->event_lock);
-                drm_crtc_send_vblank_event(crtc,
+                nv_drm_crtc_send_vblank_event(crtc,
                                            nv_new_crtc_state->nv_flip->event);
                 spin_unlock(&dev->event_lock);
             }
@@ -830,32 +940,14 @@ int nv_drm_atomic_commit(struct drm_device *dev,
                     __nv_drm_handle_flip_event(nv_crtc);
                 }
             }
-
-#if defined(NV_DRM_COLOR_MGMT_AVAILABLE)
-            if (crtc_state->color_mgmt_changed) {
-                NvBool complete = nvKms->checkLutNotifier(nv_dev->pDevice,
-                                                          nv_crtc->head,
-                                                          true /* waitForCompletion */);
-                if (!complete) {
-                    NV_DRM_DEV_LOG_ERR(
-                        nv_dev,
-                        "LUT notifier timeout on head %u", nv_crtc->head);
-                }
-            }
-#endif
         }
     }
 
 done:
 
-#if defined(NV_DRM_ATOMIC_STATE_REF_COUNTING_PRESENT)
     /*
-     * If ref counting is present, state will be freed when the caller
-     * drops its reference after we return.
+     * State will be freed when the caller drops its reference after we return.
      */
-#else
-    drm_atomic_state_free(state);
-#endif
 
     return 0;
 }

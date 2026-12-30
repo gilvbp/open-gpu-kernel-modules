@@ -39,6 +39,7 @@
 #include "gpu/mem_sys/kern_mem_sys.h"
 #include "gpu/mem_mgr/mem_mgr.h"
 #include "gpu/mem_mgr/heap.h"
+#include "gpu/mem_mgr/phys_mem_allocator/phys_mem_allocator.h"
 #include "gpu/fifo/kernel_fifo.h"
 #include "containers/eheap_old.h"
 #include "kernel/gpu/mig_mgr/kernel_mig_manager.h"
@@ -74,6 +75,7 @@ kvgpumgrConstruct_IMPL(KernelVgpuMgr *pKernelVgpuMgr)
     NV_PRINTF(LEVEL_INFO, "Enter function\n");
 
     pKernelVgpuMgr->pHeap = NULL;
+    pKernelVgpuMgr->kernelVgpuMgrLock = NULL;
 
     /* Default vGPU version is set to the host supported vGPU version range */
     pKernelVgpuMgr->user_min_supported_version
@@ -86,6 +88,10 @@ kvgpumgrConstruct_IMPL(KernelVgpuMgr *pKernelVgpuMgr)
     listInit(&(pKernelVgpuMgr->listVgpuTypeHead), portMemAllocatorGetGlobalNonPaged());
     listInit(&(pKernelVgpuMgr->listVgpuGuestHead), portMemAllocatorGetGlobalNonPaged());
     listInit(&(pKernelVgpuMgr->listRequestVgpuHead), portMemAllocatorGetGlobalNonPaged());
+
+    pKernelVgpuMgr->kernelVgpuMgrLock =
+        portSyncMutexCreate(portMemAllocatorGetGlobalNonPaged());
+    NV_ASSERT_OR_RETURN(pKernelVgpuMgr->kernelVgpuMgrLock != NULL, NV_ERR_INSUFFICIENT_RESOURCES);
 
     return NV_OK;
 }
@@ -102,6 +108,9 @@ kvgpumgrDestruct_IMPL(KernelVgpuMgr *pKernelVgpuMgr)
     listDestroy(&(pKernelVgpuMgr->listRequestVgpuHead));
     listDestroy(&(pKernelVgpuMgr->listVgpuTypeHead));
     listDestroy(&(pKernelVgpuMgr->listVgpuGuestHead));
+
+    if (pKernelVgpuMgr->kernelVgpuMgrLock != NULL)
+        portSyncMutexDestroy(pKernelVgpuMgr->kernelVgpuMgrLock);
 }
 
 //
@@ -131,10 +140,6 @@ kvgpumgrGetMaxInstanceOfVgpu(NvU32 vgpuTypeId, NvU32 *maxInstanceVgpu)
 // vGPU Manager functions
 //
 
-
-static NV_STATUS
-_kvgpumgrClearAssignedSwizzIdMask(OBJGPU *pGpu,
-                                  NvU32 swizzId);
 
 static NV_STATUS
 _kvgpumgrUpdateHeterogeneousCreatablePlacementIds(OBJGPU *pGpu, NvU16 placementId,
@@ -377,6 +382,48 @@ _addVgpuTypeToCreatableType(NvU32 vgpuTypeId,
     return rmStatus;
 }
 
+static NV_STATUS
+_kvgpumgrGetCreatedVgpuOnGpuInstance(OBJGPU *pGpu, NvU32 swizzId, NvU32 *vgpuType)
+{
+    OBJSYS *pSys = SYS_GET_INSTANCE();
+    KernelVgpuMgr *pKernelVgpuMgr = SYS_GET_KERNEL_VGPUMGR(pSys);
+    NvU32 pgpuIndex;
+    KERNEL_PHYS_GPU_INFO *pPgpuInfo;
+    REQUEST_VGPU_INFO_NODE *pRequestVgpu = NULL;
+
+    NV_CHECK_OK_OR_RETURN(LEVEL_ERROR, kvgpumgrGetPgpuIndex(pKernelVgpuMgr, pGpu->gpuId, &pgpuIndex));
+    pPgpuInfo = &pKernelVgpuMgr->pgpuInfo[pgpuIndex];
+
+    if (osIsVgpuVfioPresent() == NV_OK)
+    {
+        for (pRequestVgpu = listHead(&pKernelVgpuMgr->listRequestVgpuHead);
+             pRequestVgpu != NULL;
+             pRequestVgpu = listNext(&pKernelVgpuMgr->listRequestVgpuHead, pRequestVgpu))
+        {
+            /* Check for an existing Vgpu on the same physical gpu and same GI */
+            if ((pRequestVgpu->gpuPciId == pGpu->gpuId) && (pRequestVgpu->swizzId == swizzId))
+            {
+                *vgpuType = pRequestVgpu->vgpuTypeId;
+                return NV_OK;
+            }
+        }
+    } else {
+        KERNEL_HOST_VGPU_DEVICE *pKernelHostVgpuDevice;
+
+        for (pKernelHostVgpuDevice = listHead(&(pPgpuInfo->listHostVgpuDeviceHead));
+             pKernelHostVgpuDevice != NULL;
+             pKernelHostVgpuDevice = listNext(&(pPgpuInfo->listHostVgpuDeviceHead), pKernelHostVgpuDevice))
+        {
+            if (pKernelHostVgpuDevice->swizzId == swizzId)
+            {
+                *vgpuType = pKernelHostVgpuDevice->vgpuType;
+                return NV_OK;
+            }
+        }
+    }
+    return NV_ERR_OBJECT_NOT_FOUND;
+}
+
 NV_STATUS
 kvgpumgrGetCreatableVgpuTypes(OBJGPU *pGpu, KernelVgpuMgr *pKernelVgpuMgr, NvU32 pgpuIndex,
                               NvU32 gpuInstanceId, NvU32* numVgpuTypes, NvU32* vgpuTypes)
@@ -404,10 +451,9 @@ kvgpumgrGetCreatableVgpuTypes(OBJGPU *pGpu, KernelVgpuMgr *pKernelVgpuMgr, NvU32
             NvU32 j;
             VGPU_TYPE *pVgpuTypeInfo;
             VGPU_TYPE *existingVgpuTypeInfo = NULL;
-            NvBool bExistingVgpuOnGI = NV_FALSE;
-            REQUEST_VGPU_INFO_NODE *pRequestVgpu = NULL;
             NvBool bHeterogeneousModeEnabled;
             NvU32 *pSupportedTypeId;
+            NV_STATUS rmStatus = NV_OK;
 
             if (!(NVBIT64(id) & swizzIdInUseMask))
                  continue;
@@ -418,10 +464,13 @@ kvgpumgrGetCreatableVgpuTypes(OBJGPU *pGpu, KernelVgpuMgr *pKernelVgpuMgr, NvU32
 
             NV_ASSERT_OK_OR_RETURN(
                 kmigmgrGetGPUInstanceInfo(pGpu, pKernelMIGManager, id, &pKernelMIGGpuInstance));
-            NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
-                kvgpuMgrGetHeterogeneousMode(pGpu,
-                                             id,
-                                             &bHeterogeneousModeEnabled));
+            rmStatus = kvgpuMgrGetHeterogeneousMode(pGpu,
+                                                    id,
+                                                    &bHeterogeneousModeEnabled);
+            // Skip out-of-range GI and return success with creatable vGPU count as 0
+            if (rmStatus == NV_ERR_OUT_OF_RANGE)
+                continue;
+
             if (bHeterogeneousModeEnabled)
             {
                 pSupportedTypeId = kvgpuMgrGetVgpuCreatableTypeIdFromSwizzId(pGpu, pgpuInfo, id);
@@ -437,7 +486,6 @@ kvgpumgrGetCreatableVgpuTypes(OBJGPU *pGpu, KernelVgpuMgr *pKernelVgpuMgr, NvU32
             }
             for (j = 0; j < NV_ARRAY_ELEMENTS(vgpuSmcTypeIdMappings); j++)
             {
-                bExistingVgpuOnGI = NV_FALSE;
 
                 //Check for Ids with same partition flag on same DevID (GPU) 
                 if ((vgpuSmcTypeIdMappings[j].devId == pGpu->idInfo.PCIDeviceID) &&
@@ -450,6 +498,10 @@ kvgpumgrGetCreatableVgpuTypes(OBJGPU *pGpu, KernelVgpuMgr *pKernelVgpuMgr, NvU32
                         {
                             if (pgpuInfo->vgpuTypes[i] == NULL)
                                 continue;
+
+                            if (!kvgpumgrIsMigTimeslicingModeEnabled(pGpu) && (pgpuInfo->vgpuTypes[i]->maxInstancePerGI != 1))
+                                continue;
+
                             if (pgpuInfo->vgpuTypes[i]->vgpuTypeId == vgpuSmcTypeIdMappings[j].vgpuTypeId)
                             {
                                 _addVgpuTypeToCreatableType(vgpuSmcTypeIdMappings[j].vgpuTypeId,
@@ -461,9 +513,9 @@ kvgpumgrGetCreatableVgpuTypes(OBJGPU *pGpu, KernelVgpuMgr *pKernelVgpuMgr, NvU32
                     }
                     else
                     {
-                        /*TODO -> Need to fix this for ESXi for MIG + Timeslice Support*/
-                        if (osIsVgpuVfioPresent() == NV_OK)
+                        if (pgpuInfo->migTimeslicingModeEnabled)
                         {
+                            NvU32 vgpuTypeId;
                             pVgpuTypeInfo = NULL;
                             // check to make sure the profile is supported
                             for (i = 0; i < pgpuInfo->numVgpuTypes; i++)
@@ -478,23 +530,13 @@ kvgpumgrGetCreatableVgpuTypes(OBJGPU *pGpu, KernelVgpuMgr *pKernelVgpuMgr, NvU32
                             // If the vgpu type id is not supported, skip and search the next one
                             if (pVgpuTypeInfo == NULL)
                                 continue;
-                            for (pRequestVgpu = listHead(&pKernelVgpuMgr->listRequestVgpuHead);
-                                 pRequestVgpu != NULL;
-                                 pRequestVgpu = listNext(&pKernelVgpuMgr->listRequestVgpuHead, pRequestVgpu))
-                            {
-                                /* Check for an existing Vgpu on the same physical gpu and same GI  */
-                                if ((pRequestVgpu->gpuPciId == pGpu->gpuId) && (pRequestVgpu->swizzId == id))
-                                {
-                                    bExistingVgpuOnGI = NV_TRUE;
-                                    break;
-                                }
-                            }
-                            if (bExistingVgpuOnGI ==  NV_FALSE)
+
+                            if (_kvgpumgrGetCreatedVgpuOnGpuInstance(pGpu, id, &vgpuTypeId) != NV_OK)
                                 continue;
-                            
-                            NV_ASSERT_OK_OR_RETURN(kvgpumgrGetVgpuTypeInfo(pRequestVgpu->vgpuTypeId, 
+
+                            NV_ASSERT_OK_OR_RETURN(kvgpumgrGetVgpuTypeInfo(vgpuTypeId,
                                                     &existingVgpuTypeInfo));
-                            
+
                             // Check if maximum allowed number of vGPUs for this type has already been created
                             if (pgpuInfo->assignedSwizzIdVgpuCount[id] >= existingVgpuTypeInfo->maxInstancePerGI)
                                 continue;
@@ -599,6 +641,10 @@ kvgpumgrCopyFromVgpuTypeToVgpuInfo(NVA081_CTRL_VGPU_INFO *pVgpuInfo, VGPU_TYPE *
     pVgpuInfo->gpuDirectSupported  = pVgpuType->gpuDirectSupported;
     pVgpuInfo->nvlinkP2PSupported  = pVgpuType->nvlinkP2PSupported;
     pVgpuInfo->maxInstancePerGI    = pVgpuType->maxInstancePerGI;
+    pVgpuInfo->pvmrlSchedulingBaseWeightDivisor
+                                   = pVgpuType->pvmrlSchedulingBaseWeightDivisor;
+    pVgpuInfo->pvmrlSchedulingCap
+                                   = pVgpuType->pvmrlSchedulingCap;
     pVgpuInfo->multiVgpuExclusive  = pVgpuType->multiVgpuExclusive;
     pVgpuInfo->frlEnable           = pVgpuType->frlEnable;
 
@@ -762,12 +808,15 @@ kvgpumgrPgpuAddVgpuType
     pPgpuInfo->vgpuTypes[pPgpuInfo->numVgpuTypes] = pVgpuTypeInfo;
     pPgpuInfo->numVgpuTypes++;
 
+    vgpuMgrSetNominalFbSize(&pPgpuInfo->vgpuNominalFbSize, pVgpuTypeInfo);
+
     return NV_OK;
 }
 
 NV_STATUS
 kvgpumgrAttachGpu(NvU32 gpuPciId)
 {
+    NV_STATUS rmStatus = NV_OK;
     NvU32 index;
     OBJSYS *pSys = SYS_GET_INSTANCE();
     KernelVgpuMgr *pKernelVgpuMgr = SYS_GET_KERNEL_VGPUMGR(pSys);
@@ -777,6 +826,9 @@ kvgpumgrAttachGpu(NvU32 gpuPciId)
 
     NV_ASSERT_OR_RETURN((pKernelVgpuMgr != NULL), NV_ERR_NOT_SUPPORTED);
 
+    // Async probe can update shared KernelVgpuMgr pGPU state from multiple threads.
+    portSyncMutexAcquire(pKernelVgpuMgr->kernelVgpuMgrLock);
+
     index = 0;
     while ((index < pKernelVgpuMgr->pgpuCount) &&
            ((pKernelVgpuMgr->pgpuInfo[index].isAttached == NV_TRUE) ||
@@ -784,14 +836,15 @@ kvgpumgrAttachGpu(NvU32 gpuPciId)
     {
         index++;
     }
-    NV_ASSERT_OR_RETURN((index != NV_MAX_DEVICES), NV_ERR_INSUFFICIENT_RESOURCES);
+    rmStatus = NV_ERR_INSUFFICIENT_RESOURCES;
+    NV_ASSERT_OR_GOTO((index != NV_MAX_DEVICES), done);
+    rmStatus = NV_OK;
 
     pPhysGpuInfo = &(pKernelVgpuMgr->pgpuInfo[index]);
 
     /* Probe call, RmInit is not done yet, so send pGpu as NULL */
     kvgpumgrSetVgpuType(NULL, pPhysGpuInfo, NVA081_CTRL_VGPU_CONFIG_INVALID_TYPE, KMIGMGR_SWIZZID_INVALID);
     pPhysGpuInfo->numActiveVgpu    = 0;
-    pPhysGpuInfo->isAttached       = NV_TRUE;
     pPhysGpuInfo->numCreatedVgpu   = 0;
 
     listInit(&(pKernelVgpuMgr->pgpuInfo[index].listVgpuConfigEventsHead), portMemAllocatorGetGlobalNonPaged());
@@ -802,13 +855,18 @@ kvgpumgrAttachGpu(NvU32 gpuPciId)
         pPhysGpuInfo->gpuPciId     = gpuPciId;
         pPhysGpuInfo->numVgpuTypes = 0;
         pPhysGpuInfo->vgpuConfigState = NVA081_CTRL_VGPU_CONFIG_STATE_UNINITIALIZED;
+        portMemSet(&pPhysGpuInfo->vgpuNominalFbSize, 0, sizeof(VGPU_NOMINAL_FB_SIZE));
         pKernelVgpuMgr->pgpuCount++;
     }
     // Clear placement info for GI
     portMemSet(pPhysGpuInfo->kernelVgpuTypePlacementInfoGi, 0,
                sizeof(pPhysGpuInfo->kernelVgpuTypePlacementInfoGi));
 
-    return NV_OK;
+    pPhysGpuInfo->isAttached = NV_TRUE;
+
+done:
+    portSyncMutexRelease(pKernelVgpuMgr->kernelVgpuMgrLock);
+    return rmStatus;
 }
 
 NV_STATUS
@@ -888,8 +946,14 @@ kvgpumgrDetachGpu(NvU32 gpuPciId)
 
     NV_ASSERT_OR_RETURN((pKernelVgpuMgr != NULL), NV_ERR_NOT_SUPPORTED);
 
+    // Serialize detach against async attach/probe updates to shared KernelVgpuMgr state.
+    portSyncMutexAcquire(pKernelVgpuMgr->kernelVgpuMgrLock);
+
     if (kvgpumgrGetPgpuIndex(pKernelVgpuMgr, gpuPciId, &i) != NV_OK)
+    {
+        portSyncMutexRelease(pKernelVgpuMgr->kernelVgpuMgrLock);
         return NV_ERR_OBJECT_NOT_FOUND;
+    }
 
     pPhysGpuInfo = &(pKernelVgpuMgr->pgpuInfo[i]);
     pKernelVgpuTypePlacementInfo = &pPhysGpuInfo->kernelVgpuTypePlacementInfo;
@@ -951,6 +1015,7 @@ kvgpumgrDetachGpu(NvU32 gpuPciId)
     // Clear placement info for GI
     portMemSet(pPhysGpuInfo->kernelVgpuTypePlacementInfoGi, 0,
                sizeof(pPhysGpuInfo->kernelVgpuTypePlacementInfoGi));
+    portSyncMutexRelease(pKernelVgpuMgr->kernelVgpuMgrLock);
     return NV_OK;
 }
 
@@ -1195,7 +1260,6 @@ kvgpumgrHomogeneousGetChidOffset(NvU32 vgpuTypeId, NvU16 placementId,
     return NV_ERR_OBJECT_NOT_FOUND;
 }
 
-
 NV_STATUS
 kvgpumgrGuestRegister(OBJGPU *pGpu,
                       NvU32 gfid,
@@ -1211,6 +1275,7 @@ kvgpumgrGuestRegister(OBJGPU *pGpu,
                       NvBool bDisableDefaultSmcExecPartRestore,
                       NvU16 placementId,
                       NvU8 *pVgpuDevName,
+                      NvU32 accountingPid,
                       KERNEL_HOST_VGPU_DEVICE **ppKernelHostVgpuDevice)
 {
     NV_STATUS                rmStatus                   = NV_OK;
@@ -1292,9 +1357,25 @@ kvgpumgrGuestRegister(OBJGPU *pGpu,
         }
     }
 
+    /* On device-vm, swizzId is reserved during A084 object creation */
+    if (IS_MIG_ENABLED(pGpu) &&
+        (osIsVgpuDeviceVmPresent() == NV_OK)
+        )
+
+    {
+        NvU32 partitionFlag;
+
+        if (swizzId >= KMIGMGR_MAX_GPU_SWIZZID)
+            return NV_ERR_INVALID_ARGUMENT;
+
+        NV_ASSERT_OK_OR_RETURN(kvgpumgrGetPartitionFlag(vgpuType, &partitionFlag));
+
+        NV_ASSERT_OK_OR_RETURN(kvgpumgrGetSwizzId(pGpu, pPhysGpuInfo, partitionFlag,
+                               pPhysGpuInfo->vgpuTypes[vgpuTypeIdx], &swizzId));
+
+    }
+
     /*
-     * For MIG mode, vGPU type is already validated based on swizzid in
-     * NVA081_CTRL_CMD_VGPU_CONFIG_[GET_FREE|VALIDATE]_SWIZZID RmCtrl.
      * For heterogeneous vGPU mode, vGPU type is already validated based on placement ID
      * in NVA081_CTRL_CMD_VGPU_CONFIG_UPDATE_HETEROGENEOUS_INFO RmCtrl.
      * Both the RmCtrls are done before allocating the A084 object.
@@ -1353,6 +1434,7 @@ kvgpumgrGuestRegister(OBJGPU *pGpu,
 
     pKernelHostVgpuDevice->gfid                              = gfid;
     pKernelHostVgpuDevice->swizzId                           = swizzId;
+    pKernelHostVgpuDevice->accountingPid                     = accountingPid;
     pKernelHostVgpuDevice->numPluginChannels                 = numPluginChannels;
     pKernelHostVgpuDevice->bDisableDefaultSmcExecPartRestore = bDisableDefaultSmcExecPartRestore;
     pKernelHostVgpuDevice->placementId                       = NVA081_PLACEMENT_ID_INVALID;
@@ -1822,6 +1904,7 @@ kvgpumgrGetEccAndPrReservedFb(OBJGPU *pGpu)
     {
         if ((pMemorySystemConfig->ramType != NV2080_CTRL_FB_INFO_RAM_TYPE_HBM1) &&
             (pMemorySystemConfig->ramType != NV2080_CTRL_FB_INFO_RAM_TYPE_HBM2) &&
+            (pMemorySystemConfig->ramType != NV2080_CTRL_FB_INFO_RAM_TYPE_HBM4) &&
             (pMemorySystemConfig->ramType != NV2080_CTRL_FB_INFO_RAM_TYPE_HBM3))
         {
             heapGetUsableSize(pHeap, &usableSizeFb);
@@ -1858,24 +1941,34 @@ NvU32 kvgpumgrGetPgpuCapEncoding(OBJGPU *pGpu, NvU8 *pgpuString, NvU32 strSize)
     }
 
     {
-        NV2080_CTRL_GPU_QUERY_ECC_STATUS_PARAMS eccStatus = {0};
+        NV2080_CTRL_GPU_QUERY_ECC_STATUS_PARAMS *pEccStatus;
+
+        pEccStatus = portMemAllocStackOrHeap(sizeof(*pEccStatus));
+        if (pEccStatus == NULL)
+        {
+            return NV_U32_MAX;
+        }
+
+        portMemSet(pEccStatus, 0, sizeof(*pEccStatus));
 
         if (pRmApi->Control(pRmApi,
                             pGpu->hInternalClient,
                             pGpu->hInternalSubdevice,
                             NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS,
-                            &eccStatus, sizeof(eccStatus)) == NV_OK)
+                            pEccStatus, sizeof(*pEccStatus)) == NV_OK)
         {
             NvU32 i;
             for (i = 0; i < NV2080_CTRL_GPU_ECC_UNIT_COUNT; i++)
             {
-                if (eccStatus.units[i].enabled)
+                if (pEccStatus->units[i].enabled)
                 {
                     pgpuCap |= PGPU_CAP_ECC_ON;
                     break;
                 }
             }
         }
+
+        portMemFreeStackOrHeap(pEccStatus);
     }
 
     {
@@ -1973,6 +2066,7 @@ _kvgpumgrSetAssignedSwizzIdMask(OBJGPU       *pGpu,
     KERNEL_PHYS_GPU_INFO *pPhysGpuInfo;
     NvU32 i;
     NvU64 mask;
+    NvBool bHeterogeneousModeEnabled = NV_FALSE;
 
     if (swizzId >= KMIGMGR_MAX_GPU_SWIZZID)
     {
@@ -1990,7 +2084,13 @@ _kvgpumgrSetAssignedSwizzIdMask(OBJGPU       *pGpu,
     /* Validate that same ID is not already set and then set the ID */
     mask = NVBIT64(swizzId);
 
-    if (pPhysGpuInfo->assignedSwizzIdVgpuCount[swizzId] < vgpuTypeInfo->maxInstancePerGI)
+    if (IS_MIG_ENABLED(pGpu) && kvgpumgrIsMigTimeslicingModeEnabled(pGpu))
+    {
+        kvgpuMgrGetHeterogeneousMode(pGpu, swizzId, &bHeterogeneousModeEnabled);
+    }
+
+    if ((pPhysGpuInfo->assignedSwizzIdVgpuCount[swizzId] < vgpuTypeInfo->maxInstancePerGI) ||
+         bHeterogeneousModeEnabled)
     {
         pPhysGpuInfo->assignedSwizzIdVgpuCount[swizzId]++;
         pPhysGpuInfo->assignedSwizzIdMask |= mask;
@@ -2008,7 +2108,7 @@ _kvgpumgrSetAssignedSwizzIdMask(OBJGPU       *pGpu,
 /*!
  * Function to mark swizzId is free to be used by other vGPU devices.
  */
-static NV_STATUS
+NV_STATUS
 _kvgpumgrClearAssignedSwizzIdMask(OBJGPU *pGpu,
                                   NvU32 swizzId)
 {
@@ -2065,24 +2165,23 @@ kvgpumgrGetSwizzId(OBJGPU *pGpu,
                    VGPU_TYPE *vgpuTypeInfo,
                    NvU32 *swizzId)
 {
-    OBJSYS *pSys                         = SYS_GET_INSTANCE();
     KernelMIGManager *pKernelMIGManager = GPU_GET_KERNEL_MIG_MANAGER(pGpu);
-    KernelVgpuMgr *pKernelVgpuMgr        = SYS_GET_KERNEL_VGPUMGR(pSys);
     NvU64 swizzIdInUseMask = 0;
     NvU32 id;
     NV_STATUS rmStatus = NV_OK;
     VGPU_TYPE *existingVgpuTypeInfo = NULL;
-    NvBool bExistingVgpuOnGI = NV_FALSE;
-    REQUEST_VGPU_INFO_NODE *pRequestVgpu = NULL;
+    NvBool bIsSwizzIdReserved = NV_FALSE;
+    NvBool bFoundCreatableHeterogeneousType = NV_FALSE;
 
     swizzIdInUseMask = kmigmgrGetSwizzIdInUseMask(pGpu, pKernelMIGManager);
-
-    *swizzId = KMIGMGR_SWIZZID_INVALID;
 
     // Determine valid swizzids not assigned to any vGPU device.
     for (id = 0; id < KMIGMGR_MAX_GPU_SWIZZID; id++)
     {
-        bExistingVgpuOnGI = NV_FALSE;
+        //If specified GI is present, ignore other GIs
+        if ((*swizzId != KMIGMGR_SWIZZID_INVALID) && (*swizzId != id))
+            continue;
+
         if (NVBIT64(id) & swizzIdInUseMask)
         {
             KERNEL_MIG_GPU_INSTANCE *pKernelMIGGpuInstance;
@@ -2097,8 +2196,7 @@ kvgpumgrGetSwizzId(OBJGPU *pGpu,
 
             if (pKernelMIGGpuInstance->partitionFlag == partitionFlag)
             {
-                /*TODO -> Need to fix this for ESXi for MIG + Timeslice Support*/
-                if (osIsVgpuVfioPresent() == NV_OK)
+                if (pPhysGpuInfo->migTimeslicingModeEnabled)
                 {
                     NvBool bHeterogeneousModeEnabled;
                     NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
@@ -2110,7 +2208,6 @@ kvgpumgrGetSwizzId(OBJGPU *pGpu,
                         // search creatable heterogeneous type contains the current type
                         NvU32 *pSupportedTypeId = kvgpuMgrGetVgpuCreatableTypeIdFromSwizzId(pGpu,
                                                                                             pPhysGpuInfo, id);
-                        NvBool bFoundCreatableHeterogeneousType = NV_FALSE;
                         for (NvU32 i = 0; i < pPhysGpuInfo->numVgpuTypes; i++)
                         {
                             if (pSupportedTypeId[i] == vgpuTypeInfo->vgpuTypeId)
@@ -2124,20 +2221,11 @@ kvgpumgrGetSwizzId(OBJGPU *pGpu,
                     }
                     else if (pPhysGpuInfo->assignedSwizzIdVgpuCount[id] > 0)
                     {
-                        for (pRequestVgpu = listHead(&pKernelVgpuMgr->listRequestVgpuHead);
-                             pRequestVgpu != NULL;
-                             pRequestVgpu = listNext(&pKernelVgpuMgr->listRequestVgpuHead, pRequestVgpu))
+                        NvU32 vgpuTypeId;
+
+                        if (_kvgpumgrGetCreatedVgpuOnGpuInstance(pGpu, id, &vgpuTypeId) == NV_OK)
                         {
-                            /* Check for an existing Vgpu on the same physical gpu and same GI  */
-                            if ((pRequestVgpu->gpuPciId == pGpu->gpuId) && (pRequestVgpu->swizzId == id))
-                            {
-                                bExistingVgpuOnGI = NV_TRUE;
-                                break;
-                            }
-                        }
-                        if (bExistingVgpuOnGI ==  NV_TRUE)
-                        {
-                            NV_ASSERT_OK_OR_RETURN(kvgpumgrGetVgpuTypeInfo(pRequestVgpu->vgpuTypeId, &existingVgpuTypeInfo));
+                            NV_ASSERT_OK_OR_RETURN(kvgpumgrGetVgpuTypeInfo(vgpuTypeId, &existingVgpuTypeInfo));
                             if (kvgpumgrIsHeterogeneousVgpuTypeSupported() == NV_TRUE)
                             {
                                 if (existingVgpuTypeInfo->profileSize != vgpuTypeInfo->profileSize)
@@ -2153,17 +2241,19 @@ kvgpumgrGetSwizzId(OBJGPU *pGpu,
                 }
 
                 // Validate that same ID is not already set and then set the ID
-                if (pPhysGpuInfo->assignedSwizzIdVgpuCount[id] < vgpuTypeInfo->maxInstancePerGI )
+                if ((pPhysGpuInfo->assignedSwizzIdVgpuCount[id] < vgpuTypeInfo->maxInstancePerGI) ||
+                     bFoundCreatableHeterogeneousType)
                 {
                     NV_ASSERT_OK_OR_RETURN(_kvgpumgrSetAssignedSwizzIdMask(pGpu, vgpuTypeInfo, pKernelMIGGpuInstance->swizzId));
                     *swizzId = pKernelMIGGpuInstance->swizzId;
+                    bIsSwizzIdReserved = NV_TRUE;
                     break;
                 }
             }
         }
     }
 
-    if (*swizzId == KMIGMGR_SWIZZID_INVALID)
+    if (bIsSwizzIdReserved == NV_FALSE)
     {
         return NV_ERR_INVALID_STATE;
     }
@@ -2520,6 +2610,7 @@ kvgpumgrCreateRequestVgpu(NvU32 gpuPciId, const NvU8 *pVgpuDevName,
     NvU32 allocFlags = NVOS32_ALLOC_FLAGS_FORCE_MEM_GROWS_UP;
     NvU64 vgpuIdSize = 1, tmpVgpuId;
     NvU8 devfn = gpuDecodeDevice(gpuPciBdf);
+    NvU8 fnId = 0;
     NvU32 swizzId = KMIGMGR_SWIZZID_INVALID;
     NvBool bHeterogeneousModeEnabled;
 
@@ -2543,13 +2634,20 @@ kvgpumgrCreateRequestVgpu(NvU32 gpuPciId, const NvU8 *pVgpuDevName,
      *
      */
 
-    if (gpuIsSriovEnabled(pGpu) &&
-        !(pHypervisor->getProperty(pHypervisor, PDB_PROP_HYPERVISOR_DRIVERVM_ENABLED)))
+    if (gpuIsSriovEnabled(pGpu) && (gpuGetDevice(pGpu) != devfn))
     {
-        NvU8 fnId = devfn - pGpu->sriovState.firstVFOffset;
+        NV_ASSERT_OR_RETURN(devfn >= pGpu->sriovState.firstVFOffset,
+                            NV_ERR_INVALID_ARGUMENT);
+
+        fnId = devfn - pGpu->sriovState.firstVFOffset;
 
         NV_ASSERT_OR_RETURN((fnId < 64), NV_ERR_INVALID_ARGUMENT);
+    }
 
+    if (gpuIsSriovEnabled(pGpu) &&
+        (gpuGetDevice(pGpu) != devfn) &&
+        !(pHypervisor->getProperty(pHypervisor, PDB_PROP_HYPERVISOR_DRIVERVM_ENABLED)))
+    {
         if (pPhysGpuInfo->createdVfMask & NVBIT64(fnId))
             /* mdev device is already created on VF */
             return NV_ERR_INVALID_OPERATION;
@@ -2659,8 +2757,10 @@ kvgpumgrCreateRequestVgpu(NvU32 gpuPciId, const NvU8 *pVgpuDevName,
     kvgpumgrSetVgpuType(pGpu, pPhysGpuInfo, vgpuTypeId, pRequestVgpu->swizzId);
     pPhysGpuInfo->numCreatedVgpu++;
 
-    if (gpuGetDevice(pGpu) != devfn)  /* SRIOV - VF */
-        pPhysGpuInfo->createdVfMask |= NVBIT64(devfn - pGpu->sriovState.firstVFOffset);
+    if (gpuIsSriovEnabled(pGpu) && (gpuGetDevice(pGpu) != devfn))  /* SRIOV - VF */
+    {
+        pPhysGpuInfo->createdVfMask |= NVBIT64(fnId);
+    }
 
     *placementId   = pRequestVgpu->placementId;
     *gpuInstanceId = pRequestVgpu->swizzId;
@@ -2763,31 +2863,25 @@ NV_STATUS kvgpumgrGetAvailableInstances(
 
     *availInstances = 0;
 
-    /* TODO: Needs to have a proper fix this for DriverVM config */
-    if (gpuIsSriovEnabled(pGpu) &&
-        !pHypervisor->getProperty(pHypervisor, PDB_PROP_HYPERVISOR_DRIVERVM_ENABLED))
+    if (gpuIsSriovEnabled(pGpu))
     {
-        NvU8 fnId = devfn - pGpu->sriovState.firstVFOffset;
+        if (!pHypervisor->getProperty(pHypervisor, PDB_PROP_HYPERVISOR_DRIVERVM_ENABLED))
+        {
+            NvU8 fnId = devfn - pGpu->sriovState.firstVFOffset;
 
-        NV_ASSERT_OR_RETURN(fnId <= pGpu->sriovState.totalVFs, NV_ERR_INVALID_ARGUMENT);
+            NV_ASSERT_OR_RETURN(fnId <= pGpu->sriovState.totalVFs, NV_ERR_INVALID_ARGUMENT);
 
-        
-        if ((pKernelVgpuMgr->pgpuInfo[pgpuIndex].createdVfMask) & (NVBIT64(fnId)))
-            goto exit;    
+            if ((pKernelVgpuMgr->pgpuInfo[pgpuIndex].createdVfMask) & (NVBIT64(fnId)))
+                goto exit;
+        }
 
         if (IS_MIG_ENABLED(pGpu))
         {
             if (IS_MIG_IN_USE(pGpu))
             {
-                NvU64 swizzIdInUseMask = 0;
-                NvU32 partitionFlag = PARTITIONID_INVALID;
-                KernelMIGManager *pKernelMIGManager = GPU_GET_KERNEL_MIG_MANAGER(pGpu);
-                NvU32 id;
-                VGPU_TYPE *existingVgpuTypeInfo = NULL;
-                NvBool bExistingVgpuOnGI = NV_FALSE;
-                REQUEST_VGPU_INFO_NODE *pRequestVgpu = NULL;
-
-                swizzIdInUseMask = kmigmgrGetSwizzIdInUseMask(pGpu, pKernelMIGManager);
+                NvU32 numCreatableVgpuTypes = 0;
+                NvU32 creatableVgpuTypes[NVA081_MAX_VGPU_TYPES_PER_PGPU];
+                NvU32 idx;
 
                 if (!vgpuTypeInfo->gpuInstanceSize)
                 {
@@ -2797,88 +2891,43 @@ NV_STATUS kvgpumgrGetAvailableInstances(
                     goto exit;
                 }
 
-                rmStatus = kvgpumgrGetPartitionFlag(vgpuTypeInfo->vgpuTypeId,
-                                                    &partitionFlag);
+                rmStatus = kvgpumgrGetCreatableVgpuTypes(pGpu, pKernelVgpuMgr, pgpuIndex,
+                                                        KMIGMGR_SWIZZID_INVALID,
+                                                        &numCreatableVgpuTypes,
+                                                        creatableVgpuTypes);
                 if (rmStatus != NV_OK)
                 {
-                    // Query for a non MIG vgpuType
-                    NV_PRINTF(LEVEL_ERROR, "Failed to get partition flags.\n");
+                    NV_PRINTF(LEVEL_INFO, "Failed to get creatable vGPU types.\n");
                     goto exit;
                 }
-    
-                // Determine valid swizzids not assigned to any vGPU device.
-                FOR_EACH_INDEX_IN_MASK(64, id, swizzIdInUseMask)
+
+                for (idx = 0; idx < numCreatableVgpuTypes; idx++)
                 {
-                    bExistingVgpuOnGI = NV_FALSE;
-                    KERNEL_MIG_GPU_INSTANCE *pKernelMIGGpuInstance;
-
-                    rmStatus = kmigmgrGetGPUInstanceInfo(pGpu, pKernelMIGManager,
-                                                         id, &pKernelMIGGpuInstance);
-                    if (rmStatus != NV_OK)
+                    if (creatableVgpuTypes[idx] == vgpuTypeInfo->vgpuTypeId)
                     {
-                        // Didn't find requested GPU instance
-                        NV_PRINTF(LEVEL_ERROR,
-                                  "No valid GPU instance with SwizzId - %d found\n", id);
-                        goto exit;
-                    }
-
-                    if (pKernelMIGGpuInstance->partitionFlag == partitionFlag)
-                    {
-                        if (pKernelVgpuMgr->pgpuInfo[pgpuIndex].assignedSwizzIdVgpuCount[id] > 0) 
-                        {
-                            for (pRequestVgpu = listHead(&pKernelVgpuMgr->listRequestVgpuHead);
-                                 pRequestVgpu != NULL;
-                                 pRequestVgpu = listNext(&pKernelVgpuMgr->listRequestVgpuHead, pRequestVgpu))
-                            {
-                                /* Check for an existing Vgpu on the same physical gpu and same GI  */
-                                if ((pRequestVgpu->gpuPciId == pGpu->gpuId) && (pRequestVgpu->swizzId == id))
-                                {
-                                    bExistingVgpuOnGI = NV_TRUE;
-                                    break;
-                                }
-                            }
-                            if (bExistingVgpuOnGI ==  NV_TRUE)
-                            {
-                                NV_ASSERT_OK_OR_RETURN(kvgpumgrGetVgpuTypeInfo(pRequestVgpu->vgpuTypeId, &existingVgpuTypeInfo));
-                                if (kvgpumgrIsHeterogeneousVgpuTypeSupported() == NV_TRUE)
-                                {
-                                    if (existingVgpuTypeInfo->profileSize != vgpuTypeInfo->profileSize)
-                                        continue;
-                                }
-                                else
-                                {
-                                    if (existingVgpuTypeInfo->vgpuTypeId != vgpuTypeInfo->vgpuTypeId)
-                                         continue;
-                                }
-                            }
-                        }
-                       // Validate that same ID is not already set and VF is availablei
-                       if (pKernelVgpuMgr->pgpuInfo[pgpuIndex].assignedSwizzIdVgpuCount[id] < vgpuTypeInfo->maxInstancePerGI)
-                        {
-                            *availInstances = 1;
-                            break;
-                        }
+                        *availInstances = 1;
+                        break;
                     }
                 }
-                FOR_EACH_INDEX_IN_MASK_END;
             }
         }
         else
         {
-            if (pKernelVgpuMgr->pgpuInfo[pgpuIndex].numCreatedVgpu < vgpuTypeInfo->maxInstance)
+            if (!pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_VGPU_HETEROGENEOUS_MODE))
             {
-                if (vgpuTypeInfo->gpuInstanceSize)
+                if (pKernelVgpuMgr->pgpuInfo[pgpuIndex].numCreatedVgpu < vgpuTypeInfo->maxInstance)
                 {
-                    // Query for a MIG vgpuType
-                    NV_PRINTF(LEVEL_INFO, "Query for a MIG vGPU type\n");
-                    rmStatus = NV_OK;
-                    goto exit;
+                    if (vgpuTypeInfo->gpuInstanceSize)
+                    {
+                        rmStatus = NV_OK;
+                        goto exit;
+                    }
                 }
+            }
 
-                if (kvgpumgrCheckVgpuTypeCreatable(pGpu, &pKernelVgpuMgr->pgpuInfo[pgpuIndex],
+            if (kvgpumgrCheckVgpuTypeCreatable(pGpu, &pKernelVgpuMgr->pgpuInfo[pgpuIndex],
                                                     vgpuTypeInfo) == NV_OK)
                     *availInstances = 1;
-            }
         }
     }
     else
@@ -3304,6 +3353,7 @@ _kvgpumgrSetHomogeneousResources(OBJGPU *pGpu, KERNEL_PHYS_GPU_INFO *pPgpuInfo,
             continue;
 
         placementRegionIndexMax = (pKernelVgpuTypePlacementInfo->placementRegionSize / pVgpuTypeSupportedPlacementInfo->placementSize);
+        pVgpuTypeSupportedPlacementInfo->homogeneousPlacementCount = 0;
 
         for (j = 0; j < placementRegionIndexMax; j++)
         {
@@ -3338,7 +3388,7 @@ _kvgpumgrSetHomogeneousResources(OBJGPU *pGpu, KERNEL_PHYS_GPU_INFO *pPgpuInfo,
 
 /*
  * Calculate Max (worst case) Total GSP plugin heap size among vGPU types for Blackwell+ vGPUs.
- *
+ * In Blackwell+ with SMG,max total gsp plugin heap size will be calculated within the GI.
  * For Blackwell+ vGPUs, for 1:1 profile, GSP plugin heap size is 512MB.
  * However for N:1 profiles, total FB consumption for GSP plugin heap of
  * the running vGPUs can be more than 512MB.
@@ -3346,13 +3396,14 @@ _kvgpumgrSetHomogeneousResources(OBJGPU *pGpu, KERNEL_PHYS_GPU_INFO *pPgpuInfo,
  * So find out max or worst case Total GSP plugin heap size.
  */
 static NvU64
-_kvgpumgrGetMaxTotalGspHeapSize(OBJGPU *pGpu, KERNEL_PHYS_GPU_INFO *pPgpuInfo)
+_kvgpumgrGetMaxTotalGspHeapSize(OBJGPU *pGpu, KERNEL_PHYS_GPU_INFO *pPgpuInfo, NvU32 giPartitionFlag)
 {
     NvU32 i;
     NvU64 totalGspHeapSize;
     NvU64 maxTotalGspHeapSize = 0;
     VGPU_TYPE *pVgpuTypeInfo;
-    NvU32 maxInstance;
+    NvU32 placementRegionSize, placementSize;
+    VGPU_TYPE_SUPPORTED_PLACEMENT_INFO *pVgpuTypeSupportedPlacementInfo;
 
     /* Calculate Max Total GSP Plugin heap size */
     for (i = 0; i < pPgpuInfo->numVgpuTypes; i++)
@@ -3361,23 +3412,30 @@ _kvgpumgrGetMaxTotalGspHeapSize(OBJGPU *pGpu, KERNEL_PHYS_GPU_INFO *pPgpuInfo)
         if (pVgpuTypeInfo == NULL)
             break;
 
-
         if (IS_MIG_IN_USE(pGpu) && kvgpumgrIsMigTimeslicingModeEnabled(pGpu))
         {
+            NvU32 partitionFlag;
+
             // Ignore non-MIG vgpu types
             if (pVgpuTypeInfo->gpuInstanceSize == 0)
                 continue;
-            else
-                maxInstance = pVgpuTypeInfo->maxInstancePerGI;
+  
+            kvgpumgrGetPartitionFlag(pVgpuTypeInfo->vgpuTypeId, &partitionFlag); 
+            // Ignore vgpu types that does not belong to the current GI
+            if (partitionFlag != giPartitionFlag)
+                continue;
+
         }
         /* Ignore MIG vGPUs if MIG is not in use or mig timeslicing is not supported */
         else if (pVgpuTypeInfo->gpuInstanceSize != 0)
             continue;
-        else
-            maxInstance = pVgpuTypeInfo->maxInstance;
 
+        pVgpuTypeSupportedPlacementInfo = &pVgpuTypeInfo->vgpuTypeSupportedPlacementInfo;
 
-        totalGspHeapSize = pVgpuTypeInfo->gspHeapSize * maxInstance;
+        placementSize = pVgpuTypeSupportedPlacementInfo->placementSize;
+        placementRegionSize = vgpuMgrGetPlacementRegionSize(pGpu, &pPgpuInfo->vgpuNominalFbSize, pVgpuTypeInfo);
+
+        totalGspHeapSize = NV_ALIGN_UP((pVgpuTypeInfo->gspHeapSize * placementRegionSize / placementSize), RM_PAGE_SIZE_HUGE);
 
         if (maxTotalGspHeapSize < totalGspHeapSize)
             maxTotalGspHeapSize = totalGspHeapSize;
@@ -3424,8 +3482,6 @@ _kvgpumgrSetHeterogeneousResources_GB100(OBJGPU *pGpu,
 {
     NvU32 i, j;
     NvU64 vmmuSegSize;
-    NvU32 placementRegionSize;
-    NvU32 placementRegionSizePerGi;
     NvU32 guestMaxVmmuCount;
     NvU64 maxTotalGspHeapSize;
     NvU64 gspHeapStartOffset;
@@ -3444,7 +3500,7 @@ _kvgpumgrSetHeterogeneousResources_GB100(OBJGPU *pGpu,
      * So for resource offset calculations, we consider max available FB for guests
      * after accounting for max total GSP heap size.
      */
-    maxTotalGspHeapSize = _kvgpumgrGetMaxTotalGspHeapSize(pGpu, pPgpuInfo);
+    maxTotalGspHeapSize = _kvgpumgrGetMaxTotalGspHeapSize(pGpu, pPgpuInfo, 0);
     vmmuSegSize = gpuGetVmmuSegmentSize(pGpu);
     guestMaxVmmuCount = totalVmmuCount - ((maxTotalGspHeapSize + vmmuSegSize - 1) / vmmuSegSize);
 
@@ -3452,13 +3508,11 @@ _kvgpumgrSetHeterogeneousResources_GB100(OBJGPU *pGpu,
     gspHeapStartOffset = (vmmuSegmentMin + guestMaxVmmuCount) * vmmuSegSize;
 
     pKernelVgpuTypePlacementInfo = &pPgpuInfo->kernelVgpuTypePlacementInfo;
-    placementRegionSize = pKernelVgpuTypePlacementInfo->placementRegionSize;
-    placementRegionSizePerGi = placementRegionSize;
 
     for (i = 0; i < pPgpuInfo->numVgpuTypes; i++)
     {
         NvU32 maxInstance;
-        NvU32 memDiv = 0;
+        NvU32 placementRegionSize, placementId;
 
         pVgpuTypeInfo = pPgpuInfo->vgpuTypes[i];
         if (pVgpuTypeInfo == NULL)
@@ -3475,24 +3529,14 @@ _kvgpumgrSetHeterogeneousResources_GB100(OBJGPU *pGpu,
         pVgpuTypeSupportedPlacementInfo->heterogeneousPlacementCount = 0;
         if (pGpu->getProperty(pGpu, PDB_PROP_GPU_MIG_TIMESLICING_SUPPORTED) && pVgpuTypeInfo->gpuInstanceSize != 0)
         {
-            NvU32 partitionFlag                 = PARTITIONID_INVALID;
-
-            NV_ASSERT_OR_RETURN_VOID(kvgpumgrGetPartitionFlag(pVgpuTypeInfo->vgpuTypeId, &partitionFlag) == NV_OK);
-
-            memDiv = _kvgpumgrGetMemDivFromPartitionFlag(
-                (DRF_VAL(2080_CTRL_GPU, _PARTITION_FLAG, _MEMORY_SIZE, partitionFlag)));
-            if (memDiv != 0)
-                placementRegionSizePerGi = placementRegionSize / memDiv;
-            else
-                placementRegionSizePerGi = placementRegionSize;
             maxInstance = pVgpuTypeInfo->maxInstancePerGI;
         }
         else
         {
-            memDiv = 0;
             maxInstance = pVgpuTypeInfo->maxInstance;
         }
 
+        placementRegionSize = vgpuMgrGetPlacementRegionSize(pGpu, &pPgpuInfo->vgpuNominalFbSize, pVgpuTypeInfo);
 
         for (j = 0; j < maxInstance; j++)
         {
@@ -3500,21 +3544,21 @@ _kvgpumgrSetHeterogeneousResources_GB100(OBJGPU *pGpu,
                                 &pVgpuTypeSupportedPlacementInfo->vgpuInstanceSupportedPlacementInfo[j];
             pVgpuInstancePlacementInfo = &pVgpuTypePlacementInfo->vgpuInstancePlacementInfo[j];
 
-            if (pGpu->getProperty(pGpu, PDB_PROP_GPU_MIG_TIMESLICING_SUPPORTED) &&
-                pVgpuTypeInfo->gpuInstanceSize != 0 &&
-                memDiv != 0)
-            {
-                pVgpuInstanceSupportedPlacementInfo->heterogeneousSupportedPlacementId =
-                    (placementRegionSizePerGi * j) / maxInstance;
-            }
-            else
-            {
-                pVgpuInstanceSupportedPlacementInfo->heterogeneousSupportedPlacementId =
+            pVgpuInstanceSupportedPlacementInfo->heterogeneousSupportedPlacementId =
                     (placementRegionSize * j) / maxInstance;
-            }
-
+            placementId = pVgpuInstanceSupportedPlacementInfo->heterogeneousSupportedPlacementId;
             pVgpuInstanceSupportedPlacementInfo->heterogeneousSupportedChidOffset =
-                                (hostChannelCount * j) / maxInstance;
+                                (hostChannelCount * placementId) / placementRegionSize;
+
+            pVgpuTypeSupportedPlacementInfo->heterogeneousPlacementCount++;
+
+           /*
+            * Skip setting pVgpuInstancePlacementInfo here for MIG vGpu profiles as
+            * it will get set during actual GI creation.
+            */
+
+            if (pVgpuTypeInfo->gpuInstanceSize) // MIG vGPU
+                continue;
 
             if (maxInstance == 1)
             {
@@ -3526,14 +3570,13 @@ _kvgpumgrSetHeterogeneousResources_GB100(OBJGPU *pGpu,
             else
             {
                 pVgpuInstancePlacementInfo->heterogeneousSupportedVmmuOffset =
-                                vmmuSegmentMin + ((guestMaxVmmuCount * j) / maxInstance);
+                                vmmuSegmentMin + (guestMaxVmmuCount * placementId) / placementRegionSize;
 
-                gspHeapOffset = (maxTotalGspHeapSize * j) / maxInstance;
+                gspHeapOffset = (maxTotalGspHeapSize * placementId) / placementRegionSize;
                 pVgpuInstancePlacementInfo->heterogeneousGspHeapOffset =
                                 gspHeapStartOffset + NV_ALIGN_DOWN(gspHeapOffset, RM_PAGE_SIZE_HUGE);
             }
 
-            pVgpuTypeSupportedPlacementInfo->heterogeneousPlacementCount++;
         }
     }
 
@@ -3616,6 +3659,22 @@ _kvgpumgrSetHomogeneousResources_GB100(OBJGPU *pGpu,
     return;
 }
 
+static NvU32
+_kvgpumgrGetplacementSize(NvU64 profileSize, NvU32 placementRegionSize)
+{
+    NvU32 placementSize = (NvU32) (profileSize / (1024 * 1024 * 1024));
+
+    /*
+       Report placementSize as 3 for 2GB profile on 96GB GPU (RTX PRO 6000 Blackwell SE)
+       so that each vgpu gets atleast 64 channels because only 32 instances of 2GB are
+       supported even though it can accommodate 48 vgpus.
+    */    
+    if (placementRegionSize == 96 && placementSize == 2)
+        return 3;
+    else
+        return placementSize;
+}
+
 NV_STATUS
 kvgpumgrSetSupportedPlacementIds(OBJGPU *pGpu)
 {
@@ -3625,7 +3684,7 @@ kvgpumgrSetSupportedPlacementIds(OBJGPU *pGpu)
     MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
     NV_STATUS rmStatus = NV_OK;
     KERNEL_PHYS_GPU_INFO *pPgpuInfo;
-    NvU32 index, i, j;
+    NvU32 index, i;
     VGPU_TYPE *pVgpuTypeInfo;
     NvU32 hostChannelCount = 0, totalVmmuCount = 0;
     NvU64 totalReservedFb, vgpuReservedFb, guestFbLength, totalAvailableFb, totalRequiredFb;
@@ -3633,7 +3692,6 @@ kvgpumgrSetSupportedPlacementIds(OBJGPU *pGpu)
     NvU64 vmmuOffsetMin, vmmuOffsetMax, vmmuSegmentMin, vmmuSegmentMax;
     Heap *pHeap = GPU_GET_HEAP(pGpu);
     VGPU_TYPE_SUPPORTED_PLACEMENT_INFO *pVgpuTypeSupportedPlacementInfo;
-    VGPU_INSTANCE_SUPPORTED_PLACEMENT_INFO *pVgpuInstanceSupportedPlacementInfo;
     KERNEL_VGPU_TYPE_PLACEMENT_INFO *pKernelVgpuTypePlacementInfo;
     VGPU_TYPE_PLACEMENT_INFO *pVgpuTypePlacementInfo;
 
@@ -3677,29 +3735,25 @@ kvgpumgrSetSupportedPlacementIds(OBJGPU *pGpu)
     if (!pPgpuInfo->heterogeneousTimesliceSizesSupported && !pPgpuInfo->homogeneousPlacementSupported)
         return rmStatus;
 
+    /* skip placement Id calculation if already set */
+    if (pPgpuInfo->isPlacementIdInfoSet)
+        return rmStatus;
+
     hostChannelCount = kfifoChidMgrGetNumChannels(pGpu, pKernelFifo, pKernelFifo->ppChidMgr[0]);
 
     pKernelVgpuTypePlacementInfo = &pPgpuInfo->kernelVgpuTypePlacementInfo;
 
     for (i = 0; i < pPgpuInfo->numVgpuTypes; i++)
     {
+        NvU32 placementRegionSize;
         pVgpuTypeInfo = pPgpuInfo->vgpuTypes[i];
         if (pVgpuTypeInfo == NULL)
             break;
 
+        placementRegionSize = vgpuMgrGetPlacementRegionSize(pGpu, &pPgpuInfo->vgpuNominalFbSize, pVgpuTypeInfo);
         pVgpuTypeSupportedPlacementInfo = &pVgpuTypeInfo->vgpuTypeSupportedPlacementInfo;
         pVgpuTypePlacementInfo = &pKernelVgpuTypePlacementInfo->vgpuTypePlacementInfo[i];
 
-
-        for (j = 0; j < MAX_VGPU_DEVICES_PER_PGPU; j++)
-        {
-            /* Set to NVA081_PLACEMENT_ID_INVALID initially */
-            pVgpuInstanceSupportedPlacementInfo = &pVgpuTypeSupportedPlacementInfo->vgpuInstanceSupportedPlacementInfo[j];
-
-            pVgpuInstanceSupportedPlacementInfo->heterogeneousSupportedPlacementId = NVA081_PLACEMENT_ID_INVALID;
-            pVgpuInstanceSupportedPlacementInfo->homogeneousSupportedPlacementId   = NVA081_PLACEMENT_ID_INVALID;
-
-        }
 
         /* Ignore MIG vGPUs if timeslice is not supported */
         if (pVgpuTypeInfo->gpuInstanceSize != 0 && !pGpu->getProperty(pGpu, PDB_PROP_GPU_MIG_TIMESLICING_SUPPORTED))
@@ -3708,19 +3762,25 @@ kvgpumgrSetSupportedPlacementIds(OBJGPU *pGpu)
             continue;
         }
 
-        pVgpuTypeSupportedPlacementInfo->heterogeneousPlacementCount = 0;
-        pVgpuTypeSupportedPlacementInfo->homogeneousPlacementCount = 0;
         pVgpuTypePlacementInfo->guestVmmuCount = 0;
 
-        pVgpuTypeSupportedPlacementInfo->placementSize = pVgpuTypeInfo->profileSize / (1024 * 1024 * 1024);
+        pVgpuTypeSupportedPlacementInfo->placementSize = _kvgpumgrGetplacementSize(pVgpuTypeInfo->profileSize, placementRegionSize);
 
         if (gpuIsSriovEnabled(pGpu))
         {
+            NvU32 channelDivisor;
+
+            if(pVgpuTypeInfo->gpuInstanceSize) // MIG vGPU
+                channelDivisor = pVgpuTypeInfo->maxInstancePerGI;
+            else
+                channelDivisor = pVgpuTypeInfo->maxInstance;
+
             if (gpuIsNonPowerOf2ChannelCountSupported(pGpu))
-                pVgpuTypeSupportedPlacementInfo->channelCount = hostChannelCount / pVgpuTypeInfo->maxInstance;
+                pVgpuTypeSupportedPlacementInfo->channelCount = (hostChannelCount * pVgpuTypeSupportedPlacementInfo->placementSize) /
+                                                             placementRegionSize;
             else
                 pVgpuTypeSupportedPlacementInfo->channelCount = nvPrevPow2_U32(hostChannelCount /
-                                                             pVgpuTypeInfo->maxInstance);
+                                                             channelDivisor);
 
             /*
              * For sriov vGPUs with GSP disabled, guest FB length is only dependent on
@@ -3782,18 +3842,33 @@ kvgpumgrSetSupportedPlacementIds(OBJGPU *pGpu)
             }
         }
 
-        if (pVgpuTypeInfo->maxInstance == 1)
+        /*
+         * Select the global full-GPU placement basis only from non-MIG 1:1
+         * profiles. MIG profiles have gpuInstanceSize != 0 and get their
+         * per-GI placement resources later.
+         */
+        if ((pVgpuTypeInfo->maxInstance == 1) &&
+            (pVgpuTypeInfo->gpuInstanceSize == 0))
         {
-            pKernelVgpuTypePlacementInfo->placementRegionSize = pVgpuTypeSupportedPlacementInfo->placementSize;
-
             if (gpuIsSriovEnabled(pGpu))
             {
                 if (pVgpuTypePlacementInfo->guestVmmuCount)
                 {
-                    totalVmmuCount = pVgpuTypePlacementInfo->guestVmmuCount;
+                    NvU32 vgpuTotalVmmuCount =
+                        pVgpuTypePlacementInfo->guestVmmuCount;
 
                     if (IS_GSP_CLIENT(pGpu))
-                        totalVmmuCount += (pVgpuTypeInfo->gspHeapSize / gpuGetVmmuSegmentSize(pGpu));
+                    {
+                        vgpuTotalVmmuCount +=
+                            pVgpuTypeInfo->gspHeapSize / gpuGetVmmuSegmentSize(pGpu);
+                    }
+
+                    if (vgpuTotalVmmuCount > totalVmmuCount)
+                    {
+                        totalVmmuCount = vgpuTotalVmmuCount;
+                        pKernelVgpuTypePlacementInfo->placementRegionSize =
+                            placementRegionSize;
+                    }
                 }
             }
         }
@@ -3805,11 +3880,11 @@ kvgpumgrSetSupportedPlacementIds(OBJGPU *pGpu)
      */
     if (gpuIsSriovEnabled(pGpu))
     {
-        pmaGetLargestFree(&pHeap->pmaObject, &pmaRegionLength,
+        pmaGetLargestFree(pHeap->pPmaObject, &pmaRegionLength,
                           &pmaBaseOffset, &largestOffset);
 
-        vmmuOffsetMin = NV_ALIGN_UP(pmaBaseOffset, gpuGetVmmuSegmentSize(pGpu));
-        vmmuOffsetMax = pmaBaseOffset + pmaRegionLength;
+        vmmuOffsetMin = NV_ALIGN_UP(pmaBaseOffset + largestOffset, gpuGetVmmuSegmentSize(pGpu));
+        vmmuOffsetMax = pmaBaseOffset + largestOffset + pmaRegionLength;
 
         totalRequiredFb = (totalVmmuCount * gpuGetVmmuSegmentSize(pGpu));
         if ((vmmuOffsetMax - vmmuOffsetMin) < totalRequiredFb)
@@ -3834,10 +3909,20 @@ kvgpumgrSetSupportedPlacementIds(OBJGPU *pGpu)
                 _kvgpumgrSetHeterogeneousResources_GB100(pGpu, pPgpuInfo, vmmuSegmentMin,
                                                          totalVmmuCount, hostChannelCount);
             else
+            {
+                for (i = 0; i < pPgpuInfo->numVgpuTypes; i++)
+                {
+                    pVgpuTypeInfo = pPgpuInfo->vgpuTypes[i];
+                    pVgpuTypeSupportedPlacementInfo = &pVgpuTypeInfo->vgpuTypeSupportedPlacementInfo;
+
+                    pVgpuTypeSupportedPlacementInfo->heterogeneousPlacementCount = 0;
+                }
+
                 _kvgpumgrSetHeterogeneousResources(pGpu, pPgpuInfo, 0,
                                                    pKernelVgpuTypePlacementInfo->placementRegionSize,
                                                    0, hostChannelCount, vmmuSegmentMin, vmmuSegmentMax,
                                                    gspHeapOffsetMin, gspHeapOffsetMax, 1, NV_TRUE);
+            }
         }
 
         if (pPgpuInfo->homogeneousPlacementSupported)
@@ -3848,6 +3933,9 @@ kvgpumgrSetSupportedPlacementIds(OBJGPU *pGpu)
                 _kvgpumgrSetHomogeneousResources(pGpu, pPgpuInfo, vmmuSegmentMin, hostChannelCount);
         }
     }
+
+    if (rmStatus == NV_OK)
+        pPgpuInfo->isPlacementIdInfoSet = NV_TRUE;
 
     return rmStatus;
 }
@@ -3907,10 +3995,18 @@ _kvgpumgrUpdateHomogeneousCreatablePlacementIds(OBJGPU *pGpu, NvU16 placementId,
     pVgpuTypeSupportedPlacementInfo = &pVgpuTypeInfo->vgpuTypeSupportedPlacementInfo;
     placementSize = pVgpuTypeSupportedPlacementInfo->placementSize;
 
-    if (osIsVgpuVfioPresent() == NV_OK)
-        vgpuCount = pPgpuInfo->numCreatedVgpu;
+    if (IS_MIG_IN_USE(pGpu))
+    {
+        NV_CHECK_OR_RETURN(LEVEL_ERROR, swizzId < KMIGMGR_MAX_GPU_SWIZZID, NV_ERR_INVALID_ARGUMENT);
+        vgpuCount = pPgpuInfo->assignedSwizzIdVgpuCount[swizzId];
+    }
     else
-        vgpuCount = pPgpuInfo->numActiveVgpu;
+    {
+        if (osIsVgpuVfioPresent() == NV_OK)
+            vgpuCount = pPgpuInfo->numCreatedVgpu;
+        else
+            vgpuCount = pPgpuInfo->numActiveVgpu;
+    }
 
     /* In Allocation path, check whether input placement ID is available to use. */
     if (isAlloc)
@@ -4041,6 +4137,12 @@ _kvgpumgrUpdateHomogeneousCreatablePlacementIds(OBJGPU *pGpu, NvU16 placementId,
                             continue;
                     }
                 }
+                else
+                {
+                    if (pVgpuTypeInfo->gpuInstanceSize)
+                        continue;
+                }
+
                 /*
                  * Accumulate the freed placement ID for vGPU instance at its respective
                  * place where creatablePlacementIds slot is invalid.
@@ -4713,11 +4815,10 @@ kvgpumgrSetGpuInstanceId(REQUEST_VGPU_INFO_NODE *pRequestVgpu, NvU32 swizzId)
     KERNEL_PHYS_GPU_INFO    *pPhysGpuInfo           = NULL;
     NvU64                    swizzIdInUseMask       = 0;
     NV_STATUS                rmStatus               = NV_OK;
-    VGPU_TYPE               *existingVgpuTypeInfo   = NULL;
     VGPU_TYPE               *vgpuTypeInfo           = NULL;
     NvU32                    partitionFlag          = PARTITIONID_INVALID;
-    REQUEST_VGPU_INFO_NODE  *pRequestVgpuTemp       = NULL;
     NvU32                    pgpuIndex;
+    NvU32                    currPlacementId;
 
     if (pRequestVgpu->swizzId == swizzId)
         return NV_OK;
@@ -4740,6 +4841,9 @@ kvgpumgrSetGpuInstanceId(REQUEST_VGPU_INFO_NODE *pRequestVgpu, NvU32 swizzId)
 
     NV_ASSERT_OK_OR_RETURN(kvgpumgrGetPartitionFlag(vgpuTypeInfo->vgpuTypeId, &partitionFlag));
 
+    // Store the placementid of the vGPU to be moved
+    currPlacementId = pRequestVgpu->placementId;
+
     swizzIdInUseMask = kmigmgrGetSwizzIdInUseMask(pGpu, pKernelMIGManager);
 
     // Determine valid swizzids not assigned to any vGPU device.
@@ -4757,43 +4861,129 @@ kvgpumgrSetGpuInstanceId(REQUEST_VGPU_INFO_NODE *pRequestVgpu, NvU32 swizzId)
 
         if (pKernelMIGGpuInstance->partitionFlag == partitionFlag)
         {
-            if (pPhysGpuInfo->assignedSwizzIdVgpuCount[swizzId] > 0)
+            NvBool bHeterogeneousModeEnabledTargetGI = NV_FALSE;
+            NvBool bHeterogeneousModeEnabledCurrentGI = NV_FALSE;
+            /*
+             * For platform that does not support mig + timeslice, do not check the existing vgpu on the target GI
+             * For platform that has mig + timeslice, assuming heterogeneous vgpu types will be supported:
+             *   - Check the target GI can support the vGPU type, then assign a new placement id for the vGPU type
+             *   - If any steps above failed, abandon the migration and restore the placement id of the vGPU
+             */
+            if (kvgpumgrIsMigTimeslicingModeEnabled(pGpu))
             {
-                for (pRequestVgpuTemp = listHead(&pKernelVgpuMgr->listRequestVgpuHead);
-                     pRequestVgpuTemp != NULL;
-                     pRequestVgpuTemp = listNext(&pKernelVgpuMgr->listRequestVgpuHead, pRequestVgpuTemp))
+                VGPU_TYPE *pVgpuTypeInfo;
+                NvBool bIdFound = NV_FALSE;
+                VGPU_TYPE_SUPPORTED_PLACEMENT_INFO *pVgpuTypeSupportedPlacementInfo = NULL;
+                VGPU_INSTANCE_PLACEMENT_INFO *pVgpuInstancePlacementInfo = NULL;
+                VGPU_TYPE_PLACEMENT_INFO *pVgpuTypePlacementInfo = NULL;
+                NvU32 placementCount = 0, i, j;
+                KERNEL_VGPU_TYPE_PLACEMENT_INFO *pKernelVgpuTypePlacementInfo;
+
+                // Check the current GI has heterogeneous mode enabled
+                NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
+                    kvgpuMgrGetHeterogeneousMode(pGpu, swizzId, &bHeterogeneousModeEnabledCurrentGI));
+                // Check the target GI has heterogeneous mode enabled
+                NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
+                    kvgpuMgrGetHeterogeneousMode(pGpu, swizzId, &bHeterogeneousModeEnabledTargetGI));
+                pKernelVgpuTypePlacementInfo =
+                    kvgpuMgrGetVgpuPlacementInfo(pGpu, pPhysGpuInfo, swizzId);
+                NV_CHECK_OR_RETURN(LEVEL_ERROR, pKernelVgpuTypePlacementInfo != NULL, NV_ERR_OBJECT_NOT_FOUND);
+                // Check if target GI can support the vgpuType
+                for (i = 0; i < pPhysGpuInfo->numVgpuTypes; i++)
                 {
-                    /* Check for an existing Vgpu on the same physical gpu and same GI  */
-                    if ((pRequestVgpuTemp->gpuPciId == pGpu->gpuId) && (pRequestVgpuTemp->swizzId == swizzId))
+                    pVgpuTypeInfo = pPhysGpuInfo->vgpuTypes[i];
+                    if (pVgpuTypeInfo == NULL)
+                        break;
+
+                    pVgpuTypeSupportedPlacementInfo = &pVgpuTypeInfo->vgpuTypeSupportedPlacementInfo;
+                    pVgpuTypePlacementInfo = &pKernelVgpuTypePlacementInfo->vgpuTypePlacementInfo[i];
+                    placementCount = bHeterogeneousModeEnabledTargetGI ?
+                                    pVgpuTypeSupportedPlacementInfo->heterogeneousPlacementCount :
+                                    pVgpuTypeSupportedPlacementInfo->homogeneousPlacementCount;
+                    if (pVgpuTypeInfo->vgpuTypeId == pRequestVgpu->vgpuTypeId)
                     {
-                        NV_ASSERT_OK_OR_RETURN(kvgpumgrGetVgpuTypeInfo(pRequestVgpuTemp->vgpuTypeId,
-                                               &existingVgpuTypeInfo));
-                        if (kvgpumgrIsHeterogeneousVgpuTypeSupported() == NV_TRUE)
+                        NV_CHECK_OR_GOTO(LEVEL_ERROR, pVgpuTypeSupportedPlacementInfo != NULL, error_exit);
+                        NV_CHECK_OR_GOTO(LEVEL_ERROR, pVgpuTypePlacementInfo != NULL, error_exit);
+                        // Check if target GI can support the placement id
+                        for (j = 0; j < placementCount; j++)
                         {
-                            if (existingVgpuTypeInfo->profileSize != vgpuTypeInfo->profileSize)
-                                goto error_exit;
-                        }
-                        else
-                        {
-                            if (existingVgpuTypeInfo->vgpuTypeId != vgpuTypeInfo->vgpuTypeId)
-                                goto error_exit;
+                            pVgpuInstancePlacementInfo = &pVgpuTypePlacementInfo->vgpuInstancePlacementInfo[j];
+                            if (pVgpuInstancePlacementInfo->creatablePlacementId != NVA081_PLACEMENT_ID_INVALID)
+                            {
+                                pRequestVgpu->placementId = pVgpuInstancePlacementInfo->creatablePlacementId;
+                                bIdFound = NV_TRUE;
+                                break;
+                            }
                         }
                     }
                 }
-            }
-
-            // Validate that same ID is not already set and then set the ID
-            if (pPhysGpuInfo->assignedSwizzIdVgpuCount[swizzId] < vgpuTypeInfo->maxInstancePerGI )
-            {
-                // Clear the assigned swizzId
-                NV_ASSERT_OK_OR_RETURN(_kvgpumgrClearAssignedSwizzIdMask(pGpu, pRequestVgpu->swizzId));
-
-                // Assign the swizzId to the vGPU device.
-                NV_ASSERT_OK_OR_RETURN(_kvgpumgrSetAssignedSwizzIdMask(pGpu, vgpuTypeInfo,
-                                        pKernelMIGGpuInstance->swizzId));
+                if (!bIdFound)
+                {
+                    NV_PRINTF(LEVEL_ERROR, "Cannot find vGPU type %d placement id in GPU instance %d",
+                        pRequestVgpu->vgpuTypeId, swizzId);
+                    goto error_exit;
+                }
             }
             else
-                goto error_exit;
+            {
+                // Validate that same ID is not already set and then set the ID
+                if (pPhysGpuInfo->assignedSwizzIdVgpuCount[swizzId] >= vgpuTypeInfo->maxInstancePerGI )
+                {
+                    goto error_exit;
+                }
+            }
+
+            // Clear the assigned swizzId of the current GI
+            NV_ASSERT_OK_OR_RETURN(_kvgpumgrClearAssignedSwizzIdMask(pGpu, pRequestVgpu->swizzId));
+            // Assign the swizzId to the vGPU device of the target GI
+            NV_ASSERT_OK_OR_RETURN(_kvgpumgrSetAssignedSwizzIdMask(pGpu, vgpuTypeInfo,
+                                    pKernelMIGGpuInstance->swizzId));
+
+            /*
+             * Now we confirmed the target GI can support the current vgpu, we can proceed to update the placement id
+             * First, update the placement ID for the target GI
+             * Then, free the placement ID for the current GI
+             */
+            if (kvgpumgrIsMigTimeslicingModeEnabled(pGpu))
+            {
+                if (bHeterogeneousModeEnabledTargetGI)
+                {
+                    // Update placement id of the target GI
+                    NV_CHECK_OK_OR_GOTO(rmStatus, LEVEL_ERROR,
+                        _kvgpumgrUpdateHeterogeneousCreatablePlacementIds(pGpu, pRequestVgpu->placementId,
+                        pRequestVgpu->vgpuTypeId, NV_TRUE,
+                        swizzId),
+                        error_exit);
+                }
+                else
+                {
+                    // Update placement id of the target GI
+                    NV_CHECK_OK_OR_GOTO(rmStatus, LEVEL_ERROR,
+                        _kvgpumgrUpdateHomogeneousCreatablePlacementIds(pGpu, pRequestVgpu->placementId,
+                        pRequestVgpu->vgpuTypeId, NV_TRUE,
+                        swizzId),
+                        error_exit);
+                }
+
+                if (bHeterogeneousModeEnabledCurrentGI)
+                {
+                    // Free the placement id for the vGPU from current GI
+                    NV_CHECK_OK_OR_GOTO(rmStatus, LEVEL_ERROR,
+                        _kvgpumgrUpdateHeterogeneousCreatablePlacementIds(pGpu, currPlacementId,
+                        pRequestVgpu->vgpuTypeId, NV_FALSE,
+                        pRequestVgpu->swizzId),
+                        error_exit);
+                }
+                else
+                {
+                    // Free placement id for the vGPU from current GI
+                    NV_CHECK_OK_OR_GOTO(rmStatus, LEVEL_ERROR,
+                        _kvgpumgrUpdateHomogeneousCreatablePlacementIds(pGpu, currPlacementId,
+                        pRequestVgpu->vgpuTypeId, NV_FALSE,
+                        pRequestVgpu->swizzId),
+                        error_exit);
+                }
+            }
         }
         else
             goto error_exit;
@@ -4805,6 +4995,8 @@ kvgpumgrSetGpuInstanceId(REQUEST_VGPU_INFO_NODE *pRequestVgpu, NvU32 swizzId)
     }
 
 error_exit:
+    // Restore placementId
+    pRequestVgpu->placementId = currPlacementId;
     return NV_ERR_INVALID_STATE;
 }
 
@@ -4920,10 +5112,13 @@ kvgpuMgrGetPlacementResource(OBJGPU *pGpu, Device *pDevice,
 NV_STATUS
 kvgpuMgrGetHeterogeneousMode(OBJGPU *pGpu, NvU32 swizzId, NvBool *bHeterogeneousModeEnabled)
 {
-    if (IS_MIG_IN_USE(pGpu) && kvgpumgrIsMigTimeslicingModeEnabled(pGpu))
+    if (IS_MIG_IN_USE(pGpu))
     {
-        NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
-            kvgpuMgrGetHeterogeneousModePerGI(pGpu, swizzId, bHeterogeneousModeEnabled));
+        if (pGpu->getProperty(pGpu, PDB_PROP_GPU_MIG_TIMESLICING_SUPPORTED) && kvgpumgrIsMigTimeslicingModeEnabled(pGpu))
+            NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
+                kvgpuMgrGetHeterogeneousModePerGI(pGpu, swizzId, bHeterogeneousModeEnabled));
+        else
+            *bHeterogeneousModeEnabled = NV_FALSE;
     }
     else
     {
@@ -5166,7 +5361,7 @@ _kvgpuMgrSetHeterogeneousResourcesPerGI(OBJGPU *pGpu, NvU32 swizzId, KERNEL_PHYS
     OBJSYS     *pSys     = SYS_GET_INSTANCE();
     KernelVgpuMgr *pKernelVgpuMgr = SYS_GET_KERNEL_VGPUMGR(pSys);
     KERNEL_VGPU_TYPE_PLACEMENT_INFO *pKernelVgpuTypePlacementInfo = NULL, *pDefaultKernelVgpuTypePlacementInfo;
-    NvU32 index, i, j, guestMaxVmmuCount, totalVmmuCount = 0, partitionFlag, numCreatable = 0;
+    NvU32 index, i, j, guestMaxVmmuCount, totalVmmuCount = 0, partitionFlag, numCreatable = 0, memDiv;
     NvU64 vmmuOffsetMin, vmmuSegmentMin, vmmuSegSize,
           maxTotalGspHeapSize, gspHeapStartOffset, gspHeapOffset,
           pmaRegionLength, pmaBaseOffset, largestOffset;
@@ -5174,6 +5369,7 @@ _kvgpuMgrSetHeterogeneousResourcesPerGI(OBJGPU *pGpu, NvU32 swizzId, KERNEL_PHYS
     VGPU_TYPE_PLACEMENT_INFO *pVgpuTypePlacementInfo, *pDefaultVgpuTypePlacementInfo;
     VGPU_TYPE_SUPPORTED_PLACEMENT_INFO *pVgpuTypeSupportedPlacementInfo;
     VGPU_INSTANCE_PLACEMENT_INFO *pVgpuInstancePlacementInfo;
+    VGPU_INSTANCE_SUPPORTED_PLACEMENT_INFO *pVgpuInstanceSupportedPlacementInfo;
     KernelMIGManager *pKernelMIGManager = GPU_GET_KERNEL_MIG_MANAGER(pGpu);
     KERNEL_MIG_GPU_INSTANCE *pKernelMIGGpuInstance;
     Heap *pMemoryPartitionHeap  = NULL;
@@ -5209,12 +5405,12 @@ _kvgpuMgrSetHeterogeneousResourcesPerGI(OBJGPU *pGpu, NvU32 swizzId, KERNEL_PHYS
     NV_CHECK_OR_RETURN(LEVEL_ERROR, (kmigmgrGetMemoryPartitionHeapFromDevice(pGpu,
                                        pKernelMIGManager, pDevice, &pMemoryPartitionHeap) == NV_OK),
                                        NV_ERR_INSUFFICIENT_PERMISSIONS);
-    pmaGetLargestFree(&pMemoryPartitionHeap->pmaObject, &pmaRegionLength, &pmaBaseOffset, &largestOffset);
-    vmmuOffsetMin = NV_ALIGN_UP(pmaBaseOffset, gpuGetVmmuSegmentSize(pGpu));
+    pmaGetLargestFree(pMemoryPartitionHeap->pPmaObject, &pmaRegionLength, &pmaBaseOffset, &largestOffset);
+    vmmuOffsetMin = NV_ALIGN_UP((pmaBaseOffset + largestOffset), gpuGetVmmuSegmentSize(pGpu));
     vmmuSegmentMin = vmmuOffsetMin / gpuGetVmmuSegmentSize(pGpu);
     vmmuSegSize = gpuGetVmmuSegmentSize(pGpu);
 
-    maxTotalGspHeapSize = _kvgpumgrGetMaxTotalGspHeapSize(pGpu, pPgpuInfo);
+    maxTotalGspHeapSize = _kvgpumgrGetMaxTotalGspHeapSize(pGpu, pPgpuInfo, pKernelMIGGpuInstance->partitionFlag);
 
     // Find GI placement info
     for (i = 0; i < MAX_GI_PARTITIONS_PER_GPU; i++)
@@ -5228,6 +5424,13 @@ _kvgpuMgrSetHeterogeneousResourcesPerGI(OBJGPU *pGpu, NvU32 swizzId, KERNEL_PHYS
         }
     }
     NV_ASSERT_OR_RETURN(pKernelVgpuTypePlacementInfo != NULL, NV_ERR_OBJECT_NOT_FOUND);
+    memDiv = _kvgpumgrGetMemDivFromPartitionFlag(
+                (DRF_VAL(2080_CTRL_GPU, _PARTITION_FLAG, _MEMORY_SIZE, pKernelMIGGpuInstance->partitionFlag)));
+    if (memDiv != 0)
+    {
+        pKernelVgpuTypePlacementInfo->placementRegionSize =
+            pPgpuInfo->kernelVgpuTypePlacementInfo.placementRegionSize /memDiv;
+    }
 
     // Set initial creatable vgpu types for this GI
     pSupportedTypeId = kvgpuMgrGetVgpuCreatableTypeIdFromSwizzId(pGpu, pPgpuInfo, swizzId);
@@ -5255,17 +5458,24 @@ _kvgpuMgrSetHeterogeneousResourcesPerGI(OBJGPU *pGpu, NvU32 swizzId, KERNEL_PHYS
         pSupportedTypeId[numCreatable++] = pVgpuTypeInfo->vgpuTypeId;
 
         // Use 1:1 profile to get the totalVmmuCount
-        if (!bFoundOne2OneProfile && pVgpuTypeInfo->maxInstancePerGI == 1)
+        if (pVgpuTypeInfo->maxInstancePerGI == 1)
         {
+            NvU32 vgpuTotalVmmuCount;
+
             /*
              * Global(Default) placement info will be aligned to the per GI placement info index
              * use its guestVmmuCount calculated from kvgpumgrSetSupportedPlacementIds, per GI placement info
              * is calcualted in the next loop
              */
             pDefaultVgpuTypePlacementInfo = &pDefaultKernelVgpuTypePlacementInfo->vgpuTypePlacementInfo[i];
-            totalVmmuCount = pDefaultVgpuTypePlacementInfo->guestVmmuCount
-                           + pVgpuTypeInfo->gspHeapSize / gpuGetVmmuSegmentSize(pGpu);
-            bFoundOne2OneProfile = NV_TRUE;
+            vgpuTotalVmmuCount = pDefaultVgpuTypePlacementInfo->guestVmmuCount
+                               + pVgpuTypeInfo->gspHeapSize / gpuGetVmmuSegmentSize(pGpu);
+
+            if (!bFoundOne2OneProfile || (vgpuTotalVmmuCount > totalVmmuCount))
+            {
+                totalVmmuCount = vgpuTotalVmmuCount;
+                bFoundOne2OneProfile = NV_TRUE;
+            }
         }
     }
     NV_ASSERT_OR_RETURN(bFoundOne2OneProfile, NV_ERR_INVALID_ARGUMENT);
@@ -5276,6 +5486,7 @@ _kvgpuMgrSetHeterogeneousResourcesPerGI(OBJGPU *pGpu, NvU32 swizzId, KERNEL_PHYS
     // Iterate vgpu types belongs to current GI, then calculate placement resources
     for (i = 0; i < pPgpuInfo->numVgpuTypes; i++)
     {
+        NvU32 placementRegionSize;
         pVgpuTypeInfo = pPgpuInfo->vgpuTypes[i];
         if (pVgpuTypeInfo == NULL)
             break;
@@ -5297,9 +5508,14 @@ _kvgpuMgrSetHeterogeneousResourcesPerGI(OBJGPU *pGpu, NvU32 swizzId, KERNEL_PHYS
         // Copy from Global(default) placement info calculated in kvgpumgrSetSupportedPlacementIds
         pVgpuTypePlacementInfo->guestVmmuCount = pDefaultVgpuTypePlacementInfo->guestVmmuCount;
 
+        placementRegionSize = vgpuMgrGetPlacementRegionSize(pGpu, &pPgpuInfo->vgpuNominalFbSize, pVgpuTypeInfo);
+
         for (j = 0; j < pVgpuTypeSupportedPlacementInfo->heterogeneousPlacementCount; j++)
         {
             pVgpuInstancePlacementInfo = &pVgpuTypePlacementInfo->vgpuInstancePlacementInfo[j];
+            pVgpuInstanceSupportedPlacementInfo =
+                &pVgpuTypeSupportedPlacementInfo->vgpuInstanceSupportedPlacementInfo[j];
+
             if (pVgpuTypeInfo->maxInstancePerGI == 1)
             {
                 pVgpuInstancePlacementInfo->heterogeneousSupportedVmmuOffset = vmmuSegmentMin;
@@ -5308,9 +5524,11 @@ _kvgpuMgrSetHeterogeneousResourcesPerGI(OBJGPU *pGpu, NvU32 swizzId, KERNEL_PHYS
             }
             else
             {
+                NvU32 placementId = pVgpuInstanceSupportedPlacementInfo->heterogeneousSupportedPlacementId;
+
                 pVgpuInstancePlacementInfo->heterogeneousSupportedVmmuOffset =
-                            vmmuSegmentMin + ((guestMaxVmmuCount * j) / pVgpuTypeInfo->maxInstancePerGI);
-                gspHeapOffset = (maxTotalGspHeapSize * j) / pVgpuTypeInfo->maxInstancePerGI;
+                            vmmuSegmentMin + ((guestMaxVmmuCount * placementId) / placementRegionSize);
+                gspHeapOffset = (maxTotalGspHeapSize * placementId) / placementRegionSize;
                 pVgpuInstancePlacementInfo->heterogeneousGspHeapOffset =
                             gspHeapStartOffset + NV_ALIGN_DOWN(gspHeapOffset, RM_PAGE_SIZE_HUGE);
             }

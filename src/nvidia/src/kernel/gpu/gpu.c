@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -35,6 +35,7 @@
 #include "gpu/gsp/gsp_trace_rats_macro.h"
 #include "gpu/eng_desc.h"
 #include "nv_ref.h"
+#include "nvVer.h"
 #include "os/os.h"
 #include "nvrm_registry.h"
 #include "gpu_mgr/gpu_mgr.h"
@@ -45,11 +46,21 @@
 #include "diagnostics/journal.h"
 #include "rmapi/rs_utils.h"
 #include "rmapi/rmapi_utils.h"
+#include "cper/gpu_cper.h"
+#include "diagnostics/op_event_log.h"
+#include "events/gpu/gpu_events.h"
+#include "nvoc/event.h"
 #include "platform/sli/sli.h"
 #include "core/hal_mgr.h"
 #include "vgpu/rpc.h"
 #include "jt.h"
 #include "kernel/gpu/nvbitmask.h"
+#include "gmcapi/gmcapi_base.h"
+#include "core/gmcapi_impl.h"
+#include "nvdm_format.h"
+
+#include "compute/fabric.h"
+
 #include "kernel/gpu/nvlink/kernel_nvlink.h"
 
 #include "nvmisc.h"
@@ -69,16 +80,25 @@
 #include "gpu/video/kernel_video_engine.h"
 #include "platform/platform.h"
 #include "platform/chipset/chipset.h"
+#include "kernel/gpu/gr/kernel_graphics.h"
+#include "kernel/gpu/gr/kernel_graphics_manager.h"
+#include "kernel/gpu/gr/kernel_watchdog.h"
 #include "kernel/gpu/host_eng/host_eng.h"
 #include "gpu/bif/kernel_bif.h"
 #include "gpu/ce/kernel_ce.h"
+#include "kernel/gpu/mem_mgr/mem_mgr.h"
+#include "kernel/gpu/mig_mgr/kernel_mig_manager.h"
 #include "gpu/conf_compute/conf_compute.h"
 #include "gpu/fifo/kernel_fifo.h"
 #include "kernel/gpu/intr/intr.h"
+#include "gpu/tdisp/tdisp_mgr.h"
 
 #include "diagnostics/gpu_acct.h"
 
 #include "nvop.h"
+
+#include "class/cla083.h" // NVA083_GRID_DISPLAYLESS
+#include "griddisplayless/objgriddisplayless.h"
 
 #include "nvdevid.h" // for NV_PCI_DEVID_DEVICE
 
@@ -96,10 +116,14 @@ static NV_STATUS gpuDetermineVirtualMode(OBJGPU *);
 
 #if RMCFG_FEATURE_GSPRM_BULLSEYE || defined(GSPRM_BULLSEYE_ENABLE)
 #include "nv_sriov_defines.h"
-#include "diagnostics/code_coverage_mgr.h"
+#include "diagnostics/instrumentation_manager.h"
 #endif
 
+#include "kernel/gpu/mig_mgr/kernel_mig_manager.h"
+
 #include "g_odb.h"
+
+#include "kernel/gpu/oob/kernel_oob.h"
 
 #define  RMTRACE_ENGINE_PROFILE_EVENT(EventName, EngineId, ReadCount, WriteCount)           \
 {                                                                                           \
@@ -145,6 +169,10 @@ typedef struct
     NvBool  bStarted;
 } ENGLIST_ITER, *PENGLIST_ITER;
 
+typedef struct _GPU_REFRESH_RECOVERY_ACTION_PARAMS {
+    NvBool bSquashXid;
+} GPU_REFRESH_RECOVERY_ACTION_PARAMS;
+
 static ENGLIST_ITER gpuGetEngineOrderListIter(OBJGPU *pGpu, NvU32 flags);
 static NvBool gpuGetNextInEngineOrderList(OBJGPU *pGpu, ENGLIST_ITER *pIt, ENGDESCRIPTOR *pEngDesc);
 
@@ -155,6 +183,33 @@ static inline void _setPlatformNoHostbridgeDetect(NvBool bValue)
 }
 
 static NV_STATUS       _gpuChildNvocClassInfoGet(OBJGPU *pGpu, NVOC_CLASS_ID classId, const NVOC_CLASS_INFO **ppClassInfo);
+
+static void _gpuStatePreLoadEngineFailureStore(
+    OBJGPU *pGpu, NV_STATUS status, const OBJENGSTATE *pEngstate, NvU64 startTimens, const ENGDESCRIPTOR *pEngDescriptorList, NvU32 curEngDescIdx);
+static void _gpuStatePreLoadUnknownFailureStore(
+    OBJGPU *pGpu, NV_STATUS status);
+static void _gpuStateLoadEngineFailureStore(
+    OBJGPU *pGpu, NV_STATUS status, const OBJENGSTATE *pEngstate, NvU64 startTimens, const ENGDESCRIPTOR *pEngDescriptorList, NvU32 curEngDescIdx);
+static void _gpuStateLoadUnknownFailureStore(
+    OBJGPU *pGpu, NV_STATUS status);
+static void _gpuStatePostLoadEngineFailureStore(
+    OBJGPU *pGpu, NV_STATUS status, const OBJENGSTATE *pEngstate, NvU64 startTimens, const ENGDESCRIPTOR *pEngDescriptorList, NvU32 curEngDescIdx);
+static void _gpuStatePostLoadUnknownFailureStore(
+    OBJGPU *pGpu, NV_STATUS status);
+static void _gpuStatePreUnloadEngineFailureStore(
+    OBJGPU *pGpu, NV_STATUS status, const OBJENGSTATE *pEngstate, NvU64 startTimens, const ENGDESCRIPTOR *pEngDescriptorList, NvU32 curEngDescIdx);
+static void _gpuStatePreUnloadUnknownFailureStore(
+    OBJGPU *pGpu, NV_STATUS status);
+static void _gpuStateUnloadEngineFailureStore(
+    OBJGPU *pGpu, NV_STATUS status, const OBJENGSTATE *pEngstate, NvU64 startTimens, const ENGDESCRIPTOR *pEngDescriptorList, NvU32 curEngDescIdx);
+static void _gpuStateUnloadUnknownFailureStore(
+    OBJGPU *pGpu, NV_STATUS status);
+static void _gpuStatePostUnloadEngineFailureStore(
+    OBJGPU *pGpu, NV_STATUS status, const OBJENGSTATE *pEngstate, NvU64 startTimens, const ENGDESCRIPTOR *pEngDescriptorList, NvU32 curEngDescIdx);
+static void _gpuStatePostUnloadUnknownFailureStore(
+    OBJGPU *pGpu, NV_STATUS status);
+static void _gpuEngineTransitionFailureStore(
+    OBJGPU *pGpu, NVPOWERSTATE_FAILURE_ENGINE_TRANSITION *pTransition, ENGSTATE_STATE engstateState, const OBJENGSTATE *pEngstate, NvU64 startTimens, const ENGDESCRIPTOR *pEngDescriptorList, NvU32 curEngDescIdx);
 
 void
 _gpuDetectNvswitchSupport
@@ -180,7 +235,8 @@ _gpuDetectNvswitchSupport
                                     NV2080_CTRL_PMGR_MODULE_INFO_NVSWITCH_SUPPORTED :
                                     NV2080_CTRL_PMGR_MODULE_INFO_NVSWITCH_NOT_SUPPORTED;
     }
-    else
+    else if (GPU_GET_NVLINK(pGpu) != NULL ||
+             GPU_GET_KERNEL_NVLINK(pGpu) != NULL)
     {
         NvU32 status = NV_OK;
         RM_API *pRmApi = GPU_GET_PHYSICAL_RMAPI(pGpu);
@@ -278,6 +334,10 @@ void gpuChangeComputeModeRefCount_IMPL(OBJGPU *pGpu, NvU32 command)
                           pGpu->gpuId);
 
                 timeoutInitializeGpuDefault(&pGpu->timeoutData, pGpu);
+                if (IS_GSP_CLIENT(pGpu))
+                {
+                    kgspHeartbeatUpdateTimeouts(pGpu, GPU_GET_KERNEL_GSP(pGpu));
+                }
             }
             break;
 
@@ -296,6 +356,10 @@ void gpuChangeComputeModeRefCount_IMPL(OBJGPU *pGpu, NvU32 command)
                           pGpu->gpuId);
 
                 timeoutInitializeGpuDefault(&pGpu->timeoutData, pGpu);
+                if (IS_GSP_CLIENT(pGpu))
+                {
+                    kgspHeartbeatUpdateTimeouts(pGpu, GPU_GET_KERNEL_GSP(pGpu));
+                }
             }
             break;
 
@@ -304,6 +368,45 @@ void gpuChangeComputeModeRefCount_IMPL(OBJGPU *pGpu, NvU32 command)
             NV_ASSERT(0);
             break;
     }
+}
+
+/*
+ * @brief Construct all objects' apertures. Constructing them here helps
+ *        solve any ordering dependencies in engstate functions
+ *        This is after GSP-RM initialization so that we can get information
+ *        from device info for apertures
+ */
+static NV_STATUS
+_gpuConstructApertures
+(
+    OBJGPU *pGpu
+)
+{
+    ENGDESCRIPTOR *pEngDescriptorList = gpuGetInitEngineDescriptors(pGpu);
+    NvU32          numEngDescriptors  = gpuGetNumEngDescriptors(pGpu);
+    NvU32          curEngDescIdx;
+    NV_STATUS      rmStatus;
+
+    // Order is determined by gpuGetChildrenOrder_HAL pulling gpuChildOrderList array
+    for (curEngDescIdx = 0; curEngDescIdx < numEngDescriptors; curEngDescIdx++)
+    {
+        ENGSTATE_TRANSITION_DATA         engTransitionData;
+        ENGDESCRIPTOR curEngDescriptor = pEngDescriptorList[curEngDescIdx];
+        OBJENGSTATE  *pEngstate        = gpuGetEngstate(pGpu, curEngDescriptor);
+
+        if (pEngstate == NULL)
+        {
+            continue;
+        }
+
+        engstateLogStateTransitionPre(pEngstate, ENGSTATE_STATE_CONSTRUCT_APERTURES, &engTransitionData);
+        rmStatus = engstateConstructApertures(pGpu, pEngstate);
+        engstateLogStateTransitionPost(pEngstate, ENGSTATE_STATE_CONSTRUCT_APERTURES, &engTransitionData);
+
+        NV_ASSERT_OK_OR_RETURN(rmStatus);
+    }
+
+    return NV_OK;
 }
 
 //
@@ -353,6 +456,7 @@ gpuPostConstruct_IMPL
     pGpu->simMode = NV_SIM_MODE_INVALID;
 
     gpuInitChipInfo(pGpu);
+    pGpu->setProperty(pGpu, PDB_PROP_GPU_IS_SOC_SDM, gpuIsSocSdmEnabled_HAL(pGpu));
 
     //
     // gpuInitRegistryOverrides() must be called before the child engines
@@ -407,11 +511,14 @@ gpuPostConstruct_IMPL
 
     gpuBuildClassDB(pGpu);
 
-    // The first time the emulation setting is checked is in timeoutInitializeGpuDefault.
     pGpu->computeModeRefCount = 0;
-    pGpu->hComputeModeReservation = NV01_NULL_OBJECT;
+    pGpu->computeModeState.hComputeModeReservation = NV01_NULL_OBJECT;
 
+    //
     // Setting default timeout values
+    //
+    // This function depends on PDB_PROP_GPU_EMULATION.
+    //
     timeoutInitializeGpuDefault(&pGpu->timeoutData, pGpu);
 
     // Set 2 stage error recovery if Vista or Unix or GSP-RM.
@@ -459,6 +566,12 @@ gpuPostConstruct_IMPL
     if (rmStatus != NV_OK)
         return rmStatus;
 
+    // ICU is only supported on FSP-enabled platforms.
+    if (GPU_GET_KERNEL_FSP(pGpu) == NULL)
+    {
+        pGpu->setProperty(pGpu, PDB_PROP_GPU_ICU_COMPONENT_SUPPORTED, NV_FALSE);
+    }
+
     // create remaining gpu offspring
     rmStatus = gpuCreateChildObjects(pGpu, /* bConstructEarly */ NV_FALSE);
     if (rmStatus != NV_OK)
@@ -488,6 +601,12 @@ gpuPostConstruct_IMPL
         // for the SIM escapes.
         //
         gpuDetermineSelfHostedMode_HAL(pGpu);
+    }
+
+    if (!IS_GSP_CLIENT(pGpu))
+    {
+        // Physical apertures may still be used in devinit stages
+        NV_ASSERT_OK_OR_RETURN(_gpuConstructApertures(pGpu));
     }
 
     if (
@@ -548,11 +667,11 @@ gpuPostConstruct_IMPL
     if (IS_GSP_CLIENT(pGpu))
     {
         OBJSYS *pSys = SYS_GET_INSTANCE();
-        codecovmgrRegisterCoverageBuffer(pSys->pCodeCovMgr, GFID_TASK_RM,
+        instrumentationmanagerRegisterBuffer(pSys->pInstrumentationManager, GFID_TASK_RM,
                                          pGpu->gpuInstance, BULLSEYE_TASK_RM_COVERAGE_SIZE);
         for (NvU32 gfid = 1; gfid <= MAX_PARTITIONS_WITH_GFID; gfid++)
         {
-            codecovmgrRegisterCoverageBuffer(pSys->pCodeCovMgr, gfid,
+            instrumentationmanagerRegisterBuffer(pSys->pInstrumentationManager, gfid,
                                              pGpu->gpuInstance, BULLSEYE_TASK_VGPU_COVERAGE_SIZE);
         }
     }
@@ -560,7 +679,7 @@ gpuPostConstruct_IMPL
 
     // Initialize the GPU recovery action, if the OS is already in a bad state.
     pGpu->currentRecoveryAction = GPU_RECOVERY_ACTION_UNKNOWN;
-    gpuRefreshRecoveryAction_KERNEL(pGpu, NV_TRUE);
+    gpuRefreshRecoveryAction_HAL(pGpu, NV_TRUE);
 
     return NV_OK;
 }
@@ -570,13 +689,18 @@ NV_STATUS gpuConstruct_IMPL
     OBJGPU *pGpu,
     NvU32   gpuInstance,
     NvU32   gpuId,
-    NvUuid *pGpuUuid
+    NvUuid *pGpuUuid,
+    /* const */ GpuArch *pGpuArch // TODO: make `const` after bug 4292180 is fixed
 )
 {
+    NV_STATUS status;
 
+    pGpu->pGpuArch = pGpuArch;
     pGpu->gpuInstance = gpuInstance;
     pGpu->gpuId = pGpu->boardId = gpuId; // boardId may be updated later
     pGpu->gspRmInitialized = NV_FALSE;
+    pGpu->pEventBus = NULL;
+    pGpu->bEventBusFlushWorkItemPending = NV_FALSE;
 
     if (pGpuUuid != NULL)
     {
@@ -597,7 +721,7 @@ NV_STATUS gpuConstruct_IMPL
     multimapInit(&pGpu->videoEventBufferBindingsUid, portMemAllocatorGetGlobalNonPaged());
 
 #if KERNEL_GSP_TRACING_RATS_ENABLED
-    multimapInit(&pGpu->gspTraceEventBufferBindingsUid, portMemAllocatorGetGlobalNonPaged());
+    multimapInit(&pGpu->ratsEventBufferBindingsUid, portMemAllocatorGetGlobalNonPaged());
 #endif
 
     // Initialize the i2c port via which external devices will be connected.
@@ -611,9 +735,28 @@ NV_STATUS gpuConstruct_IMPL
     }
 
     pGpu->pDpcThreadState = portMemAllocNonPaged(sizeof(THREAD_STATE_NODE));
-    NV_ASSERT_OR_RETURN(pGpu->pDpcThreadState != NULL, NV_ERR_NO_MEMORY);
+    NV_ASSERT_TRUE_OR_GOTO(status, pGpu->pDpcThreadState != NULL, NV_ERR_NO_MEMORY, cleanup_osinfo);
 
-    return gpuConstructPhysical(pGpu);
+    // initialize spinlock for subdevice backreferences array protection
+    pGpu->pSubdeviceBackReferencesLock = portSyncSpinlockCreate(portMemAllocatorGetGlobalNonPaged());
+    NV_ASSERT_TRUE_OR_GOTO(status, pGpu->pSubdeviceBackReferencesLock != NULL,
+        NV_ERR_NO_MEMORY, cleanup_osinfo);
+
+    NV_ASSERT_OK_OR_GOTO(status, gpuEventBusConstruct(pGpu), cleanup_spinlock);
+    NV_ASSERT_OK_OR_GOTO(status, gpuConstructPhysical(pGpu), cleanup_event_bus);
+
+    return NV_OK;
+
+cleanup_event_bus:
+    gpuEventBusDestruct(pGpu);
+cleanup_spinlock:
+    portSyncSpinlockDestroy(pGpu->pSubdeviceBackReferencesLock);
+    pGpu->pSubdeviceBackReferencesLock = NULL;
+cleanup_osinfo:
+    portMemFree(pGpu->pDpcThreadState);
+    pGpu->pDpcThreadState = NULL;
+    osDestroyOSHwInfo(pGpu);
+    return status;
 }
 
 // NVOC-TODO : delete this after all Rmconfig modules migrated to NVOC
@@ -648,6 +791,23 @@ gpuBindHalLegacy_IMPL
     return status;
 }
 
+/*!
+ * @brief The PCI bus family means it has the concept of bus/dev/func
+ *        and compatible PCI config space.
+ */
+NvBool
+gpuIsPciBusFamily_IMPL
+(
+    OBJGPU *pGpu
+)
+{
+    NvU32 busType = gpuGetBusIntfType_HAL(pGpu);
+
+    return ((busType == NV2080_CTRL_BUS_INFO_TYPE_PCI) ||
+            (busType == NV2080_CTRL_BUS_INFO_TYPE_PCI_EXPRESS) ||
+            (busType == NV2080_CTRL_BUS_INFO_TYPE_FPCI));
+}
+
 static void
 _gpuInitPciHandle
 (
@@ -680,7 +840,7 @@ static NV_STATUS _gpuRmApiControl
     OBJGPU *pGpu = (OBJGPU*)pRmApi->pPrivateContext;
 
     // This API is only used to route locally on monolithic or UCODE
-    NV_ASSERT_OR_RETURN(!IS_GSP_CLIENT(pGpu), NV_ERR_INVALID_STATE);
+    NV_ASSERT_OR_RETURN(!IS_FW_CLIENT(pGpu), NV_ERR_INVALID_STATE);
 
     //
     // The physical API can be used on any controls and any handles and it is
@@ -807,84 +967,32 @@ _gpuInitPhysicalRmApi
     pGpu->physicalRmApi.Free                         = _gpuRmApiFree;
 }
 
-static NV_STATUS
-_gpuInitChipInfo
-(
-    OBJGPU *pGpu
-)
-{
-    RM_API *pRmApi = GPU_GET_PHYSICAL_RMAPI(pGpu);
-    const NvU32 paramSize = sizeof(NV2080_CTRL_INTERNAL_GPU_GET_CHIP_INFO_PARAMS);
-    NV_STATUS status;
-
-    pGpu->pChipInfo = portMemAllocNonPaged(paramSize);
-    NV_ASSERT_OR_RETURN(pGpu->pChipInfo != NULL, NV_ERR_NO_MEMORY);
-
-    portMemSet(pGpu->pChipInfo, 0, paramSize);
-
-    NV_ASSERT_OK_OR_GOTO(status, pRmApi->Control(pRmApi, pGpu->hInternalClient, pGpu->hInternalSubdevice,
-                                                 NV2080_CTRL_CMD_INTERNAL_GPU_GET_CHIP_INFO,
-                                                 pGpu->pChipInfo, paramSize), done);
-
-    pGpu->chipInfo.subRevision  = pGpu->pChipInfo->chipSubRev;
-    pGpu->idInfo.PCIDeviceID    = pGpu->pChipInfo->pciDeviceId;
-    pGpu->idInfo.PCISubDeviceID = pGpu->pChipInfo->pciSubDeviceId;
-    pGpu->idInfo.PCIRevisionID  = pGpu->pChipInfo->pciRevisionId;
-
-done:
-    if (status != NV_OK)
-    {
-        portMemFree(pGpu->pChipInfo);
-        pGpu->pChipInfo = NULL;
-    }
-
-    return status;
-}
-
-static NV_STATUS
+static void
 gpuInitVmmuInfo
 (
     OBJGPU *pGpu
 )
 {
-    pGpu->vmmuSegmentSize = 0;
-
-    if (!IS_VIRTUAL(pGpu))
-    {
-        NV_STATUS  status;
-        RM_API    *pRmApi = GPU_GET_PHYSICAL_RMAPI(pGpu);
-        NV2080_CTRL_GPU_GET_VMMU_SEGMENT_SIZE_PARAMS params;
-
-        status = pRmApi->Control(pRmApi, pGpu->hInternalClient, pGpu->hInternalSubdevice,
-                                 NV2080_CTRL_CMD_GPU_GET_VMMU_SEGMENT_SIZE,
-                                 &params, sizeof(params));
-
-        if (status == NV_ERR_NOT_SUPPORTED)
-        {
-            // Leave segment size initialized to zero to signal no VMMU present on physical
-            return NV_OK;
-        }
-        else if (status != NV_OK)
-        {
-            return status;
-        }
-
-        pGpu->vmmuSegmentSize = params.vmmuSegmentSize;
-    }
-
-    else if (IS_VIRTUAL_WITH_SRIOV(pGpu))
+    //
+    // For GSP client, pGpu->vmmuSegmentSize was already populated by _kgspStaticInfoKeyHandler
+    // Otherwise, the field is already zeroed.
+    //
+    if (IS_VIRTUAL_WITH_SRIOV(pGpu))
     {
         VGPU_STATIC_INFO *pVSI = GPU_GET_STATIC_INFO(pGpu);
-
-        pGpu->vmmuSegmentSize =  pVSI->vgpuStaticProperties.vmmuSegmentSize;
+        pGpu->vmmuSegmentSize = pVSI->vgpuStaticProperties.vmmuSegmentSize;
     }
-
-    return NV_OK;
 }
 
 static NvU32 gpuGetDceClientInternalClientHandle(OBJGPU *pGpu)
 {
     NvU32 hClient = RS_CLIENT_INTERNAL_HANDLE_BASE;
+    if (IS_DCE_CLIENT(pGpu))
+    {
+        NV_ASSERT_OR_GOTO(GPU_GET_DCECLIENTRM(pGpu) != NULL, exit);
+        hClient = GPU_GET_DCECLIENTRM(pGpu)->hInternalClient;
+    }
+exit:
     return hClient;
 }
 static NV_STATUS _gpuAllocateInternalObjects
@@ -897,29 +1005,18 @@ static NV_STATUS _gpuAllocateInternalObjects
 
     if (IS_GSP_CLIENT(pGpu))
     {
-        if (IS_DCE_CLIENT(pGpu))
-        {
-            pGpu->hInternalClient = gpuGetDceClientInternalClientHandle(pGpu);
-            pGpu->hInternalDevice = NV_GPU_INTERNAL_DEVICE_HANDLE;
-            pGpu->hInternalSubdevice = NV_GPU_INTERNAL_SUBDEVICE_HANDLE;
-        }
-        else
-        {
-            GspStaticConfigInfo *pGSCI = GPU_GET_GSP_STATIC_INFO(pGpu);
-            NV_ASSERT_OR_RETURN(pGSCI != NULL, NV_ERR_INVALID_STATE);
+        GspStaticConfigInfo *pGSCI = GPU_GET_GSP_STATIC_INFO(pGpu);
+        NV_ASSERT_OR_RETURN(pGSCI != NULL, NV_ERR_INVALID_STATE);
 
-            pGpu->hInternalClient = pGSCI->hInternalClient;
-            pGpu->hInternalDevice = pGSCI->hInternalDevice;
-            pGpu->hInternalSubdevice = pGSCI->hInternalSubdevice;
-        }
-
-        rmapiControlCacheSetGpuAttrForObject(pGpu->hInternalClient,
-                                             pGpu->hInternalSubdevice,
-                                             pGpu);
-
-        rmapiControlCacheSetGpuAttrForObject(pGpu->hInternalClient,
-                                             pGpu->hInternalDevice,
-                                             pGpu);
+        pGpu->hInternalClient = pGSCI->hInternalClient;
+        pGpu->hInternalDevice = pGSCI->hInternalDevice;
+        pGpu->hInternalSubdevice = pGSCI->hInternalSubdevice;
+    }
+    else if (IS_DCE_CLIENT(pGpu))
+    {
+        pGpu->hInternalClient = gpuGetDceClientInternalClientHandle(pGpu);
+        pGpu->hInternalDevice = NV_GPU_INTERNAL_DEVICE_HANDLE;
+        pGpu->hInternalSubdevice = NV_GPU_INTERNAL_SUBDEVICE_HANDLE;
     }
     else
     {
@@ -934,6 +1031,17 @@ static NV_STATUS _gpuAllocateInternalObjects
     }
 
     NV_PRINTF(LEVEL_INFO, "GPU-%d allocated hInternalClient=0x%08x\n", pGpu->gpuInstance, pGpu->hInternalClient);
+
+    if (IS_FW_CLIENT(pGpu))
+    {
+        rmapiControlCacheSetGpuAttrForObject(pGpu->hInternalClient,
+                                             pGpu->hInternalSubdevice,
+                                             pGpu);
+
+        rmapiControlCacheSetGpuAttrForObject(pGpu->hInternalClient,
+                                             pGpu->hInternalDevice,
+                                             pGpu);
+    }
 
     //
     // Allocate the internal client for lock stress testing if lock stress testing is
@@ -980,7 +1088,7 @@ static void _gpuFreeInternalObjects
             pGpu->hInternalLockStressClient);
     }
 
-    if (IS_GSP_CLIENT(pGpu))
+    if (IS_FW_CLIENT(pGpu))
     {
         rmapiControlCacheFreeObjectEntry(pGpu->hInternalClient, pGpu->hInternalSubdevice);
         rmapiControlCacheFreeObjectEntry(pGpu->hInternalClient, pGpu->hInternalDevice);
@@ -1001,7 +1109,6 @@ _gpuCreateEngineOrderList
 )
 {
     NvU32                  i;
-    NvU32                  numClassDesc;
     NvU32                  numLists;
     NV_STATUS              status = NV_OK;
     GpuEngineOrder        *pEngineOrder = &pGpu->engineOrder;
@@ -1091,8 +1198,51 @@ _gpuCreateEngineOrderList
         }
     }
 
-    pEngineOrder->pClassDescriptors = gpuGetClassDescriptorList_HAL(pGpu, &numClassDesc);
-    pEngineOrder->numClassDescriptors = numClassDesc;
+    NvU32 numGenericClassDesc = 0, numEngClassDescHal = 0, numNoEngClassDescHal = 0;
+
+    const NvU32 *pGenericClassDescs = NULL;
+    const NvU32 *pNoEngClassDescsHal = NULL;
+    const CLASSDESCRIPTOR *pEngClassDescsHal = gpuGetEngClassDescriptorList_HAL(pGpu, &numEngClassDescHal);
+
+    if (!RMCFG_FEATURE_PLATFORM_MODS)
+    {
+        pGenericClassDescs = gpuGetGenericClassList(pGpu, &numGenericClassDesc);
+        pNoEngClassDescsHal = gpuGetNoEngClassList_HAL(pGpu, &numNoEngClassDescHal);
+    }
+
+    NvU32 numClassDescTotal = numGenericClassDesc + numNoEngClassDescHal + numEngClassDescHal;
+
+    pEngineOrder->pClassDescriptors = portMemAllocNonPaged(sizeof(CLASSDESCRIPTOR) * numClassDescTotal);
+    if (pEngineOrder->pClassDescriptors == NULL)
+    {
+        status = NV_ERR_NO_MEMORY;
+        goto done;
+    }
+
+    NvU32 tgtIdx = 0;
+
+    if (!RMCFG_FEATURE_PLATFORM_MODS)
+    {
+        for (NvU32 srcIdx = 0; srcIdx < numGenericClassDesc; srcIdx++)
+        {
+            pEngineOrder->pClassDescriptors[tgtIdx++] = (CLASSDESCRIPTOR){pGenericClassDescs[srcIdx], ENG_GPU};
+        }
+
+        for (NvU32 srcIdx = 0; srcIdx < numNoEngClassDescHal; srcIdx++)
+        {
+            pEngineOrder->pClassDescriptors[tgtIdx++] = (CLASSDESCRIPTOR){pNoEngClassDescsHal[srcIdx], ENG_GPU};
+        }
+    }
+
+    if (numEngClassDescHal > 0)
+    {
+        portMemCopy(&pEngineOrder->pClassDescriptors[tgtIdx],
+                    sizeof(CLASSDESCRIPTOR) * numEngClassDescHal,
+                    pEngClassDescsHal,
+                    sizeof(CLASSDESCRIPTOR) * numEngClassDescHal);
+    }
+
+    pEngineOrder->numClassDescriptors = numClassDescTotal;
 
     return NV_OK;
 
@@ -1127,6 +1277,7 @@ _gpuFreeEngineOrderList
     portMemFree(pEngineOrder->pEngineDestroyDescriptors);
     portMemFree(pEngineOrder->pEngineLoadDescriptors);
     portMemFree(pEngineOrder->pEngineUnloadDescriptors);
+    portMemFree(pEngineOrder->pClassDescriptors);
 
     pEngineOrder->pEngineInitDescriptors    = NULL;
     pEngineOrder->pEngineDestroyDescriptors = NULL;
@@ -1428,20 +1579,16 @@ gpuDestruct_IMPL
         }
     }
 
-    //
-    // If device instance is unassigned, we haven't initialized far enough to
-    // do any accounting with it
-    //
-    if (gpuGetDeviceInstance(pGpu) != NV_MAX_DEVICES)
-    {
-        rmapiReportLeakedDevices(gpuGetGpuMask(pGpu));
-    }
+    // Report any internal objects that were not destroyed during gpuStateUnload and gpuStateDestroy.
+    rmapiReportInternalLeakedDevices(gpuGetGpuMask(pGpu));
 
     if (
         IS_VIRTUAL(pGpu))
     {
         vgpuDestructObject(pGpu);
     }
+
+    gpuEventBusEnterBlockingMode(pGpu);
 
     // Free children in reverse order from construction
     for (i = (NvS32)gpuGetNumChildren(pGpu) - 1; i >= 0; i--)
@@ -1454,19 +1601,13 @@ gpuDestruct_IMPL
         }
     }
 
+    gpuEventBusDestruct(pGpu);
+
     _gpuFreeEngineOrderList(pGpu);
-
-    portMemFree(pGpu->pUserRegisterAccessMap);
-    pGpu->pUserRegisterAccessMap = NULL;
-
-    portMemFree(pGpu->pUnrestrictedRegisterAccessMap);
-    pGpu->pUnrestrictedRegisterAccessMap = NULL;
 
     portMemFree(pGpu->pDeviceInfoTable);
     pGpu->pDeviceInfoTable = NULL;
     pGpu->numDeviceInfoEntries = 0;
-
-    pGpu->userRegisterAccessMapSize = 0;
 
     gpuDestroyEngineTable(pGpu);
     gpuDestroyClassDB(pGpu);
@@ -1501,11 +1642,13 @@ gpuDestruct_IMPL
     pGpu->pSubdeviceBackReferences = NULL;
     pGpu->numSubdeviceBackReferences = 0;
     pGpu->maxSubdeviceBackReferences = 0;
+    portSyncSpinlockDestroy(pGpu->pSubdeviceBackReferencesLock);
+    pGpu->pSubdeviceBackReferencesLock = NULL;
 
     multimapDestroy(&pGpu->videoEventBufferBindingsUid);
 
 #if KERNEL_GSP_TRACING_RATS_ENABLED
-    multimapDestroy(&pGpu->gspTraceEventBufferBindingsUid);
+    multimapDestroy(&pGpu->ratsEventBufferBindingsUid);
 #endif
 
     portMemFree(pGpu->pDpcThreadState);
@@ -1541,29 +1684,33 @@ gpuCreateChildObjects
 {
     NV_STATUS status;
 
-#define GPU_CHILD_SINGLE_INST(className, accessorName, numInstances, bEarly, gpuField)  \
-    if (bEarly == bConstructEarly)                                                      \
-    {                                                                                   \
-        status = gpuCreateObject(pGpu, classId(className), 0,                           \
-                                 (Dynamic**)&pGpu->children.named.gpuField);            \
-        if (status != NV_OK)                                                            \
-            return status;                                                              \
+#define ACCESSOR_SINGLE_INST(indexVar, gpuField) gpuField
+#define ACCESSOR_MULTI_INST(indexVar, gpuField)  gpuField[indexVar]
+
+#define COMMON_CREATE_CHILD(className, numInstances, bEarly, gpuField, accessorMacro)              \
+    if (bEarly == bConstructEarly)                                                                 \
+    {                                                                                              \
+        NvU64 i;                                                                                   \
+        for (i = 0; i < numInstances; i++)                                                         \
+        {                                                                                          \
+            status = gpuCreateObject(pGpu, classId(className), i,                                  \
+                                     (Dynamic**)&pGpu->children.named.accessorMacro(i, gpuField)); \
+            if (status != NV_OK)                                                                   \
+                return status;                                                                     \
+        }                                                                                          \
     }
 
-#define GPU_CHILD_MULTI_INST(className, accessorName, numInstances, bEarly, gpuField)   \
-    if (bEarly == bConstructEarly)                                                      \
-    {                                                                                   \
-        NvU64 i;                                                                        \
-        for (i = 0; i < numInstances; i++)                                              \
-        {                                                                               \
-            status = gpuCreateObject(pGpu, classId(className), i,                       \
-                                     (Dynamic**)&pGpu->children.named.gpuField[i]);     \
-            if (status != NV_OK)                                                        \
-                return status;                                                          \
-        }                                                                               \
-    }
+#define GPU_CHILD_SINGLE_INST(className, _unusedAccessorName, numInstances, bEarly, gpuField) \
+          COMMON_CREATE_CHILD(className,                      numInstances, bEarly, gpuField, ACCESSOR_SINGLE_INST)
+
+#define GPU_CHILD_MULTI_INST(className, _unusedAccessorName, numInstances, bEarly, gpuField) \
+         COMMON_CREATE_CHILD(className,                      numInstances, bEarly, gpuField, ACCESSOR_MULTI_INST)
 
     #include "gpu/gpu_child_list.h"
+
+#undef COMMON_CREATE_CHILD
+#undef ACCESSOR_MULTI_INST
+#undef ACCESSOR_SINGLE_INST
 
     return NV_OK;
 }
@@ -1667,7 +1814,7 @@ gpuRemoveMissingEngines
         // all associated API classes and remove the stale engine descriptors
         // from the GPU HAL engine lists.
         //
-        NV_PRINTF(LEVEL_INFO, "engine %d:%d is missing, removing\n",
+        NV_PRINTF(LEVEL_INFO, "engine 0x%06x:%d is missing, removing\n",
                   ENGDESC_FIELD(curEngDescriptor, _CLASS),
                   ENGDESC_FIELD(curEngDescriptor, _INST));
 
@@ -1706,7 +1853,7 @@ gpuRemoveMissingEngines
         // If the engstate is NULL, the engine may still be supported on GSP or VGPU host. If
         // it is, we can skip removing it.
         //
-        if (IS_GSP_CLIENT(pGpu) || IS_VIRTUAL(pGpu))
+        if (IS_FW_CLIENT(pGpu) || IS_VIRTUAL(pGpu))
         {
             bHostSupportsEngine = gpuCheckEngineWithOrderList_HAL(pGpu, pCurDesc->engDesc, NV_FALSE);
         }
@@ -1740,7 +1887,8 @@ gpuRemoveMissingEngineClasses
     if (gpuGetClassList(pGpu, &numClasses, NULL, missingEngDescriptor) == NV_OK)
     {
         pClassList = portMemAllocNonPaged(sizeof(NvU32) * numClasses);
-        if (NV_OK == gpuGetClassList(pGpu, &numClasses, pClassList, missingEngDescriptor))
+        if ((pClassList != NULL) &&
+            gpuGetClassList(pGpu, &numClasses, pClassList, missingEngDescriptor) == NV_OK)
         {
             for (i = 0; i < numClasses; i++)
             {
@@ -1765,6 +1913,8 @@ gpuDestroyMissingEngine
     Dynamic      *pDynamic = objFullyDerive(pEngstate);
     NvU32         i;
 
+    engstateDestructApertures(pGpu, pEngstate);
+
     engstateInitMissing(pGpu, pEngstate);
     objDelete(pDynamic);
 
@@ -1776,6 +1926,20 @@ gpuDestroyMissingEngine
             return;
         }
     }
+}
+
+/*!
+ * @brief Introduced to optimize ENG_GET_GPU by skipping checks and dynamic cast
+ */
+OBJGPU *gpuEngineGetGpu(Object *pObject)
+{
+    Object *pObj = pObject;
+    while ((pObj = pObj->pParent) != NULL)
+    {
+        if (objGetClassId(objFullyDerive(pObj)) == classId(OBJGPU))
+            return (OBJGPU *)objFullyDerive(pObj);
+    }
+    return NULL;
 }
 
 /*
@@ -1811,6 +1975,43 @@ gpuIsEngDescSupported_IMPL
 
     return engDescriptorFound;
 }
+
+/*!
+ * @brief     Helper function to check if class NVA083_GRID_DISPLAYLESS is
+ *            supported on given GPU.
+ *
+ * @param[in] pGpu
+ *
+ * @return    NV_TRUE if class NVA083_GRID_DISPLAYLESS is supported,
+ *            NV_FALSE otherwise.
+ *
+ */
+NvBool
+gpuIsGridDisplaylessClassSupported_IMPL
+(
+    OBJGPU *pGpu
+)
+{
+    KernelDisplay *pKernDisp = GPU_GET_KERNEL_DISPLAY(pGpu);
+    NvBool bDisplayPresent = (pKernDisp != NULL);
+
+    if (bDisplayPresent)
+    {
+        //
+        // Classes DISPLAY_COMMON and NVA083_GRID_DISPLAYLESS are mutually exclusive.
+        // Return not supported since display class is present.
+        //
+        return NV_FALSE;
+    }
+
+    if (osIsGridSupported(pGpu))
+    {
+        return NV_TRUE;
+    }
+
+    return NV_FALSE;
+}
+
 /*!
  * @brief Mark given Engine Descriptor with ENG_INVALID engine descriptor.
  *
@@ -1923,7 +2124,7 @@ gpuDeleteEngineOnPreInit_IMPL(OBJGPU *pGpu, NvU32 engDesc)
     NV_STATUS      rmStatus = NV_OK;
     NvBool bHostSupported = NV_FALSE;
 
-    if (IS_GSP_CLIENT(pGpu) || IS_VIRTUAL(pGpu))
+    if (IS_FW_CLIENT(pGpu) || IS_VIRTUAL(pGpu))
         bHostSupported = gpuCheckEngineWithOrderList_HAL(pGpu, engDesc, NV_FALSE);
 
     // remove Class tagged with engDesc from Class Database.
@@ -1985,14 +2186,8 @@ gpuStatePreInit_IMPL
 {
     NV_STATUS      rmStatus = NV_OK;
 
-    //
-    // The prereq tracker must be kept track of in stateInit/Destroy because
-    // it accumulates dependencies throughout stateInit, stateInit may happen
-    // multiple times in SLI linking, and it and does not destroy the prereq list
-    // until the entire object is destroyed
-    //
-    NV_ASSERT_OK_OR_RETURN(
-        objCreate(&pGpu->pPrereqTracker, pGpu, PrereqTracker, pGpu));
+    // Capture the GPU init uptime, used to derive GPU uptime on query.
+    pGpu->gpuInitUptimeValueUs = portTimeGetUptimeMicroseconds();
 
     // Quadro, Geforce SMB, Tesla, VGX, Titan GPU detection
     NV_ASSERT_OK_OR_RETURN(gpuInitBranding(pGpu));
@@ -2014,8 +2209,60 @@ gpuStatePreInit_IMPL
 
     NV_ASSERT_OR_RETURN(rmGpuLockIsOwner(), NV_ERR_INVALID_LOCK_STATE);
 
+    //
+    // Cache the chip sub-revision so NO_GPUS_ACCESS ctrl handlers (notably
+    // NV2080_CTRL_CMD_MC_GET_ARCH_INFO) can return it without touching HW.
+    // gpuGetChipSubRev_HAL dispatches to GSCI on GSP-RM (no register access)
+    // or to a fuse read on monolithic. KernelFuse has no state that needs to
+    // be loaded for gpuGetChipSubRev to work, it only needs the OBJFUSE
+    // pointer (constructed before StatePreInit) and fuseRegAddress_HAL (pure
+    // HAL dispatch), so PreInit is the earliest safe phase.
+    //
+    pGpu->chipInfo.chipSubRev = gpuGetChipSubRev_HAL(pGpu);
+
+    //
+    // Kernel apertures depend on device info table, which can be populated
+    // after GSP-RM init
+    // 
+    if (IS_GSP_CLIENT(pGpu))
+    {
+        NV_ASSERT_OK_OR_RETURN(_gpuConstructApertures(pGpu));
+    }
+
     NV_ASSERT_OK_OR_RETURN(_gpuAllocateInternalObjects(pGpu));
-    NV_ASSERT_OK_OR_RETURN(_gpuInitChipInfo(pGpu));
+
+    if (gpuIsClassSupported(pGpu, KERNEL_WATCHDOG))
+    {
+        RM_API *pRmApi = rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL);
+        RsResourceRef *pKernelWatchdogRef;
+        KernelWatchdog *pKernelWatchdog;
+
+        NV_ASSERT_OR_RETURN(pGpu->hInternalWatchdogClient == NV01_NULL_OBJECT, NV_ERR_INVALID_STATE);
+
+        NV_ASSERT_OK_OR_RETURN(rmapiutilAllocClientAndDeviceHandles(
+            pRmApi, pGpu, &pGpu->hInternalWatchdogClient, &pGpu->hInternalWatchdogDevice, &pGpu->hInternalWatchdogSubdevice));
+
+        NV_ASSERT_OK_OR_RETURN(
+            pRmApi->AllocWithHandle(pRmApi,
+                                    pGpu->hInternalWatchdogClient,
+                                    pGpu->hInternalWatchdogSubdevice,
+                                    KERNEL_WATCHDOG_OBJECT_ID,
+                                    KERNEL_WATCHDOG,
+                                    NvP64_NULL,
+                                    0));
+
+        NV_ASSERT_OK_OR_RETURN(
+            serverutilGetResourceRefWithType(pGpu->hInternalWatchdogClient,
+                                             KERNEL_WATCHDOG_OBJECT_ID,
+                                             classId(KernelWatchdog),
+                                             &pKernelWatchdogRef));
+
+        pKernelWatchdog = dynamicCast(pKernelWatchdogRef->pResource, KernelWatchdog);
+        NV_ASSERT_OR_RETURN(pKernelWatchdog != NULL, NV_ERR_INVALID_STATE);
+
+        pGpu->pKernelWatchdog = pKernelWatchdog;
+    }
+
     NV_ASSERT_OK_OR_RETURN(gpuConstructUserRegisterAccessMap(pGpu));
     NV_ASSERT_OK_OR_RETURN(gpuBuildGenericKernelFalconList(pGpu));
 
@@ -2112,6 +2359,16 @@ gpuStatePreInit_IMPL
         }
     }
 
+    //
+    // NVA083_GRID_DISPLAYLESS class is only supported on GRID boards with
+    // Display engine NOT present, KernelDisplay presence can be checked
+    // only after KernelDisplay statepreinit.
+    //
+    if (!gpuIsGridDisplaylessClassSupported(pGpu))
+    {
+        gpuDeleteClassFromClassDBByClassId(pGpu, NVA083_GRID_DISPLAYLESS);
+    }
+
     // RM User Shared Data is currently unable to support VGPU due to isolation requirements
     if (IS_VIRTUAL(pGpu))
     {
@@ -2143,7 +2400,7 @@ gpuStateInit_IMPL
     NV_ASSERT_OR_RETURN(rmGpuLockIsOwner(), NV_ERR_INVALID_LOCK_STATE);
 
     NV_ASSERT_OK_OR_GOTO(rmStatus,
-        gpuStateInitStartedSatisfy_HAL(pGpu, pGpu->pPrereqTracker),
+        gpuStateInitStartedSatisfy_HAL(pGpu),
         gpuStateInit_exit);
 
     //!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
@@ -2185,7 +2442,7 @@ gpuStateInit_IMPL
     }
 
     // Set a property indicating that VF BAR0 MMU TLB Invalidation register emulation is required or not.
-    if (hypervisorIsVgxHyper())
+    if (hypervisorIsVgxHyper() || (RMCFG_FEATURE_PLATFORM_GSP && IS_VGPU_GSP_PLUGIN_OFFLOAD_ENABLED(pGpu)))
     {
         if (
             IsdADA(pGpu) ||
@@ -2196,6 +2453,14 @@ gpuStateInit_IMPL
             // Registry override to change default mode, i.e, emulate VF MMU TLB Invalidation register
             if ((osReadRegistryDword(pGpu, NV_REG_STR_BUG_3007008_EMULATE_VF_MMU_TLB_INVALIDATE, &data32) == NV_OK) &&
                 (data32 == NV_REG_STR_BUG_3007008_EMULATE_VF_MMU_TLB_INVALIDATE_DISABLE))
+            {
+                pGpu->setProperty(pGpu, PDB_PROP_GPU_BUG_3007008_EMULATE_VF_MMU_TLB_INVALIDATE, NV_FALSE);
+            }
+
+            // Registry override to change default mode, i.e, enable N:1 vGPU for 64K pagesize
+            data32 = NV_REG_STR_ENABLE_VGPU_64K_PAGE_SIZE_DEFAULT;
+            if ((osReadRegistryDword(pGpu, NV_REG_STR_ENABLE_VGPU_64K_PAGE_SIZE, &data32) == NV_OK) &&
+                (data32 == NV_REG_STR_ENABLE_VGPU_64K_PAGE_SIZE_YES))
             {
                 pGpu->setProperty(pGpu, PDB_PROP_GPU_BUG_3007008_EMULATE_VF_MMU_TLB_INVALIDATE, NV_FALSE);
             }
@@ -2241,6 +2506,10 @@ gpuStatePreLoad
     ENGDESCRIPTOR *pEngDescriptorList = gpuGetLoadEngineDescriptors(pGpu);
     NvU32          numEngDescriptors  = gpuGetNumEngDescriptors(pGpu);
     NvU32          curEngDescIdx;
+    NvU64          startTimens = 0U;
+
+    NV_ASSERT_OK(
+        osGetPerformanceCounter(&startTimens));
 
     // Order is determined by gpuGetChildrenOrder_HAL pulling gpuChildOrderList array
     for (curEngDescIdx = 0; curEngDescIdx < numEngDescriptors; curEngDescIdx++)
@@ -2276,7 +2545,16 @@ gpuStatePreLoad
         if (rmStatus == NV_ERR_NOT_SUPPORTED)
             rmStatus = NV_OK;
         if (rmStatus != NV_OK)
+        {
+            _gpuStatePreLoadEngineFailureStore(
+                pGpu,
+                rmStatus,
+                pEngstate,
+                startTimens,
+                pEngDescriptorList,
+                curEngDescIdx);
             break;
+        }
 
         //
         // Release and re-acquire the lock to allow interrupts
@@ -2289,7 +2567,48 @@ gpuStatePreLoad
             break;
     }
 
+    if (rmStatus != NV_OK)
+    {
+        _gpuStatePreLoadUnknownFailureStore(pGpu, rmStatus);
+    }
     return rmStatus;
+}
+
+static void
+_gpuInitPcieP2PCapability
+(
+    OBJGPU *pGpu
+)
+{
+    RM_API *pRmApi = GPU_GET_PHYSICAL_RMAPI(pGpu);
+    NV2080_CTRL_INTERNAL_GET_PCIE_P2P_CAPS_PARAMS p2pCapsParams = {0};
+    NV_STATUS status;
+
+    pGpu->bPcieP2PFuseDisabled = NV_FALSE;
+
+    // Skip getting p2p caps on iGPU/SOC
+    if (pGpu->pGpuArch->bGpuArchIsZeroFb || pGpu->bIsSOC)
+    {
+        return;
+    }
+
+    if (IS_VIRTUAL(pGpu))
+    {
+        return;
+    }
+
+    status = pRmApi->Control(pRmApi,
+                             pGpu->hInternalClient,
+                             pGpu->hInternalSubdevice,
+                             NV2080_CTRL_CMD_INTERNAL_GET_PCIE_P2P_CAPS,
+                             &p2pCapsParams,
+                             sizeof(NV2080_CTRL_INTERNAL_GET_PCIE_P2P_CAPS_PARAMS));
+    NV_ASSERT_OR_RETURN_VOID(status == NV_OK);
+
+    pGpu->pcieP2PReadCaps = p2pCapsParams.p2pReadCapsStatus;
+    pGpu->pcieP2PWriteCaps = p2pCapsParams.p2pWriteCapsStatus;
+    pGpu->bPcieP2PSkipChipsetCheck = p2pCapsParams.bSkipChipsetCheck;
+    pGpu->bPcieP2PFuseDisabled = p2pCapsParams.bPcieP2PFuseDisabled;
 }
 
 // TODO: Merge structurally equivalent code with other gpuState* functions.
@@ -2302,6 +2621,10 @@ gpuStateLoad_IMPL
 {
     NV_STATUS      rmStatus = NV_OK;
     NvU32          status   = NV_OK;
+    NvU64          startTimens = 0U;
+
+    NV_ASSERT_OK(
+        osGetPerformanceCounter(&startTimens));
 
     pGpu->registerAccess.regReadCount = pGpu->registerAccess.regWriteCount = 0;
     RMTRACE_ENGINE_PROFILE_EVENT("gpuStateLoadStart", pGpu->gpuId, pGpu->registerAccess.regReadCount, pGpu->registerAccess.regWriteCount);
@@ -2323,6 +2646,9 @@ gpuStateLoad_IMPL
         {
             NV_PRINTF(LEVEL_ERROR,
                       "Failed to re-init RPC infrastructure on resume, status 0x%x\n", rmStatus);
+            _gpuStateLoadUnknownFailureStore(
+                pGpu,
+                rmStatus);
             DBG_BREAKPOINT();
             return rmStatus;
         }
@@ -2332,7 +2658,10 @@ gpuStateLoad_IMPL
     status = gpuInitSriov_HAL(pGpu);
     if (status != NV_OK)
     {
-        NV_PRINTF(LEVEL_ERROR, "Error initializing SRIOV: 0x%0x\n", status);
+        NV_PRINTF(LEVEL_ERROR, "Error initializing SRIOV: 0x%08x\n", status);
+        _gpuStateLoadUnknownFailureStore(
+            pGpu,
+            status);
         return status;
     }
 
@@ -2344,6 +2673,9 @@ gpuStateLoad_IMPL
             NV_PRINTF(LEVEL_ERROR,
                       "RPC to restore host hibernation data failed, status 0x%x\n", rmStatus);
             DBG_BREAKPOINT();
+            _gpuStateLoadUnknownFailureStore(
+                pGpu,
+                rmStatus);
             return rmStatus;
         }
     }
@@ -2354,6 +2686,9 @@ gpuStateLoad_IMPL
         rmStatus = gpuCreateDefaultClientShare_HAL(pGpu);
         if (rmStatus != NV_OK)
         {
+            _gpuStateLoadUnknownFailureStore(
+                pGpu,
+                rmStatus);
             return rmStatus;
         }
     }
@@ -2366,6 +2701,9 @@ gpuStateLoad_IMPL
         // return early if we broke out of the preLoad sequence with
         // rmStatus != NV_OK
         //
+        _gpuStateLoadUnknownFailureStore(
+            pGpu,
+            rmStatus);
         return rmStatus;
     }
     if ((flags & GPU_STATE_FLAGS_PRESERVING) && IS_VGPU_GSP_PLUGIN_OFFLOAD_ENABLED(pGpu))
@@ -2377,6 +2715,9 @@ gpuStateLoad_IMPL
         if (rmStatus != NV_OK)
         {
             NV_PRINTF(LEVEL_ERROR, "RPC buffers setup failed: 0x%x\n", rmStatus);
+            _gpuStateLoadUnknownFailureStore(
+                pGpu,
+                rmStatus);
             return rmStatus;
         }
     }
@@ -2430,6 +2771,13 @@ gpuStateLoad_IMPL
             rmStatus = NV_OK;
         if (rmStatus != NV_OK)
         {
+            _gpuStateLoadEngineFailureStore(
+                pGpu,
+                rmStatus,
+                pEngstate,
+                startTimens,
+                pEngDescriptorList,
+                curEngDescIdx);
             goto gpuStateLoad_exit;
         }
 
@@ -2446,15 +2794,21 @@ gpuStateLoad_IMPL
         RMTRACE_ENGINE_PROFILE_EVENT("gpuStateLoadEngEnd", curEngDescriptor, pGpu->registerAccess.regReadCount, pGpu->registerAccess.regWriteCount);
     }
 
-    // Video logging is not a required feature, don't override existing status
-    NV_CHECK(LEVEL_ERROR, gpuInitVideoLogging(pGpu) == NV_OK);
-
-    rmStatus = gpuInitVmmuInfo(pGpu);
-    if (rmStatus != NV_OK)
+    //
+    // Skip the gpuInitVideoLogging() and gpuFreeVideoLogging() sequences when GPU_STATE_FLAGS_PRESERVING is set
+    // for iGPUs. It appears that dGPU intentionally performs alloc/free of the VideoLogging buffer during the
+    // GC6 sequence due to Bug 4252219.
+    // For dGPU, the VideoLogging buffer resides in VIDMEM and is accessed via BAR2 mapping, which requires the
+    // special handling described in Bug 4252219.
+    // In contrast, for iGPUs, the VideoLogging buffer is located in SYSMEM, so this special handling is not needed.
+    //
+    if (!(pGpu->pGpuArch->bGpuArchIsZeroFb && (flags & GPU_STATE_FLAGS_PRESERVING)))
     {
-        NV_PRINTF(LEVEL_ERROR, "Error initializing VMMU info: 0x%0x\n", status);
-        goto gpuStateLoad_exit;
+        // Video logging is not a required feature, don't override existing status
+        NV_CHECK(LEVEL_ERROR, gpuInitVideoLogging(pGpu) == NV_OK);
     }
+
+    gpuInitVmmuInfo(pGpu);
 
     {
         // Perform post load operations
@@ -2509,10 +2863,464 @@ gpuStateLoad_IMPL
     // Set a property indicating that the state load has been done
     pGpu->bStateLoaded = NV_TRUE;
 
+    if (IS_GSP_CLIENT(pGpu) || !IS_FW_CLIENT(pGpu))
+    {
+        //
+        // Stand up the host-side GSP operational-events import after state load. Soft-fail by
+        // contract: internal errors latch bStreamingDisabled on the import object and init always
+        // continues.
+        //
+        if (IS_GSP_CLIENT(pGpu))
+            gpuOpEventImportConstruct(pGpu);
+
+        eventEmit(GpuDriverInit, pGpu);
+    }
+
     RMTRACE_ENGINE_PROFILE_EVENT("gpuStateLoadEnd", pGpu->gpuId, pGpu->registerAccess.regReadCount, pGpu->registerAccess.regWriteCount);
 
+    //
+    // Ensure that RM does not use PMA for internal allocations.
+    // MIG requires a partition per user which use PMA for isolation.
+    // During resume there may be existing user allocations so we can
+    // only check on the initial load, but moving this check to gpuStateInit
+    // would miss any allocations that could happen during gpuStateLoad.
+    //
+    if (!IS_MIG_ENABLED(pGpu) &&
+        !(flags & GPU_STATE_FLAGS_PRESERVING))
+    {
+        NV_STATUS localStatus;
+
+        MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
+
+        NV_ASSERT_OK_OR_ELSE(localStatus,
+            memmgrCheckZeroPmaUsage(pGpu, pMemoryManager),
+            _gpuStateLoadUnknownFailureStore(
+                pGpu, localStatus);
+            return localStatus);
+    }
+
+    //
+    // Resume depends on non-zero pGpu->userSharedData.lastPolledDataMask and
+    // polling registry can set the mask to non-zero. Handle resume before
+    // the polling registry.
+    //
+    gpuResumeRusdPollingOnLoad(pGpu);
+    gpuHandleRusdPollingRegistry(pGpu);
+
+    // Initialize GPU PCIe P2P capability
+    _gpuInitPcieP2PCapability(pGpu);
+
 gpuStateLoad_exit:
+    if (rmStatus != NV_OK)
+    {
+        //
+        // Note: internally, only updates the structure if no prior error was
+        // recorded
+        //
+        _gpuStateLoadUnknownFailureStore(
+            pGpu,
+            rmStatus);
+    }
     return rmStatus;
+}
+
+static void
+_gpuStatePreLoadEngineFailureStore
+(
+    OBJGPU *pGpu,
+    NV_STATUS status,
+    const OBJENGSTATE *pEngstate,
+    NvU64 startTimens,
+    const ENGDESCRIPTOR *pEngDescriptorList,
+    NvU32 curEngDescIdx
+)
+{
+    NVPOWERSTATE_FAILURE *const pFailure =
+        &pGpu->powerStateFailure;
+    NVPOWERSTATE_FAILURE_STATE_PRE_LOAD_ENGINE *const pFailureData =
+        &pFailure->data.statePreLoadEngine;
+
+    if (nvPowerStateFailureIsPopulated(pFailure))
+    {
+        return;
+    }
+
+    pFailure->stage = NVPOWERSTATE_STAGE_STATE_PRE_LOAD_ENGINE;
+    pFailure->status = status;
+
+    _gpuEngineTransitionFailureStore(
+        pGpu,
+        &pFailureData->engineTransition,
+        ENGSTATE_STATE_PRE_LOAD,
+        pEngstate,
+        startTimens,
+        pEngDescriptorList,
+        curEngDescIdx);
+}
+
+static void
+_gpuStatePreLoadUnknownFailureStore
+(
+    OBJGPU *pGpu,
+    NV_STATUS status
+)
+{
+    NVPOWERSTATE_FAILURE *const pFailure =
+        &pGpu->powerStateFailure;
+    NVPOWERSTATE_FAILURE_STATE_PRE_LOAD_UNKNOWN *const pFailureData =
+        &pFailure->data.statePreLoadUnknown;
+
+    if (nvPowerStateFailureIsPopulated(pFailure))
+    {
+        return;
+    }
+
+    pFailure->stage = NVPOWERSTATE_STAGE_STATE_PRE_LOAD_UNKNOWN;
+    pFailure->status = status;
+
+    PORT_UNREFERENCED_VARIABLE(pFailureData);
+}
+
+static void
+_gpuStateLoadEngineFailureStore
+(
+    OBJGPU *pGpu,
+    NV_STATUS status,
+    const OBJENGSTATE *pEngstate,
+    NvU64 startTimens,
+    const ENGDESCRIPTOR *pEngDescriptorList,
+    NvU32 curEngDescIdx
+)
+{
+    NVPOWERSTATE_FAILURE *const pFailure =
+        &pGpu->powerStateFailure;
+    NVPOWERSTATE_FAILURE_STATE_LOAD_ENGINE *const pFailureData =
+        &pFailure->data.stateLoadEngine;
+
+    if (nvPowerStateFailureIsPopulated(pFailure))
+    {
+        return;
+    }
+
+    pFailure->stage = NVPOWERSTATE_STAGE_STATE_LOAD_ENGINE;
+    pFailure->status = status;
+
+    _gpuEngineTransitionFailureStore(
+        pGpu,
+        &pFailureData->engineTransition,
+        ENGSTATE_STATE_LOAD,
+        pEngstate,
+        startTimens,
+        pEngDescriptorList,
+        curEngDescIdx);
+}
+
+static void
+_gpuStateLoadUnknownFailureStore
+(
+    OBJGPU *pGpu,
+    NV_STATUS status
+)
+{
+    NVPOWERSTATE_FAILURE *const pFailure =
+        &pGpu->powerStateFailure;
+    NVPOWERSTATE_FAILURE_STATE_LOAD_UNKNOWN *const pFailureData =
+        &pFailure->data.stateLoadUnknown;
+
+    if (nvPowerStateFailureIsPopulated(pFailure))
+    {
+        return;
+    }
+
+    pFailure->stage = NVPOWERSTATE_STAGE_STATE_LOAD_UNKNOWN;
+    pFailure->status = status;
+
+    PORT_UNREFERENCED_VARIABLE(pFailureData);
+}
+
+static void
+_gpuStatePostLoadEngineFailureStore
+(
+    OBJGPU *pGpu,
+    NV_STATUS status,
+    const OBJENGSTATE *pEngstate,
+    NvU64 startTimens,
+    const ENGDESCRIPTOR *pEngDescriptorList,
+    NvU32 curEngDescIdx
+)
+{
+    NVPOWERSTATE_FAILURE *const pFailure =
+        &pGpu->powerStateFailure;
+    NVPOWERSTATE_FAILURE_STATE_POST_LOAD_ENGINE *const pFailureData =
+        &pFailure->data.statePostLoadEngine;
+
+    if (nvPowerStateFailureIsPopulated(pFailure))
+    {
+        return;
+    }
+
+    pFailure->stage = NVPOWERSTATE_STAGE_STATE_POST_LOAD_ENGINE;
+    pFailure->status = status;
+
+    _gpuEngineTransitionFailureStore(
+        pGpu,
+        &pFailureData->engineTransition,
+        ENGSTATE_STATE_POST_LOAD,
+        pEngstate,
+        startTimens,
+        pEngDescriptorList,
+        curEngDescIdx);
+}
+
+static void
+_gpuStatePostLoadUnknownFailureStore
+(
+    OBJGPU *pGpu,
+    NV_STATUS status
+)
+{
+    NVPOWERSTATE_FAILURE *const pFailure =
+        &pGpu->powerStateFailure;
+    NVPOWERSTATE_FAILURE_STATE_POST_LOAD_UNKNOWN *const pFailureData =
+        &pFailure->data.statePostLoadUnknown;
+
+    if (nvPowerStateFailureIsPopulated(pFailure))
+    {
+        return;
+    }
+
+    pFailure->stage = NVPOWERSTATE_STAGE_STATE_POST_LOAD_UNKNOWN;
+    pFailure->status = status;
+
+    PORT_UNREFERENCED_VARIABLE(pFailureData);
+}
+
+static void
+_gpuStatePreUnloadEngineFailureStore
+(
+    OBJGPU *pGpu,
+    NV_STATUS status,
+    const OBJENGSTATE *pEngstate,
+    NvU64 startTimens,
+    const ENGDESCRIPTOR *pEngDescriptorList,
+    NvU32 curEngDescIdx
+)
+{
+    NVPOWERSTATE_FAILURE *const pFailure =
+        &pGpu->powerStateFailure;
+    NVPOWERSTATE_FAILURE_STATE_PRE_UNLOAD_ENGINE *const pFailureData =
+        &pFailure->data.statePreUnloadEngine;
+
+    if (nvPowerStateFailureIsPopulated(pFailure))
+    {
+        return;
+    }
+
+    pFailure->stage = NVPOWERSTATE_STAGE_STATE_PRE_UNLOAD_ENGINE;
+    pFailure->status = status;
+
+    _gpuEngineTransitionFailureStore(
+        pGpu,
+        &pFailureData->engineTransition,
+        ENGSTATE_STATE_PRE_UNLOAD,
+        pEngstate,
+        startTimens,
+        pEngDescriptorList,
+        curEngDescIdx);
+}
+
+static void
+_gpuStatePreUnloadUnknownFailureStore
+(
+    OBJGPU *pGpu,
+    NV_STATUS status
+)
+{
+    NVPOWERSTATE_FAILURE *const pFailure =
+        &pGpu->powerStateFailure;
+    NVPOWERSTATE_FAILURE_STATE_PRE_UNLOAD_UNKNOWN *const pFailureData =
+        &pFailure->data.statePreUnloadUnknown;
+
+    if (nvPowerStateFailureIsPopulated(pFailure))
+    {
+        return;
+    }
+
+    pFailure->stage = NVPOWERSTATE_STAGE_STATE_PRE_UNLOAD_UNKNOWN;
+    pFailure->status = status;
+
+    PORT_UNREFERENCED_VARIABLE(pFailureData);
+}
+
+static void
+_gpuStateUnloadEngineFailureStore
+(
+    OBJGPU *pGpu,
+    NV_STATUS status,
+    const OBJENGSTATE *pEngstate,
+    NvU64 startTimens,
+    const ENGDESCRIPTOR *pEngDescriptorList,
+    NvU32 curEngDescIdx
+)
+{
+    NVPOWERSTATE_FAILURE *const pFailure =
+        &pGpu->powerStateFailure;
+    NVPOWERSTATE_FAILURE_STATE_UNLOAD_ENGINE *const pFailureData =
+        &pFailure->data.stateUnloadEngine;
+
+    if (nvPowerStateFailureIsPopulated(pFailure))
+    {
+        return;
+    }
+
+    pFailure->stage = NVPOWERSTATE_STAGE_STATE_UNLOAD_ENGINE;
+    pFailure->status = status;
+
+    _gpuEngineTransitionFailureStore(
+        pGpu,
+        &pFailureData->engineTransition,
+        ENGSTATE_STATE_UNLOAD,
+        pEngstate,
+        startTimens,
+        pEngDescriptorList,
+        curEngDescIdx);
+}
+
+static void
+_gpuStateUnloadUnknownFailureStore
+(
+    OBJGPU *pGpu,
+    NV_STATUS status
+)
+{
+    NVPOWERSTATE_FAILURE *const pFailure =
+        &pGpu->powerStateFailure;
+    NVPOWERSTATE_FAILURE_STATE_UNLOAD_UNKNOWN *const pFailureData =
+        &pFailure->data.stateUnloadUnknown;
+
+    if (nvPowerStateFailureIsPopulated(pFailure))
+    {
+        return;
+    }
+
+    pFailure->stage = NVPOWERSTATE_STAGE_STATE_UNLOAD_UNKNOWN;
+    pFailure->status = status;
+
+    PORT_UNREFERENCED_VARIABLE(pFailureData);
+}
+
+static void
+_gpuStatePostUnloadEngineFailureStore
+(
+    OBJGPU *pGpu,
+    NV_STATUS status,
+    const OBJENGSTATE *pEngstate,
+    NvU64 startTimens,
+    const ENGDESCRIPTOR *pEngDescriptorList,
+    NvU32 curEngDescIdx
+)
+{
+    NVPOWERSTATE_FAILURE *const pFailure =
+        &pGpu->powerStateFailure;
+    NVPOWERSTATE_FAILURE_STATE_POST_UNLOAD_ENGINE *const pFailureData =
+        &pFailure->data.statePostUnloadEngine;
+
+    if (nvPowerStateFailureIsPopulated(pFailure))
+    {
+        return;
+    }
+
+    pFailure->stage = NVPOWERSTATE_STAGE_STATE_POST_UNLOAD_ENGINE;
+    pFailure->status = status;
+
+    _gpuEngineTransitionFailureStore(
+        pGpu,
+        &pFailureData->engineTransition,
+        ENGSTATE_STATE_POST_UNLOAD,
+        pEngstate,
+        startTimens,
+        pEngDescriptorList,
+        curEngDescIdx);
+}
+
+static void
+_gpuStatePostUnloadUnknownFailureStore
+(
+    OBJGPU *pGpu,
+    NV_STATUS status
+)
+{
+    NVPOWERSTATE_FAILURE *const pFailure =
+        &pGpu->powerStateFailure;
+    NVPOWERSTATE_FAILURE_STATE_POST_UNLOAD_UNKNOWN *const pFailureData =
+        &pFailure->data.statePostUnloadUnknown;
+
+    if (nvPowerStateFailureIsPopulated(pFailure))
+    {
+        return;
+    }
+
+    pFailure->stage = NVPOWERSTATE_STAGE_STATE_POST_UNLOAD_UNKNOWN;
+    pFailure->status = status;
+
+    PORT_UNREFERENCED_VARIABLE(pFailureData);
+}
+
+static void
+_gpuEngineTransitionFailureStore
+(
+    OBJGPU *pGpu,
+    NVPOWERSTATE_FAILURE_ENGINE_TRANSITION *pTransition,
+    ENGSTATE_STATE engstateState,
+    const OBJENGSTATE *pEngstate,
+    NvU64 startTimens,
+    const ENGDESCRIPTOR *pEngDescriptorList,
+    NvU32 curEngDescIdx
+)
+{
+    NvU64 endTimens;
+    const OBJENGSTATE *pMaxTimeEngstate;
+    ENGDESCRIPTOR completedEngDescIdx;
+
+    pTransition->classId =
+        ENGDESC_FIELD(pEngstate->engDesc, _CLASS);
+
+    if ((startTimens != 0U) &&
+        (osGetPerformanceCounter(&endTimens) == NV_OK))
+    {
+        pTransition->cumulativeTimeus = (endTimens - startTimens) / 1000U;
+    }
+    else
+    {
+        pTransition->cumulativeTimeus = NV_U64_MAX;
+    }
+
+    pMaxTimeEngstate = NULL;
+    for (completedEngDescIdx = 0U;
+         completedEngDescIdx <= curEngDescIdx;
+         completedEngDescIdx++)
+    {
+        const ENGDESCRIPTOR completedEngDescriptor = pEngDescriptorList[completedEngDescIdx];
+        const OBJENGSTATE *const pCompletedEngstate = gpuGetEngstate(
+            pGpu, completedEngDescriptor);
+
+        if (pCompletedEngstate == NULL)
+        {
+            continue;
+        }
+
+        if ((pMaxTimeEngstate == NULL) ||
+            (pCompletedEngstate->stats[engstateState].transitionTimeUs >
+                pMaxTimeEngstate->stats[engstateState].transitionTimeUs))
+        {
+            pMaxTimeEngstate = pCompletedEngstate;
+        }
+    }
+
+    pTransition->engineMaxTimeus =
+        pMaxTimeEngstate->stats[engstateState].transitionTimeUs;
+    pTransition->engineMaxTimeClassId = ENGDESC_FIELD(
+        pMaxTimeEngstate->engDesc, _CLASS);
 }
 
 NV_STATUS gpuEnableAccounting_IMPL(OBJGPU *pGpu)
@@ -2648,8 +3456,10 @@ _gpuPropagateP2PCapsToAllGpus
 
         portMemSet(pSetP2PCapsParams, 0, sizeof(*pSetP2PCapsParams));
 
+        //
         // The newly attached GPU needs to be informed of all of the current GPUs caps,
         // whereas all the others need to be informed of the attached GPU only.
+        //
         if (pGpu == pAttachedGpu)
         {
             NvU32 peerGpuIndex = 0;
@@ -2811,6 +3621,7 @@ gpuStatePostLoad
 )
 {
     NV_STATUS      rmStatus = NV_OK;
+    NvU64          startTimens = 0U;
 #if RMCFG_FEATURE_SLINEXT && defined(DEBUG)
     NvU32          numPoweredOn = 0;
 
@@ -2821,6 +3632,9 @@ gpuStatePostLoad
     // Ensure all GPUs are available
     NV_ASSERT(gpumgrGetSubDeviceCountFromGpu(pGpu) == numPoweredOn);
 #endif
+
+    NV_ASSERT_OK(
+        osGetPerformanceCounter(&startTimens));
 
     ENGDESCRIPTOR *pEngDescriptorList = gpuGetLoadEngineDescriptors(pGpu);
     NvU32          numEngDescriptors  = gpuGetNumEngDescriptors(pGpu);
@@ -2847,16 +3661,26 @@ gpuStatePostLoad
             engstateLogStateTransitionPost(pEngstate, ENGSTATE_STATE_POST_LOAD, &engTransitionData);
             RMTRACE_ENGINE_PROFILE_EVENT("gpuStatePostLoadEngEnd", curEngDescriptor, pGpu->registerAccess.regReadCount, pGpu->registerAccess.regWriteCount);
         }
+
+        //
         // RMCONFIG:  Bail on errors unless the feature/object/engine/class
         //            is simply unsupported
+        //
         if (rmStatus == NV_ERR_NOT_SUPPORTED)
             rmStatus = NV_OK;
         if (rmStatus != NV_OK)
+        {
+            _gpuStatePostLoadEngineFailureStore(
+                pGpu,
+                rmStatus,
+                pEngstate,
+                startTimens,
+                pEngDescriptorList,
+                curEngDescIdx);
             goto gpuStatePostLoad_exit;
+        }
 
-        //
         // Release and re-acquire the lock to allow interrupts
-        //
         rmGpuLocksRelease(GPUS_LOCK_FLAGS_NONE, NULL);
 
         rmStatus = rmGpuLocksAcquire(GPUS_LOCK_FLAGS_NONE,
@@ -2866,8 +3690,10 @@ gpuStatePostLoad
             goto gpuStatePostLoad_exit;
     }
 
+    //
     // Caching GID data, the GID is generated by PMU and passed to RM during PMU INIT message.
     //NV_ASSERT_OK(gpuGetGidInfo(pGpu, NULL, NULL, DRF_DEF(2080_GPU_CMD, _GPU_GET_GID_FLAGS, _TYPE, _SHA1)));
+    //
 
     if (hypervisorIsVgxHyper())
     {
@@ -2890,7 +3716,7 @@ gpuStatePostLoad
                             gpuStatePostLoad_exit);
     }
 
-    if (!IS_VIRTUAL(pGpu))
+    if (!IS_VIRTUAL(pGpu) && !IS_DCE_CLIENT(pGpu))
     {
         pGpu->boardInfo = portMemAllocNonPaged(sizeof(*pGpu->boardInfo));
         if (pGpu->boardInfo)
@@ -2900,7 +3726,7 @@ gpuStatePostLoad
 
             RM_API *pRmApi = GPU_GET_PHYSICAL_RMAPI(pGpu);
 
-            if(pRmApi->Control(pRmApi,
+            if (pRmApi->Control(pRmApi,
                                pGpu->hInternalClient,
                                pGpu->hInternalSubdevice,
                                NV2080_CTRL_CMD_GPU_GET_OEM_BOARD_INFO,
@@ -2918,11 +3744,21 @@ gpuStatePostLoad
                           gpuStatePostLoad_exit);
     }
 
-    // terminate the load failure test
+    if (gpuIsBusResetRequired_HAL(pGpu))
+    {
+        gpuSetRecoveryBusReset(pGpu, NV_TRUE, NV_FALSE);
+    }
+
+// terminate the load failure test
     if (rmStatus == NV_OK)
         gpuLoadFailurePathTest(pGpu, NV_REG_STR_GPU_LOAD_FAILURE_TEST_STAGE_POSTLOAD, 0, NV_TRUE);
 
 gpuStatePostLoad_exit:
+    if (rmStatus != NV_OK)
+    {
+        _gpuStatePostLoadUnknownFailureStore(
+            pGpu, rmStatus);
+    }
     return rmStatus;
 }
 
@@ -2953,6 +3789,10 @@ gpuStatePreUnload
 )
 {
     NV_STATUS           rmStatus = NV_OK;
+    NvU64               startTimens = 0U;
+
+    NV_ASSERT_OK(
+        osGetPerformanceCounter(&startTimens));
 
     rmapiControlCacheFreeNonPersistentCacheForGpu(pGpu->gpuInstance);
 
@@ -3000,6 +3840,14 @@ gpuStatePreUnload
                 {
                     NV_ASSERT(0);
                 }
+
+                _gpuStatePreUnloadEngineFailureStore(
+                    pGpu,
+                    rmStatus,
+                    pEngstate,
+                    startTimens,
+                    pEngDescriptorList,
+                    curEngDescIdx);
             }
             rmStatus = NV_OK;
         }
@@ -3008,6 +3856,20 @@ gpuStatePreUnload
         gpuServiceInterruptsAllGpus(pGpu);
     }
 
+    if (!(flags & (GPU_STATE_FLAGS_PRESERVING | GPU_STATE_FLAGS_FAST_UNLOAD)))
+    {
+        //
+        // Report any leaked devices if we are not preserving RM state.
+        // Any internal objects are allowed to live until the end of gpuStateDestroy.
+        //
+        rmapiReportLeakedDevices(NVBIT(pGpu->gpuInstance));
+    }
+
+    if (rmStatus != NV_OK)
+    {
+        _gpuStatePreUnloadUnknownFailureStore(
+            pGpu, rmStatus);
+    }
     return rmStatus;
 }
 
@@ -3017,14 +3879,14 @@ gpuEnterShutdown_IMPL
     OBJGPU *pGpu
 )
 {
-    NV_STATUS rmStatus = gpuStateUnload(pGpu, GPU_STATE_DEFAULT);
+    NV_STATUS rmStatus = gpuStateUnload(pGpu, GPU_STATE_FLAGS_FAST_UNLOAD);
     if (rmStatus != NV_OK)
     {
         NV_PRINTF(LEVEL_ERROR,
                   "failed to unload the device with error 0x%x\n", rmStatus);
     }
 
-    if(IS_GSP_CLIENT(pGpu))
+    if (IS_GSP_CLIENT(pGpu))
     {
         KernelGsp *pKernelGsp = GPU_GET_KERNEL_GSP(pGpu);
 
@@ -3044,21 +3906,51 @@ gpuStateUnload_IMPL
 {
     NV_STATUS      rmStatus = NV_OK;
     NV_STATUS      fatalErrorStatus = NV_OK;
+    NvU64          startTimens = 0U;
+
+    NV_ASSERT_OK(
+        osGetPerformanceCounter(&startTimens));
 
     NV_ASSERT(!gpumgrGetBcEnabledStatus(pGpu));
 
     // Set indicator that state is currently unloading.
     pGpu->bStateUnloading = NV_TRUE;
 
+    //
+    // Tear down the host-side GSP operational-events import as state unload begins. The
+    // GSP-side EventBuffer's Physical-RM Free needs GSP-RM alive to release the resource
+    // cleanly.
+    //
+    if (IS_GSP_CLIENT(pGpu))
+        gpuOpEventImportDestruct(pGpu);
+
+    // stop RUSD polling before unload
+    gpuStopRusdPollingOnUnload(pGpu);
 
     {
         rmStatus = gpuStatePreUnload(pGpu, flags);
     }
 
     if (rmStatus != NV_OK)
+    {
+        _gpuStateUnloadUnknownFailureStore(
+            pGpu,
+            rmStatus);
         return rmStatus;
+    }
 
-    gpuFreeVideoLogging(pGpu);
+    //
+    // Skip the gpuInitVideoLogging() and gpuFreeVideoLogging() sequences when GPU_STATE_FLAGS_PRESERVING is set
+    // for iGPUs. It appears that dGPU intentionally performs alloc/free of the VideoLogging buffer during the
+    // GC6 sequence due to Bug 4252219.
+    // For dGPU, the VideoLogging buffer resides in VIDMEM and is accessed via BAR2 mapping, which requires the
+    // special handling described in Bug 4252219.
+    // In contrast, for iGPUs, the VideoLogging buffer is located in SYSMEM, so this special handling is not needed.
+    //
+    if (!(pGpu->pGpuArch->bGpuArchIsZeroFb && (flags & GPU_STATE_FLAGS_PRESERVING)))
+    {
+        gpuFreeVideoLogging(pGpu);
+    }
 
     ENGDESCRIPTOR *pEngDescriptorList = gpuGetUnloadEngineDescriptors(pGpu);
     NvU32          numEngDescriptors  = gpuGetNumEngDescriptors(pGpu);
@@ -3105,16 +3997,25 @@ gpuStateUnload_IMPL
                     if (flags & GPU_STATE_FLAGS_PRESERVING)
                     {
                         //
-                        // FBSR can fail due to low sysmem.
+                        // FBSR can fail due to low sysmem or filesystem issues.
                         // So return error.
                         // See bugs 2051056, 2049141
                         //
-                        if (objDynamicCastById(pEngstate, classId(MemorySystem)))
+                        if (objDynamicCastById(pEngstate, classId(MemorySystem)) ||
+                            objDynamicCastById(pEngstate, classId(KernelMemorySystem)))
                         {
                             fatalErrorStatus = rmStatus;
                         }
                     }
                 }
+
+                _gpuStateUnloadEngineFailureStore(
+                    pGpu,
+                    rmStatus,
+                    pEngstate,
+                    startTimens,
+                    pEngDescriptorList,
+                    curEngDescIdx);
             }
             rmStatus = NV_OK;
         }
@@ -3137,6 +4038,9 @@ gpuStateUnload_IMPL
             NV_PRINTF(LEVEL_ERROR,
                       "RPC to save host hibernation data failed, status 0x%x\n", rmStatus);
             DBG_BREAKPOINT();
+            _gpuStateUnloadUnknownFailureStore(
+                pGpu,
+                rmStatus);
             return rmStatus;
         }
         // Call vgpuGspTeardownBuffers() to teardown GSP buffers.
@@ -3171,6 +4075,11 @@ gpuStateUnload_IMPL
         rmStatus = fatalErrorStatus;
     }
 
+    if (rmStatus != NV_OK)
+    {
+        _gpuStateUnloadUnknownFailureStore(
+            pGpu, rmStatus);
+    }
     return rmStatus;
 }
 
@@ -3197,10 +4106,14 @@ gpuStatePostUnload
 )
 {
     NV_STATUS rmStatus = NV_OK;
+    NvU64     startTimens = 0U;
 
     ENGDESCRIPTOR *pEngDescriptorList = gpuGetUnloadEngineDescriptors(pGpu);
     NvU32          numEngDescriptors  = gpuGetNumEngDescriptors(pGpu);
     NvU32          curEngDescIdx;
+
+    NV_ASSERT_OK(
+        osGetPerformanceCounter(&startTimens));
 
     // Order is determined by gpuGetChildrenOrder_HAL pulling gpuChildOrderList array
     for (curEngDescIdx = 0; curEngDescIdx < numEngDescriptors; curEngDescIdx++)
@@ -3240,6 +4153,14 @@ gpuStatePostUnload
                 {
                     NV_ASSERT(0);
                 }
+
+                _gpuStatePostUnloadEngineFailureStore(
+                    pGpu,
+                    rmStatus,
+                    pEngstate,
+                    startTimens,
+                    pEngDescriptorList,
+                    curEngDescIdx);
             }
             rmStatus = NV_OK;
         }
@@ -3253,7 +4174,43 @@ gpuStatePostUnload
         NV_ASSERT_OK(_gpuRemoveP2pCapsFromPeerGpus(pGpu));
     }
 
+    if (rmStatus != NV_OK)
+    {
+        _gpuStatePostUnloadUnknownFailureStore(
+            pGpu, rmStatus);
+    }
     return rmStatus;
+}
+
+/*
+ * @brief Destruct all apertures
+ */
+static void
+_gpuDestructApertures
+(
+    OBJGPU *pGpu
+)
+{
+    ENGDESCRIPTOR *pEngDescriptorList = gpuGetDestroyEngineDescriptors(pGpu);
+    NvU32          numEngDescriptors  = gpuGetNumEngDescriptors(pGpu);
+    NvU32          curEngDescIdx;
+
+    // Order is determined by gpuGetChildrenOrder_HAL pulling gpuChildOrderList array
+    for (curEngDescIdx = 0; curEngDescIdx < numEngDescriptors; curEngDescIdx++)
+    {
+        ENGSTATE_TRANSITION_DATA         engTransitionData;
+        ENGDESCRIPTOR curEngDescriptor = pEngDescriptorList[curEngDescIdx];
+        OBJENGSTATE  *pEngstate        = gpuGetEngstate(pGpu, curEngDescriptor);
+
+        if (pEngstate == NULL)
+        {
+            continue;
+        }
+
+        engstateLogStateTransitionPre(pEngstate, ENGSTATE_STATE_DESTRUCT_APERTURES, &engTransitionData);
+        engstateDestructApertures(pGpu, pEngstate);
+        engstateLogStateTransitionPost(pEngstate, ENGSTATE_STATE_DESTRUCT_APERTURES, &engTransitionData);
+    }
 }
 
 NV_STATUS
@@ -3290,12 +4247,47 @@ gpuStateDestroy_IMPL
         engstateLogStateTransitionPost(pEngstate, ENGSTATE_STATE_DESTROY, &engTransitionData);
     }
 
+    //
+    // Free the watchdog trio based on whether it was actually allocated, not on
+    // gpuIsClassSupported(KERNEL_WATCHDOG). The class-support query can return a
+    // different answer at StateDestroy than it did at StatePreInit, which would
+    // otherwise skip this teardown and leak the internal
+    // client/device/subdevice. The leaked subdevice then gets force-freed during
+    // rmapiShutdown after the OBJGPU is destroyed, dereferencing freed GPU state.
+    //
+    if (gpuIsClassSupported(pGpu, KERNEL_WATCHDOG) ||
+        (pGpu->hInternalWatchdogClient != NV01_NULL_OBJECT))
+    {
+        RM_API *pRmApi = rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL);
+
+        NV_ASSERT(pGpu->pKernelWatchdog != NULL);
+        NV_ASSERT(pGpu->hInternalWatchdogClient != NV01_NULL_OBJECT);
+
+        if (pGpu->hInternalWatchdogClient != NV01_NULL_OBJECT)
+        {
+            pRmApi->Free(pRmApi, pGpu->hInternalWatchdogClient, KERNEL_WATCHDOG_OBJECT_ID);
+
+            pGpu->pKernelWatchdog = NULL;
+
+            rmapiutilFreeClientAndDeviceHandles(pRmApi,
+                &pGpu->hInternalWatchdogClient,
+                &pGpu->hInternalWatchdogDevice,
+                &pGpu->hInternalWatchdogSubdevice);
+
+            pGpu->hInternalWatchdogClient = NV01_NULL_OBJECT;
+            pGpu->hInternalWatchdogDevice = NV01_NULL_OBJECT;
+            pGpu->hInternalWatchdogSubdevice = NV01_NULL_OBJECT;
+        }
+    }
+
     //!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
     // TODO: Move the below code into appropriate ENGSTATE objects.
     //       DO NOT ADD MORE SPECIAL CASES HERE!
     //!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
-    gpuStateInitStartedRetract_HAL(pGpu, pGpu->pPrereqTracker);
+    _gpuDestructApertures(pGpu);
+
+    gpuStateInitStartedRetract_HAL(pGpu);
 
     // Clear the property indicating that the state initialization has been done
     if (rmStatus == NV_OK)
@@ -3320,11 +4312,13 @@ gpuStateDestroy_IMPL
 
     gpuDestroyKernelVideoEngineList(pGpu);
 
-    objDelete(pGpu->pPrereqTracker);
-    pGpu->pPrereqTracker = NULL;
+    portMemFree(pGpu->pUserRegisterAccessMap);
+    pGpu->pUserRegisterAccessMap = NULL;
 
-    portMemFree(pGpu->pChipInfo);
-    pGpu->pChipInfo = NULL;
+    portMemFree(pGpu->pUnrestrictedRegisterAccessMap);
+    pGpu->pUnrestrictedRegisterAccessMap = NULL;
+
+    pGpu->userRegisterAccessMapSize = 0;
 
     pGpu->bFullyConstructed = NV_FALSE;
 
@@ -3333,6 +4327,13 @@ gpuStateDestroy_IMPL
     return rmStatus;
 }
 
+void gpuDestroyInternalHandles_IMPL
+(
+    OBJGPU *pGpu
+)
+{
+    _gpuFreeInternalObjects(pGpu);
+}
 //
 // Logic: If arch = requested AND impl = requested --> NV_TRUE
 //
@@ -3558,7 +4559,7 @@ gpuDetermineVirtualMode
 
     if (FLD_TEST_DRF(_PMC, _BOOT_1, _VGPU, _VF, config))
     {
-        NV_ASSERT(pGpu->bIsVirtualWithSriov);
+        NV_ASSERT(IS_VIRTUAL_WITH_SRIOV(pGpu));
 
         bIsVirtual = NV_TRUE;
         pGpu->bPipelinedPteMemEnabled = NV_TRUE;
@@ -3594,7 +4595,7 @@ gpuDetermineVirtualMode
     }
 
     // Early detection at GPU creation time should be consistent to the real detection
-    NV_ASSERT_OR_RETURN(pGpu->isVirtual == bIsVirtual, NV_ERR_INVALID_STATE);
+    NV_ASSERT_OR_RETURN(IS_VIRTUAL(pGpu) == bIsVirtual, NV_ERR_INVALID_STATE);
 
     return NV_OK;
 }
@@ -3802,6 +4803,20 @@ gpuXlateHalImplToArchImpl
             break;
         }
 
+        case HAL_IMPL_T234D:
+        {
+            *gpuArch = GPU_ARCHITECTURE_T23X;
+            *gpuImpl = GPU_IMPLEMENTATION_T234D;
+            break;
+        }
+
+        case HAL_IMPL_T238D:
+        {
+            *gpuArch = GPU_ARCHITECTURE_T23X;
+            *gpuImpl = GPU_IMPLEMENTATION_T238D;
+            break;
+        }
+
         case HAL_IMPL_GA100:
         {
             *gpuArch = GPU_ARCHITECTURE_AMPERE;
@@ -3915,6 +4930,13 @@ gpuXlateHalImplToArchImpl
             break;
         }
 
+        case HAL_IMPL_GB10C:
+        {
+            *gpuArch = GPU_ARCHITECTURE_BLACKWELL_GB1XX;
+            *gpuImpl = GPU_IMPLEMENTATION_GB10C;
+            break;
+        }
+
         case HAL_IMPL_GB110:
         {
             *gpuArch = GPU_ARCHITECTURE_BLACKWELL_GB1XX;
@@ -3971,6 +4993,34 @@ gpuXlateHalImplToArchImpl
             break;
         }
 
+        case HAL_IMPL_GB20C:
+        {
+            *gpuArch = GPU_ARCHITECTURE_BLACKWELL_GB2XX;
+            *gpuImpl = GPU_IMPLEMENTATION_GB20C;
+            break;
+        }
+
+        case HAL_IMPL_GR100:
+        {
+            *gpuArch = GPU_ARCHITECTURE_RUBIN_GR1XX;
+            *gpuImpl = GPU_IMPLEMENTATION_GR100;
+            break;
+        }
+
+        case HAL_IMPL_GR102:
+        {
+            *gpuArch = GPU_ARCHITECTURE_RUBIN_GR1XX;
+            *gpuImpl = GPU_IMPLEMENTATION_GR102;
+            break;
+        }
+
+        case HAL_IMPL_T264D:
+        {
+            *gpuArch = GPU_ARCHITECTURE_T26X;
+            *gpuImpl = GPU_IMPLEMENTATION_T264D;
+            break;
+        }
+
         default:
         {
             *gpuArch = 0;
@@ -4024,7 +5074,13 @@ gpuSetupVirtualGuestOwnedHW
 {
     if (RMCFG_FEATURE_PLATFORM_MODS || IS_SIMULATION(pGpu))
     {
-        // platform lacks method to issue PCI config read cycles (so, not detected).
+        // MODS lacks PCI config read cycles for BAR relocation detection.
+        // Query the MODS platform layer for the VM signal.
+        if (RMCFG_FEATURE_PLATFORM_MODS && osIsRunningInsideVM() &&
+            !IS_VIRTUAL_WITH_SRIOV(pGpu) && !IS_VIRTUAL(pGpu))
+        {
+            pGpu->bIsPassthru = NV_TRUE;
+        }
         return;
     }
 
@@ -4132,7 +5188,6 @@ static const EXTERN_TO_INTERNAL_ENGINE_ID rmClientEngineTable[] =
     { RM_ENGINE_TYPE_NVENC0,     classId(OBJMSENC)   , 0,  NV_TRUE },
     { RM_ENGINE_TYPE_NVENC1,     classId(OBJMSENC)   , 1,  NV_TRUE },
     { RM_ENGINE_TYPE_NVENC2,     classId(OBJMSENC)   , 2,  NV_TRUE },
-// Bug 4175886 - Use this new value for all chips once GB20X is released
     { RM_ENGINE_TYPE_NVENC3,     classId(OBJMSENC)   , 3,  NV_TRUE },
     { RM_ENGINE_TYPE_SW,         classId(OBJSWENG)   , 0,  NV_TRUE },
     { RM_ENGINE_TYPE_SEC2,       classId(OBJSEC2)    , 0,  NV_TRUE },
@@ -4352,12 +5407,12 @@ gpuGetGidInfo_IMPL
 
     if (pGpu->gpuUuid.isInitialized)
     {
+        NV_CHECK_OK_OR_RETURN(LEVEL_ERROR, gpuValidateUuid_HAL(pGpu));
         portMemCopy(gidData, gidSize, &pGpu->gpuUuid.uuid[0], gidSize);
         goto fillGidData;
     }
 
     rmStatus = gpuGenGidData_HAL(pGpu, gidData, gidSize, gidFlags);
-
     if (rmStatus != NV_OK)
     {
         return rmStatus;
@@ -4399,6 +5454,63 @@ fillGidData:
     return rmStatus;
 }
 
+NV_STATUS
+gpuGetUgidInfo_IMPL
+(
+    OBJGPU  *pGpu,
+    NvU8   **ppGidString,
+    NvU32   *pGidStrlen,
+    NvU32    gidFlags,
+    NvU32    ugpuId
+)
+{
+    NV_STATUS rmStatus = NV_OK;
+    NvU8      gidData[RM_SHA1_GID_SIZE];
+    NvU32     gidSize = RM_SHA1_GID_SIZE;
+
+    if (!FLD_TEST_DRF(2080_GPU_CMD,_GPU_GET_GID_FLAGS,_TYPE,_SHA1,gidFlags))
+    {
+        return NV_ERR_INVALID_FLAGS;
+    }
+
+    rmStatus = gpuGenUgidData_HAL(pGpu, gidData, gidSize, gidFlags, ugpuId);
+
+    if (rmStatus != NV_OK)
+    {
+        return rmStatus;
+    }
+
+    if (ppGidString != NULL)
+    {
+        if (FLD_TEST_DRF(2080_GPU_CMD, _GPU_GET_GID_FLAGS, _FORMAT, _BINARY,
+                         gidFlags))
+        {
+            //
+            // Instead of transforming the Gid into a string, just use it in its
+            // original binary form. The allocation rules are the same as those
+            // followed by the transformGidToUserFriendlyString routine: we
+            // allocate ppGidString here, and the caller frees ppGidString.
+            //
+            *ppGidString = portMemAllocNonPaged(gidSize);
+            if (*ppGidString == NULL)
+            {
+                return NV_ERR_NO_MEMORY;
+            }
+
+            portMemCopy(*ppGidString, gidSize, gidData, gidSize);
+            *pGidStrlen = gidSize;
+        }
+        else
+        {
+            NV_ASSERT_OR_RETURN(pGidStrlen != NULL, NV_ERR_INVALID_ARGUMENT);
+            rmStatus = transformGidToUserFriendlyString(gidData, gidSize,
+                ppGidString, pGidStrlen, gidFlags, RM_UUID_PREFIX_UGC);
+        }
+    }
+
+    return rmStatus;
+}
+
 static void
 _gpuSetDisconnectedPropertiesWorker
 (
@@ -4429,11 +5541,13 @@ gpuSetDisconnectedProperties_IMPL
     // Queue a work item to refresh recovery action, as
     // gpuSetDisconnectedProperties can be called at raised (device) IRQL.
     //
-    NV_ASSERT_OK(osQueueWorkItemWithFlags(pGpu,
-                                          _gpuSetDisconnectedPropertiesWorker,
-                                          NULL,
-                                          OS_QUEUE_WORKITEM_FLAGS_FALLBACK_TO_DPC
-                                          | OS_QUEUE_WORKITEM_FLAGS_LOCK_GPU_GROUP_DEVICE));
+    NV_ASSERT_OK(
+        osQueueWorkItem(pGpu,
+                        _gpuSetDisconnectedPropertiesWorker,
+                        NULL,
+                        (OsQueueWorkItemFlags){
+                            .bFallbackToDpc = NV_TRUE,
+                            .bLockGpuGroupDevice = NV_TRUE}));
 }
 
 #include "ctrl/ctrl0080/ctrl0080gpu.h"
@@ -5045,6 +6159,7 @@ gpuInitDispIpHal_IMPL
 )
 {
     RmHalspecOwner *pRmHalspecOwner = staticCast(pGpu, RmHalspecOwner);
+    GpuHalspecOwner *pGpuHalspecOwner = staticCast(pGpu, GpuHalspecOwner);
     DispIpHal *pDispIpHal = &pRmHalspecOwner->dispIpHal;
     KernelDisplay *pKernelDisplay = GPU_GET_KERNEL_DISPLAY(pGpu);
 
@@ -5095,10 +6210,10 @@ gpuInitDispIpHal_IMPL
         }
     }
 
-    void __nvoc_init_funcTable_KernelDisplay(KernelDisplay *, RmHalspecOwner *);
-    void __nvoc_init_dataField_KernelDisplay(KernelDisplay*, RmHalspecOwner* );
-    __nvoc_init_funcTable_KernelDisplay(pKernelDisplay, pRmHalspecOwner);
-    __nvoc_init_dataField_KernelDisplay(pKernelDisplay, pRmHalspecOwner);
+    void __nvoc_init_funcTable_KernelDisplay(KernelDisplay *, RmHalspecOwner *, GpuHalspecOwner *);
+    void __nvoc_init_dataField_KernelDisplay(KernelDisplay *, RmHalspecOwner *, GpuHalspecOwner *);
+    __nvoc_init_funcTable_KernelDisplay(pKernelDisplay, pRmHalspecOwner, pGpuHalspecOwner);
+    __nvoc_init_dataField_KernelDisplay(pKernelDisplay, pRmHalspecOwner, pGpuHalspecOwner);
 
     void __nvoc_init_funcTable_DisplayInstanceMemory(DisplayInstanceMemory *, RmHalspecOwner *);
     void __nvoc_init_dataField_DisplayInstanceMemory(DisplayInstanceMemory *, RmHalspecOwner *);
@@ -5107,19 +6222,43 @@ gpuInitDispIpHal_IMPL
     __nvoc_init_dataField_DisplayInstanceMemory(KERNEL_DISPLAY_GET_INST_MEM(pKernelDisplay),
                                                 pRmHalspecOwner);
 
-    void __nvoc_init_funcTable_KernelHead(KernelHead *, RmHalspecOwner *);
-    void __nvoc_init_dataField_KernelHead(KernelHead *, RmHalspecOwner *);
+    void __nvoc_init_funcTable_KernelHead(KernelHead *, RmHalspecOwner *, GpuHalspecOwner *);
+    void __nvoc_init_dataField_KernelHead(KernelHead *, RmHalspecOwner *, GpuHalspecOwner *);
     NvU32 headIdx;
 
     for (headIdx = 0; headIdx < OBJ_MAX_HEADS; headIdx++)
     {
         __nvoc_init_funcTable_KernelHead(KDISP_GET_HEAD(pKernelDisplay, headIdx),
-                                         pRmHalspecOwner);
+                                         pRmHalspecOwner, pGpuHalspecOwner);
         __nvoc_init_dataField_KernelHead(KDISP_GET_HEAD(pKernelDisplay, headIdx),
-                                         pRmHalspecOwner);
+                                         pRmHalspecOwner, pGpuHalspecOwner);
     }
 
     return NV_OK;
+}
+
+/*!
+ *@brief Check if CC feature is enabled
+ */
+NvBool
+gpuIsTdispFeatureEnabled_IMPL(OBJGPU *pGpu)
+{
+    TdispMgr *pTdispMgr = GPU_GET_TDISP_MGR(pGpu);
+    if (pTdispMgr != NULL)
+    {
+        return pTdispMgr->getProperty(pTdispMgr, PDB_PROP_TDISPMGR_TDISP_ENABLED);
+    }
+    return NV_FALSE;
+}
+
+/*!
+ * @brief Check whether GSP-RM received a terminal TDI ERROR notification.
+ */
+NvBool
+gpuIsTdiErrorReceived_IMPL(OBJGPU *pGpu)
+{
+    PORT_UNREFERENCED_VARIABLE(pGpu);
+    return NV_FALSE;
 }
 
 /*!
@@ -5137,29 +6276,6 @@ gpuIsCCFeatureEnabled_IMPL(OBJGPU *pGpu)
     return NV_FALSE;
 }
 
-/*!
- *@brief Check if APM feature is enabled
- */
-NvBool
-gpuIsApmFeatureEnabled_IMPL(OBJGPU *pGpu)
-{
-    ConfidentialCompute  *pCC = GPU_GET_CONF_COMPUTE(pGpu);
-
-    if (pCC != NULL)
-    {
-        return pCC->getProperty(pCC, PDB_PROP_CONFCOMPUTE_APM_FEATURE_ENABLED);
-    }
-    return NV_FALSE;
-}
-
-/*!
- *@brief Check if either CC or APM feature is enabled
- */
-NvBool
-gpuIsCCorApmFeatureEnabled_IMPL(OBJGPU *pGpu)
-{
-    return gpuIsCCFeatureEnabled(pGpu) || gpuIsApmFeatureEnabled(pGpu);
-}
 
 /*!
  *@brief Check if CC devtools mode is enabled
@@ -5169,7 +6285,9 @@ gpuIsCCDevToolsModeEnabled_IMPL(OBJGPU *pGpu)
 {
     ConfidentialCompute  *pCC = GPU_GET_CONF_COMPUTE(pGpu);
 
-    if ((pCC != NULL) && gpuIsCCFeatureEnabled(pGpu))
+    if ((pCC != NULL) &&
+        (gpuIsBaremetalSecureAiEnabled(pGpu) || gpuIsCCFeatureEnabled(pGpu))
+        )
     {
         return pCC->getProperty(pCC, PDB_PROP_CONFCOMPUTE_DEVTOOLS_MODE_ENABLED);
     }
@@ -5182,9 +6300,12 @@ gpuIsCCDevToolsModeEnabled_IMPL(OBJGPU *pGpu)
 NvBool
 gpuIsCCMultiGpuNvleModeEnabled_IMPL(OBJGPU *pGpu)
 {
-    ConfidentialCompute *pCC = GPU_GET_CONF_COMPUTE(pGpu);
+    ConfidentialCompute *pCC           = GPU_GET_CONF_COMPUTE(pGpu);
+    NvBool               bTdispEnabled = NV_FALSE;
 
-    if ((pCC != NULL) && gpuIsCCFeatureEnabled(pGpu))
+    bTdispEnabled = gpuIsTdispFeatureEnabled(pGpu);
+
+    if ((pCC != NULL) && (gpuIsCCFeatureEnabled(pGpu) || gpuIsBaremetalSecureAiEnabled(pGpu) || bTdispEnabled))
     {
         return pCC->getProperty(pCC, PDB_PROP_CONFCOMPUTE_MULTI_GPU_NVLE_MODE_ENABLED);
     }
@@ -5204,6 +6325,42 @@ gpuIsCCMultiGpuProtectedPcieModeEnabled_IMPL(OBJGPU *pGpu)
         return pCC->getProperty(pCC, PDB_PROP_CONFCOMPUTE_MULTI_GPU_PROTECTED_PCIE_MODE_ENABLED);
     }
     return NV_FALSE;
+}
+
+NvBool
+gpuIsBaremetalSecureAiEnabled_IMPL(OBJGPU *pGpu)
+{
+    ConfidentialCompute *pCC = GPU_GET_CONF_COMPUTE(pGpu);
+    if (pCC != NULL)
+    {
+        return pCC->getProperty(pCC, PDB_PROP_CONFCOMPUTE_BM_SECURE_AI_ENABLED);
+    }
+    return NV_FALSE;
+}
+
+/*!
+ *@brief Check whether SPDM heartbeat is enabled for this GPU.
+ *
+ * Respects the GPU force-enable property and enforces heartbeat ON when
+ * BMSAI is enabled.
+ */
+NvBool
+gpuIsSpdmHeartbeatEnabled_IMPL(OBJGPU *pGpu)
+{
+    NvBool bEnable = NV_FALSE;
+
+    if (pGpu == NULL)
+    {
+        return NV_FALSE;
+    }
+
+    if (pGpu->getProperty(pGpu, PDB_PROP_GPU_SPDM_HEARTBEAT_FORCE_DISABLED))
+    {
+        return NV_FALSE;
+    }
+
+    bEnable = bEnable || gpuIsBaremetalSecureAiEnabled(pGpu);
+    return bEnable;
 }
 
 /*!
@@ -5238,6 +6395,7 @@ gpuInitChipInfo_IMPL
     pGpu->chipInfo.pmcBoot42.minorRev     = DRF_VAL(_PMC, _BOOT_42, _MINOR_REVISION, pGpu->chipId1);
     pGpu->chipInfo.pmcBoot42.minorExtRev  = DRF_VAL(_PMC, _BOOT_42, _MINOR_EXTENDED_REVISION, pGpu->chipId1);
 
+
     //
     // SOC do not use pmcBoot0/pmcBoot42 and instead write the impl details to
     // these top level chipInfo fields, which is what the getters return.
@@ -5257,7 +6415,7 @@ gpuInitChipInfo_IMPL
 RmPhysAddr
 gpuGetDmaEndAddress_IMPL(OBJGPU *pGpu)
 {
-    NvU32 numPhysAddrBits = gpuGetPhysAddrWidth_HAL(pGpu, ADDR_SYSMEM);
+    NvU32 numPhysAddrBits = gpuarchGetSystemPhysAddrWidth_HAL(gpuGetArch(pGpu));
 
     return (1ULL << numPhysAddrBits) - 1;
 }
@@ -5275,17 +6433,26 @@ VGPU_STATIC_INFO *gpuGetStaticInfo(OBJGPU *pGpu)
 
 GspStaticConfigInfo *gpuGetGspStaticInfo(OBJGPU *pGpu)
 {
+    if (IS_DCE_CLIENT(pGpu))
+        return NULL;
+
     NV_ASSERT_OR_RETURN(GPU_GET_KERNEL_GSP(pGpu) != NULL, NULL);
     return &(GPU_GET_KERNEL_GSP(pGpu)->gspStaticInfo);
 }
 
 OBJRPC *gpuGetGspClientRpc(OBJGPU *pGpu)
 {
-    if (IS_GSP_CLIENT(pGpu))
+    if (IS_DCE_CLIENT(pGpu))
+    {
+        NV_ASSERT_OR_RETURN(GPU_GET_DCECLIENTRM(pGpu) != NULL, NULL);
+        return GPU_GET_DCECLIENTRM(pGpu)->pRpc;
+    }
+    else if (IS_GSP_CLIENT(pGpu))
     {
         NV_ASSERT_OR_RETURN(GPU_GET_KERNEL_GSP(pGpu) != NULL, NULL);
         return GPU_GET_KERNEL_GSP(pGpu)->pRpc;
     }
+
     return NULL;
 }
 
@@ -5304,7 +6471,7 @@ OBJRPC *gpuGetRpc(OBJGPU *pGpu)
     if (IS_VIRTUAL(pGpu))
         return gpuGetVgpuRpc(pGpu);
 
-    if (IS_GSP_CLIENT(pGpu))
+    if (IS_FW_CLIENT(pGpu))
         return gpuGetGspClientRpc(pGpu);
 
     return NULL;
@@ -5684,12 +6851,13 @@ gpuIsSliLinkSupported_IMPL
 {
     NvBool   bIsSupported = NV_FALSE;
 
-    if (!bIsSupported)
+    KernelNvlink * pKernelNvLink =  GPU_GET_KERNEL_NVLINK(pGpu);
+    if (pKernelNvLink != NULL)
     {
-        KernelNvlink * pKernelNvLink =  GPU_GET_KERNEL_NVLINK(pGpu);
-        if (pKernelNvLink != NULL)
+        NVLINK_BIT_VECTOR *pConnectedLinksMaskVec = knvlinkGetConnectedLinksMask_HAL(pGpu, pKernelNvLink);
+        if (pConnectedLinksMaskVec != NULL)
         {
-           bIsSupported = (knvlinkGetConnectedLinksMask_HAL(pGpu, pKernelNvLink) != 0U);
+            bIsSupported = !bitVectorTestAllCleared(pConnectedLinksMaskVec);
         }
     }
 
@@ -5797,7 +6965,7 @@ gpuCheckEngineWithOrderList_KERNEL
         // (b) RM offload (Kernel RM) where display is supported.
         //
         case ENG_CLASS_KERNEL_DISPLAY:
-            return IS_GSP_CLIENT(pGpu);
+            return IS_FW_CLIENT(pGpu);
 
         case ENG_CLASS_BIF:
         case ENG_CLASS_KERNEL_BIF:
@@ -5817,14 +6985,29 @@ gpuCheckEngineWithOrderList_KERNEL
 
         case ENG_CLASS_CE:
         {
-            NvBool isEnginePresent = !!NVGPU_GET_ENGINE_CAPS_MASK(rmEngineCaps,
-                RM_ENGINE_TYPE_COPY(GET_CE_IDX(engDesc)));
-
-            // This is a temporary WAR
-            if(!isEnginePresent)
+            NvBool isEnginePresent = NV_FALSE;
+            if (!IS_VIRTUAL(pGpu))
             {
-                // Check if the CE actually exists and if it is required, mark it as available
-                isEnginePresent = gpuRequireGrCePresence_HAL(pGpu, engDesc);
+                KernelFifo *pKernelFifo  = GPU_GET_KERNEL_FIFO(pGpu);
+                NV_ASSERT_OR_RETURN(pKernelFifo != NULL, NV_FALSE);
+                isEnginePresent = (kfifoCheckEngine_HAL(pGpu, pKernelFifo,
+                                                        engDesc,
+                                                        &bSupported) == NV_OK &&
+                                   bSupported);
+            }
+            else
+            {
+                isEnginePresent = !!NVGPU_GET_ENGINE_CAPS_MASK(rmEngineCaps,
+                    RM_ENGINE_TYPE_COPY(GET_CE_IDX(engDesc)));
+                KernelMIGManager *pKernelMIGManager = GPU_GET_KERNEL_MIG_MANAGER(pGpu);
+                NV_RANGE grCeRange = kmigmgrGetGRCERange_HAL(pGpu, pKernelMIGManager);
+
+                RM_ENGINE_TYPE CeRmEngineType = RM_ENGINE_TYPE_COPY(GET_CE_IDX(engDesc));
+                if(!rangeIsEmpty(grCeRange) && CeRmEngineType >= grCeRange.lo && CeRmEngineType <=  grCeRange.hi)
+                {
+                    // Check if the GRCE that actually exists, has a partnered GR. If so, GRCE presence is required.
+                    NV_CHECK(LEVEL_INFO, gpuRequireGrCePresence_HAL(pGpu, engDesc, &isEnginePresent) == NV_OK);
+                }
             }
             return isEnginePresent;
         }
@@ -5895,33 +7078,19 @@ gpuCheckEngineWithOrderList_KERNEL
     }
 }
 
-/*!
- *  Obtains the valid scheduling policy for the current platform.
- *  Use: Determine whether software scheduling is required.
- */
-const char *
-gpuGetSchedulerPolicy_IMPL
-(
-    OBJGPU          *pGpu,
-    NvU32           *pSchedPolicy
-)
+NvU32
+_gpuGetSchedulerPolicyGr(OBJGPU *pGpu)
 {
     NvU32   schedPolicy         = SCHED_POLICY_DEFAULT;
     NvU32   regkey              = 0;
 
     if (hypervisorIsVgxHyper() || (RMCFG_FEATURE_PLATFORM_GSP && IS_VGPU_GSP_PLUGIN_OFFLOAD_ENABLED(pGpu)))
     {
-        //  Disable OBJSCHED_SW_ENABLE when GPU is older than Pascal.
-        //  This is true for WDDM and vGPU scheduling
-        if (!IsPASCALorBetter(pGpu))
-        {
-            schedPolicy = SCHED_POLICY_DEFAULT;
-        }
         // for pre GB20x, when MIG is enabled, only allow fixed share policy
-        else if (IS_MIG_IN_USE(pGpu) &&
-                (hypervisorIsVgxHyper() || (IS_VGPU_GSP_PLUGIN_OFFLOAD_ENABLED(pGpu) && !IS_VIRTUAL(pGpu)))
-                && (!IsGB20XorBetter(pGpu))
-                )
+        if (IS_MIG_ENABLED(pGpu) &&
+            (hypervisorIsVgxHyper() || (IS_VGPU_GSP_PLUGIN_OFFLOAD_ENABLED(pGpu) && !IS_VIRTUAL(pGpu)))
+            && (!IsGB20XorBetter(pGpu))
+           )
         {
             schedPolicy = SCHED_POLICY_VGPU_FIXED_SHARE;
         }
@@ -5941,8 +7110,8 @@ gpuGetSchedulerPolicy_IMPL
                     break;
                 default:
                     NV_PRINTF(LEVEL_INFO,
-                              "Invalid scheduling policy %d specified by regkey.\n",
-                              configSchedPolicy);
+                              "Invalid scheduling policy %u specified by PVMRL regkey 0x%08x for GR\n",
+                              configSchedPolicy, regkey);
                     break;
             }
         }
@@ -5951,9 +7120,81 @@ gpuGetSchedulerPolicy_IMPL
             schedPolicy = SCHED_POLICY_BEST_EFFORT;
         }
     }
+    //
+    // Bare-metal Unix hosts (including GSP-RM serving a Unix host) default to
+    // the interleaved GR scheduler so that per-TSG interleave levels take
+    // effect. Gated to the chips on which the scheduling-priority compute
+    // policy is supported, and skipped under MIG, which schedules per GPU
+    // instance and rejects interleave-level updates.
+    //
+    else if (kfifoIsDefaultChannelInterleavedSchedEnabled(pGpu) &&
+             kfifoIsComputePolicySchedulingPrioritySupported(pGpu) &&
+             !IS_MIG_ENABLED(pGpu) &&
+             !IS_VIRTUAL(pGpu) && !IS_VGPU_GSP_PLUGIN_OFFLOAD_ENABLED(pGpu))
+    {
+        schedPolicy = SCHED_POLICY_CHANNEL_INTERLEAVED;
+    }
 
-    *pSchedPolicy = schedPolicy;
+    return schedPolicy;
+}
 
+NvU32
+_gpuGetSchedulerPolicyNvenc(OBJGPU *pGpu)
+{
+    NvU32 schedPolicy = SCHED_POLICY_DEFAULT;
+    NvU32 regkey      = 0;
+
+    if (hypervisorIsVgxHyper() ||
+        (RMCFG_FEATURE_PLATFORM_GSP && IS_VGPU_GSP_PLUGIN_OFFLOAD_ENABLED(pGpu)))
+    {
+        // Check the PVMRL regkey
+        if ((osReadRegistryDword(pGpu, NV_REG_STR_RM_PVMRL_NVENC, &regkey) == NV_OK) &&
+            FLD_TEST_REF(NV_REG_STR_RM_PVMRL_NVENC_ENABLE, _YES, regkey))
+        {
+            NvU32 configSchedPolicy = REF_VAL(NV_REG_STR_RM_PVMRL_NVENC_SCHED_POLICY, regkey);
+
+            switch (configSchedPolicy)
+            {
+                case NV_REG_STR_RM_PVMRL_NVENC_SCHED_POLICY_VGPU_EQUAL_SHARE:
+                    schedPolicy = SCHED_POLICY_VGPU_EQUAL_SHARE;
+                    break;
+                case NV_REG_STR_RM_PVMRL_NVENC_SCHED_POLICY_VGPU_FIXED_SHARE:
+                    schedPolicy = SCHED_POLICY_VGPU_FIXED_SHARE;
+                    break;
+                default:
+                    NV_PRINTF(LEVEL_INFO,
+                        "Invalid scheduling policy %u specified by PVMRL regkey 0x%08x for NVENC\n",
+                        configSchedPolicy, regkey);
+                    break;
+            }
+        }
+    }
+
+    return schedPolicy;
+}
+
+/*!
+ *  Obtains the valid scheduling policy for the current platform.
+ *  Use: Determine whether software scheduling is required.
+ */
+NvU32
+gpuGetSchedulerPolicy_IMPL(OBJGPU *pGpu, RM_ENGINE_TYPE rmEngineType)
+{
+    if (RM_ENGINE_TYPE_IS_GR(rmEngineType))
+    {
+        return _gpuGetSchedulerPolicyGr(pGpu);
+    }
+    else if (RM_ENGINE_TYPE_IS_NVENC(rmEngineType))
+    {
+        return _gpuGetSchedulerPolicyNvenc(pGpu);
+    }
+
+    return SCHED_POLICY_DEFAULT;
+}
+
+const char *
+gpuGetSchedulerPolicyName_IMPL(OBJGPU *pGpu, NvU32 schedPolicy)
+{
     switch (schedPolicy)
     {
         case SCHED_POLICY_BEST_EFFORT:
@@ -5962,11 +7203,18 @@ gpuGetSchedulerPolicy_IMPL
             return MAKE_NV_PRINTF_STR("EQUAL_SHARE");
         case SCHED_POLICY_VGPU_FIXED_SHARE:
             return MAKE_NV_PRINTF_STR("FIXED_SHARE");
+        case SCHED_POLICY_CHANNEL_INTERLEAVED:
+            return MAKE_NV_PRINTF_STR("CHANNEL_INTERLEAVED");
         case SCHED_POLICY_DEFAULT:
         default:
             // For baremetal and PT
             return MAKE_NV_PRINTF_STR("NONE");
     }
+}
+
+static inline const char *_getEnabledString(NvBool isEnabled)
+{
+    return ((isEnabled) ? (MAKE_NV_PRINTF_STR("ENABLED")) : (MAKE_NV_PRINTF_STR("DISABLED")));
 }
 
 void
@@ -5980,34 +7228,30 @@ gpuApplySchedulerPolicy_IMPL
     NvU32               domain             = gpuGetDomain(pGpu);
     NvU32               bus                = gpuGetBus(pGpu);
     NvU32               device             = gpuGetDevice(pGpu);
-    NvBool              bIsSchedSwEnabled  = NV_FALSE;
+    const char         *isEnabledString;
 
-    schedPolicyName = gpuGetSchedulerPolicy(pGpu, &configSchedPolicy);
+    // Get GR engine scheduler policy
+    configSchedPolicy = gpuGetSchedulerPolicy(pGpu, RM_ENGINE_TYPE_GR(0));
+    schedPolicyName   = gpuGetSchedulerPolicyName(pGpu, configSchedPolicy);
+    isEnabledString   = _getEnabledString(configSchedPolicy != SCHED_POLICY_DEFAULT);
 
-    // PVMRL is disabled when GPU is older than Pascal
-    if (((RMCFG_FEATURE_PLATFORM_GSP && IS_VGPU_GSP_PLUGIN_OFFLOAD_ENABLED(pGpu)) || hypervisorIsVgxHyper()) && IsPASCALorBetter(pGpu))
+    if ((RMCFG_FEATURE_PLATFORM_GSP && IS_VGPU_GSP_PLUGIN_OFFLOAD_ENABLED(pGpu)) || hypervisorIsVgxHyper())
     {
-        bIsSchedSwEnabled = (configSchedPolicy != SCHED_POLICY_DEFAULT);
-
-        portDbgPrintf("NVRM: GPU at %04x:%02x:%02x.0 has software scheduler %s with policy %s.\n",
-                      domain, bus, device,
-                      bIsSchedSwEnabled ? MAKE_NV_PRINTF_STR("ENABLED") : MAKE_NV_PRINTF_STR("DISABLED"),
-                      schedPolicyName);
+        portDbgPrintf("NVRM: GPU at %04x:%02x:%02x.0 has software scheduler %s with policy %s on GR\n",
+                      domain, bus, device, isEnabledString, schedPolicyName);
     }
     else
     {
         // RM is not yet ready to print this message in release builds on baremetal.
         NV_PRINTF(LEVEL_INFO,
-                  "GPU at %04x:%02x:%02x.0 has software scheduler %s with policy %s.\n",
-                  domain, bus, device,
-                  bIsSchedSwEnabled ? MAKE_NV_PRINTF_STR("ENABLED") : MAKE_NV_PRINTF_STR("DISABLED"),
-                  schedPolicyName);
+                  "GPU at %04x:%02x:%02x.0 has software scheduler %s with policy %s on GR\n",
+                  domain, bus, device, isEnabledString, schedPolicyName);
     }
 
-    // Enabled SWRL Granular locking only if SWRL is enabled on hypervisor or VGPU_GSP_PLUGIN_OFFLOAD is enabled
-    if (((RMCFG_FEATURE_PLATFORM_GSP && IS_VGPU_GSP_PLUGIN_OFFLOAD_ENABLED(pGpu)) || hypervisorIsVgxHyper()) && bIsSchedSwEnabled)
+    // SWRL is always enabled on GR engine on vGPU. Enabled SWRL Granular locking on vGPU.
+    if ((RMCFG_FEATURE_PLATFORM_GSP && IS_VGPU_GSP_PLUGIN_OFFLOAD_ENABLED(pGpu)) || hypervisorIsVgxHyper())
     {
-        pGpu->setProperty(pGpu, PDB_PROP_GPU_SWRL_GRANULAR_LOCKING, NV_TRUE);
+        pGpu->setProperty(pGpu, PDB_PROP_GPU_PVMRL_GRANULAR_LOCKING, NV_TRUE);
     }
 }
 
@@ -6192,26 +7436,33 @@ gpuIsDeviceMarkedForDrainAndReset_IMPL
 }
 
 const char*
-_gpuRecoveryActionName
+gpuRecoveryActionName_IMPL
 (
+    OBJGPU *pGpu,
     NV2080_CTRL_GPU_RECOVERY_ACTION action
 )
 {
     switch(action)
     {
         case NV2080_CTRL_GPU_RECOVERY_ACTION_NONE:
-            return "None";
-        case NV2080_CTRL_GPU_RECOVERY_ACTION_GPU_RESET:
-            return "GPU Reset Required";
-        case NV2080_CTRL_GPU_RECOVERY_ACTION_NODE_REBOOT:
-            return "Node Reboot Required";
+            return MAKE_NV_PRINTF_STR("None");
+        case NV2080_CTRL_GPU_RECOVERY_ACTION_GPU_PF_FLR:
+            return MAKE_NV_PRINTF_STR("PF FLR");
+        case NV2080_CTRL_GPU_RECOVERY_ACTION_OS_REBOOT:
+            return MAKE_NV_PRINTF_STR("OS Reboot");
         case NV2080_CTRL_GPU_RECOVERY_ACTION_DRAIN_P2P:
-            return "Drain P2P";
+            return MAKE_NV_PRINTF_STR("Drain P2P");
         case NV2080_CTRL_GPU_RECOVERY_ACTION_DRAIN_AND_RESET:
-            return "Drain and Reset";
+            return MAKE_NV_PRINTF_STR("Drain and Reset");
+        case NV2080_CTRL_GPU_RECOVERY_ACTION_RECOVER_IMEX_DOMAIN:
+            return MAKE_NV_PRINTF_STR("Recover IMEX Domain");
+        case NV2080_CTRL_GPU_RECOVERY_ACTION_BUS_RESET:
+            return MAKE_NV_PRINTF_STR("Bus Reset");
+        case NV2080_CTRL_GPU_RECOVERY_ACTION_SYSTEM_REBOOT:
+            return MAKE_NV_PRINTF_STR("System Reboot");
         default:
             NV_ASSERT_FAILED("Unknown recovery action!");
-            return "Unknown";
+            return MAKE_NV_PRINTF_STR("Unknown");
     }
 }
 
@@ -6233,7 +7484,7 @@ gpuGetRecoveryAction_IMPL
     NV_PRINTF(LEVEL_INFO,
               "GetRecoveryAction: 0x%x (%s)\n",
               pGpu->currentRecoveryAction,
-              _gpuRecoveryActionName(pGpu->currentRecoveryAction));
+              gpuRecoveryActionName(pGpu, pGpu->currentRecoveryAction));
 
     pParams->action = pGpu->currentRecoveryAction;
 }
@@ -6254,14 +7505,17 @@ _gpuRefreshRecoveryActionInLock
     void  *pParams
 )
 {
-    OBJSYS                          *pSys = SYS_GET_INSTANCE();
-    OBJGPU                          *pGpu = gpumgrGetGpu(gpuInstance);
-    NV_STATUS                        rmStatus;
-    NvBool                           bResetRequired;
-    NvBool                           bDrainAndReset;
-    NV2080_CTRL_GPU_RECOVERY_ACTION  newAction;
-    NV2080_CTRL_GPU_RECOVERY_ACTION  oldAction;
-    
+    OBJSYS                             *pSys = SYS_GET_INSTANCE();
+    OBJGPU                             *pGpu = gpumgrGetGpu(gpuInstance);
+    RM_API                             *pRmApi = GPU_GET_PHYSICAL_RMAPI(pGpu);
+    GPU_REFRESH_RECOVERY_ACTION_PARAMS *pActionParams = (GPU_REFRESH_RECOVERY_ACTION_PARAMS *)pParams;
+    NV_STATUS                           rmStatus;
+    NvBool                              bResetRequired;
+    NvBool                              bDrainAndReset;
+    NV2080_CTRL_GPU_RECOVERY_ACTION     newAction;
+    NV2080_CTRL_GPU_RECOVERY_ACTION     oldAction;
+    NvBool                              bSquashXid = (pActionParams != NULL) ? pActionParams->bSquashXid : NV_FALSE;
+
     if (pGpu == NULL)
     {
         // Call-back is too late. pGpu is already NULL
@@ -6269,10 +7523,32 @@ _gpuRefreshRecoveryActionInLock
     }
 
     // Decide the new recovery action
-    if (pSys->getProperty(pSys, PDB_PROP_SYS_RECOVERY_REBOOT_REQUIRED)
-        || pGpu->getProperty(pGpu, PDB_PROP_GPU_RECOVERY_REBOOT_REQUIRED))
+    if (pSys->getProperty(pSys, PDB_PROP_SYS_RECOVERY_SYSTEM_REBOOT_REQUIRED))
     {
-        newAction = NV2080_CTRL_GPU_RECOVERY_ACTION_NODE_REBOOT;
+        newAction = NV2080_CTRL_GPU_RECOVERY_ACTION_SYSTEM_REBOOT;
+    }
+    else if (pSys->getProperty(pSys, PDB_PROP_SYS_RECOVERY_OS_REBOOT_REQUIRED))
+    {
+        newAction = NV2080_CTRL_GPU_RECOVERY_ACTION_OS_REBOOT;
+    }
+    else if (pGpu->getProperty(pGpu, PDB_PROP_GPU_BUS_RESET_REQUIRED))
+    {
+        newAction = NV2080_CTRL_GPU_RECOVERY_ACTION_BUS_RESET;
+        if (IsBLACKWELL_CLASSIC_GPUS(pGpu) && gpuIsSelfHosted(pGpu))
+        {
+            NV2080_CTRL_CMD_GPU_IS_RESET_COUPLED_PARAMS resetCoupledParams = {0};
+
+            NV_ASSERT_OK (pRmApi->Control(pRmApi,
+                                          pGpu->hInternalClient,
+                                          pGpu->hInternalSubdevice,
+                                          NV2080_CTRL_CMD_GPU_IS_RESET_COUPLED,
+                                          &resetCoupledParams, sizeof(resetCoupledParams)));
+
+            if (resetCoupledParams.isResetCoupled)
+            {
+                newAction = NV2080_CTRL_GPU_RECOVERY_ACTION_SYSTEM_REBOOT;
+            }
+        }
     }
     else
     {
@@ -6280,10 +7556,19 @@ _gpuRefreshRecoveryActionInLock
         if (!pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_CONNECTED) ||
             ((rmStatus == NV_OK) && bResetRequired))
         {
-            newAction = NV2080_CTRL_GPU_RECOVERY_ACTION_GPU_RESET;
+            newAction = NV2080_CTRL_GPU_RECOVERY_ACTION_GPU_PF_FLR;
         }
         else
         {
+            NvBool bFabricMemAllocDisabled = NV_FALSE;
+
+            Fabric *pFabric = SYS_GET_FABRIC(pSys);
+
+            if (pFabric != NULL)
+            {
+                bFabricMemAllocDisabled = fabricIsMemAllocDisabled(pFabric);
+            }
+
             rmStatus = gpuIsDeviceMarkedForDrainAndReset(pGpu, &bDrainAndReset);
             if ((rmStatus == NV_OK) && bDrainAndReset)
             {
@@ -6292,6 +7577,10 @@ _gpuRefreshRecoveryActionInLock
             else if (pGpu->getProperty(pGpu, PDB_PROP_GPU_RECOVERY_DRAIN_P2P_REQUIRED))
             {
                 newAction = NV2080_CTRL_GPU_RECOVERY_ACTION_DRAIN_P2P;
+            }
+            else if (bFabricMemAllocDisabled)
+            {
+                newAction = NV2080_CTRL_GPU_RECOVERY_ACTION_RECOVER_IMEX_DOMAIN;
             }
             else
             {
@@ -6311,8 +7600,11 @@ _gpuRefreshRecoveryActionInLock
             gpuNotifySubDeviceEvent(pGpu, NV2080_NOTIFIERS_GPU_RECOVERY_ACTION, NULL, 0, 0, newAction);
 
             // Log XID 154 to indicate new recovery action.
-            nvErrorLog_va(pGpu, GPU_RECOVERY_ACTION_CHANGED, "GPU recovery action changed from 0x%x (%s) to 0x%x (%s)",
-                oldAction, _gpuRecoveryActionName(oldAction), newAction, _gpuRecoveryActionName(newAction));
+            if (!bSquashXid)
+            {
+                nvErrorLog_va(pGpu, GPU_RECOVERY_ACTION_CHANGED, "GPU recovery action changed from 0x%x (%s) to 0x%x (%s)",
+                    oldAction, gpuRecoveryActionName(pGpu, oldAction), newAction, gpuRecoveryActionName(pGpu, newAction));
+            }
         }
     }
 }
@@ -6334,21 +7626,38 @@ gpuRefreshRecoveryAction_KERNEL
     NvBool  inLock
 )
 {
+    NvBool bSquashXid = pGpu->getProperty(pGpu, PDB_PROP_GPU_RECOVERY_SQUASH_XID154);
+
     if (!inLock)
     {
         //
         // Schedule a workitem to acquire GPUS_LOCK_ALL and perform the refresh
         // as the current thread could be in any IRQL / lock context.
         //
-        NV_ASSERT_OK(osQueueWorkItemWithFlags(pGpu,
-                                              _gpuRefreshRecoveryActionInLock,
-                                              NULL,
-                                              OS_QUEUE_WORKITEM_FLAGS_LOCK_GPUS));
+        GPU_REFRESH_RECOVERY_ACTION_PARAMS *pActionParams = portMemAllocNonPaged(sizeof(GPU_REFRESH_RECOVERY_ACTION_PARAMS));
+        if (pActionParams == NULL)
+        {
+            NV_PRINTF(LEVEL_ERROR, "Failed to allocate memory for recovery action params\n");
+            return;
+        }
+
+        pActionParams->bSquashXid = bSquashXid;
+
+        NV_STATUS status = osQueueWorkItem(pGpu,
+                                          _gpuRefreshRecoveryActionInLock,
+                                          pActionParams,
+                                          (OsQueueWorkItemFlags){.bLockGpus = NV_TRUE});
+        if (status != NV_OK)
+        {
+            NV_PRINTF(LEVEL_ERROR, "Failed to queue recovery action work item: 0x%x\n", status);
+            portMemFree(pActionParams);
+        }
     }
     else
     {
         // Lock requirement is already satisfied, perform the refresh directly.
-        _gpuRefreshRecoveryActionInLock(pGpu->gpuInstance, NULL);
+        GPU_REFRESH_RECOVERY_ACTION_PARAMS actionParams = { .bSquashXid = bSquashXid };
+        _gpuRefreshRecoveryActionInLock(pGpu->gpuInstance, &actionParams);
     }
 }
 
@@ -6374,6 +7683,42 @@ gpuSetRecoveryDrainP2P_KERNEL
         gpuRefreshRecoveryAction_KERNEL(pGpu, NV_FALSE);
     }
 }
+
+void
+gpuUnmarkDeviceForDrainP2P_KERNEL
+(
+    OBJGPU *pGpu
+)
+{
+    pGpu->setProperty(pGpu, PDB_PROP_GPU_RECOVERY_DRAIN_P2P_REQUIRED, NV_FALSE);
+    gpuRefreshRecoveryAction_KERNEL(pGpu, NV_FALSE);
+}
+
+/*!
+ * @brief This function sets the GPU Bus reset status
+ *
+ * @param[In]   pGpu            The GPU object
+ * @param[In]   bResetRequired  Specifies whether the GPU needs Bus reset
+ *
+ * @return      None.
+ */
+void
+gpuSetRecoveryBusReset_IMPL
+(
+    OBJGPU *pGpu,
+    NvBool  bResetRequired,
+    NvBool  bBlockNewWorkload
+)
+{
+    if (!!pGpu->getProperty(pGpu, PDB_PROP_GPU_BUS_RESET_REQUIRED) != !!bResetRequired)
+    {
+        pGpu->setProperty(pGpu, PDB_PROP_GPU_BUS_RESET_REQUIRED, bResetRequired);
+        gpuRefreshRecoveryAction_KERNEL(pGpu, NV_FALSE);
+    }
+
+    pGpu->bBlockNewWorkload = bBlockNewWorkload;
+}
+
 /*!
  * @brief Set partition error attribution
  *
@@ -6441,11 +7786,25 @@ gpuLogOobXidMessage_KERNEL
     NV2080_CTRL_INTERNAL_LOG_OOB_XID_PARAMS params = {0};
     KernelGsp                              *pKernelGsp = GPU_GET_KERNEL_GSP(pGpu);
 
-    bGspFatalError = pKernelGsp->bFatalError;
+    if (pKernelGsp != NULL)
+    {
+        bGspFatalError = pKernelGsp->bFatalError;
+    }
+
+    // Kernel-RM can send XID events OOB itself now. Limited to select GSP-related XIDs for first release.
+    KernelOob *pKernelOob = GPU_GET_KERNEL_OOB(pGpu);
+    if ((pKernelOob != NULL) &&
+        ((xid == GSP_ERROR) || (xid == GSP_RPC_TIMEOUT) ||
+         (xid == UNRECOVERABLE_ECC_ERROR_ESCAPE) || (xid == MEMORY_SUBSYSTEM_ERROR)))
+    {
+        koobLogMessageCommon(pGpu, pKernelOob, xid, len, (NvU8 *)message);
+    }
 
     // Exclude conditions that indicate issues with GSP communication.
     if ((xid == GSP_ERROR) ||
         (xid == GSP_RPC_TIMEOUT) ||
+        (xid == UNRECOVERABLE_ECC_ERROR_ESCAPE) ||
+        (xid == MEMORY_SUBSYSTEM_ERROR) ||
         (xid == ROBUST_CHANNEL_GPU_HAS_FALLEN_OFF_THE_BUS) ||
         API_GPU_IN_RESET_SANITY_CHECK(pGpu) ||
         !pGpu->gspRmInitialized ||
@@ -6472,7 +7831,6 @@ gpuLogOobXidMessage_KERNEL
                                 NV2080_CTRL_CMD_INTERNAL_LOG_OOB_XID,
                                 &params,
                                 sizeof(params)));
-
 }
 
 NvBool
@@ -6488,20 +7846,429 @@ gpuValidateMIGSupport_KERNEL
     return pGSCI->bIsMigSupported;
 }
 
-void
-gpuSetRecoveryRebootRequired_IMPL
+/*!
+ * Generate GID data for a GPU.  The function uses a pre-defined
+ * GID combined with GPU instance for now, but will be modified
+ * later to use PDI for generating the GID.
+ *
+ * @param  [in]  pGpu      OBJGPU pointer
+ * @param  [out] pGidData  data array into which GID should be written
+ * @param  [in]  gidSize   size of data array
+ * @param  [in]  gidFlags  selects either the SHA-1 or SHA-256 GID
+ *
+ * @return       NV_OK if the GID is generated correctly
+ */
+NV_STATUS
+gpuGenGidData_SOC
 (
-    OBJGPU  *pGpu,
-    NvBool   bRebootRequired,
-    NvBool   bBlockNewWorkload
+    OBJGPU *pGpu,
+    NvU8   *pGidData,
+    NvU32   gidSize,
+    NvU32   gidFlags
 )
 {
-    if (!!pGpu->getProperty(pGpu, PDB_PROP_GPU_RECOVERY_REBOOT_REQUIRED) != !!bRebootRequired)
+    if (FLD_TEST_DRF(2080_GPU_CMD,_GPU_GET_GID_FLAGS,_TYPE,_SHA1,gidFlags))
     {
-        pGpu->setProperty(pGpu, PDB_PROP_GPU_RECOVERY_REBOOT_REQUIRED, bRebootRequired);
+        //
+        // SHA1 generated from string "Nvidia" => "0xA7C66AD26DBB0AB8C1A237BA6DBA36B8" with
+        // last byte replaced by gpuInstance to generate unique value for each GPU
+        //
+        NvU8 GID_DATA[RM_SHA1_GID_SIZE]  = {0xA7,0xC6,0x6A,0xD2,
+                                            0x6D,0xBB,0x0A,0xB8,
+                                            0xC1,0xA2,0x37,0xBA,
+                                            0x6D,0xBA,0x36,pGpu->gpuInstance};
 
-        gpuRefreshRecoveryAction_KERNEL(pGpu, NV_FALSE);
+        if (gidSize != RM_SHA1_GID_SIZE || pGidData == NULL)
+        {
+            return NV_ERR_INVALID_ARGUMENT;
+        }
+
+        portMemCopy(pGidData,
+                    RM_SHA1_GID_SIZE, GID_DATA,
+                    RM_SHA1_GID_SIZE);
+
+        return NV_OK;
+    }
+    else
+    {
+        return NV_ERR_INVALID_FLAGS;
+    }
+}
+
+
+NV_STATUS
+gpuIterDeviceInfo_IMPL
+(
+    OBJGPU         *pGpu,
+    DeviceInfoIter *pIter,
+    NvU32           deviceTypeEnum,
+    NvS32           dieletInstance
+)
+{
+    NV_ASSERT_OR_RETURN(pIter != NULL, NV_ERR_INVALID_ARGUMENT);
+
+    pIter->pEntry            = &pGpu->pDeviceInfoTable[-1];
+    pIter->devTypeEnum       = deviceTypeEnum;
+
+    pIter->dieletIdMask = (dieletInstance == DEVICE_INFO_DIELET_INSTANCE_ANY) ?
+        0xffffffffu :
+        NVBIT32(dieletInstance);
+    return NV_OK;
+}
+
+
+NvBool
+gpuDeviceInfoIterNext_IMPL
+(
+    OBJGPU         *pGpu,
+    DeviceInfoIter *pIter
+)
+{
+    for (pIter->pEntry++; // initialized to [-1] on first call
+         pIter->pEntry < &pGpu->pDeviceInfoTable[pGpu->numDeviceInfoEntries];
+         pIter->pEntry++)
+    {
+        if (pIter->pEntry->typeEnum == pIter->devTypeEnum)
+        {
+            if (NVBIT32(pIter->pEntry->groupId) & pIter->dieletIdMask)
+            {
+                return NV_TRUE;
+            }
+        }
+    }
+    return NV_FALSE;
+}
+
+
+NV_STATUS
+gpuGetOneDeviceEntry_IMPL
+(
+    OBJGPU     *pGpu,
+    NvU32       deviceTypeEnum,
+    NvS32       dieletInstance,
+    NvS32       globalInstanceId,
+    NvS32       dieLocalInstanceId,
+    const DEVICE_INFO_ENTRY **ppDeviceEntry
+)
+{
+    NV_ASSERT_OR_RETURN(ppDeviceEntry != NULL, NV_ERR_INVALID_ARGUMENT);
+    *ppDeviceEntry = NULL;
+    NV_ASSERT_OK_OR_RETURN(gpuConstructDeviceInfoTable_HAL(pGpu));
+
+    DeviceInfoIter iter;
+    NV_ASSERT_OK_OR_RETURN(gpuIterDeviceInfo(pGpu, &iter,
+                                             deviceTypeEnum,
+                                             dieletInstance));
+
+    const DEVICE_INFO_ENTRY *pFirstMatch = NULL;
+    while (gpuDeviceInfoIterNext(pGpu, &iter))
+    {
+        if ((globalInstanceId == DEVICE_INFO_GLOBAL_INSTANCE_ID_ANY ||
+             globalInstanceId == (NvS32)iter.pEntry->instanceId) &&
+            (dieLocalInstanceId == DEVICE_INFO_DIE_LOCAL_INSTANCE_ID_ANY ||
+             dieLocalInstanceId == (NvS32)iter.pEntry->groupLocalInstanceId))
+        {
+            if (pFirstMatch != NULL)
+            {
+                return NV_ERR_MORE_DATA_AVAILABLE;
+            }
+
+            pFirstMatch = iter.pEntry;
+        }
     }
 
-    pGpu->bBlockNewWorkload = bBlockNewWorkload;
+    if (pFirstMatch == NULL)
+    {
+        return NV_ERR_OBJECT_NOT_FOUND;
+    }
+
+    *ppDeviceEntry = pFirstMatch;
+    return NV_OK;
+}
+
+
+/*!
+ * Boot GSP-RM Proxy by sending COT command to either FSP or SEC2.
+ *
+ * @param  [in]  pGpu      OBJGPU pointer
+ *
+ * @return       NV_OK is successful
+ */
+NV_STATUS
+gpuBootGspRmProxy_IMPL
+(
+    OBJGPU *pGpu
+)
+{
+    NV_STATUS status = NV_OK;
+
+    KernelFsp *pKernelFsp = GPU_GET_KERNEL_FSP(pGpu);
+    if (pKernelFsp != NULL)
+    {
+        return kfspPrepareAndSendBootCommands_HAL(pGpu, pKernelFsp);
+    }
+
+    KernelSec2 *pKernelSec2 = GPU_GET_KERNEL_SEC2(pGpu);
+    if ((GPU_GET_KERNEL_FSP(pGpu) == NULL) && (pKernelSec2 != NULL) &&
+        !pKernelSec2->getProperty(pKernelSec2, PDB_PROP_KSEC2_RM_BOOT_GSP))
+    {
+        return ksec2PrepareAndSendBootCommands_HAL(pGpu, pKernelSec2);
+    }
+
+    return status;
+}
+
+/*!
+ * Check if Inst-in-sys boot is done by ACR
+ *
+ * @param  [in]  pGpu      OBJGPU pointer
+ *
+ * @return       NV_TRUE if yes
+ */
+NvBool gpuIsInstInSysBootByAcrEnabled_IMPL(OBJGPU *pGpu)
+{
+    return ((pGpu->getProperty(pGpu, PDB_PROP_GPU_INST_IN_SYSMEM_BY_ACR_ENABLED)) &&
+            (pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_ALL_INST_IN_SYSMEM)));
+
+}
+
+/*!
+ * Check if Inst-in-sys boot is done by RM
+ *
+ * @param  [in]  pGpu      OBJGPU pointer
+ *
+ * @return       NV_TRUE if yes
+ */
+NvBool gpuIsInstInSysBootByRmEnabled_IMPL(OBJGPU *pGpu)
+{
+    return 1 &&
+          !(pGpu->getProperty(pGpu, PDB_PROP_GPU_INST_IN_SYSMEM_BY_ACR_ENABLED)) &&
+          pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_ALL_INST_IN_SYSMEM);
+}
+
+NV_STATUS
+gpuSendGmcRpc_KERNEL
+(
+    OBJGPU *pGpu,
+    GMCAPI_CONTEXT *pCtx
+)
+{
+    NvU32 unused;
+    NV_ASSERT_OR_RETURN(rmGpuGroupLockIsOwner(pGpu->gpuInstance, GPU_LOCK_GRP_SUBDEVICE, &unused), NV_ERR_INVALID_STATE);
+    NvBool bSync = !(pCtx->flags & GMCAPI_FLAGS_FIRE_AND_FORGET);
+
+    OBJRPC *pRpc = gpuGetRpc(pGpu);
+    GMCAPI_HEADER *pRpcHdr = rpcGetGmcMessageHeader(pRpc);
+    NV_ASSERT_OR_RETURN(pRpcHdr != NULL, NV_ERR_GMCAPI_INTERNAL_RM_ERROR);
+
+    NV_ASSERT_OR_RETURN(pRpc->largeRpcSize > sizeof(*pRpcHdr), NV_ERR_GMCAPI_INTERNAL_RM_ERROR);
+    const NvLength maxPayloadSize = pRpc->largeRpcSize - sizeof(*pRpcHdr);
+    NV_ASSERT_OR_RETURN(pCtx->inParamSize <= maxPayloadSize, NV_ERR_GMCAPI_REQUEST_SIZE_TOO_LARGE);
+    NV_ASSERT_OR_RETURN(pCtx->maxOutParamSize <= maxPayloadSize, NV_ERR_GMCAPI_REQUEST_SIZE_TOO_LARGE);
+
+    portMemSet(pRpcHdr, 0, sizeof(*pRpcHdr));
+    // TODO: Sequence ID rework as part of bug 5487513
+    pRpcHdr->sequence = pRpc->sequence++;
+    pRpcHdr->command = pCtx->command;
+    pRpcHdr->size = (NvU32)pCtx->inParamSize;
+    pRpcHdr->request.max_response_size = (NvU32)pCtx->maxOutParamSize;
+
+    if (pRpcHdr->size > 0)
+    {
+        portMemCopy(pRpcHdr->data, maxPayloadSize, pCtx->pInParams, pCtx->inParamSize);
+    }
+
+    if (IS_VIRTUAL(pGpu))
+    {
+        // vGPU RPC doesn't support fire and forget
+        NV_ASSERT_OR_RETURN(bSync, NV_ERR_NOT_SUPPORTED);
+        NV_ASSERT_OK_OR_RETURN(rpcGMCControl(pGpu, pRpc));
+    }
+    else if (IS_GSP_CLIENT(pGpu))
+    {
+        KernelGsp *pKernelGsp = GPU_GET_KERNEL_GSP(pGpu);
+        NV_ASSERT_OR_RETURN(pKernelGsp != NULL, NV_ERR_GMCAPI_INTERNAL_RM_ERROR);
+
+        const NvU32 fullRpcSize = (NvU32)(pCtx->inParamSize + sizeof(*pRpcHdr));
+        NV_ASSERT_OK_OR_RETURN(kgspSendRpc(pGpu, pKernelGsp, NVDM_TYPE_GMCAPI, fullRpcSize, bSync));
+    }
+    else if (IS_DCE_CLIENT(pGpu))
+    {
+        // TODO: GMCAPI for DCE
+        return NV_ERR_NOT_SUPPORTED;
+    }
+    else
+    {
+        NV_ASSERT_FAILED("Invalid state to call GMC RPC");
+        return NV_ERR_GMCAPI_INTERNAL_RM_ERROR;
+    }
+
+    if (!bSync)
+        return NV_OK;
+
+    NV_ASSERT_OR_RETURN(pRpcHdr->size <= pCtx->maxOutParamSize, NV_ERR_GMCAPI_INTERNAL_RM_ERROR);
+    if (pRpcHdr->response.status == NV_OK && pRpcHdr->size > 0)
+    {
+        portMemCopy(pCtx->pOutParams, pCtx->maxOutParamSize, pRpcHdr->data, pRpcHdr->size);
+        pCtx->outParamSize = pRpcHdr->size;
+    }
+    return pRpcHdr->response.status;
+}
+
+/*
+ * Wait for a condition function to return NV_TRUE or timeout while processing RPCs.
+ *
+ * Note: This is currently only supported for client RM with GSP offload.
+ */
+NV_STATUS
+gpuRpcConditionWait_KERNEL
+(
+    OBJGPU *pGpu,
+    GpuWaitConditionFunc *pConditionFunc,
+    void *pConditionData
+)
+{
+    if (IS_GSP_CLIENT(pGpu))
+    {
+        KernelGsp *pKernelGsp = GPU_GET_KERNEL_GSP(pGpu);
+        NV_ASSERT_OR_RETURN(pKernelGsp != NULL, NV_ERR_GMCAPI_INTERNAL_RM_ERROR);
+
+        // The intent of the function_id and sequence numbes being what
+        // they are is to not match any normal RPC value and only allow
+        // the condition wait callback to break out of the polling loop.
+        // There is code in _kgspRpcDrainOneEvent that will skip the normal
+        // matching logic if these are both zero.
+        return kgspRecvPoll(pGpu, pKernelGsp, 0, 0, pConditionFunc, pConditionData);
+    }
+    return NV_ERR_NOT_SUPPORTED;
+}
+
+NvU32
+gpuGetPmuReservedMemoryNonWprSize_IMPL
+(
+    OBJGPU *pGpu
+)
+{
+    return (gpuGetPmuReservedMemorySurfacesSize(pGpu) +
+            gpuGetPmuReservedMemoryMiscSize(pGpu));
+}
+
+void gpuCollectDriverInitMetadata_IMPL
+(
+    OBJGPU *pGpu,
+    GpuDriverInit *pEvent
+)
+{
+    GPU_OPERATIONAL_EVENT_CTX_GPU_INIT_METADATA *pMetadata = &pEvent->context.data;
+
+    char deviceName[NV2080_GPU_MAX_NAME_STRING_LENGTH];
+    (void)gpuGetNameString_HAL(pGpu, deviceName);
+    portStringCopy((char *)pMetadata->deviceName, sizeof(pMetadata->deviceName),
+                   deviceName, sizeof(deviceName));
+
+    NvU32 vbiosVersion = 0;
+    NvU32 vbiosOemVersion = 0;
+    if (IS_GSP_CLIENT(pGpu))
+    {
+        const GspStaticConfigInfo *pGSCI = GPU_GET_GSP_STATIC_INFO(pGpu);
+        if ((pGSCI != NULL) && (pGSCI->vbiosRevision != 0))
+        {
+            vbiosVersion = pGSCI->vbiosRevision;
+            vbiosOemVersion = pGSCI->vbiosOemRevision;
+        }
+
+        KernelGsp *pKernelGsp = GPU_GET_KERNEL_GSP(pGpu);
+        if ((pKernelGsp != NULL) && (pKernelGsp->gspRmFwVersionStr[0] != '\0'))
+        {
+            portStringCopy((char *)pMetadata->pfDriverMicrocodeVersion,
+                           sizeof(pMetadata->pfDriverMicrocodeVersion),
+                           pKernelGsp->gspRmFwVersionStr,
+                           sizeof(pMetadata->pfDriverMicrocodeVersion));
+        }
+    }
+
+    if (vbiosVersion != 0)
+        nvDbgSnprintf((char *)pMetadata->firmwareVersion, sizeof(pMetadata->firmwareVersion),
+                      "%02X.%02X.%02X.%02X.%02X",
+                      (vbiosVersion >> 24) & 0xFF,
+                      (vbiosVersion >> 16) & 0xFF,
+                      (vbiosVersion >>  8) & 0xFF,
+                      (vbiosVersion >>  0) & 0xFF,
+                      (vbiosOemVersion) & 0xFF);
+
+    portStringCopy((char *)pMetadata->pfDriverVersion, sizeof(pMetadata->pfDriverVersion),
+                   NV_VERSION_STRING, sizeof(pMetadata->pfDriverVersion));
+
+    pMetadata->architectureId = pGpu->chipId1;
+    pMetadata->pciDeviceId = (NvU16)DRF_VAL(_PCI, _DEVID, _DEVICE, pGpu->idInfo.PCIDeviceID);
+    pMetadata->pciVendorId = (NvU16)DRF_VAL(_PCI, _DEVID, _VENDOR, pGpu->idInfo.PCIDeviceID);
+    pMetadata->pciSubsystemId = (NvU16)DRF_VAL(_PCI, _SUBID, _DEVICE, pGpu->idInfo.PCISubDeviceID);
+    pMetadata->pciSubsystemVendorId = (NvU16)DRF_VAL(_PCI, _SUBID, _VENDOR, pGpu->idInfo.PCISubDeviceID);
+    pMetadata->pciRev = (NvU8)pGpu->idInfo.PCIRevisionID;
+
+    // TODO: get BAR info, class info
+
+    opevtAddContext(staticCast(pEvent, OperationalEvent), &pEvent->context.header);
+}
+
+/*!
+ * @brief Resolve the KernelWatchdog associated with a Device.
+ *
+ * If the client is subscribed to a Compute Instance, return the KernelWatchdog
+ * attached to that CI. Otherwise, return the global KernelWatchdog.
+ */
+KernelWatchdog *
+gpuGetKernelWatchdogFromDevice_IMPL
+(
+    OBJGPU *pGpu,
+    Device *pDevice
+)
+{
+    KernelMIGManager *pKernelMIGManager = GPU_GET_KERNEL_MIG_MANAGER(pGpu);
+    MIG_INSTANCE_REF  ref;
+    RM_ENGINE_TYPE    globalRmEngType;
+    KernelGraphics   *pKernelGraphics;
+
+    if ((pDevice == NULL) || !IS_MIG_IN_USE(pGpu))
+    {
+        return GPU_GET_KERNEL_WATCHDOG(pGpu);
+    }
+
+    if ((kmigmgrGetInstanceRefFromDevice(pGpu, pKernelMIGManager, pDevice, &ref) != NV_OK) ||
+        (ref.pMIGComputeInstance == NULL))
+    {
+        return GPU_GET_KERNEL_WATCHDOG(pGpu);
+    }
+
+    NV_CHECK_OR_RETURN(LEVEL_ERROR,
+        kmigmgrGetLocalToGlobalEngineType(pGpu, pKernelMIGManager, ref,
+                                          RM_ENGINE_TYPE_GR(0), &globalRmEngType) == NV_OK,
+        NULL);
+
+    pKernelGraphics = GPU_GET_KERNEL_GRAPHICS(pGpu, RM_ENGINE_TYPE_GR_IDX(globalRmEngType));
+    NV_CHECK_OR_RETURN(LEVEL_ERROR, pKernelGraphics != NULL, NULL);
+
+    return kgraphicsGetKernelWatchdog(pGpu, pKernelGraphics);
+}
+
+/*!
+ * @brief Check whether the host GPU reports C2C containment.
+ */
+NvBool
+gpuIsInC2CContainment
+(
+    OBJGPU *pGpu
+)
+{
+    if ((pGpu != NULL) && IS_GSP_CLIENT(pGpu) && !IS_VIRTUAL(pGpu))
+    {
+        KernelGsp *pKernelGsp = GPU_GET_KERNEL_GSP(pGpu);
+        NvU32 containmentCode = 0;
+
+        return ((pKernelGsp != NULL) &&
+                (kgspCheckGpuContainmentError_HAL(pGpu, pKernelGsp,
+                                                 &containmentCode) == NV_ERR_FATAL_ERROR));
+    }
+
+    return NV_FALSE;
 }

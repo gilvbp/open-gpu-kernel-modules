@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2017, NVIDIA CORPORATION. All rights reserved.
+ * Copyright (c) 2017-2025, NVIDIA CORPORATION. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -24,13 +24,11 @@
 
 #if defined(NV_DRM_AVAILABLE)
 
-#if defined(NV_DRM_DRM_PRIME_H_PRESENT)
 #include <drm/drm_prime.h>
-#endif
 
 #include "nvidia-drm-gem-user-memory.h"
 #include "nvidia-drm-helper.h"
-#include "nvidia-drm-ioctl.h"
+#include "nv_drm_common_ioctl.h"
 
 #include "linux/dma-buf.h"
 #include "linux/mm.h"
@@ -86,12 +84,7 @@ static void __nv_drm_gem_user_memory_prime_vunmap(
 static int __nv_drm_gem_user_memory_mmap(struct nv_drm_gem_object *nv_gem,
                                          struct vm_area_struct *vma)
 {
-    int ret = drm_gem_mmap_obj(&nv_gem->base,
-                drm_vma_node_size(&nv_gem->base.vma_node) << PAGE_SHIFT, vma);
-
-    if (ret < 0) {
-        return ret;
-    }
+    int ret;
 
     /*
      * Enforce that user-memory GEM mappings are MAP_SHARED, to prevent COW
@@ -99,6 +92,13 @@ static int __nv_drm_gem_user_memory_mmap(struct nv_drm_gem_object *nv_gem,
      */
     if (!(vma->vm_flags & VM_SHARED)) {
         return -EINVAL;
+    }
+
+    ret = drm_gem_mmap_obj(&nv_gem->base,
+              drm_vma_node_size(&nv_gem->base.vma_node) << PAGE_SHIFT, vma);
+
+    if (ret < 0) {
+        return ret;
     }
 
     nv_vm_flags_clear(vma, VM_PFNMAP);
@@ -116,11 +116,7 @@ static vm_fault_t __nv_vm_insert_mixed_helper(
 {
     int ret;
 
-#if defined(NV_PFN_TO_PFN_T_PRESENT)
     ret = vm_insert_mixed(vma, address, pfn_to_pfn_t(pfn));
-#else
-    ret = vm_insert_mixed(vma, address, pfn);
-#endif
 
     switch (ret) {
         case 0:
@@ -145,19 +141,25 @@ static vm_fault_t __nv_drm_gem_user_memory_handle_vma_fault(
     struct vm_fault *vmf)
 {
     struct nv_drm_gem_user_memory *nv_user_memory = to_nv_user_memory(nv_gem);
-    unsigned long address = nv_page_fault_va(vmf);
+    unsigned long address = vmf->address;
     struct drm_gem_object *gem = vma->vm_private_data;
     unsigned long page_offset;
     unsigned long pfn;
 
-    page_offset = vmf->pgoff - drm_vma_node_start(&gem->vma_node);
+    page_offset = nv_drm_vma_fault_get_page_offset(vmf, gem);
     BUG_ON(page_offset >= nv_user_memory->pages_count);
     pfn = page_to_pfn(nv_user_memory->pages[page_offset]);
 
 #if !defined(NV_LINUX)
     return vmf_insert_pfn(vma, address, pfn);
 #elif defined(NV_VMF_INSERT_MIXED_PRESENT)
+
+#if defined(NV_LINUX_PFN_T_H_PRESENT)
     return vmf_insert_mixed(vma, address, pfn_to_pfn_t(pfn));
+#else
+    return vmf_insert_mixed(vma, address, pfn);
+#endif
+
 #else
     return __nv_vm_insert_mixed_helper(vma, address, pfn);
 #endif
@@ -194,6 +196,14 @@ int nv_drm_gem_import_userspace_memory_ioctl(struct drm_device *dev,
     unsigned long pages_count = 0;
 
     int ret = 0;
+
+    if ((params->address % PAGE_SIZE) != 0) {
+        NV_DRM_DEV_LOG_ERR(
+            nv_dev,
+            "Userspace memory address 0x%" NvU64_fmtx " should be page aligned",
+            params->address);
+        return -EINVAL;
+    }
 
     if ((params->size % PAGE_SIZE) != 0) {
         NV_DRM_DEV_LOG_ERR(

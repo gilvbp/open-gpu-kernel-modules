@@ -16,7 +16,7 @@ extern "C" {
 #endif
 
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2005-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2005-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -56,6 +56,8 @@ struct OBJGPU;
 #include "gpu/gpu_uuid.h"
 #include "gpu/gpu_device_mapping.h"
 #include "gpu/gpu_access.h"
+#include "gpu/gpu_arch.h"
+#include "gpu/timer/objtmr.h"
 #include "ctrl/ctrl0000/ctrl0000gpu.h"
 #include "ctrl/ctrl2080/ctrl2080ce.h"
 #include "ctrl/ctrl2080/ctrl2080internal.h"
@@ -100,14 +102,13 @@ TYPEDEF_BITVECTOR(MC_ENGINE_BITVECTOR);
 typedef struct
 {
     NvU32     gpuId;
+    NvU32     flags;
     NvU64     gpuDomainBusDevice;
     NvBool    bInitAttempted;
     NvBool    bDrainState;  // no new client connections to this GPU
     NvBool    bRemoveIdle;  // remove this GPU once it's idle (detached)
     NvBool    bExcluded;    // this gpu is marked as excluded; do not use
     NvBool    bUuidValid;   // cached uuid is valid
-    NvBool    bSkipHwNvlinkDisable; //skip HW registers configuration for disabled links
-    NvU32     initDisabledNvlinksMask;
     NV_STATUS initStatus;
     NvU8      uuid[RM_SHA1_GID_SIZE];
     OS_RM_CAPS *pOsRmCaps;    // "Opaque" pointer to os-specific capabilities
@@ -132,14 +133,17 @@ typedef struct _def_gpumgr_save_vbios_state
 
 typedef struct CONF_COMPUTE_CAPS
 {
-    NvBool bApmFeatureCapable;
     NvBool bHccFeatureCapable;
     NvBool bCCFeatureEnabled;
     NvBool bDevToolsModeEnabled;
     NvBool bAcceptClientRequest;
     NvBool bMultiGpuProtectedPcieModeEnabled;
     NvBool bMultiGpuNvleModeEnabled;
+    NvBool bBmsaiCapable;
+    NvBool bBmsaiFeatureEnabled;
     NvBool bFatalFailure;
+    NvBool bTdispFeatureCapable;
+    NvBool bTdispFeatureEnabled;
 } CONF_COMPUTE_CAPS;
 
 typedef struct NVLE_CAPS
@@ -160,7 +164,7 @@ typedef struct NVLE_CAPS
 //
 // GPU NVLINK reduced bandwidth mode
 //
-#define NV_GPU_NVLINK_BW_MODE_LINK_COUNT   7:3
+#define NV_GPU_NVLINK_BW_MODE_LINK_COUNT   15:3
 #define NV_GPU_NVLINK_BW_MODE              2:0 // Legacy bw mode
 #define GPU_NVLINK_BW_MODE_FULL          (0x0)
 #define GPU_NVLINK_BW_MODE_OFF           (0x1)
@@ -202,15 +206,75 @@ typedef struct _def_gpu_nvlink_topology_info
 
 typedef struct NVLINK_UNCONTAINED_ERROR_RECOVERY_INFO
 {
-    NvBool bValid;
-    NvU64 DomainBusDevice;
     NvU64 startTime;
-    volatile NvU32 active;
-    volatile NvU32 rcCompleted;
-    volatile NvU32 uvmIdle;
-    volatile NvU32 recoveryReady;
-    NvU8 uuid[RM_SHA1_GID_SIZE];
+    PORT_ATOMIC NvU32 active;
+    PORT_ATOMIC NvU32 rcCompleted;
+    PORT_ATOMIC NvU32 recoveryReady;
+    // With NVLE pause recovery completion until keys are re-programmed (BMSAI)
+    PORT_ATOMIC NvU32 nvleRekeyHold;
 } NVLINK_UNCONTAINED_ERROR_RECOVERY_INFO;
+
+#define NVLINK_QUIESCE_TRAFFIC_INFO_STATE 31:0
+#define NVLINK_QUIESCE_TRAFFIC_INFO_STATE_NOT_SET                                    0U
+#define NVLINK_QUIESCE_TRAFFIC_INFO_STATE_QUIESCE_TRAFFIC_PENDING                    BIT(0)
+#define NVLINK_QUIESCE_TRAFFIC_INFO_STATE_QUIESCE_TRAFFIC_DONE                       BIT(1)
+#define NVLINK_QUIESCE_TRAFFIC_INFO_STATE_QUIESCE_TRAFFIC_PENDING_LFM_ACTION         BIT(4)
+#define NVLINK_QUIESCE_TRAFFIC_INFO_STATE_RESUME_TRAFFIC_PENDING_CHANNEL_ENABLE      BIT(6)
+#define NVLINK_QUIESCE_TRAFFIC_INFO_STATE_RESUME_TRAFFIC_PENDING_CHANNEL_ENABLE_DONE BIT(7)
+#define NVLINK_QUIESCE_TRAFFIC_INFO_STATE_RESUME_TRAFFIC_PENDING_UVM_RESUME          BIT(8)
+
+/*
+ * @brief: per GPU structure tracking state for quiesce + resume traffic
+ * @params startTime -- time the traffic quiesce was started
+ * @params bLfmResponse -- if set, RM must send LFM action completion responses
+ * @params state -- state of the traffic quiesce flow
+ */
+typedef struct NVLINK_QUIESCE_TRAFFIC_INFO
+{
+    NvU64 startTime;
+    PORT_ATOMIC NvU32 bLfmResponse;
+    PORT_ATOMIC NvU32 state;
+} NVLINK_QUIESCE_TRAFFIC_INFO;
+
+/*!
+ * Enum values to indicate the state of uvmIdling
+ *
+ * _NOT_SET: UVM idle is not set and no workitems are running
+ * _DRAINP2P_WORKITEM_LAUNCHED: drainP2P workitem is already launched
+ * _IDLE: UVM is idled
+ * _RESUMEP2P_WORKITEM_LAUNCHED: resumeP2P workitem is already launched
+ * _RESUMEP2P_WORKITEM_DONE: UVM resumed; the recovery poller must finalize
+*/
+#define NVLINK_RESILIENCY_INFO_UVM_IDLE                                 31:0
+#define NVLINK_RESILIENCY_INFO_UVM_IDLE_NOT_SET                         BIT(0U)
+#define NVLINK_RESILIENCY_INFO_UVM_IDLE_DRAINP2P_WORKITEM_LAUNCHED      BIT(1U)
+#define NVLINK_RESILIENCY_INFO_UVM_IDLE_IDLE                            BIT(2U)
+#define NVLINK_RESILIENCY_INFO_UVM_IDLE_RESUMEP2P_WORKITEM_LAUNCHED     BIT(3U)
+#define NVLINK_RESILIENCY_INFO_UVM_IDLE_RESUMEP2P_WORKITEM_DONE         BIT(4U)
+
+typedef struct NVLINK_RESILIENCY_INFO
+{
+   NvBool bValid;
+   TMR_EVENT *pAbmRetryEvent;
+   TMR_EVENT *pLfmRetryEvent;
+   NvU32 abmRetryCount;
+   NvU32 lfmQuiesceRetryCount;
+   PORT_ATOMIC NvU32 bPendingAbmLinkMaskUpdate;
+   PORT_ATOMIC NvU32 bPendingLfmTrafficQuiesce;
+   PORT_ATOMIC NvU32 active;
+   NvU64 DomainBusDevice;
+   PORT_ATOMIC NvU32 uvmIdle;
+   PORT_ATOMIC NvU32 recoveryReady;
+   PORT_ATOMIC NvU32 state;
+   NvU8 uuid[RM_SHA1_GID_SIZE];
+   NvU64 startTime;
+   NVLINK_UNCONTAINED_ERROR_RECOVERY_INFO uncontainedErrorRecovery;
+   NVLINK_QUIESCE_TRAFFIC_INFO            quiesceTraffic;
+   PORT_ATOMIC NvU32 pendingUncontained;
+   NvU64 pendingUncontainedStartTime;
+   // A lockless UVM completion must not restart recovery after an abort.
+   PORT_ATOMIC NvU32 aborted;
+} NVLINK_RESILIENCY_INFO;
 
 typedef struct
 {
@@ -233,6 +297,8 @@ typedef struct GPUMGR_SAVE_COMPUTE_INSTANCE
     NvU32 id;
     // "Opaque" pointer to os-specific capabilities
     OS_RM_CAPS *pOsRmCaps;
+    // Compute Mode rules
+    NvU32 computeModeRules;
 } GPUMGR_SAVE_COMPUTE_INSTANCE;
 
 /*!
@@ -300,6 +366,40 @@ typedef struct PCIEP2PCAPSINFO
 } PCIEP2PCAPSINFO;
 MAKE_INTRUSIVE_LIST(pcieP2PCapsInfoList, PCIEP2PCAPSINFO, node);
 
+typedef struct
+{
+    PORT_ATOMIC NvU64 tid;
+    NvU32 gpuInstance;
+} GPUMGR_CURRENT_GPU_INSTANCE;
+
+//
+// Maximum number of ALIDs that can be present in any fabric is 576.
+// Setting value at 640, so mappings can be updated in chunks of 128
+//
+#define NVLINK_NVLE_MAX_ALID_CLID_TABLE_ENTRIES  640
+
+typedef struct ALID_CLID_MAP
+{
+    NvU32 alid;
+    NvU32 clid;
+} ALID_CLID_MAP;
+
+typedef struct ALID_CLID_TABLE
+{
+    ALID_CLID_MAP alidClidMap[NVLINK_NVLE_MAX_ALID_CLID_TABLE_ENTRIES];
+    NvU32         numEntries;
+} ALID_CLID_TABLE;
+
+//
+// Nvlink global PTC state
+// Tracks the primary query GPU and whether it has been initialized
+//
+typedef struct NVLINK_GLOBAL_PTC_STATE
+{
+    NvU32  primaryQueryGpuId;
+    NvBool bPrimaryQueryGpuPtcInitialized;
+} NVLINK_GLOBAL_PTC_STATE;
+
 
 // Private field names are wrapped in PRIVATE_FIELD, which does nothing for
 // the matching C source file, but causes diagnostics to be issued if another
@@ -334,6 +434,7 @@ struct OBJGPUMGR {
     // Data members
     PROBEDGPU probedGpus[32];
     void *probedGpusLock;
+    PORT_MUTEX *pChildListMutex;
     NvU32 gpuAttachCount;
     NvU32 gpuAttachMask;
     NvU32 gpuMonolithicRmMask;
@@ -348,9 +449,9 @@ struct OBJGPUMGR {
     NvU8 powerDisconnectedGpuCount;
     NvU8 powerDisconnectedGpuBus[32];
     NVLINK_TOPOLOGY_INFO nvlinkTopologyInfo[32];
-    NvU8 nvlinkBwMode;
+    NvU16 nvlinkBwMode;
     NvU8 bwModeScope;
-    NVLINK_UNCONTAINED_ERROR_RECOVERY_INFO nvlinkUncontainedErrorRecoveryInfo[32];
+    NVLINK_RESILIENCY_INFO nvlinkResiliencyInfo[32];
     GPUMGR_SAVE_MIG_INSTANCE_TOPOLOGY MIGTopologyInfo[32];
     void *cachedMIGInfoLock;
     GPUMGR_CACHED_MIG_STATE cachedMIGInfo[32];
@@ -359,8 +460,11 @@ struct OBJGPUMGR {
     CONF_COMPUTE_CAPS ccCaps;
     NvU64 ccAttackerAdvantage;
     NVLE_CAPS nvleCaps;
+    ALID_CLID_TABLE alidClidTable;
     pcieP2PCapsInfoList pcieP2PCapsInfoCache;
     void *pcieP2PCapsInfoLock;
+    GPUMGR_CURRENT_GPU_INSTANCE currentGpuInstances[8];
+    NVLINK_GLOBAL_PTC_STATE nvlinkGlobalPtcState;
 };
 
 
@@ -370,13 +474,9 @@ struct NVOC_METADATA__OBJGPUMGR {
     const struct NVOC_METADATA__Object metadata__Object;
 };
 
-#ifndef __NVOC_CLASS_OBJGPUMGR_TYPEDEF__
-#define __NVOC_CLASS_OBJGPUMGR_TYPEDEF__
-typedef struct OBJGPUMGR OBJGPUMGR;
-#endif /* __NVOC_CLASS_OBJGPUMGR_TYPEDEF__ */
-
 #ifndef __nvoc_class_id_OBJGPUMGR
-#define __nvoc_class_id_OBJGPUMGR 0xcf1b25
+#define __nvoc_class_id_OBJGPUMGR 0xcf1b25u
+typedef struct OBJGPUMGR OBJGPUMGR;
 #endif /* __nvoc_class_id_OBJGPUMGR */
 
 // Casting support
@@ -392,127 +492,127 @@ extern const struct NVOC_CLASS_DEF __nvoc_class_def_OBJGPUMGR;
     ((OBJGPUMGR*) __nvoc_dynamicCast(staticCast((pThis), Dynamic), classInfo(OBJGPUMGR)))
 #endif //__nvoc_gpu_mgr_h_disabled
 
-NV_STATUS __nvoc_objCreateDynamic_OBJGPUMGR(OBJGPUMGR**, Dynamic*, NvU32, va_list);
+NV_STATUS __nvoc_objCreateDynamic_OBJGPUMGR(Dynamic**, Dynamic*, NvU32, va_list);
 
 NV_STATUS __nvoc_objCreate_OBJGPUMGR(OBJGPUMGR**, Dynamic*, NvU32);
-#define __objCreate_OBJGPUMGR(ppNewObj, pParent, createFlags) \
-    __nvoc_objCreate_OBJGPUMGR((ppNewObj), staticCast((pParent), Dynamic), (createFlags))
+#define __objCreate_OBJGPUMGR(__nvoc_ppNewObj, __nvoc_pParent, __nvoc_createFlags) \
+    __nvoc_objCreate_OBJGPUMGR((__nvoc_ppNewObj), staticCast((__nvoc_pParent), Dynamic), (__nvoc_createFlags))
 
 
-// Wrapper macros
+// Wrapper macros for implementation functions
+NV_STATUS gpumgrConstruct_IMPL(struct OBJGPUMGR *arg_this);
+#define __nvoc_gpumgrConstruct(arg_this) gpumgrConstruct_IMPL(arg_this)
 
-// Dispatch functions
-NV_STATUS gpumgrInitPcieP2PCapsCache_IMPL(struct OBJGPUMGR *pGpuMgr);
+void gpumgrDestruct_IMPL(struct OBJGPUMGR *arg_this);
+#define __nvoc_gpumgrDestruct(arg_this) gpumgrDestruct_IMPL(arg_this)
 
+void gpumgrAddSystemNvlinkTopo_IMPL(NvU64 DomainBusDevice);
+#define gpumgrAddSystemNvlinkTopo(DomainBusDevice) gpumgrAddSystemNvlinkTopo_IMPL(DomainBusDevice)
+
+NvBool gpumgrGetSystemNvlinkTopo_IMPL(NvU64 DomainBusDevice, struct NVLINK_TOPOLOGY_PARAMS *pTopoParams);
+#define gpumgrGetSystemNvlinkTopo(DomainBusDevice, pTopoParams) gpumgrGetSystemNvlinkTopo_IMPL(DomainBusDevice, pTopoParams)
+
+void gpumgrUpdateSystemNvlinkTopo_IMPL(NvU64 DomainBusDevice, struct NVLINK_TOPOLOGY_PARAMS *pTopoParams);
+#define gpumgrUpdateSystemNvlinkTopo(DomainBusDevice, pTopoParams) gpumgrUpdateSystemNvlinkTopo_IMPL(DomainBusDevice, pTopoParams)
+
+NVLINK_RESILIENCY_INFO * gpumgrGetNvlinkResiliencyInfo_IMPL(NvU64 DomainBusDevice);
+#define gpumgrGetNvlinkResiliencyInfo(DomainBusDevice) gpumgrGetNvlinkResiliencyInfo_IMPL(DomainBusDevice)
+
+NvU16 gpumgrGetGpuNvlinkBwMode_IMPL(void);
+#define gpumgrGetGpuNvlinkBwMode() gpumgrGetGpuNvlinkBwMode_IMPL()
+
+NvU8 gpumgrGetGpuNvlinkBwModeScope_IMPL(void);
+#define gpumgrGetGpuNvlinkBwModeScope() gpumgrGetGpuNvlinkBwModeScope_IMPL()
+
+void gpumgrSetGpuNvlinkBwModeFromRegistry_IMPL(OBJGPU *pGpu);
+#define gpumgrSetGpuNvlinkBwModeFromRegistry(pGpu) gpumgrSetGpuNvlinkBwModeFromRegistry_IMPL(pGpu)
+
+NV_STATUS gpumgrSetGpuNvlinkBwMode_IMPL(NvU16 mode, NvBool bSync);
+#define gpumgrSetGpuNvlinkBwMode(mode, bSync) gpumgrSetGpuNvlinkBwMode_IMPL(mode, bSync)
+
+NV_STATUS gpumgrSetGpuNvlinkBwModePerGpu_IMPL(OBJGPU *pGpu, NvU16 mode, NvBool bSync);
+#define gpumgrSetGpuNvlinkBwModePerGpu(pGpu, mode, bSync) gpumgrSetGpuNvlinkBwModePerGpu_IMPL(pGpu, mode, bSync)
+
+NvBool gpumgrCheckIndirectPeer_IMPL(OBJGPU *pGpu, OBJGPU *pRemoteGpu);
+#define gpumgrCheckIndirectPeer(pGpu, pRemoteGpu) gpumgrCheckIndirectPeer_IMPL(pGpu, pRemoteGpu)
+
+void gpumgrAddSystemMIGInstanceTopo_IMPL(NvU64 domainBusDevice);
+#define gpumgrAddSystemMIGInstanceTopo(domainBusDevice) gpumgrAddSystemMIGInstanceTopo_IMPL(domainBusDevice)
+
+NvBool gpumgrGetSystemMIGInstanceTopo_IMPL(NvU64 domainBusDevice, struct GPUMGR_SAVE_MIG_INSTANCE_TOPOLOGY **ppTopoParams);
+#define gpumgrGetSystemMIGInstanceTopo(domainBusDevice, ppTopoParams) gpumgrGetSystemMIGInstanceTopo_IMPL(domainBusDevice, ppTopoParams)
+
+NvBool gpumgrIsSystemMIGEnabled_IMPL(NvU64 domainBusDevice);
+#define gpumgrIsSystemMIGEnabled(domainBusDevice) gpumgrIsSystemMIGEnabled_IMPL(domainBusDevice)
+
+void gpumgrSetSystemMIGEnabled_IMPL(NvU64 domainBusDevice, NvBool bMIGEnabled);
+#define gpumgrSetSystemMIGEnabled(domainBusDevice, bMIGEnabled) gpumgrSetSystemMIGEnabled_IMPL(domainBusDevice, bMIGEnabled)
+
+void gpumgrUnregisterRmCapsForMIGGI_IMPL(NvU64 gpuDomainBusDevice);
+#define gpumgrUnregisterRmCapsForMIGGI(gpuDomainBusDevice) gpumgrUnregisterRmCapsForMIGGI_IMPL(gpuDomainBusDevice)
+
+void gpumgrCacheCreateGpuInstance_IMPL(OBJGPU *pGpu, NvU32 swizzId);
+#define gpumgrCacheCreateGpuInstance(pGpu, swizzId) gpumgrCacheCreateGpuInstance_IMPL(pGpu, swizzId)
+
+void gpumgrCacheDestroyGpuInstance_IMPL(OBJGPU *pGpu, NvU32 swizzId);
+#define gpumgrCacheDestroyGpuInstance(pGpu, swizzId) gpumgrCacheDestroyGpuInstance_IMPL(pGpu, swizzId)
+
+void gpumgrCacheCreateComputeInstance_IMPL(OBJGPU *pGpu, NvU32 swizzId, NvU32 ciId);
+#define gpumgrCacheCreateComputeInstance(pGpu, swizzId, ciId) gpumgrCacheCreateComputeInstance_IMPL(pGpu, swizzId, ciId)
+
+void gpumgrCacheDestroyComputeInstance_IMPL(OBJGPU *pGpu, NvU32 swizzId, NvU32 ciId);
+#define gpumgrCacheDestroyComputeInstance(pGpu, swizzId, ciId) gpumgrCacheDestroyComputeInstance_IMPL(pGpu, swizzId, ciId)
+
+void gpumgrCacheSetMIGEnabled_IMPL(OBJGPU *pGpu, NvBool bMIGEnabled);
+#define gpumgrCacheSetMIGEnabled(pGpu, bMIGEnabled) gpumgrCacheSetMIGEnabled_IMPL(pGpu, bMIGEnabled)
+
+NV_STATUS gpumgrCacheGetActiveDeviceIds_IMPL(NV0000_CTRL_GPU_GET_ACTIVE_DEVICE_IDS_PARAMS *pActiveDeviceIdsParams);
+#define gpumgrCacheGetActiveDeviceIds(pActiveDeviceIdsParams) gpumgrCacheGetActiveDeviceIds_IMPL(pActiveDeviceIdsParams)
+
+void gpumgrUpdateBoardId_IMPL(OBJGPU *arg1);
+#define gpumgrUpdateBoardId(arg1) gpumgrUpdateBoardId_IMPL(arg1)
+
+void gpumgrServiceInterrupts_IMPL(NvU32 arg1, MC_ENGINE_BITVECTOR *arg2, NvBool arg3);
+#define gpumgrServiceInterrupts(arg1, arg2, arg3) gpumgrServiceInterrupts_IMPL(arg1, arg2, arg3)
 
 #define gpumgrInitPcieP2PCapsCache(pGpuMgr) gpumgrInitPcieP2PCapsCache_IMPL(pGpuMgr)
+
+#define gpumgrDestroyPcieP2PCapsCache(pGpuMgr) gpumgrDestroyPcieP2PCapsCache_IMPL(pGpuMgr)
+
+#define gpumgrStorePcieP2PCapsCache(gpuMask, p2pWriteCapStatus, p2pReadCapStatus) gpumgrStorePcieP2PCapsCache_IMPL(gpuMask, p2pWriteCapStatus, p2pReadCapStatus)
+
+#define gpumgrRemovePcieP2PCapsFromCache(gpuId) gpumgrRemovePcieP2PCapsFromCache_IMPL(gpuId)
+
+#define gpumgrGetPcieP2PCapsFromCache(gpuMask, pP2PWriteCapStatus, pP2PReadCapStatus) gpumgrGetPcieP2PCapsFromCache_IMPL(gpuMask, pP2PWriteCapStatus, pP2PReadCapStatus)
+
+struct GpuArch * gpumgrGetGpuArch_IMPL(NvU32 pmcBoot42, NvU32 socChipId0, TEGRA_CHIP_TYPE tegraType);
+#define gpumgrGetGpuArch(pmcBoot42, socChipId0, tegraType) gpumgrGetGpuArch_IMPL(pmcBoot42, socChipId0, tegraType)
+
+
+// Wrapper macros for halified functions
 #define gpumgrInitPcieP2PCapsCache_HAL(pGpuMgr) gpumgrInitPcieP2PCapsCache(pGpuMgr)
+#define gpumgrDestroyPcieP2PCapsCache_HAL(pGpuMgr) gpumgrDestroyPcieP2PCapsCache(pGpuMgr)
+#define gpumgrStorePcieP2PCapsCache_HAL(gpuMask, p2pWriteCapStatus, p2pReadCapStatus) gpumgrStorePcieP2PCapsCache(gpuMask, p2pWriteCapStatus, p2pReadCapStatus)
+#define gpumgrRemovePcieP2PCapsFromCache_HAL(gpuId) gpumgrRemovePcieP2PCapsFromCache(gpuId)
+#define gpumgrGetPcieP2PCapsFromCache_HAL(gpuMask, pP2PWriteCapStatus, pP2PReadCapStatus) gpumgrGetPcieP2PCapsFromCache(gpuMask, pP2PWriteCapStatus, pP2PReadCapStatus)
+
+// Dispatch functions
+// Virtual method declarations and/or inline definitions
+// Exported method declarations and/or inline definitions
+// HAL method declarations without bodies
+NV_STATUS gpumgrInitPcieP2PCapsCache_IMPL(struct OBJGPUMGR *pGpuMgr);
 
 void gpumgrDestroyPcieP2PCapsCache_IMPL(struct OBJGPUMGR *pGpuMgr);
 
-
-#define gpumgrDestroyPcieP2PCapsCache(pGpuMgr) gpumgrDestroyPcieP2PCapsCache_IMPL(pGpuMgr)
-#define gpumgrDestroyPcieP2PCapsCache_HAL(pGpuMgr) gpumgrDestroyPcieP2PCapsCache(pGpuMgr)
-
 NV_STATUS gpumgrStorePcieP2PCapsCache_IMPL(NvU32 gpuMask, NvU8 p2pWriteCapStatus, NvU8 p2pReadCapStatus);
-
-
-#define gpumgrStorePcieP2PCapsCache(gpuMask, p2pWriteCapStatus, p2pReadCapStatus) gpumgrStorePcieP2PCapsCache_IMPL(gpuMask, p2pWriteCapStatus, p2pReadCapStatus)
-#define gpumgrStorePcieP2PCapsCache_HAL(gpuMask, p2pWriteCapStatus, p2pReadCapStatus) gpumgrStorePcieP2PCapsCache(gpuMask, p2pWriteCapStatus, p2pReadCapStatus)
 
 void gpumgrRemovePcieP2PCapsFromCache_IMPL(NvU32 gpuId);
 
-
-#define gpumgrRemovePcieP2PCapsFromCache(gpuId) gpumgrRemovePcieP2PCapsFromCache_IMPL(gpuId)
-#define gpumgrRemovePcieP2PCapsFromCache_HAL(gpuId) gpumgrRemovePcieP2PCapsFromCache(gpuId)
-
 NvBool gpumgrGetPcieP2PCapsFromCache_IMPL(NvU32 gpuMask, NvU8 *pP2PWriteCapStatus, NvU8 *pP2PReadCapStatus);
 
-
-#define gpumgrGetPcieP2PCapsFromCache(gpuMask, pP2PWriteCapStatus, pP2PReadCapStatus) gpumgrGetPcieP2PCapsFromCache_IMPL(gpuMask, pP2PWriteCapStatus, pP2PReadCapStatus)
-#define gpumgrGetPcieP2PCapsFromCache_HAL(gpuMask, pP2PWriteCapStatus, pP2PReadCapStatus) gpumgrGetPcieP2PCapsFromCache(gpuMask, pP2PWriteCapStatus, pP2PReadCapStatus)
-
-NV_STATUS gpumgrConstruct_IMPL(struct OBJGPUMGR *arg_);
-
-#define __nvoc_gpumgrConstruct(arg_) gpumgrConstruct_IMPL(arg_)
-void gpumgrDestruct_IMPL(struct OBJGPUMGR *arg1);
-
-#define __nvoc_gpumgrDestruct(arg1) gpumgrDestruct_IMPL(arg1)
-void gpumgrAddSystemNvlinkTopo_IMPL(NvU64 DomainBusDevice);
-
-#define gpumgrAddSystemNvlinkTopo(DomainBusDevice) gpumgrAddSystemNvlinkTopo_IMPL(DomainBusDevice)
-NvBool gpumgrGetSystemNvlinkTopo_IMPL(NvU64 DomainBusDevice, struct NVLINK_TOPOLOGY_PARAMS *pTopoParams);
-
-#define gpumgrGetSystemNvlinkTopo(DomainBusDevice, pTopoParams) gpumgrGetSystemNvlinkTopo_IMPL(DomainBusDevice, pTopoParams)
-void gpumgrUpdateSystemNvlinkTopo_IMPL(NvU64 DomainBusDevice, struct NVLINK_TOPOLOGY_PARAMS *pTopoParams);
-
-#define gpumgrUpdateSystemNvlinkTopo(DomainBusDevice, pTopoParams) gpumgrUpdateSystemNvlinkTopo_IMPL(DomainBusDevice, pTopoParams)
-NVLINK_UNCONTAINED_ERROR_RECOVERY_INFO *gpumgrGetNvlinkRecoveryInfo_IMPL(NvU64 DomainBusDevice);
-
-#define gpumgrGetNvlinkRecoveryInfo(DomainBusDevice) gpumgrGetNvlinkRecoveryInfo_IMPL(DomainBusDevice)
-NV_STATUS gpumgrSetGpuInitDisabledNvlinks_IMPL(NvU32 gpuId, NvU32 mask, NvBool bSkipHwNvlinkDisable);
-
-#define gpumgrSetGpuInitDisabledNvlinks(gpuId, mask, bSkipHwNvlinkDisable) gpumgrSetGpuInitDisabledNvlinks_IMPL(gpuId, mask, bSkipHwNvlinkDisable)
-NV_STATUS gpumgrGetGpuInitDisabledNvlinks_IMPL(NvU32 gpuId, NvU32 *pMask, NvBool *pbSkipHwNvlinkDisable);
-
-#define gpumgrGetGpuInitDisabledNvlinks(gpuId, pMask, pbSkipHwNvlinkDisable) gpumgrGetGpuInitDisabledNvlinks_IMPL(gpuId, pMask, pbSkipHwNvlinkDisable)
-NvU8 gpumgrGetGpuNvlinkBwMode_IMPL(void);
-
-#define gpumgrGetGpuNvlinkBwMode() gpumgrGetGpuNvlinkBwMode_IMPL()
-NvU8 gpumgrGetGpuNvlinkBwModeScope_IMPL(void);
-
-#define gpumgrGetGpuNvlinkBwModeScope() gpumgrGetGpuNvlinkBwModeScope_IMPL()
-void gpumgrSetGpuNvlinkBwModeFromRegistry_IMPL(struct OBJGPU *pGpu);
-
-#define gpumgrSetGpuNvlinkBwModeFromRegistry(pGpu) gpumgrSetGpuNvlinkBwModeFromRegistry_IMPL(pGpu)
-NV_STATUS gpumgrSetGpuNvlinkBwMode_IMPL(NvU8 mode);
-
-#define gpumgrSetGpuNvlinkBwMode(mode) gpumgrSetGpuNvlinkBwMode_IMPL(mode)
-NV_STATUS gpumgrSetGpuNvlinkBwModePerGpu_IMPL(struct OBJGPU *pGpu, NvU8 mode);
-
-#define gpumgrSetGpuNvlinkBwModePerGpu(pGpu, mode) gpumgrSetGpuNvlinkBwModePerGpu_IMPL(pGpu, mode)
-NvBool gpumgrCheckIndirectPeer_IMPL(struct OBJGPU *pGpu, struct OBJGPU *pRemoteGpu);
-
-#define gpumgrCheckIndirectPeer(pGpu, pRemoteGpu) gpumgrCheckIndirectPeer_IMPL(pGpu, pRemoteGpu)
-void gpumgrAddSystemMIGInstanceTopo_IMPL(NvU64 domainBusDevice);
-
-#define gpumgrAddSystemMIGInstanceTopo(domainBusDevice) gpumgrAddSystemMIGInstanceTopo_IMPL(domainBusDevice)
-NvBool gpumgrGetSystemMIGInstanceTopo_IMPL(NvU64 domainBusDevice, struct GPUMGR_SAVE_MIG_INSTANCE_TOPOLOGY **ppTopoParams);
-
-#define gpumgrGetSystemMIGInstanceTopo(domainBusDevice, ppTopoParams) gpumgrGetSystemMIGInstanceTopo_IMPL(domainBusDevice, ppTopoParams)
-NvBool gpumgrIsSystemMIGEnabled_IMPL(NvU64 domainBusDevice);
-
-#define gpumgrIsSystemMIGEnabled(domainBusDevice) gpumgrIsSystemMIGEnabled_IMPL(domainBusDevice)
-void gpumgrSetSystemMIGEnabled_IMPL(NvU64 domainBusDevice, NvBool bMIGEnabled);
-
-#define gpumgrSetSystemMIGEnabled(domainBusDevice, bMIGEnabled) gpumgrSetSystemMIGEnabled_IMPL(domainBusDevice, bMIGEnabled)
-void gpumgrUnregisterRmCapsForMIGGI_IMPL(NvU64 gpuDomainBusDevice);
-
-#define gpumgrUnregisterRmCapsForMIGGI(gpuDomainBusDevice) gpumgrUnregisterRmCapsForMIGGI_IMPL(gpuDomainBusDevice)
-void gpumgrCacheCreateGpuInstance_IMPL(struct OBJGPU *pGpu, NvU32 swizzId);
-
-#define gpumgrCacheCreateGpuInstance(pGpu, swizzId) gpumgrCacheCreateGpuInstance_IMPL(pGpu, swizzId)
-void gpumgrCacheDestroyGpuInstance_IMPL(struct OBJGPU *pGpu, NvU32 swizzId);
-
-#define gpumgrCacheDestroyGpuInstance(pGpu, swizzId) gpumgrCacheDestroyGpuInstance_IMPL(pGpu, swizzId)
-void gpumgrCacheCreateComputeInstance_IMPL(struct OBJGPU *pGpu, NvU32 swizzId, NvU32 ciId);
-
-#define gpumgrCacheCreateComputeInstance(pGpu, swizzId, ciId) gpumgrCacheCreateComputeInstance_IMPL(pGpu, swizzId, ciId)
-void gpumgrCacheDestroyComputeInstance_IMPL(struct OBJGPU *pGpu, NvU32 swizzId, NvU32 ciId);
-
-#define gpumgrCacheDestroyComputeInstance(pGpu, swizzId, ciId) gpumgrCacheDestroyComputeInstance_IMPL(pGpu, swizzId, ciId)
-void gpumgrCacheSetMIGEnabled_IMPL(struct OBJGPU *pGpu, NvBool bMIGEnabled);
-
-#define gpumgrCacheSetMIGEnabled(pGpu, bMIGEnabled) gpumgrCacheSetMIGEnabled_IMPL(pGpu, bMIGEnabled)
-NV_STATUS gpumgrCacheGetActiveDeviceIds_IMPL(NV0000_CTRL_GPU_GET_ACTIVE_DEVICE_IDS_PARAMS *pActiveDeviceIdsParams);
-
-#define gpumgrCacheGetActiveDeviceIds(pActiveDeviceIdsParams) gpumgrCacheGetActiveDeviceIds_IMPL(pActiveDeviceIdsParams)
-void gpumgrUpdateBoardId_IMPL(struct OBJGPU *arg1);
-
-#define gpumgrUpdateBoardId(arg1) gpumgrUpdateBoardId_IMPL(arg1)
-void gpumgrServiceInterrupts_IMPL(NvU32 arg1, MC_ENGINE_BITVECTOR *arg2, NvBool arg3);
-
-#define gpumgrServiceInterrupts(arg1, arg2, arg3) gpumgrServiceInterrupts_IMPL(arg1, arg2, arg3)
+// Inline HAL method definitions
+// Static dispatch method declarations
+// Static inline method definitions
 #undef PRIVATE_FIELD
 
 
@@ -538,7 +638,7 @@ typedef struct GPUATTACHARG
     RmPhysAddr  instPhysAddr;
     RmPhysAddr  ioPhysAddr;
     NvU64       nvDomainBusDeviceFunc;
-    NvU32       regLength;
+    NvU64       regLength;
     NvU64       fbLength;
     NvU32       instLength;
     NvU32       intLine;
@@ -569,7 +669,7 @@ typedef struct WindowsFirmwarePolicyArg
 {
     NvU32  devId;
     NvU32  ssId;
-    NvU32  fuseIsQuadro;
+    NvU32  bEnableGpuFirmwareOnWsServerSkus;
     NvBool bIsTccOrMcdm;
 } WindowsFirmwarePolicyArg;
 
@@ -580,6 +680,7 @@ NvBool      gpumgrThreadHasExpandedGpuVisibility(void);
 NV_STATUS   gpumgrGetGpuAttachInfo(NvU32 *pGpuCnt, NvU32 *pGpuMask);
 NV_STATUS   gpumgrGetProbedGpuIds(NV0000_CTRL_GPU_GET_PROBED_IDS_PARAMS *);
 NV_STATUS   gpumgrGetProbedGpuDomainBusDevice(NvU32 gpuId, NvU64 *gpuDomainBusDevice);
+void        gpumgrSetProbedFlags(NvU32 gpuId, NvU32 flags);
 NV_STATUS   gpumgrGetAttachedGpuIds(NV0000_CTRL_GPU_GET_ATTACHED_IDS_PARAMS *);
 NV_STATUS   gpumgrGetGpuIdInfo(NV0000_CTRL_GPU_GET_ID_INFO_PARAMS *);
 NV_STATUS   gpumgrGetGpuIdInfoV2(NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS *);
@@ -651,13 +752,19 @@ NvBool      gpumgrIsGpuPointerAttached(OBJGPU *pGpu);
 NvU32       gpumgrGetGrpMaskFromGpuInst(NvU32 gpuInst);
 void        gpumgrAddDeviceMaskToGpuInstTable(NvU32 gpuMask);
 void        gpumgrClearDeviceMaskFromGpuInstTable(NvU32 gpuMask);
-NvBool      gpumgrSetGpuAcquire(OBJGPU *pGpu);
-void        gpumgrSetGpuRelease(void);
+NvU32       gpumgrSetCurrentGpuInstance(NvU32 gpuId);
+NvU32       gpumgrGetCurrentGpuInstance(void);
 NvU8        gpumgrGetGpuBridgeType(void);
 NvBool      gpumgrAreAllGpusInOffloadMode(void);
 NvBool      gpumgrIsSafeToReadGpuInfo(void);
 NvBool      gpumgrIsDeviceMsixAllowed(RmPhysAddr bar0BaseAddr, NvU32 pmcBoot1, NvU32 pmcBoot42);
-NvBool      gpumgrWaitForBarFirewall(NvU32 domain, NvU8 bus, NvU8 device, NvU8 function, NvU16 devId);
+NvBool      gpumgrWaitForBarFirewall(NvU32 domain, NvU8 bus, NvU8 device, NvU8 function, NvU16 devId, NvU16 subsystemId);
+NvBool      gpuMgrIsNvleAlidPresent(struct OBJGPUMGR *pGpuMgr, NvU32 alid, NvU32 *pClid);
+NvBool      gpuMgrCacheNvleAlidClid(struct OBJGPUMGR *pGpuMgr, NvU32 alid, NvU32 clid);
+NvBool      gpumgrGetNvlinkPrimaryQueryGpuPtcInitialized(struct OBJGPUMGR *pGpuMgr);
+void        gpumgrSetNvlinkPrimaryQueryGpuPtcInitialized(struct OBJGPUMGR *pGpuMgr, NvBool);
+NV_STATUS   gpumgrGetNvlinkPrimaryQueryGpuId(struct OBJGPUMGR *pGpuMgr, NvU32 *pGpuId);
+NV_STATUS   gpumgrSetNvlinkPrimaryQueryGpuId(struct OBJGPUMGR *pGpuMgr, NvU32 gpuId);
 
 //
 // gpumgrIsSubDeviceCountOne

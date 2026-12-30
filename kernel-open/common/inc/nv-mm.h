@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2016-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2016-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -46,6 +46,11 @@ typedef int vm_fault_t;
 #include <linux/sched.h>
 
 /*
+ * release_pages() is defined here on older kernels
+ */
+#include <linux/pagemap.h>
+
+/*
  * FreeBSD's pin_user_pages's conftest breaks since pin_user_pages is an inline
  * function. Because it simply maps to get_user_pages, we can just replace
  * NV_PIN_USER_PAGES with NV_GET_USER_PAGES on FreeBSD
@@ -58,62 +63,59 @@ typedef int vm_fault_t;
         #define NV_PIN_USER_PAGES pin_user_pages
     #endif // NV_PIN_USER_PAGES_HAS_ARGS_VMAS
     #define NV_UNPIN_USER_PAGE unpin_user_page
+/*
+ * unpin_user_pages*() was renamed from put_user_pages*() in f1f6a7dd9b53
+ * part of the same patch series that introduced pin_user_pages(). So, we can
+ * use it as the batch inverse of pin_user_pages() whenever the former exists.
+ */
+    #define NV_UNPIN_USER_PAGES_DIRTY unpin_user_pages_dirty_lock
 #else
     #define NV_PIN_USER_PAGES NV_GET_USER_PAGES
     #define NV_UNPIN_USER_PAGE put_page
+    #define NV_UNPIN_USER_PAGES_DIRTY nv_release_pages_dirty
+
+static inline void nv_release_pages_dirty(struct page **pages, NvU64 npages,
+                                          bool make_dirty)
+{
+    while (npages != 0)
+    {
+        int batch_count = (npages > NV_S32_MAX) ? NV_S32_MAX : (int)npages;
+        int i;
+
+        if (make_dirty)
+        {
+            for (i = 0; i < batch_count; i++)
+            {
+                set_page_dirty_lock(pages[i]);
+            }
+        }
+        release_pages(pages, batch_count);
+
+        pages += batch_count;
+        npages -= batch_count;
+        if (npages != 0)
+        {
+            cond_resched();
+        }
+    }
+}
 #endif // NV_PIN_USER_PAGES_PRESENT
+
 
 /*
  * get_user_pages()
- *
- * The 8-argument version of get_user_pages() was deprecated by commit
- * cde70140fed8 ("mm/gup: Overload get_user_pages() functions") in v4.6-rc1.
- * (calling get_user_pages with current and current->mm).
- *
- * Completely moved to the 6 argument version of get_user_pages() by
- * commit c12d2da56d0e ("mm/gup: Remove the macro overload API migration
- * helpers from the get_user*() APIs") in v4.6-rc4.
- *
- * write and force parameters were replaced with gup_flags by
- * commit 768ae309a961 ("mm: replace get_user_pages() write/force parameters
- * with gup_flags") in v4.9.
- *
- * A 7-argument version of get_user_pages was introduced into linux-4.4.y by
- * commit 8e50b8b07f462 ("mm: replace get_user_pages() write/force parameters
- * with gup_flags") which cherry-picked the replacement of the write and
- * force parameters with gup_flags.
  *
  * Removed vmas parameter from get_user_pages() by commit 54d020692b34
  * ("mm/gup: remove unused vmas parameter from get_user_pages()") in v6.5.
  *
  */
 
-#if defined(NV_GET_USER_PAGES_HAS_ARGS_FLAGS)
+#if !defined(NV_GET_USER_PAGES_HAS_VMAS_ARG)
     #define NV_GET_USER_PAGES get_user_pages
-#elif defined(NV_GET_USER_PAGES_HAS_ARGS_FLAGS_VMAS)
+#else
     #define NV_GET_USER_PAGES(start, nr_pages, flags, pages) \
         get_user_pages(start, nr_pages, flags, pages, NULL)
-#elif defined(NV_GET_USER_PAGES_HAS_ARGS_TSK_FLAGS_VMAS)
-    #define NV_GET_USER_PAGES(start, nr_pages, flags, pages) \
-        get_user_pages(current, current->mm, start, nr_pages, flags, pages, NULL)
-#else
-    static inline long NV_GET_USER_PAGES(unsigned long start,
-                                         unsigned long nr_pages,
-                                         unsigned int flags,
-                                         struct page **pages)
-    {
-        int write = flags & FOLL_WRITE;
-        int force = flags & FOLL_FORCE;
-
-    #if defined(NV_GET_USER_PAGES_HAS_ARGS_WRITE_FORCE_VMAS)
-        return get_user_pages(start, nr_pages, write, force, pages, NULL);
-    #else
-        // NV_GET_USER_PAGES_HAS_ARGS_TSK_WRITE_FORCE_VMAS
-        return get_user_pages(current, current->mm, start, nr_pages, write,
-                              force, pages, NULL);
-    #endif // NV_GET_USER_PAGES_HAS_ARGS_WRITE_FORCE_VMAS
-    }
-#endif // NV_GET_USER_PAGES_HAS_ARGS_FLAGS
+#endif
 
 /*
  * pin_user_pages_remote()
@@ -146,21 +148,11 @@ typedef int vm_fault_t;
 #endif // NV_PIN_USER_PAGES_REMOTE_PRESENT
 
 /*
- * get_user_pages_remote() was added by commit 1e9877902dc7
- * ("mm/gup: Introduce get_user_pages_remote()") in v4.6.
- *
  * Note that get_user_pages_remote() requires the caller to hold a reference on
- * the task_struct (if non-NULL and if this API has tsk argument) and the mm_struct.
+ * the mm_struct.
  * This will always be true when using current and current->mm. If the kernel passes
  * the driver a vma via driver callback, the kernel holds a reference on vma->vm_mm
  * over that callback.
- *
- * get_user_pages_remote() write/force parameters were replaced
- * with gup_flags by commit 9beae1ea8930 ("mm: replace get_user_pages_remote()
- * write/force parameters with gup_flags") in v4.9.
- *
- * get_user_pages_remote() added 'locked' parameter by commit 5b56d49fc31d
- * ("mm: add locked parameter to get_user_pages_remote()") in v4.10.
  *
  * get_user_pages_remote() removed 'tsk' parameter by
  * commit 64019a2e467a ("mm/gup: remove task_struct pointer for
@@ -171,77 +163,16 @@ typedef int vm_fault_t;
  *
  */
 
-#if defined(NV_GET_USER_PAGES_REMOTE_PRESENT)
-    #if defined(NV_GET_USER_PAGES_REMOTE_HAS_ARGS_FLAGS_LOCKED)
-        #define NV_GET_USER_PAGES_REMOTE get_user_pages_remote
+#if defined(NV_GET_USER_PAGES_REMOTE_HAS_ARGS_TSK_VMAS)
+    #define NV_GET_USER_PAGES_REMOTE(mm, start, nr_pages, flags, pages, locked) \
+        get_user_pages_remote(NULL, mm, start, nr_pages, flags, pages, NULL, locked)
+#elif defined(NV_GET_USER_PAGES_REMOTE_HAS_ARGS_TSK)
+    #define NV_GET_USER_PAGES_REMOTE(mm, start, nr_pages, flags, pages, locked) \
+        get_user_pages_remote(mm, start, nr_pages, flags, pages, NULL, locked)
 
-    #elif defined(NV_GET_USER_PAGES_REMOTE_HAS_ARGS_FLAGS_LOCKED_VMAS)
-        #define NV_GET_USER_PAGES_REMOTE(mm, start, nr_pages, flags, pages, locked) \
-            get_user_pages_remote(mm, start, nr_pages, flags, pages, NULL, locked)
-
-    #elif defined(NV_GET_USER_PAGES_REMOTE_HAS_ARGS_TSK_FLAGS_LOCKED_VMAS)
-        #define NV_GET_USER_PAGES_REMOTE(mm, start, nr_pages, flags, pages, locked) \
-            get_user_pages_remote(NULL, mm, start, nr_pages, flags, pages, NULL, locked)
-
-    #elif defined(NV_GET_USER_PAGES_REMOTE_HAS_ARGS_TSK_FLAGS_VMAS)
-        #define NV_GET_USER_PAGES_REMOTE(mm, start, nr_pages, flags, pages, locked) \
-            get_user_pages_remote(NULL, mm, start, nr_pages, flags, pages, NULL)
-
-    #else
-        // NV_GET_USER_PAGES_REMOTE_HAS_ARGS_TSK_WRITE_FORCE_VMAS
-        static inline long NV_GET_USER_PAGES_REMOTE(struct mm_struct *mm,
-                                                    unsigned long start,
-                                                    unsigned long nr_pages,
-                                                    unsigned int flags,
-                                                    struct page **pages,
-                                                    int *locked)
-        {
-            int write = flags & FOLL_WRITE;
-            int force = flags & FOLL_FORCE;
-
-            return get_user_pages_remote(NULL, mm, start, nr_pages, write, force,
-                                         pages, NULL);
-        }
-    #endif // NV_GET_USER_PAGES_REMOTE_HAS_ARGS_FLAGS_LOCKED
 #else
-    #if defined(NV_GET_USER_PAGES_HAS_ARGS_TSK_WRITE_FORCE_VMAS)
-        static inline long NV_GET_USER_PAGES_REMOTE(struct mm_struct *mm,
-                                                    unsigned long start,
-                                                    unsigned long nr_pages,
-                                                    unsigned int flags,
-                                                    struct page **pages,
-                                                    int *locked)
-        {
-            int write = flags & FOLL_WRITE;
-            int force = flags & FOLL_FORCE;
-
-            return get_user_pages(NULL, mm, start, nr_pages, write, force, pages, NULL);
-        }
-
-    #else
-        #define NV_GET_USER_PAGES_REMOTE(mm, start, nr_pages, flags, pages, locked) \
-            get_user_pages(NULL, mm, start, nr_pages, flags, pages, NULL)
-    #endif // NV_GET_USER_PAGES_HAS_ARGS_TSK_WRITE_FORCE_VMAS
-#endif // NV_GET_USER_PAGES_REMOTE_PRESENT
-
-/*
- * The .virtual_address field was effectively renamed to .address, by these
- * two commits:
- *
- *  struct vm_fault: .address was added by:
- *   2016-12-14  82b0f8c39a3869b6fd2a10e180a862248736ec6f
- *
- *  struct vm_fault: .virtual_address was removed by:
- *   2016-12-14  1a29d85eb0f19b7d8271923d8917d7b4f5540b3e
- */
-static inline unsigned long nv_page_fault_va(struct vm_fault *vmf)
-{
-#if defined(NV_VM_FAULT_HAS_ADDRESS)
-    return vmf->address;
-#else
-    return (unsigned long)(vmf->virtual_address);
+    #define NV_GET_USER_PAGES_REMOTE get_user_pages_remote
 #endif
-}
 
 static inline void nv_mmap_read_lock(struct mm_struct *mm)
 {
@@ -304,14 +235,43 @@ static inline struct rw_semaphore *nv_mmap_get_lock(struct mm_struct *mm)
  * Commit 45ad9f5290dc updated vma_start_write() to call __vma_start_write().
  */
 void nv_vma_start_write(struct vm_area_struct *);
+
+static inline void nv_vma_flags_set_word(struct vm_area_struct *vma, unsigned long flags)
+{
+    nv_vma_start_write(vma);
+#if defined(NV_VMA_FLAGS_SET_WORD_PRESENT)
+    vma_flags_set_word(&vma->flags, flags);
+#else
+    ACCESS_PRIVATE(vma, __vm_flags) |= flags;
 #endif
+}
+
+static inline void nv_vma_flags_clear_word(struct vm_area_struct *vma, unsigned long flags)
+{
+    nv_vma_start_write(vma);
+#if defined(NV_VMA_FLAGS_SET_WORD_PRESENT)
+    vma_flags_clear_word(&vma->flags, flags);
+#else
+    ACCESS_PRIVATE(vma, __vm_flags) &= ~flags;
+#endif
+}
+
+static inline int nv_is_vma_write_locked(struct vm_area_struct *vma, unsigned int *mm_lock_seq)
+{
+#if defined(NV_IS_VMA_WRITE_LOCKED_HAS_MM_LOCK_SEQ_ARG)
+    return __is_vma_write_locked(vma, mm_lock_seq);
+#else
+    *mm_lock_seq = __vma_raw_mm_seqnum(vma);
+    return __is_vma_write_locked(vma);
+#endif
+}
+#endif // !NV_CAN_CALL_VMA_START_WRITE
 
 static inline void nv_vm_flags_set(struct vm_area_struct *vma, vm_flags_t flags)
 {
 #if !NV_CAN_CALL_VMA_START_WRITE
-    nv_vma_start_write(vma);
-    ACCESS_PRIVATE(vma, __vm_flags) |= flags;
-#elif defined(NV_VM_AREA_STRUCT_HAS_CONST_VM_FLAGS)
+    nv_vma_flags_set_word(vma, flags);
+#elif defined(NV_VM_FLAGS_SET_PRESENT)
     vm_flags_set(vma, flags);
 #else
     vma->vm_flags |= flags;
@@ -321,9 +281,8 @@ static inline void nv_vm_flags_set(struct vm_area_struct *vma, vm_flags_t flags)
 static inline void nv_vm_flags_clear(struct vm_area_struct *vma, vm_flags_t flags)
 {
 #if !NV_CAN_CALL_VMA_START_WRITE
-    nv_vma_start_write(vma);
-    ACCESS_PRIVATE(vma, __vm_flags) &= ~flags;
-#elif defined(NV_VM_AREA_STRUCT_HAS_CONST_VM_FLAGS)
+    nv_vma_flags_clear_word(vma, flags);
+#elif defined(NV_VM_FLAGS_SET_PRESENT)
     vm_flags_clear(vma, flags);
 #else
     vma->vm_flags &= ~flags;

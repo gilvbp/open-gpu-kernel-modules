@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2013-2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2013-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -45,6 +45,11 @@
 
 #include "nv_smg.h"
 
+#include "nv_hdcp_topology.h"
+
+#include <class/cla083.h> /* NVA083_GRID_DISPLAYLESS */
+
+#include "class/cl00c3.h" /* NV01_MEMORY_SYNCPOINT */
 #include "class/cl0005.h" /* NV01_EVENT */
 
 #include <class/cl0070.h> // NV01_MEMORY_VIRTUAL
@@ -55,22 +60,21 @@
 #include <class/cl0040.h> /* NV01_MEMORY_LOCAL_USER */
 #include <class/cl2080.h> /* NV20_SUBDEVICE_0 */
 
-#include "class/clc37b.h" /* NVC37B_WINDOW_IMM_CHANNEL_DMA */
-#include "class/clc37e.h" /* NVC37E_WINDOW_CHANNEL_DMA */
+#include <class/cl2080_notification.h> /* NV2080_NOTIFIERS_* */
+
+#include <class/clc370.h> /* NVC370_NOTIFIERS_RG_SEM_NOTIFICATION */
 #include "class/clc57b.h" /* NVC57B_WINDOW_IMM_CHANNEL_DMA */
 #include "class/clc57e.h" /* NVC57E_WINDOW_CHANNEL_DMA */
 #include "class/clc67b.h" /* NVC67B_WINDOW_IMM_CHANNEL_DMA */
 #include "class/clc67e.h" /* NVC67E_WINDOW_CHANNEL_DMA */
+#include "class/clc97b.h" /* NVC97B_WINDOW_IMM_CHANNEL_DMA */
+#include "class/clc97e.h" /* NVC97E_WINDOW_CHANNEL_DMA */
 #include "class/clca7b.h" /* NVCA7B_WINDOW_IMM_CHANNEL_DMA */
 #include "class/clca7e.h" /* NVCA7E_WINDOW_CHANNEL_DMA */
 #include "class/clcb7b.h" /* NVCB7B_WINDOW_IMM_CHANNEL_DMA */
 #include "class/clcb7e.h" /* NVCB7E_WINDOW_CHANNEL_DMA */
-
-#include "class/cl917b.h" /* NV917B_OVERLAY_IMM_CHANNEL_PIO */
-
-#include "class/cl927c.h" /* NV927C_BASE_CHANNEL_DMA */
-
-#include "class/cl917e.h" /* NV917E_OVERLAY_CHANNEL_DMA */
+#include "class/clcc7b.h" /* NVCC7B_WINDOW_IMM_CHANNEL_DMA */
+#include "class/clcc7e.h" /* NVCC7E_WINDOW_CHANNEL_DMA */
 
 #include <ctrl/ctrl0000/ctrl0000gpu.h> /* NV0000_CTRL_GPU_* */
 #include <ctrl/ctrl0002.h> /* NV0002_CTRL_CMD_BIND_CONTEXTDMA */
@@ -79,16 +83,17 @@
 #include <ctrl/ctrl0073/ctrl0073specific.h> /* NV0073_CTRL_CMD_SPECIFIC_OR_GET_INFO */
 #include <ctrl/ctrl0073/ctrl0073system.h> /* NV0073_CTRL_CMD_SYSTEM_GET_SUPPORTED */
 #include <ctrl/ctrl0076.h> /* NV0076_CTRL_CMD_NOTIFY_CONSOLE_DISABLED */
-#include <ctrl/ctrl0080/ctrl0080gpu.h> /* NV0080_CTRL_CMD_GPU_SET_DISPLAY_OWNER */
+#include <ctrl/ctrl0080/ctrl0080gpu.h> /* NV0080_CTRL_CMD_GPU_GET_CLASSLIST */
 #include <ctrl/ctrl0080/ctrl0080unix.h> /* NV0080_CTRL_CMD_OS_UNIX_VT_SWITCH */
-#include <ctrl/ctrl2080/ctrl2080bios.h> /* NV2080_CTRL_CMD_BIOS_GET_NBSI */
 #include <ctrl/ctrl2080/ctrl2080bus.h> /* NV2080_CTRL_CMD_BUS_GET_INFO */
 #include <ctrl/ctrl2080/ctrl2080event.h> /* NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION */
 #include <ctrl/ctrl2080/ctrl2080tmr.h> /* NV2080_CTRL_CMD_TIMER_GET_TIME */
 #include <ctrl/ctrl2080/ctrl2080unix.h> /* NV2080_CTRL_CMD_OS_UNIX_GC6_BLOCKER_REFCNT */
+#include <ctrl/ctrlc370/ctrlc370event.h> /* NVC370_CTRL_CMD_EVENT_SET_NOTIFICATION */
 #include <ctrl/ctrl5070/ctrl5070chnc.h> /* NV5070_CTRL_CMD_SET_RMFREE_FLAGS */
-#include <ctrl/ctrl5070/ctrl5070or.h> /* NV5070_CTRL_CMD_SET_DAC_PWR */
 #include <ctrl/ctrl0000/ctrl0000system.h> /* NV0000_CTRL_CMD_SYSTEM_GET_APPROVAL_COOKIE */
+
+#include <ctrl/ctrla083.h> /* NVA083_CTRL_CMD_VIRTUAL_DISPLAY_* */
 
 #include "nvos.h"
 
@@ -189,16 +194,6 @@ static NvBool QueryGpuCapabilities(NVDevEvoPtr pDevEvo)
     /* TODO: This cap bit should be queried from RM */
     pDevEvo->requiresAllAllocationsInSysmem = pDevEvo->isSOCDisplay;
 
-    /*
-     * Prohibit vblank_sem_control if:
-     * - the kernel interface layer says so, or
-     * - (RM-based) SLI mosaic is enabled (WAR for bug 4552673, until RM-based
-     *   SLI is dropped)
-     */
-    pDevEvo->supportsVblankSemControl =
-        nvkms_vblank_sem_control() &&
-        !pDevEvo->sli.mosaic;
-
     /* ctxDma{,Non}CoherentAllowed */
 
     if (!pDevEvo->isSOCDisplay) {
@@ -269,7 +264,8 @@ static NvBool QueryGpuCapabilities(NVDevEvoPtr pDevEvo)
     }
 
     pDevEvo->supportsSyncpts =
-        FALSE;
+        nvkms_kernel_supports_syncpts() &&
+        nvRmEvoClassListCheck(pDevEvo, NV01_MEMORY_SYNCPOINT);
 
     return TRUE;
 }
@@ -327,6 +323,12 @@ static inline NVDispEvoPtr AllocDisplay(NVDevEvoPtr pDevEvo)
     pDispEvo->framelock.server = nvInvalidDpyId();
     pDispEvo->framelock.clients = nvEmptyDpyIdList();
     pDispEvo->framelock.currentServerHead = NV_INVALID_HEAD;
+
+    for (NvU32 apiHead = 0;
+         apiHead < ARRAY_LEN(pDispEvo->rgInterruptCallbackList); apiHead++) {
+
+        nvListInit(&pDispEvo->rgInterruptCallbackList[apiHead]);
+    }
 
     pDispEvo->ref_ptr = nvkms_alloc_ref_ptr(pDispEvo);
     if (!pDispEvo->ref_ptr) {
@@ -399,6 +401,27 @@ fail:
     return FALSE;
 }
 
+static void DisplaylessProbeValidDisplays(NVDispEvoPtr pDispEvo)
+{
+    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
+    NVDpyId dpyId = { 0 };
+    NVDpyIdList dpyIdList;
+    NvU32 i = 0, headMask = 0;
+
+    for (i = 0; i < pDevEvo->numHeads; i++) {
+        headMask |= NVBIT(i);
+    }
+
+    dpyIdList = nvNvU32ToDpyIdList(headMask);
+
+    FOR_ALL_DPY_IDS(dpyId, dpyIdList) {
+        pDispEvo->connectorIds =
+            nvAddDpyIdToDpyIdList(dpyId, pDispEvo->connectorIds);
+    }
+
+    pDispEvo->validDisplays = pDispEvo->connectorIds;
+}
+
 /*
  * Get the (id) list of all supported display devices for this pDisp.
  */
@@ -413,7 +436,10 @@ static NvBool ProbeValidDisplays(NVDispEvoPtr pDispEvo)
     pDispEvo->dynamicDpyIds = nvEmptyDpyIdList();
     pDispEvo->validDisplays = nvEmptyDpyIdList();
 
-    getSupportedParams.subDeviceInstance = pDispEvo->displayOwner;
+    if (pDevEvo->displaylessHw) {
+        DisplaylessProbeValidDisplays(pDispEvo);
+        return TRUE;
+    }
 
     ret = nvRmApiControl(nvEvoGlobal.clientHandle,
                          pDevEvo->displayCommonHandle,
@@ -434,7 +460,6 @@ static NvBool ProbeValidDisplays(NVDispEvoPtr pDispEvo)
 
         FOR_ALL_DPY_IDS(dpyId, dpyIdList) {
             NV0073_CTRL_SPECIFIC_OR_GET_INFO_PARAMS getOrInfoParams = { 0 };
-            getOrInfoParams.subDeviceInstance = pDispEvo->displayOwner;
             getOrInfoParams.displayId = nvDpyIdToNvU32(dpyId);
 
             ret = nvRmApiControl(nvEvoGlobal.clientHandle,
@@ -551,7 +576,6 @@ static NvU32 GetDfpInfo(const NVConnectorEvoRec *pConnectorEvo)
         return 0x0;
     }
 
-    params.subDeviceInstance = pDispEvo->displayOwner;
     params.displayId = nvDpyIdToNvU32(pConnectorEvo->displayId);
 
     ret = nvRmApiControl(nvEvoGlobal.clientHandle,
@@ -574,6 +598,37 @@ typedef struct _AllocConnectorDispDataRec {
     NvU32 typeIndices[NVKMS_CONNECTOR_TYPE_MAX + 1];
 } AllocConnectorDispDataRec;
 
+static void DisplaylessAllocConnector(
+    NVDispEvoPtr pDispEvo,
+    NVDpyId dpyId,
+    AllocConnectorDispDataRec *pAllocConnectorDispData,
+    NVConnectorEvoPtr pConnectorEvo)
+{
+    pConnectorEvo->pDispEvo = pDispEvo;
+    pConnectorEvo->displayId = dpyId;
+    pConnectorEvo->or.type = NV0073_CTRL_SPECIFIC_OR_TYPE_SOR;
+    pConnectorEvo->type = NVKMS_CONNECTOR_TYPE_DVI_D;
+
+    pConnectorEvo->physicalIndex = nvDpyIdToNvU32(dpyId);
+    pConnectorEvo->physicalLocation = nvDpyIdToNvU32(dpyId);
+
+    pConnectorEvo->dfpInfo = 0;
+
+    pConnectorEvo->legacyType = NV0073_CTRL_SPECIFIC_DISPLAY_TYPE_DFP;
+    pConnectorEvo->legacyTypeIndex = pAllocConnectorDispData->dfpIndex++;
+
+    nvAssert(pConnectorEvo->type <
+             ARRAY_LEN(pAllocConnectorDispData->typeIndices));
+    pConnectorEvo->typeIndex =
+        pAllocConnectorDispData->typeIndices[pConnectorEvo->type]++;
+
+    nvListAppend(&pConnectorEvo->connectorListEntry, &pDispEvo->connectorList);
+
+    nvkms_snprintf(pConnectorEvo->name, sizeof(pConnectorEvo->name), "%s-%u",
+                   NvKmsConnectorTypeString(pConnectorEvo->type),
+                   pConnectorEvo->typeIndex);
+}
+
 /*!
  * Query and setup information for a connector.
  */
@@ -594,6 +649,14 @@ static NvBool AllocConnector(
         return FALSE;
     }
 
+    if (pDevEvo->displaylessHw) {
+        DisplaylessAllocConnector(pDispEvo,
+                                  dpyId,
+                                  pAllocConnectorDispData,
+                                  pConnectorEvo);
+        return TRUE;
+    }
+
     pConnectorEvo->pDispEvo = pDispEvo;
     pConnectorEvo->displayId = dpyId;
     pConnectorEvo->type = NVKMS_CONNECTOR_TYPE_UNKNOWN;
@@ -612,7 +675,6 @@ static NvBool AllocConnector(
 
     /* Determine the connector type. */
 
-    params.subDeviceInstance = pDispEvo->displayOwner;
     params.displayId = nvDpyIdToNvU32(dpyId);
 
     ret = nvRmApiControl(nvEvoGlobal.clientHandle,
@@ -863,6 +925,55 @@ static NvBool IsFlexibleWindowMapping(NvU32 windowHeadMask)
             NV0073_CTRL_SPECIFIC_FLEXIBLE_HEAD_WINDOW_ASSIGNMENT);
 }
 
+static NvBool DisplaylessProbeHeadCountAndWindowAssignment(NVDevEvoPtr pDevEvo)
+{
+    NVA083_CTRL_VIRTUAL_DISPLAY_GET_NUM_HEADS_PARAMS numHeadsParams = { 0 };
+    NvU32 numHeads = 0;
+    NvU32 ret, win, head;
+
+    pDevEvo->numHeads = 0;
+
+    ret = nvRmApiControl(nvEvoGlobal.clientHandle,
+                         pDevEvo->displaylessHandle,
+                         NVA083_CTRL_CMD_VIRTUAL_DISPLAY_GET_NUM_HEADS,
+                         &numHeadsParams, sizeof(numHeadsParams));
+
+    if (ret != NVOS_STATUS_SUCCESS) {
+        nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
+            "Failed to get the number of heads for displayless HW, error %d",
+            ret);
+        return FALSE;
+    }
+
+    numHeads = numHeadsParams.maxNumHeads;
+
+    if (numHeads == 0) {
+        nvEvoLogDev(pDevEvo, EVO_LOG_ERROR, "No heads found on board!");
+        return FALSE;
+    }
+
+    if (numHeads > NV_MAX_HEADS)
+    {
+        nvEvoLog(EVO_LOG_WARN,
+                 "HW supports %d heads. Limiting to %d heads",
+                 numHeads, NV_MAX_HEADS);
+        numHeads = NV_MAX_HEADS;
+    }
+
+    pDevEvo->numHeads = numHeads;
+
+    for (win = 0; win < NVKMS_MAX_WINDOWS_PER_DISP; win++) {
+        pDevEvo->headForWindow[win] = NV_INVALID_HEAD;
+    }
+
+    // Displayless has fixed 1 window per head with identity mapping
+    for (head = 0; head < pDevEvo->numHeads; head++) {
+        pDevEvo->headForWindow[head] = head;
+    }
+
+    return TRUE;
+}
+
 /*!
  * Query the number of heads and save the result in pDevEvo->numHeads.
  * Get window head assignment and save it in pDevEvo->headForWindow[win].
@@ -898,6 +1009,10 @@ static NvBool ProbeHeadCountAndWindowAssignment(NVDevEvoPtr pDevEvo)
     NvU32 win;
     NvU32 ret;
 
+    if (pDevEvo->displaylessHw) {
+        return DisplaylessProbeHeadCountAndWindowAssignment(pDevEvo);
+    }
+
     pDevEvo->numHeads = 0;
 
     FOR_ALL_EVO_DISPLAYS(pDispEvo, sd, pDevEvo) {
@@ -906,7 +1021,6 @@ static NvBool ProbeHeadCountAndWindowAssignment(NVDevEvoPtr pDevEvo)
         NV0073_CTRL_SPECIFIC_GET_ALL_HEAD_MASK_PARAMS headMaskParams = { 0 };
         NV0073_CTRL_SPECIFIC_GET_VALID_HEAD_WINDOW_ASSIGNMENT_PARAMS winHeadAssignParams = { };
 
-        numHeadsParams.subDeviceInstance = sd;
         numHeadsParams.flags = 0;
 
         ret = nvRmApiControl(nvEvoGlobal.clientHandle,
@@ -948,8 +1062,6 @@ static NvBool ProbeHeadCountAndWindowAssignment(NVDevEvoPtr pDevEvo)
             }
         }
 
-        headMaskParams.subDeviceInstance = sd;
-
         ret = nvRmApiControl(
                 nvEvoGlobal.clientHandle,
                 pDevEvo->displayCommonHandle,
@@ -977,7 +1089,6 @@ static NvBool ProbeHeadCountAndWindowAssignment(NVDevEvoPtr pDevEvo)
             }
         }
 
-        winHeadAssignParams.subDeviceInstance = sd;
         ret = nvRmApiControl(nvEvoGlobal.clientHandle,
                              pDevEvo->displayCommonHandle,
                              NV0073_CTRL_CMD_SPECIFIC_GET_VALID_HEAD_WINDOW_ASSIGNMENT,
@@ -1133,7 +1244,6 @@ static void MarkConnectorBootHeadActive(NVDispEvoPtr pDispEvo, NvU32 head)
 
     // The displayId reported by RM could be a dynamic one.  Find the root port
     // for this ID.
-    params.subDeviceInstance = pDispEvo->displayOwner;
     params.displayId = nvDpyIdToNvU32(displayId);
 
     ret = nvRmApiControl(nvEvoGlobal.clientHandle,
@@ -1219,7 +1329,6 @@ static void GetVbiosHeadAssignmentOneDisp(NVDispEvoPtr pDispEvo)
     for (head = 0; head < pDevEvo->numHeads; head++) {
         NV0073_CTRL_SYSTEM_GET_ACTIVE_PARAMS activeDpysParams = { 0 };
 
-        activeDpysParams.subDeviceInstance = pDispEvo->displayOwner;
         activeDpysParams.head = head;
         /*
          * We want to check for active displays set by any low-level software
@@ -1271,8 +1380,6 @@ static void ProbeBootDisplays(NVDispEvoPtr pDispEvo)
 
     pDispEvo->bootDisplays = nvEmptyDpyIdList();
 
-    bootParams.subDeviceInstance = pDispEvo->displayOwner;
-
     ret = nvRmApiControl(nvEvoGlobal.clientHandle,
                          pDevEvo->displayCommonHandle,
                          NV0073_CTRL_CMD_SYSTEM_GET_BOOT_DISPLAYS,
@@ -1282,6 +1389,33 @@ static void ProbeBootDisplays(NVDispEvoPtr pDispEvo)
         pDispEvo->bootDisplays =
             nvNvU32ToDpyIdList(bootParams.bootDisplayMask);
     }
+}
+
+static NvBool DisplaylessProbeDisplayCaps(NVDevEvoPtr pDevEvo)
+{
+    NVA083_CTRL_VIRTUAL_DISPLAY_GET_MAX_RESOLUTION_PARAMS getMaxResolutionParams = { 0 };
+    NvU32 ret = 0;
+
+    ret = nvRmApiControl(nvEvoGlobal.clientHandle,
+                         pDevEvo->displaylessHandle,
+                         NVA083_CTRL_CMD_VIRTUAL_DISPLAY_GET_MAX_RESOLUTION,
+                         &getMaxResolutionParams, sizeof(getMaxResolutionParams));
+
+    if (ret != NVOS_STATUS_SUCCESS) {
+        nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
+            "Failed to get the max resolution for displayless HW, error %d",
+            ret);
+       return FALSE;
+    }
+
+    pDevEvo->caps.maxWidthInBytes = getMaxResolutionParams.maxHResolution * (32 >> 3);
+    pDevEvo->caps.maxWidthInPixels = getMaxResolutionParams.maxHResolution;
+    pDevEvo->caps.maxHeight = getMaxResolutionParams.maxVResolution;
+
+    nvEvoLogDevDebug(pDevEvo, EVO_LOG_INFO,
+                     "max width %d, max height %d",
+                     pDevEvo->caps.maxWidthInPixels, pDevEvo->caps.maxHeight);
+    return TRUE;
 }
 
 /*!
@@ -1308,7 +1442,6 @@ static NvBool ProbeDisplayCommonCaps(NVDevEvoPtr pDevEvo)
     return TRUE;
 }
 
-
 /*!
  * Query the variable refresh rate (G-SYNC) capability of a display.
  */
@@ -1326,7 +1459,6 @@ static void ProbeVRRCaps(NVDispEvoPtr pDispEvo)
     }
 
     pDispEvo->vrr.hasPlatformCookie = params.bIsPresent;
-
 }
 
 
@@ -1337,7 +1469,6 @@ static NvBool ReadDPCDReg(NVConnectorEvoPtr pConnectorEvo,
     NV0073_CTRL_DP_AUXCH_CTRL_PARAMS params = { };
     NVDevEvoPtr pDevEvo = pConnectorEvo->pDispEvo->pDevEvo;
 
-    params.subDeviceInstance = pConnectorEvo->pDispEvo->displayOwner;
     params.displayId = nvDpyIdToNvU32(pConnectorEvo->displayId);
 
     params.cmd = DRF_DEF(0073_CTRL, _DP, _AUXCH_CMD_TYPE, _AUX);
@@ -1377,7 +1508,6 @@ NvBool nvWriteDPCDReg(NVConnectorEvoPtr pConnectorEvo,
     NV0073_CTRL_DP_AUXCH_CTRL_PARAMS params = { };
     NVDevEvoPtr pDevEvo = pConnectorEvo->pDispEvo->pDevEvo;
 
-    params.subDeviceInstance = pConnectorEvo->pDispEvo->displayOwner;
     params.displayId = nvDpyIdToNvU32(pConnectorEvo->displayId);
 
     params.cmd = DRF_DEF(0073_CTRL, _DP, _AUXCH_CMD_TYPE, _AUX);
@@ -1407,6 +1537,124 @@ NvBool nvWriteDPCDReg(NVConnectorEvoPtr pConnectorEvo,
     }
 
     return TRUE;
+}
+
+enum NvKmsContentProtection nvGetContentProtectionState(const NVDpyEvoRec *pDpyEvo)
+{
+    NVConnectorEvoPtr pConnectorEvo = pDpyEvo->pConnectorEvo;
+    NVDevEvoPtr pDevEvo = pConnectorEvo->pDispEvo->pDevEvo;
+    NvU32 subDeviceIndex = pConnectorEvo->pDispEvo->displayOwner;
+    NvU32 displayId;
+    NV0073_CTRL_SPECIFIC_GET_HDCP_STATE_PARAMS params = {0};
+    NvU32 ret = NVOS_STATUS_SUCCESS;
+    NvBool hdcpAuthOn, hdcp1xCapable, hdcp2xCapable, hdcp2xType1;
+    enum NvKmsContentProtection contentProtection;
+    NvU32 hwHead = nvGetPrimaryHwHead(pConnectorEvo->pDispEvo, pDpyEvo->apiHead);
+
+    // Call RmCtrl to get HDCP Status
+    params.subDeviceInstance = subDeviceIndex;
+    if (hwHead != NV_INVALID_HEAD && nvHeadIsActive(pConnectorEvo->pDispEvo, hwHead)) {
+        // DP-SST, DP-MST Monitors and HDMI will have active hwHead,
+        // so use the activeRmId connected to the hwHead
+        displayId = pConnectorEvo->pDispEvo->headState[hwHead].activeRmId;
+    } else {
+        // For DP-MST HUB, use connector display ID as it doesn't have active
+        // hwHead connected to it
+        displayId = nvDpyIdToNvU32(pConnectorEvo->displayId);
+    }
+    params.displayId = displayId;
+    ret = nvRmApiControl(nvEvoGlobal.clientHandle,
+                         pDevEvo->displayCommonHandle,
+                         NV0073_CTRL_CMD_SPECIFIC_GET_HDCP_STATE,
+                         &params, sizeof params);
+    if (ret != NVOS_STATUS_SUCCESS)
+    {
+        nvEvoLogDev(pDevEvo, EVO_LOG_ERROR, "CTRL CMD GET_HDCP_STATE failed");
+        contentProtection = NVKMS_CONTENT_PROTECTION_OFF;
+        goto exit;
+    }
+
+    // Interpret RmCtrl Call Return Values
+    hdcpAuthOn = FLD_TEST_DRF(0073_CTRL_SPECIFIC,
+        _HDCP_STATE, _AUTHENTICATED, _YES, params.flags);
+    hdcp2xType1 = FLD_TEST_DRF(0073_CTRL_SPECIFIC,
+        _HDCP_STATE, _HDCP22_TYPE1, _YES, params.flags);
+    if (nvDpyEvoIsDPMST(pDpyEvo)) {
+        // hdcp1xCapable and hdcp2xCapable reflect Monitor capability
+        hdcp2xCapable = nvDPDpyIsHdcp2XCap(pDpyEvo);
+        hdcp1xCapable = nvDPDpyIsHdcp1XCap(pDpyEvo);
+    } else {
+        // hdcp1xCapable and hdcp2xCapable reflect HUB capability
+        hdcp1xCapable = FLD_TEST_DRF(0073_CTRL_SPECIFIC,
+            _HDCP_STATE, _RECEIVER_CAPABLE, _YES, params.flags);
+        hdcp2xCapable = FLD_TEST_DRF(0073_CTRL_SPECIFIC,
+            _HDCP_STATE, _HDCP22_RECEIVER_CAPABLE, _YES, params.flags);
+    }
+
+    // Set final contentProtection status
+    if (hdcpAuthOn && hdcp2xCapable && hdcp2xType1) {
+        contentProtection = NVKMS_CONTENT_PROTECTION_HDCP2X_TYPE1_ON;
+    } else if (hdcpAuthOn && hdcp2xCapable) {
+        contentProtection = NVKMS_CONTENT_PROTECTION_HDCP2X_TYPE0_ON;
+    } else if (hdcpAuthOn && hdcp1xCapable) {
+        contentProtection = NVKMS_CONTENT_PROTECTION_HDCP1X_ON;
+    } else {
+        contentProtection = NVKMS_CONTENT_PROTECTION_OFF;
+    }
+exit:
+    return contentProtection;
+}
+
+void nvGetContentProtectionTopology(NVConnectorEvoPtr pConnectorEvo,
+                                    void *pTopology)
+{
+    NVDevEvoPtr pDevEvo = pConnectorEvo->pDispEvo->pDevEvo;
+    NvU32 displayId = nvDpyIdToNvU32(pConnectorEvo->displayId);
+    NV0073_CTRL_SPECIFIC_HDCP_CTRL_PARAMS *params = nvCalloc(1, sizeof(NV0073_CTRL_SPECIFIC_HDCP_CTRL_PARAMS));
+    NvU32 ret = NVOS_STATUS_SUCCESS;
+    struct NvHdcpTopology *topology = (struct NvHdcpTopology *)pTopology;
+
+    ct_assert(NVKMS_HDCP_TOPOLOGY_SIZE >= sizeof(struct NvHdcpTopology));
+    nvkms_memset(topology, 0, sizeof(*topology));
+    if (params == NULL) {
+        nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
+                    "Failed to allocate memory for NV0073_CTRL_SPECIFIC_HDCP_CTRL_PARAMS");
+        goto exit;
+    }
+    params->displayId = displayId;
+    params->cmd = DRF_DEF(0073_CTRL_SPECIFIC, _HDCP_CTRL, _CMD, _READ_TOPOLOGY);
+    ret = nvRmApiControl(nvEvoGlobal.clientHandle,
+                         pDevEvo->displayCommonHandle,
+                         NV0073_CTRL_CMD_SPECIFIC_HDCP_CTRL,
+                         params, sizeof(*params));
+    if (ret != NVOS_STATUS_SUCCESS)
+    {
+        nvEvoLogDev(pDevEvo, EVO_LOG_ERROR, "CTRL CMD READ_TOPOLOGY failed");
+        goto exit;
+    }
+
+    topology->isHdcpCapable = params->isHdcpCapable;
+    topology->isHdcpAuthOn = params->isHdcpAuthOn;
+    topology->isHdcpRp = params->isHdcpRp;
+    topology->isHdcp2X = params->isHdcp2X;
+    topology->maxCascadeExceeded = params->bMaxCascadeExceeded;
+    topology->maxDeviceExceeded = params->bMaxDeviceExceeded;
+    topology->isHdcp1DevDownstream = params->bHdcp1DevDownstream;
+    topology->isHdcp2LegacyDevDownstream = params->bHdcp2LegacyDevDownstream;
+    topology->cascadeDepth = params->cascadeDepth;
+    topology->linkCount = params->linkCount;
+    ct_assert(sizeof(params->bKsv) >= sizeof(topology->bksv));
+    nvkms_memcpy(topology->bksv,
+                 params->bKsv,
+                 sizeof(topology->bksv));
+    topology->numOfBksv = params->numBksvs;
+    ct_assert(sizeof(params->bKsvList) >= sizeof(topology->bksvList));
+    nvkms_memcpy(topology->bksvList,
+                 params->bKsvList,
+                 sizeof(topology->bksvList));
+exit:
+    nvFree(params);
+    return;
 }
 
 static NvBool ReadDPSerializerCaps(NVConnectorEvoPtr pConnectorEvo)
@@ -1568,13 +1816,43 @@ static void ReceiveHotplugEvent(void *arg, void *pEventDataVoid, NvU32 hEvent,
 static void ReceiveDPIRQEvent(void *arg, void *pEventDataVoid, NvU32 hEvent,
                               NvU32 Data, NV_STATUS Status)
 {
-    // XXX The displayId of the connector that generated the event should be
-    // available here somewhere.  We should figure out how to find that and
-    // plumb it through to nvHandleDPIRQEventDeferredWork.
+    Nv2080DpIrqNotification *pDpIrqData =
+        (Nv2080DpIrqNotification *) pEventDataVoid;
+
     (void) nvkms_alloc_timer_with_ref_ptr(
         nvHandleDPIRQEventDeferredWork, /* callback */
+        arg,    /* argument (this is a ref_ptr to a pDispEvo) */
+        pDpIrqData->displayId, /* dataU32 */
+        0);
+}
+
+static void ReceiveHDMIFRLRetrainEvent(void *arg, void *pEventDataVoid, NvU32 hEvent,
+                                       NvU32 Data, NV_STATUS Status)
+{
+    Nv2080HdmiFrlRequestNotification *pEventData =
+        (Nv2080HdmiFrlRequestNotification *) pEventDataVoid;
+
+    (void) nvkms_alloc_timer_with_ref_ptr(
+        nvHandleHDMIFRLRetrainEventDeferredWork, /* callback */
+        arg,    /* argument (this is a ref_ptr to a pDispEvo) */
+        pEventData->displayId, /* dataU32 */
+        0);
+}
+
+static void ReceiveCpEvent(void *arg, void *pEventDataVoid, NvU32 hEvent,
+                           NvU32 Data, NV_STATUS Status)
+{
+    Nv2080HdcpStatusChangeNotification *pEventData =
+        (Nv2080HdcpStatusChangeNotification*)(pEventDataVoid);
+    // eventData passed to nvHandleCpEventDeferredWork has to be NvU32 so we pack
+    // it such that top 8 bits identify the type of hdcp event and bottom 24 bits
+    // specify the displayId on which event occured.
+    NvU32 eventData = ((pEventData->hdcpStatusChangeNotif & 0xFFU) << 24) |
+                       (pEventData->displayId & 0x00FFFFFFU);
+    (void) nvkms_alloc_timer_with_ref_ptr(
+        nvHandleCpEventDeferredWork, /* callback */
         arg, /* argument (this is a ref_ptr to a pDispEvo) */
-        0,   /* dataU32 */
+        eventData, /* dataU32 */
         0);
 }
 
@@ -1648,9 +1926,6 @@ enum NvKmsAllocDeviceStatus nvRmAllocDisplays(NVDevEvoPtr pDevEvo)
     NVDispEvoPtr pDispEvo;
     unsigned int sd;
     enum NvKmsAllocDeviceStatus status = NVKMS_ALLOC_DEVICE_STATUS_FATAL_ERROR;
-    NvU32 totalDispNumSubDevices = 0;
-
-    pDevEvo->sli.bridge.present = FALSE;
 
     if (!QueryGpuCapabilities(pDevEvo)) {
         nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
@@ -1691,6 +1966,23 @@ enum NvKmsAllocDeviceStatus nvRmAllocDisplays(NVDevEvoPtr pDevEvo)
             goto fail;
 
         }
+    } else if (nvRmEvoClassListCheck(pDevEvo, NVA083_GRID_DISPLAYLESS)) {
+
+        pDevEvo->displaylessHandle =
+            nvGenerateUnixRmHandle(&pDevEvo->handleAllocator);
+
+        if (nvRmApiAlloc(nvEvoGlobal.clientHandle,
+                         pDevEvo->deviceHandle,
+                         pDevEvo->displaylessHandle,
+                         NVA083_GRID_DISPLAYLESS, NULL)
+                != NVOS_STATUS_SUCCESS) {
+            nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
+                        "Failed to initialize the displayless "
+                        "subsystem for the NVIDIA GRID device!");
+            goto fail;
+
+        }
+        pDevEvo->displaylessHw = NV_TRUE;
     } else {
         /*
          * Not supporting NV04_DISPLAY_COMMON is expected in some
@@ -1701,9 +1993,16 @@ enum NvKmsAllocDeviceStatus nvRmAllocDisplays(NVDevEvoPtr pDevEvo)
         goto fail;
     }
 
-    if (!ProbeDisplayCommonCaps(pDevEvo)) {
-        status = NVKMS_ALLOC_DEVICE_STATUS_NO_HARDWARE_AVAILABLE;
-        goto fail;
+    if (!pDevEvo->displaylessHw) {
+        if (!ProbeDisplayCommonCaps(pDevEvo)) {
+            status = NVKMS_ALLOC_DEVICE_STATUS_NO_HARDWARE_AVAILABLE;
+            goto fail;
+        }
+    } else {
+        if (!DisplaylessProbeDisplayCaps(pDevEvo)) {
+            status = NVKMS_ALLOC_DEVICE_STATUS_NO_HARDWARE_AVAILABLE;
+            goto fail;
+        }
     }
 
     if (!ProbeHeadCountAndWindowAssignment(pDevEvo)) {
@@ -1730,19 +2029,6 @@ enum NvKmsAllocDeviceStatus nvRmAllocDisplays(NVDevEvoPtr pDevEvo)
     if (NoValidDisplays(pDevEvo)) {
         status = NVKMS_ALLOC_DEVICE_STATUS_NO_HARDWARE_AVAILABLE;
         goto fail;
-    }
-
-    /*
-     * The number of numSubDevices across disps should equal the
-     * device's numSubDevices.
-     */
-    totalDispNumSubDevices = 0;
-    FOR_ALL_EVO_DISPLAYS(pDispEvo, sd, pDevEvo) {
-        totalDispNumSubDevices++;
-    }
-
-    if (totalDispNumSubDevices != pDevEvo->numSubDevices) {
-        nvAssert(!"Number of disps' subdevices does not match device's");
     }
 
     /*
@@ -1814,6 +2100,65 @@ enum NvKmsAllocDeviceStatus nvRmAllocDisplays(NVDevEvoPtr pDevEvo)
         }
     }
 
+    // Allocate a handler for the HDMI "FRL Retraining" event, which is signaled
+    // when there's a FRL retraining request from the sink.
+    FOR_ALL_EVO_DISPLAYS(pDispEvo, sd, pDevEvo) {
+        NV2080_CTRL_EVENT_SET_NOTIFICATION_PARAMS setEventParams = { };
+        NvU32 subDevice, ret;
+
+        subDevice = pDevEvo->pSubDevices[pDispEvo->displayOwner]->handle;
+        pDispEvo->HDMIFRLRetrainEventHandle =
+            nvGenerateUnixRmHandle(&pDevEvo->handleAllocator);
+        if (!RegisterDispCallback(&pDispEvo->rmHDMIFRLRetrainCallback, pDispEvo,
+                                  pDispEvo->HDMIFRLRetrainEventHandle, ReceiveHDMIFRLRetrainEvent,
+                                  NV2080_NOTIFIERS_HDMI_FRL_RETRAINING_REQUEST)) {
+            nvEvoLogDev(pDevEvo, EVO_LOG_WARN,
+                        "Failed to register HDMI FRL retrain event");
+        }
+        // Enable HDMI FRL retrain event notifications for this subdevice.
+        setEventParams.event = NV2080_NOTIFIERS_HDMI_FRL_RETRAINING_REQUEST;
+        setEventParams.action = NV2080_CTRL_EVENT_SET_NOTIFICATION_ACTION_REPEAT;
+        if ((ret = nvRmApiControl(nvEvoGlobal.clientHandle,
+                                  subDevice,
+                                  NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION,
+                                  &setEventParams,
+                                  sizeof(setEventParams)))
+                != NVOS_STATUS_SUCCESS) {
+            nvEvoLogDev(pDevEvo, EVO_LOG_WARN,
+                        "Failed to enable HDMI FRL retrain notifications (subdevice: %d) (error: 0x%x)", sd, ret);
+        }
+    }
+
+    // Allocate a handler for the Content Protection event, which is signaled
+    // when there is a change in HDCP status
+    FOR_ALL_EVO_DISPLAYS(pDispEvo, sd, pDevEvo) {
+        NV2080_CTRL_EVENT_SET_NOTIFICATION_PARAMS setEventParams = { };
+        NvU32 subDevice, ret;
+        subDevice = pDevEvo->pSubDevices[pDispEvo->displayOwner]->handle;
+        pDispEvo->cpEventHandle =
+            nvGenerateUnixRmHandle(&pDevEvo->handleAllocator);
+        if (!RegisterDispCallback(&pDispEvo->rmCpCallback, pDispEvo,
+                                  pDispEvo->cpEventHandle, ReceiveCpEvent,
+                                  NV2080_NOTIFIERS_HDCP_STATUS_CHANGE)) {
+            nvEvoLogDev(pDevEvo, EVO_LOG_WARN,
+                        "Failed to register Content Protection event");
+        }
+
+        // Enable HDCP Status Change notifications from this subdevice.
+        setEventParams.event = NV2080_NOTIFIERS_HDCP_STATUS_CHANGE;
+        setEventParams.action = NV2080_CTRL_EVENT_SET_NOTIFICATION_ACTION_REPEAT;
+        if ((ret = nvRmApiControl(nvEvoGlobal.clientHandle,
+                                  subDevice,
+                                  NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION,
+                                  &setEventParams,
+                                  sizeof(setEventParams)))
+                != NVOS_STATUS_SUCCESS) {
+            nvEvoLogDev(pDevEvo, EVO_LOG_WARN,
+                        "Failed to register Content Protection event "
+                        "handler: 0x%x\n", ret);
+        }
+    }            
+
     FOR_ALL_EVO_DISPLAYS(pDispEvo, sd, pDevEvo) {
         ProbeBootDisplays(pDispEvo);
 
@@ -1823,8 +2168,6 @@ enum NvKmsAllocDeviceStatus nvRmAllocDisplays(NVDevEvoPtr pDevEvo)
 
         ProbeVRRCaps(pDispEvo);
     }
-
-    nvAllocVrrEvo(pDevEvo);
 
     return NVKMS_ALLOC_DEVICE_STATUS_SUCCESS;
 
@@ -1841,10 +2184,8 @@ void nvRmDestroyDisplays(NVDevEvoPtr pDevEvo)
     int dispIndex;
     NvS64 tmp;
 
-    nvFreeVrrEvo(pDevEvo);
-
     FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
-
+        const NvU32 subDevice = pDevEvo->pSubDevices[pDispEvo->displayOwner]->handle;
         // Before freeing anything, dump anything left in the RM's DisplayPort
         // AUX channel log.
         if (pDispEvo->dpAuxLoggingEnabled) {
@@ -1855,6 +2196,21 @@ void nvRmDestroyDisplays(NVDevEvoPtr pDevEvo)
 
         // Free the DisplayPort IRQ event.
         if (pDispEvo->DPIRQEventHandle != 0) {
+            NV2080_CTRL_EVENT_SET_NOTIFICATION_PARAMS setEventParams = { };
+
+            // Disable DP-IRQ notifications for this subdevice
+            setEventParams.event = NV2080_NOTIFIERS_DP_IRQ;
+            setEventParams.action = NV2080_CTRL_EVENT_SET_NOTIFICATION_ACTION_DISABLE;
+            if ((ret = nvRmApiControl(nvEvoGlobal.clientHandle,
+                                      subDevice,
+                                      NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION,
+                                      &setEventParams,
+                                      sizeof(setEventParams))
+                    != NVOS_STATUS_SUCCESS)) {
+                nvEvoLogDev(pDevEvo, EVO_LOG_WARN,
+                                "Failed to disable hotplug notifications (subdevice: %d) (error: 0x%x)", dispIndex, ret);
+            }
+
             nvRmApiFree(nvEvoGlobal.clientHandle,
                         nvEvoGlobal.clientHandle,
                         pDispEvo->DPIRQEventHandle);
@@ -1864,17 +2220,63 @@ void nvRmDestroyDisplays(NVDevEvoPtr pDevEvo)
         }
 
         // Free the hotplug event.
-        /*
-         * XXX I wish I could cancel anything scheduled by
-         * ReceiveHotplugEvent() and ReceiveDPIRQEvent() for this pDispEvo...
-         */
         if (pDispEvo->hotplugEventHandle != 0) {
+            NV2080_CTRL_EVENT_SET_NOTIFICATION_PARAMS setEventParams = { };
+
+            // Disable hotplug notifications for this subdevice
+            setEventParams.event = NV2080_NOTIFIERS_HOTPLUG;
+            setEventParams.action = NV2080_CTRL_EVENT_SET_NOTIFICATION_ACTION_DISABLE;
+            if ((ret = nvRmApiControl(nvEvoGlobal.clientHandle,
+                                      subDevice,
+                                      NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION,
+                                      &setEventParams,
+                                      sizeof(setEventParams))
+                    != NVOS_STATUS_SUCCESS)) {
+                nvEvoLogDev(pDevEvo, EVO_LOG_WARN,
+                                "Failed to disable hotplug notifications (subdevice: %d) (error: 0x%x)", dispIndex, ret);
+            }
+
             nvRmApiFree(nvEvoGlobal.clientHandle,
                         nvEvoGlobal.clientHandle,
                         pDispEvo->hotplugEventHandle);
             nvFreeUnixRmHandle(&pDevEvo->handleAllocator,
                                pDispEvo->hotplugEventHandle);
             pDispEvo->hotplugEventHandle = 0;
+        }
+
+        // Free the HDMI FRL retrain event
+        if (pDispEvo->HDMIFRLRetrainEventHandle != 0) {
+            NV2080_CTRL_EVENT_SET_NOTIFICATION_PARAMS setEventParams = { };
+
+            // Disable HDMI FRL retrain notifications for this subdevice
+            setEventParams.event = NV2080_NOTIFIERS_HDMI_FRL_RETRAINING_REQUEST;
+            setEventParams.action = NV2080_CTRL_EVENT_SET_NOTIFICATION_ACTION_DISABLE;
+            if ((ret = nvRmApiControl(nvEvoGlobal.clientHandle,
+                                      subDevice,
+                                      NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION,
+                                      &setEventParams,
+                                      sizeof(setEventParams))
+                    != NVOS_STATUS_SUCCESS)) {
+                nvEvoLogDev(pDevEvo, EVO_LOG_WARN,
+                                "Failed to disable HDMI FRL retrain notifications (subdevice: %d) (error: 0x%x)", dispIndex, ret);
+            }
+
+            nvRmApiFree(nvEvoGlobal.clientHandle,
+                        nvEvoGlobal.clientHandle,
+                        pDispEvo->HDMIFRLRetrainEventHandle);
+            nvFreeUnixRmHandle(&pDevEvo->handleAllocator,
+                               pDispEvo->HDMIFRLRetrainEventHandle);
+            pDispEvo->HDMIFRLRetrainEventHandle = 0;
+        }
+
+        // Free the content protection event.
+        if (pDispEvo->cpEventHandle != 0) {
+            nvRmApiFree(nvEvoGlobal.clientHandle,
+                        nvEvoGlobal.clientHandle,
+                        pDispEvo->cpEventHandle);
+            nvFreeUnixRmHandle(&pDevEvo->handleAllocator,
+                               pDispEvo->cpEventHandle);
+            pDispEvo->cpEventHandle = 0;
         }
     }
 
@@ -1898,6 +2300,18 @@ void nvRmDestroyDisplays(NVDevEvoPtr pDevEvo)
         nvFreeUnixRmHandle(&pDevEvo->handleAllocator,
                            pDevEvo->displayCommonHandle);
         pDevEvo->displayCommonHandle = 0;
+    }
+
+    if (pDevEvo->displaylessHandle != 0) {
+        ret = nvRmApiFree(nvEvoGlobal.clientHandle,
+                          pDevEvo->deviceHandle,
+                          pDevEvo->displaylessHandle);
+        if (ret != NVOS_STATUS_SUCCESS) {
+            nvAssert(!"Free(displaylessHandle) failed");
+        }
+        nvFreeUnixRmHandle(&pDevEvo->handleAllocator,
+                           pDevEvo->displaylessHandle);
+        pDevEvo->displaylessHandle = 0;
     }
 }
 
@@ -1940,7 +2354,6 @@ NvU32 nvRmAllocDisplayId(const NVDispEvoRec *pDispEvo, const NVDpyIdList dpyList
         return nvDpyIdToNvU32(pConnectorEvo->displayId);
     }
 
-    params.subDeviceInstance = pDispEvo->displayOwner;
     params.displayId = nvDpyIdToNvU32(pConnectorEvo->displayId);
 
     ret = nvRmApiControl(nvEvoGlobal.clientHandle,
@@ -1973,7 +2386,6 @@ void nvRmBeginEndModeset(NVDispEvoPtr pDispEvo,
     NV0073_CTRL_SPECIFIC_DISPLAY_CHANGE_PARAMS bracketParams = { };
     NvU32 ret;
 
-    bracketParams.subDeviceInstance = pDispEvo->displayOwner;
     bracketParams.newDevices = mask;
     bracketParams.properties = 0; /* this is currently unused */
     switch (beginOrEnd) {
@@ -2022,7 +2434,6 @@ void nvRmFreeDisplayId(const NVDispEvoRec *pDispEvo, NvU32 displayId)
         return;
     }
 
-    params.subDeviceInstance = pDispEvo->displayOwner;
     params.displayId = displayId;
 
     ret = nvRmApiControl(nvEvoGlobal.clientHandle,
@@ -2046,7 +2457,6 @@ static NvU32 GetLegacyConnectorType(NVDispEvoPtr pDispEvo, NVDpyId dpyId)
     NV0073_CTRL_SPECIFIC_GET_TYPE_PARAMS params = { 0 };
     NvU32 ret;
 
-    params.subDeviceInstance = pDispEvo->displayOwner;
     params.displayId = nvDpyIdToNvU32(dpyId);
 
     ret = nvRmApiControl(nvEvoGlobal.clientHandle,
@@ -2080,7 +2490,6 @@ void nvRmGetConnectorORInfo(NVConnectorEvoPtr pConnectorEvo, NvBool assertOnly)
     NV0073_CTRL_SPECIFIC_OR_GET_INFO_PARAMS params = { 0 };
     NvU32 ret;
 
-    params.subDeviceInstance = pDispEvo->displayOwner;
     params.displayId = nvDpyIdToNvU32(pConnectorEvo->displayId);
 
     ret = nvRmApiControl(nvEvoGlobal.clientHandle,
@@ -2140,6 +2549,34 @@ void nvRmGetConnectorORInfo(NVConnectorEvoPtr pConnectorEvo, NvBool assertOnly)
     }
 }
 
+static NVDpyIdList DisplaylessRmGetConnectedDpys(const NVDispEvoRec *pDispEvo,
+                                                 NVDpyIdList dpyIdList)
+{
+    NVA083_CTRL_VIRTUAL_DISPLAY_GET_NUM_HEADS_PARAMS numHeadsParams = { 0 };
+    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
+    NvU32 displayMask = 0, i, ret;
+
+    ret = nvRmApiControl(nvEvoGlobal.clientHandle,
+                         pDevEvo->displaylessHandle,
+                         NVA083_CTRL_CMD_VIRTUAL_DISPLAY_GET_NUM_HEADS,
+                         &numHeadsParams,
+                         sizeof(numHeadsParams));
+
+    if (ret == NVOS_STATUS_SUCCESS) {
+        nvEvoLogDevDebug(pDevEvo, EVO_LOG_INFO,
+            "connectedDpys %d", numHeadsParams.numHeads);
+
+        for (i = 0; i < numHeadsParams.numHeads; i++) {
+            displayMask |= NVBIT(i);
+        }
+        return nvNvU32ToDpyIdList(displayMask);
+    } else {
+        nvEvoLogDisp(pDispEvo, EVO_LOG_ERROR,
+            "Failed detecting connected displays for displayless HW");
+        return nvEmptyDpyIdList();
+    }
+}
+
 /*!
  * Query connector state, and retry if necessary.
  */
@@ -2150,7 +2587,10 @@ NVDpyIdList nvRmGetConnectedDpys(const NVDispEvoRec *pDispEvo,
     NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
     NvU32 ret;
 
-    params.subDeviceInstance = pDispEvo->displayOwner;
+    if (pDevEvo->displaylessHw) {
+        return DisplaylessRmGetConnectedDpys(pDispEvo, dpyIdList);
+    }
+
     params.displayMask = nvDpyIdListToNvU32(dpyIdList);
     params.flags =
         (DRF_DEF(0073_CTRL_SYSTEM,_GET_CONNECT_STATE_FLAGS,_METHOD,_DEFAULT) |
@@ -2243,19 +2683,7 @@ void nvRmPauseDP(NVDevEvoPtr pDevEvo)
 
 
 /*!
- * This function is called whenever the DPMS level changes; On a CRT,
- * you set the DPMS level by (dis/en)abling the hsync and vsync
- * signals:
- *
- * Hsync  Vsync  Mode
- * =====  =====  ====
- * 1      1      Normal (on).
- * 0      1      Standby -- RGB guns off, power supply on, tube filaments
- *               energized, (screen saver mode).
- * 1      0      Suspend -- RGB guns off, power supply off, tube filaments
- *               energized.
- * 0      0      Power off -- small auxiliary circuit stays on to monitor the
- *               hsync/vsync signals to know when to wake up.
+ * This function is called whenever the DPMS level changes.
  */
 NvBool nvRmSetDpmsEvo(NVDpyEvoPtr pDpyEvo, NvS64 value)
 {
@@ -2267,11 +2695,9 @@ NvBool nvRmSetDpmsEvo(NVDpyEvoPtr pDpyEvo, NvS64 value)
         nvDPDeviceSetPowerState(pDpyEvo,
                                 (value == NV_KMS_DPY_ATTRIBUTE_DPMS_ON));
         return TRUE;
-    } else if (pDpyEvo->pConnectorEvo->legacyType !=
-               NV0073_CTRL_SPECIFIC_DISPLAY_TYPE_CRT) {
+    } else {
         NV0073_CTRL_SPECIFIC_SET_MONITOR_POWER_PARAMS powerParams = { 0 };
 
-        powerParams.subDeviceInstance = pDispEvo->displayOwner;
         powerParams.displayId = nvDpyEvoGetConnectorId(pDpyEvo);
 
         powerParams.powerState = (value == NV_KMS_DPY_ATTRIBUTE_DPMS_ON) ?
@@ -2281,61 +2707,6 @@ NvBool nvRmSetDpmsEvo(NVDpyEvoPtr pDpyEvo, NvS64 value)
         ret = nvRmApiControl(nvEvoGlobal.clientHandle,
                              pDevEvo->displayCommonHandle,
                              NV0073_CTRL_CMD_SPECIFIC_SET_MONITOR_POWER,
-                             &powerParams,
-                             sizeof(powerParams));
-
-        return (ret == NVOS_STATUS_SUCCESS);
-    } else {
-        NVConnectorEvoPtr pConnectorEvo = pDpyEvo->pConnectorEvo;
-        NV5070_CTRL_CMD_SET_DAC_PWR_PARAMS powerParams = { { 0 }, 0 };
-
-        powerParams.base.subdeviceIndex = pDispEvo->displayOwner;
-        if (pConnectorEvo->or.primary == NV_INVALID_OR) {
-            nvAssert(pConnectorEvo->or.primary != NV_INVALID_OR);
-            return FALSE;
-        }
-        powerParams.orNumber = pConnectorEvo->or.primary;
-
-        switch (value) {
-        case NV_KMS_DPY_ATTRIBUTE_DPMS_ON:
-            powerParams.normalHSync =
-                DRF_DEF(5070, _CTRL_CMD_SET_DAC, _PWR_NORMAL_HSYNC, _ENABLE);
-            powerParams.normalVSync =
-                DRF_DEF(5070, _CTRL_CMD_SET_DAC, _PWR_NORMAL_VSYNC, _ENABLE);
-            break;
-        case NV_KMS_DPY_ATTRIBUTE_DPMS_STANDBY:
-            powerParams.normalHSync =
-                DRF_DEF(5070, _CTRL_CMD_SET_DAC, _PWR_NORMAL_HSYNC, _LO);
-            powerParams.normalVSync =
-                DRF_DEF(5070, _CTRL_CMD_SET_DAC, _PWR_NORMAL_VSYNC, _ENABLE);
-            break;
-        case NV_KMS_DPY_ATTRIBUTE_DPMS_SUSPEND:
-            powerParams.normalHSync =
-                DRF_DEF(5070, _CTRL_CMD_SET_DAC, _PWR_NORMAL_HSYNC, _ENABLE);
-            powerParams.normalVSync =
-                DRF_DEF(5070, _CTRL_CMD_SET_DAC, _PWR_NORMAL_VSYNC, _LO);
-            break;
-        case NV_KMS_DPY_ATTRIBUTE_DPMS_OFF:
-            powerParams.normalHSync =
-                DRF_DEF(5070, _CTRL_CMD_SET_DAC, _PWR_NORMAL_HSYNC, _LO);
-            powerParams.normalVSync =
-                DRF_DEF(5070, _CTRL_CMD_SET_DAC, _PWR_NORMAL_VSYNC, _LO);
-            break;
-        default:
-            return FALSE;
-        }
-        // XXX These could probably be disabled too, in the DPMS_OFF case.
-        powerParams.normalData =
-            DRF_DEF(5070, _CTRL_CMD_SET_DAC, _PWR_NORMAL_DATA, _ENABLE);
-        powerParams.normalPower =
-            DRF_DEF(5070, _CTRL_CMD_SET_DAC, _PWR_NORMAL_PWR, _ON);
-
-        powerParams.flags =
-            DRF_DEF(5070, _CTRL_CMD_SET_DAC_PWR_FLAGS, _SPECIFIED_NORMAL, _YES);
-
-        ret = nvRmApiControl(nvEvoGlobal.clientHandle,
-                             pDevEvo->displayHandle,
-                             NV5070_CTRL_CMD_SET_DAC_PWR,
                              &powerParams,
                              sizeof(powerParams));
 
@@ -2455,13 +2826,10 @@ NvBool nvRmAllocSysmem(NVDevEvoPtr pDevEvo, NvU32 memoryHandle,
 /*****************************************************************************/
 
 NvBool nvRmAllocEvoDma(NVDevEvoPtr pDevEvo, NVEvoDmaPtr pDma,
-                       NvU64 limit, NvU32 ctxDmaFlags, NvU32 subDeviceMask)
+                       NvU64 limit, NvU32 ctxDmaFlags)
 {
-    NvBool bufferAllocated = FALSE;
     NvU32  memoryHandle = 0;
     void  *pBase = NULL;
-
-    NvBool needBar1Mapping = FALSE;
 
     NVSurfaceDescriptor surfaceDesc;
     NvU32 localCtxDmaFlags = ctxDmaFlags |
@@ -2475,55 +2843,12 @@ NvBool nvRmAllocEvoDma(NVDevEvoPtr pDevEvo, NVEvoDmaPtr pDma,
     memoryHandle = nvGenerateUnixRmHandle(&pDevEvo->handleAllocator);
 
     /*
-     * On certain GPUs (GF100, GF104) there exists a hardware bug that forces
-     * us to put display NISO surfaces (pushbuffer, semaphores, notifiers
-     * accessed by EVO) in vidmem instead of sysmem.  See bug 632241 for
-     * details.
+     * Setting NVKMS_MEMORY_NISO since nvRmAllocEvoDma() is currently only
+     * called to allocate pushbuffer and notifier memory.
      */
-    if (NV5070_CTRL_SYSTEM_GET_CAP(pDevEvo->capsBits,
-            NV5070_CTRL_SYSTEM_CAPS_BUG_644815_DNISO_VIDMEM_ONLY)) {
-        NV_MEMORY_ALLOCATION_PARAMS memAllocParams = { };
-
-        memAllocParams.owner = NVKMS_RM_HEAP_ID;
-        memAllocParams.type = NVOS32_TYPE_DMA;
-        memAllocParams.size = limit + 1;
-        memAllocParams.attr = DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _4KB) |
-                              DRF_DEF(OS32, _ATTR, _LOCATION, _VIDMEM);
-
-        ret = nvRmApiAlloc(nvEvoGlobal.clientHandle,
-                           pDevEvo->deviceHandle,
-                           memoryHandle,
-                           NV01_MEMORY_LOCAL_USER,
-                           &memAllocParams);
-
-        if (ret != NVOS_STATUS_SUCCESS) {
-            /* We can't fall back to any of the sysmem options below, due to
-             * the nature of the HW bug forcing us to use vidmem. */
-            nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
-                        "Unable to allocate video memory for display");
-            return FALSE;
-        }
-
-        limit = memAllocParams.size - 1;
-
-        /* We'll access these surfaces through IFB */
-        pBase = NULL;
-
-        bufferAllocated = TRUE;
-        needBar1Mapping = TRUE;
-    }
-
-    if (!bufferAllocated) {
-        /*
-         * Setting NVKMS_MEMORY_NISO since nvRmAllocEvoDma() is currently only
-         * called to allocate pushbuffer and notifier memory.
-         */
-        bufferAllocated = nvRmAllocSysmem(pDevEvo, memoryHandle,
-                                          &localCtxDmaFlags, &pBase, limit + 1,
-                                          NVKMS_MEMORY_NISO);
-    }
-
-    if (!bufferAllocated) {
+    if (!nvRmAllocSysmem(pDevEvo, memoryHandle,
+                         &localCtxDmaFlags, &pBase, limit + 1,
+                         NVKMS_MEMORY_NISO)) {
         nvFreeUnixRmHandle(&pDevEvo->handleAllocator, memoryHandle);
 
         nvEvoLogDev(pDevEvo, EVO_LOG_ERROR, "Unable to allocate DMA memory");
@@ -2533,7 +2858,8 @@ NvBool nvRmAllocEvoDma(NVDevEvoPtr pDevEvo, NVEvoDmaPtr pDma,
 
     // Create surface descriptor for this allocation.
     ret = pDevEvo->hal->AllocSurfaceDescriptor(pDevEvo, &surfaceDesc, memoryHandle,
-                                               localCtxDmaFlags, limit);
+                                               localCtxDmaFlags, limit,
+                                               FALSE /* mapToDisplayRm */);
 
     if (ret != NVOS_STATUS_SUCCESS) {
         if (pBase != NULL) {
@@ -2556,30 +2882,7 @@ NvBool nvRmAllocEvoDma(NVDevEvoPtr pDevEvo, NVEvoDmaPtr pDma,
 
     pDma->surfaceDesc = surfaceDesc;
 
-    pDma->limit = limit;
-
-    if (needBar1Mapping) {
-        NvBool result;
-
-        result = nvRmEvoMapVideoMemory(pDevEvo, memoryHandle, limit + 1,
-                                       pDma->subDeviceAddress, subDeviceMask);
-
-        if (!result) {
-            nvRmFreeEvoDma(pDevEvo, pDma);
-            return FALSE;
-        }
-    } else {
-        int sd;
-
-        for (sd = 0; sd < pDevEvo->numSubDevices; sd++) {
-            if (((1 << sd) & subDeviceMask) == 0) {
-                continue;
-            }
-
-            pDma->subDeviceAddress[sd] = pBase;
-        }
-    }
-    pDma->isBar1Mapping = needBar1Mapping;
+    pDma->cpuAddress = pBase;
 
     return TRUE;
 }
@@ -2593,35 +2896,18 @@ void nvRmFreeEvoDma(NVDevEvoPtr pDevEvo, NVEvoDmaPtr pDma)
                                         &pDma->surfaceDesc);
 
     if (pDma->memoryHandle != 0) {
-        if (pDma->isBar1Mapping) {
-            nvRmEvoUnMapVideoMemory(pDevEvo, pDma->memoryHandle,
-                                    pDma->subDeviceAddress);
-        } else {
-            int sd = 0;
-            NvBool addressMapped = TRUE;
+        if (pDma->cpuAddress != NULL) {
+            ret = nvRmApiUnmapMemory(nvEvoGlobal.clientHandle,
+                                     pDevEvo->deviceHandle,
+                                     pDma->memoryHandle,
+                                     pDma->cpuAddress,
+                                     0);
 
-            /* If pDma->subDeviceAddress[sd] is non-NULL for multiple subdevices,
-             * assume they are the same. Unmap only one but set all of them to
-             * NULL. This matches the logic in nvRmAllocEvoDma().
-             */
-            for (sd = 0; sd < pDevEvo->numSubDevices; sd++) {
-
-                if (addressMapped && pDma->subDeviceAddress[sd] != NULL) {
-                    ret = nvRmApiUnmapMemory(nvEvoGlobal.clientHandle,
-                                             pDevEvo->deviceHandle,
-                                             pDma->memoryHandle,
-                                             pDma->subDeviceAddress[sd],
-                                             0);
-
-                    if (ret != NVOS_STATUS_SUCCESS) {
-                        nvEvoLogDev(pDevEvo, EVO_LOG_ERROR, "Failed to unmap memory");
-                    }
-
-                    addressMapped = FALSE;
-                }
-
-                pDma->subDeviceAddress[sd] = NULL;
+            if (ret != NVOS_STATUS_SUCCESS) {
+                nvEvoLogDev(pDevEvo, EVO_LOG_ERROR, "Failed to unmap memory");
             }
+
+            pDma->cpuAddress = NULL;
         }
 
         ret = nvRmApiFree(nvEvoGlobal.clientHandle,
@@ -2633,10 +2919,6 @@ void nvRmFreeEvoDma(NVDevEvoPtr pDevEvo, NVEvoDmaPtr pDma)
 
         nvFreeUnixRmHandle(&pDevEvo->handleAllocator, pDma->memoryHandle);
         pDma->memoryHandle = 0;
-
-        pDma->limit = 0;
-
-        nvkms_memset(pDma->subDeviceAddress, 0, sizeof(pDma->subDeviceAddress));
     }
 }
 
@@ -2652,9 +2934,10 @@ RmAllocEvoChannel(NVDevEvoPtr pDevEvo,
                   NVEvoChannelMask channelMask,
                   NvV32 instance, NvU32 class)
 {
+    NV50VAIO_CHANNELDMA_ALLOCATION_PARAMETERS ChannelAllocParams = { 0 };
     NVEvoChannelPtr pChannel = NULL;
     NVDmaBufferEvoPtr buffer = NULL;
-    int sd;
+    void *pDmaDisplayChannel = NULL;
     NvU32 ret;
 
     /* One 4k page is enough to map PUT and GET */
@@ -2675,103 +2958,71 @@ RmAllocEvoChannel(NVDevEvoPtr pDevEvo,
     pChannel->instance = instance;
     pChannel->channelMask = channelMask;
 
-    pChannel->notifiersDma = nvCalloc(pDevEvo->numSubDevices, sizeof(NVEvoDma));
+    // Allocation of the notifiers
+    if (!nvRmAllocEvoDma(pDevEvo, &pChannel->notifierDma,
+                         NV_DMA_EVO_NOTIFIER_SIZE - 1,
+                         DRF_DEF(OS03, _FLAGS, _TYPE, _NOTIFIER))) {
+        nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
+                    "Notifier DMA allocation failed");
 
-    if (pChannel->notifiersDma == NULL) {
         goto fail;
     }
 
-    for (sd = 0; sd < pDevEvo->numSubDevices; sd++) {
-        NVEvoDmaPtr pNotifiersDma = &pChannel->notifiersDma[sd];
+    nvAssert(pChannel->notifierDma.cpuAddress != NULL);
 
-        void *pDmaDisplayChannel = NULL;
+    // Allocation of the push buffer
+    if (!nvRmAllocEvoDma(pDevEvo, &buffer->dma,
+                         NV_DMA_EVO_PUSH_BUFFER_SIZE - 1, 0)) {
+        nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
+                    "Display engine push buffer DMA allocation failed");
 
-        // Allocation of the notifiers
-        if (!nvRmAllocEvoDma(pDevEvo, pNotifiersDma,
-                             NV_DMA_EVO_NOTIFIER_SIZE - 1,
-                             DRF_DEF(OS03, _FLAGS, _TYPE, _NOTIFIER),
-                             1 << sd)) {
-            nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
-                        "Notifier DMA allocation failed");
-
-            goto fail;
-        }
-
-        nvAssert(pNotifiersDma->subDeviceAddress[sd] != NULL);
-
-        // Only allocate memory for one pushbuffer.
-        // All subdevices will share (via subdevice mask)
-        if (sd == 0) {
-            NV50VAIO_CHANNELDMA_ALLOCATION_PARAMETERS ChannelAllocParams = { 0 };
-
-            NvU64 limit = NV_DMA_EVO_PUSH_BUFFER_SIZE - 1;
-            NVEvoDmaPtr pDma = &buffer->dma;
-
-            // Allocation of the push buffer
-            if (!nvRmAllocEvoDma(pDevEvo, pDma, limit, 0, SUBDEVICE_MASK_ALL)) {
-                nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
-                            "Display engine push buffer DMA allocation failed");
-
-                goto fail;
-            }
-
-            if (!pDma->isBar1Mapping) {
-                buffer->base = pDma->subDeviceAddress[0];
-            } else {
-                /*
-                 * Allocate memory for a shadow copy in sysmem that we'll copy
-                 * to vidmem via BAR1 at kickoff time.
-                 */
-                buffer->base = nvCalloc(buffer->dma.limit + 1, 1);
-                if (buffer->base == NULL) {
-                    goto fail;
-                }
-            }
-
-            buffer->channel_handle =
-                nvGenerateUnixRmHandle(&pDevEvo->handleAllocator);
-
-            // Channel instance (always 0 for CORE - head number otherwise)
-            ChannelAllocParams.channelInstance = instance;
-            // PB CtxDMA Handle
-            ChannelAllocParams.hObjectBuffer   = buffer->dma.surfaceDesc.ctxDmaHandle;
-            // Initial offset within the PB
-            ChannelAllocParams.offset          = 0;
-
-            ret = nvRmApiAlloc(nvEvoGlobal.clientHandle,
-                               pDevEvo->displayHandle,
-                               buffer->channel_handle,
-                               class,
-                               &ChannelAllocParams);
-            if (ret != NVOS_STATUS_SUCCESS) {
-                nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
-                            "Display engine push buffer channel allocation failed: 0x%x (%s)",
-                            ret, nvstatusToString(ret));
-
-                nvFreeUnixRmHandle(&pDevEvo->handleAllocator,
-                                   buffer->channel_handle);
-                buffer->channel_handle = 0;
-
-                goto fail;
-            }
-        }
-
-        ret = nvRmApiMapMemory(nvEvoGlobal.clientHandle,
-                               pDevEvo->pSubDevices[sd]->handle,
-                               buffer->channel_handle,
-                               0,
-                               dmaControlLen,
-                               &pDmaDisplayChannel,
-                               0);
-        if (ret != NVOS_STATUS_SUCCESS) {
-            nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
-                        "Display engine push buffer DMA mapping failed: 0x%x (%s)",
-                        ret, nvstatusToString(ret));
-            goto fail;
-        }
-
-        buffer->control[sd] = pDmaDisplayChannel;
+        goto fail;
     }
+
+    buffer->base = buffer->dma.cpuAddress;
+
+    buffer->channel_handle =
+        nvGenerateUnixRmHandle(&pDevEvo->handleAllocator);
+
+    // Channel instance (always 0 for CORE - head number otherwise)
+    ChannelAllocParams.channelInstance = instance;
+    // PB CtxDMA Handle
+    ChannelAllocParams.hObjectBuffer   = buffer->dma.surfaceDesc.ctxDmaHandle;
+    // Initial offset within the PB
+    ChannelAllocParams.offset          = 0;
+
+    ret = nvRmApiAlloc(nvEvoGlobal.clientHandle,
+                       pDevEvo->displayHandle,
+                       buffer->channel_handle,
+                       class,
+                       &ChannelAllocParams);
+    if (ret != NVOS_STATUS_SUCCESS) {
+        nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
+                    "Display engine push buffer channel allocation failed: 0x%x (%s)",
+                    ret, nvstatusToString(ret));
+
+        nvFreeUnixRmHandle(&pDevEvo->handleAllocator,
+                           buffer->channel_handle);
+        buffer->channel_handle = 0;
+
+        goto fail;
+    }
+
+    ret = nvRmApiMapMemory(nvEvoGlobal.clientHandle,
+                           pDevEvo->pSubDevices[0]->handle,
+                           buffer->channel_handle,
+                           0,
+                           dmaControlLen,
+                           &pDmaDisplayChannel,
+                           0);
+    if (ret != NVOS_STATUS_SUCCESS) {
+        nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
+                    "Display engine push buffer DMA mapping failed: 0x%x (%s)",
+                    ret, nvstatusToString(ret));
+        goto fail;
+    }
+
+    buffer->control = pDmaDisplayChannel;
 
     /* Initialize the rest of the required push buffer information */
     buffer->buffer          = buffer->base;
@@ -2789,11 +3040,7 @@ RmAllocEvoChannel(NVDevEvoPtr pDevEvo,
                            NV_DMA_EVO_PUSH_BUFFER_PAD_SIZE;
     buffer->fifo_free_count = (buffer->offset_max >> 2) - 2;
     buffer->put_offset   = 0;
-    buffer->num_channels = pDevEvo->numSubDevices;
     buffer->pDevEvo      = pDevEvo;
-    buffer->currentSubDevMask = SUBDEVICE_MASK_ALL;
-
-    pChannel->imm.type = NV_EVO_IMM_CHANNEL_NONE;
 
     pDevEvo->hal->InitChannel(pDevEvo, pChannel);
 
@@ -2806,66 +3053,10 @@ fail:
     return NULL;
 }
 
-static void FreeImmediateChannelPio(NVDevEvoPtr pDevEvo, NVEvoChannelPtr pChannel)
-{
-    NVEvoPioChannel *pPio = pChannel->imm.u.pio;
-    int sd;
-
-    nvAssert(pPio != NULL);
-
-    for (sd = 0; sd < pDevEvo->numSubDevices; sd++) {
-
-        if (!pPio->control[sd]) {
-            continue;
-        }
-
-        if (nvRmApiUnmapMemory(nvEvoGlobal.clientHandle,
-                               pDevEvo->pSubDevices[sd]->handle,
-                               pPio->handle,
-                               pPio->control[sd],
-                               0)) {
-            nvEvoLogDev(pDevEvo, EVO_LOG_WARN,
-                        "Failed to unmap immediate channel");
-        }
-        pPio->control[sd] = NULL;
-    }
-
-    if (pPio->handle) {
-        if (nvRmApiFree(nvEvoGlobal.clientHandle,
-                        pDevEvo->displayHandle,
-                        pPio->handle)) {
-            nvEvoLogDev(pDevEvo, EVO_LOG_WARN, "Failed to free immediate channel");
-        }
-        nvFreeUnixRmHandle(&pDevEvo->handleAllocator,
-                           pPio->handle);
-        pPio->handle = 0;
-    }
-
-    nvFree(pPio);
-    pChannel->imm.u.pio = NULL;
-}
-
-static void FreeImmediateChannelDma(NVDevEvoPtr pDevEvo, NVEvoChannelPtr pChannel)
-{
-    NVEvoChannelPtr pImmChannel = pChannel->imm.u.dma;
-
-    RmFreeEvoChannel(pDevEvo, pImmChannel);
-    pChannel->imm.u.dma = NULL;
-}
-
 static void FreeImmediateChannel(NVDevEvoPtr pDevEvo, NVEvoChannelPtr pChannel)
 {
-    switch (pChannel->imm.type) {
-        case NV_EVO_IMM_CHANNEL_NONE:
-            return;
-        case NV_EVO_IMM_CHANNEL_PIO:
-            FreeImmediateChannelPio(pDevEvo, pChannel);
-            break;
-        case NV_EVO_IMM_CHANNEL_DMA:
-            FreeImmediateChannelDma(pDevEvo, pChannel);
-            break;
-    }
-    pChannel->imm.type = NV_EVO_IMM_CHANNEL_NONE;
+    RmFreeEvoChannel(pDevEvo, pChannel->imm.dma);
+    pChannel->imm.dma = NULL;
 }
 
 /*****************************************************************************/
@@ -2874,8 +3065,6 @@ static void FreeImmediateChannel(NVDevEvoPtr pDevEvo, NVEvoChannelPtr pChannel)
 /*****************************************************************************/
 static void RmFreeEvoChannel(NVDevEvoPtr pDevEvo, NVEvoChannelPtr pChannel)
 {
-    int sd;
-
     if (pChannel == NULL) {
         return;
     }
@@ -2894,18 +3083,16 @@ static void RmFreeEvoChannel(NVDevEvoPtr pDevEvo, NVEvoChannelPtr pChannel)
         pChannel->completionNotifierEventHandle = 0;
     }
 
-    for (sd = 0; sd < pDevEvo->numSubDevices; sd++) {
-        if (pChannel->pb.control[sd]) {
-            if (nvRmApiUnmapMemory(nvEvoGlobal.clientHandle,
-                                   pDevEvo->pSubDevices[sd]->handle,
-                                   pChannel->pb.channel_handle,
-                                   pChannel->pb.control[sd],
-                                   0) != NVOS_STATUS_SUCCESS) {
-                nvEvoLogDevDebug(pDevEvo, EVO_LOG_ERROR,
-                                 "Failed to unmap display engine channel memory");
-            }
-            pChannel->pb.control[sd] = NULL;
+    if (pChannel->pb.control) {
+        if (nvRmApiUnmapMemory(nvEvoGlobal.clientHandle,
+                               pDevEvo->pSubDevices[0]->handle,
+                               pChannel->pb.channel_handle,
+                               pChannel->pb.control,
+                               0) != NVOS_STATUS_SUCCESS) {
+            nvEvoLogDevDebug(pDevEvo, EVO_LOG_ERROR,
+                             "Failed to unmap display engine channel memory");
         }
+        pChannel->pb.control = NULL;
     }
 
     if (pChannel->pb.channel_handle != 0) {
@@ -2922,14 +3109,11 @@ static void RmFreeEvoChannel(NVDevEvoPtr pDevEvo, NVEvoChannelPtr pChannel)
         const NvBool isCore =
             FLD_TEST_DRF64(_EVO, _CHANNEL_MASK, _CORE, _ENABLE,
                            pChannel->channelMask);
-        const NvBool isBase =
-            (pChannel->channelMask & NV_EVO_CHANNEL_MASK_BASE_ALL) != 0;
         const NvBool isWindow =
             (pChannel->channelMask & NV_EVO_CHANNEL_MASK_WINDOW_ALL) != 0;
-        if ((isCore || isBase || isWindow) && pDevEvo->skipConsoleRestore) {
+        if ((isCore || isWindow) && pDevEvo->skipConsoleRestore) {
             NV5070_CTRL_SET_RMFREE_FLAGS_PARAMS params = { };
 
-            params.base.subdeviceIndex = pDevEvo->vtFbInfo.subDeviceInstance;
             params.flags = NV5070_CTRL_SET_RMFREE_FLAGS_PRESERVE_HW;
 
             if (nvRmApiControl(nvEvoGlobal.clientHandle,
@@ -2954,82 +3138,10 @@ static void RmFreeEvoChannel(NVDevEvoPtr pDevEvo, NVEvoChannelPtr pChannel)
         pChannel->pb.channel_handle = 0;
     }
 
-    if (pChannel->pb.dma.isBar1Mapping) {
-        /* Pushbuffer is in vidmem. Free shadow copy. */
-        nvFree(pChannel->pb.base);
-        pChannel->pb.base = NULL;
-    }
-
     nvRmFreeEvoDma(pDevEvo, &pChannel->pb.dma);
-
-    if (pChannel->notifiersDma) {
-        for (sd = 0; sd < pDevEvo->numSubDevices; sd++) {
-            nvRmFreeEvoDma(pDevEvo, &pChannel->notifiersDma[sd]);
-        }
-    }
-
-    nvFree(pChannel->notifiersDma);
-    pChannel->notifiersDma = NULL;
+    nvRmFreeEvoDma(pDevEvo, &pChannel->notifierDma);
 
     nvFree(pChannel);
-}
-
-static NvBool
-AllocImmediateChannelPio(NVDevEvoPtr pDevEvo,
-                         NVEvoChannelPtr pChannel,
-                         NvU32 class,
-                         NvU32 instance,
-                         NvU32 mapSize)
-{
-    NVEvoPioChannel *pPio = NULL;
-    NvU32 handle = nvGenerateUnixRmHandle(&pDevEvo->handleAllocator);
-    NV50VAIO_CHANNELPIO_ALLOCATION_PARAMETERS params = { 0 };
-    NvU32 sd;
-
-    pPio = nvCalloc(1, sizeof(*pPio));
-
-    if (!pPio) {
-        return FALSE;
-    }
-
-    pChannel->imm.type = NV_EVO_IMM_CHANNEL_PIO;
-    pChannel->imm.u.pio = pPio;
-
-    params.channelInstance = instance;
-
-    if (nvRmApiAlloc(nvEvoGlobal.clientHandle,
-                     pDevEvo->displayHandle,
-                     handle,
-                     class,
-                     &params) != NVOS_STATUS_SUCCESS) {
-        nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
-                    "Failed to allocate immediate channel %d", instance);
-        nvFreeUnixRmHandle(&pDevEvo->handleAllocator, handle);
-        return FALSE;
-    }
-
-    pPio->handle = handle;
-
-    for (sd = 0; sd < pDevEvo->numSubDevices; sd++) {
-        void *pImm = NULL;
-
-        if (nvRmApiMapMemory(nvEvoGlobal.clientHandle,
-                             pDevEvo->pSubDevices[sd]->handle,
-                             pPio->handle,
-                             0,
-                             mapSize,
-                             &pImm,
-                             0) != NVOS_STATUS_SUCCESS) {
-            nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
-                        "Failed to map immediate channel %d/%d",
-                        sd, instance);
-            return FALSE;
-        }
-
-        pPio->control[sd] = pImm;
-    }
-
-    return TRUE;
 }
 
 static NvBool
@@ -3046,90 +3158,7 @@ AllocImmediateChannelDma(NVDevEvoPtr pDevEvo,
         return FALSE;
     }
 
-    pChannel->imm.type = NV_EVO_IMM_CHANNEL_DMA;
-    pChannel->imm.u.dma = pImmChannel;
-
-    return TRUE;
-}
-
-NvBool nvRMAllocateBaseChannels(NVDevEvoPtr pDevEvo)
-{
-    int i;
-    NvU32 baseClass = 0;
-    NvU32 head;
-
-    static const NvU32 baseChannelDmaClasses[] = {
-        NV927C_BASE_CHANNEL_DMA,
-    };
-
-    for (i = 0; i < ARRAY_LEN(baseChannelDmaClasses); i++) {
-        if (nvRmEvoClassListCheck(pDevEvo, baseChannelDmaClasses[i])) {
-            baseClass = baseChannelDmaClasses[i];
-            break;
-        }
-    }
-
-    if (!baseClass) {
-        nvEvoLogDev(pDevEvo, EVO_LOG_ERROR, "Unsupported base display class");
-        return FALSE;
-    }
-
-    for (head = 0; head < pDevEvo->numHeads; head++) {
-        pDevEvo->base[head] = RmAllocEvoChannel(
-            pDevEvo,
-            DRF_IDX_DEF64(_EVO, _CHANNEL_MASK, _BASE, head, _ENABLE),
-            head, baseClass);
-
-        if (!pDevEvo->base[head]) {
-            return FALSE;
-        }
-    }
-
-    return TRUE;
-}
-
-NvBool nvRMAllocateOverlayChannels(NVDevEvoPtr pDevEvo)
-{
-    NvU32 immMapSize;
-    NvU32 head;
-
-    if (!nvRmEvoClassListCheck(pDevEvo,
-                               NV917E_OVERLAY_CHANNEL_DMA)) {
-        nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
-                    "Unsupported overlay display class");
-        return FALSE;
-    }
-
-    nvAssert(nvRmEvoClassListCheck(pDevEvo, NV917B_OVERLAY_IMM_CHANNEL_PIO));
-
-    /*
-     * EvoSetImmPointOut91() will interpret the PIO mapping as a pointer
-     * to GK104DispOverlayImmControlPio and access the SetPointOut and
-     * Update fields, which is safe as long as SetPointOut and Update are
-     * at consistent offsets.
-     */
-    nvAssert(offsetof(GK104DispOverlayImmControlPio, SetPointsOut) ==
-             NV917B_SET_POINTS_OUT(NVKMS_LEFT));
-    nvAssert(offsetof(GK104DispOverlayImmControlPio, Update) ==
-             NV917B_UPDATE);
-    immMapSize =
-        NV_MAX(NV917B_SET_POINTS_OUT(NVKMS_LEFT), NV917B_UPDATE) + sizeof(NvV32);
-
-    for (head = 0; head < pDevEvo->numHeads; head++) {
-        pDevEvo->overlay[head] = RmAllocEvoChannel(
-            pDevEvo,
-            DRF_IDX_DEF64(_EVO, _CHANNEL_MASK, _OVERLAY, head, _ENABLE),
-            head, NV917E_OVERLAY_CHANNEL_DMA);
-
-        if (!pDevEvo->overlay[head]) {
-            return FALSE;
-        }
-
-        if (!AllocImmediateChannelPio(pDevEvo, pDevEvo->overlay[head],
-                                      NV917B_OVERLAY_IMM_CHANNEL_PIO, head, immMapSize)) {
-            return FALSE;
-        }
-    }
+    pChannel->imm.dma = pImmChannel;
 
     return TRUE;
 }
@@ -3203,6 +3232,28 @@ static NvBool AllocPostSyncptPerChannel(NVDevEvoPtr pDevEvo,
     return AllocSyncpt(pDevEvo, pChannel, &pChannel->postSyncpt);
 }
 
+static NvBool DisplaylessAllocateWindowChannels(NVDevEvoPtr pDevEvo)
+{
+    NvU32 window;
+
+    nvAssert(pDevEvo->numWindows <= ARRAY_LEN(pDevEvo->window));
+    for (window = 0; window < pDevEvo->numWindows; window++) {
+        NVEvoChannelPtr pChannel = nvCalloc(1, sizeof(*pChannel));
+
+        if (pChannel == NULL) {
+            return FALSE;
+        }
+
+        pChannel->instance = window;
+        pChannel->channelMask =
+            DRF_IDX_DEF64(_EVO, _CHANNEL_MASK, _WINDOW, window, _ENABLE);
+
+        pDevEvo->window[window] = pChannel;
+    }
+
+    return TRUE;
+}
+
 NvBool nvRMAllocateWindowChannels(NVDevEvoPtr pDevEvo)
 {
     int index;
@@ -3212,17 +3263,23 @@ NvBool nvRMAllocateWindowChannels(NVDevEvoPtr pDevEvo)
         NvU32 windowClass;
         NvU32 immClass;
     } windowChannelClasses[] = {
+        { NVCC7E_WINDOW_CHANNEL_DMA,
+          NVCC7B_WINDOW_IMM_CHANNEL_DMA },
         { NVCB7E_WINDOW_CHANNEL_DMA,
           NVCB7B_WINDOW_IMM_CHANNEL_DMA },
         { NVCA7E_WINDOW_CHANNEL_DMA,
           NVCA7B_WINDOW_IMM_CHANNEL_DMA },
+        { NVC97E_WINDOW_CHANNEL_DMA,
+          NVC97B_WINDOW_IMM_CHANNEL_DMA },
         { NVC67E_WINDOW_CHANNEL_DMA,
           NVC67B_WINDOW_IMM_CHANNEL_DMA },
         { NVC57E_WINDOW_CHANNEL_DMA,
           NVC57B_WINDOW_IMM_CHANNEL_DMA },
-        { NVC37E_WINDOW_CHANNEL_DMA,
-          NVC37B_WINDOW_IMM_CHANNEL_DMA },
     }, *c = NULL;
+
+    if (pDevEvo->displaylessHw) {
+        return DisplaylessAllocateWindowChannels(pDevEvo);
+    }
 
     for (index = 0; index < ARRAY_LEN(windowChannelClasses); index++) {
         if (nvRmEvoClassListCheck(pDevEvo,
@@ -3394,29 +3451,24 @@ void nvRmAllocCoreRGSyncpts(NVDevEvoPtr pDevEvo)
 
 NvBool nvRMSetupEvoCoreChannel(NVDevEvoPtr pDevEvo)
 {
-    NvU32 sd;
+    NvU32 ret;
 
     pDevEvo->core = EvoAllocateCoreChannel(pDevEvo);
     if (!pDevEvo->core) {
         return FALSE;
     }
 
-    for (sd = 0; sd < pDevEvo->numSubDevices; sd++) {
-        // Bind the core notifier surface descriptor
-        NvU32 ret =
-            pDevEvo->hal->BindSurfaceDescriptor(
-                pDevEvo, pDevEvo->core,
-                &pDevEvo->core->notifiersDma[sd].surfaceDesc);
-        if (ret != NVOS_STATUS_SUCCESS) {
-            nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
-                        "Failed to bind display engine notify surface descriptor: 0x%x (%s)",
-                        ret, nvstatusToString(ret));
-            nvRMFreeEvoCoreChannel(pDevEvo);
-            return FALSE;
-        }
+    // Bind the core notifier surface descriptor
+    ret = pDevEvo->hal->BindSurfaceDescriptor(
+            pDevEvo, pDevEvo->core,
+            &pDevEvo->core->notifierDma.surfaceDesc);
+    if (ret != NVOS_STATUS_SUCCESS) {
+        nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
+                    "Failed to bind display engine notify surface descriptor: 0x%x (%s)",
+                    ret, nvstatusToString(ret));
+        nvRMFreeEvoCoreChannel(pDevEvo);
+        return FALSE;
     }
-
-    nvInitEvoSubDevMask(pDevEvo);
 
     /*
      * XXX NVKMS TODO: Enable core channel event generation; see bug
@@ -3432,35 +3484,21 @@ NvBool nvRMSetupEvoCoreChannel(NVDevEvoPtr pDevEvo)
     return TRUE;
 }
 
-void nvRMFreeBaseChannels(NVDevEvoPtr pDevEvo)
-{
-    NvU32 head;
-
-    for (head = 0; head < pDevEvo->numHeads; head++) {
-        RmFreeEvoChannel(pDevEvo, pDevEvo->base[head]);
-        pDevEvo->base[head] = NULL;
-    }
-}
-
-void nvRMFreeOverlayChannels(NVDevEvoPtr pDevEvo)
-{
-    NvU32 head;
-
-    for (head = 0; head < pDevEvo->numHeads; head++) {
-        RmFreeEvoChannel(pDevEvo, pDevEvo->overlay[head]);
-        pDevEvo->overlay[head] = NULL;
-    }
-}
-
 void nvRMFreeWindowChannels(NVDevEvoPtr pDevEvo)
 {
     NvU32 window;
 
     for (window = 0; window < pDevEvo->numWindows; window++) {
-        nvRmEvoFreeSyncpt(pDevEvo, &pDevEvo->window[window]->postSyncpt);
-        RmFreeEvoChannel(pDevEvo, pDevEvo->window[window]);
+        NVEvoChannelPtr pWin = pDevEvo->window[window];
+
+        if (pWin == NULL) {
+            continue;
+        }
+        nvRmEvoFreeSyncpt(pDevEvo, &pWin->postSyncpt);
+        RmFreeEvoChannel(pDevEvo, pWin);
         pDevEvo->window[window] = NULL;
     }
+
 }
 
 /* Frees the Core RG Syncpts. */
@@ -3571,7 +3609,7 @@ NvBool nvRMSyncEvoChannel(
  * stoppedBase will be TRUE if calling STOP_BASE was necessary and
  * successful.
  */
-NvBool nvRMIdleBaseChannel(NVDevEvoPtr pDevEvo, NvU32 head, NvU32 sd,
+NvBool nvRMIdleBaseChannel(NVDevEvoPtr pDevEvo, NvU32 head,
                            NvBool *stoppedBase)
 {
     NVEvoChannelPtr pMainLayerChannel =
@@ -3587,7 +3625,7 @@ NvBool nvRMIdleBaseChannel(NVDevEvoPtr pDevEvo, NvU32 head, NvU32 sd,
     do {
         if (!pDevEvo->hal->IsChannelMethodPending(pDevEvo,
                                                   pMainLayerChannel,
-                                                  sd,
+                                                  0,
                                                   &isMethodPending)) {
             break;
         }
@@ -3606,9 +3644,10 @@ NvBool nvRMIdleBaseChannel(NVDevEvoPtr pDevEvo, NvU32 head, NvU32 sd,
     } while (TRUE);
 
     if (idleTimedOut) {
-        NVEvoIdleChannelState idleChannelState = { };
+        NVEvoIdleChannelState idleChannelState = {
+            .channelMask = pMainLayerChannel->channelMask,
+        };
 
-        idleChannelState.subdev[sd].channelMask |= pMainLayerChannel->channelMask;
         ret = pDevEvo->hal->ForceIdleSatelliteChannel(pDevEvo, &idleChannelState);
 
         *stoppedBase = ret;
@@ -3649,6 +3688,67 @@ NvBool nvRmEvoAllocAndBindSyncpt(
     NVSurfaceDescriptor *pSurfaceDesc,
     NVEvoSyncpt *pEvoSyncpt)
 {
+    NvU32 ret = FALSE;
+
+    NvU32 hSyncpt;
+    NV_MEMORY_SYNCPOINT_ALLOCATION_PARAMS syncptAllocParams = {0};
+
+    /*! Alloc SYNC Object */
+    syncptAllocParams.syncpointId = id;
+
+    hSyncpt = nvGenerateUnixRmHandle(&pDevEvo->handleAllocator);
+    if (hSyncpt == 0) {
+        goto skipEverythingAndFail;
+    }
+
+    ret = nvRmApiAlloc(nvEvoGlobal.clientHandle,
+                       pDevEvo->deviceHandle,
+                       hSyncpt,
+                       NV01_MEMORY_SYNCPOINT,
+                       &syncptAllocParams);
+    if (ret != NVOS_STATUS_SUCCESS) {
+        nvAssert(!"Failed to allocate syncpt object");
+        goto cleanHandleAndFail;
+    }
+
+    /*! Alloc surface descriptor for syncpt object */
+    ret = pDevEvo->hal->AllocSurfaceDescriptor(
+                pDevEvo, pSurfaceDesc, hSyncpt,
+                (DRF_DEF(OS03, _FLAGS, _HASH_TABLE, _DISABLE)),
+                65535 /* 64K-1 */,
+                FALSE /* mapToDisplayRm */);
+
+    if (ret != NVOS_STATUS_SUCCESS) {
+        nvAssert(!"Failed to allocate surface descriptor");
+        goto cleanSyncptHandleAndFail;
+    }
+
+    /*! Bind surface descriptor to syncpt Object */
+    ret = pDevEvo->hal->BindSurfaceDescriptor(pDevEvo, pChannel, pSurfaceDesc);
+    if (ret != NVOS_STATUS_SUCCESS) {
+        nvAssert(!"Failed to bind surface descriptor");
+        goto cleanEverythingAndFail;
+    }
+
+    pEvoSyncpt->id = id;
+    pEvoSyncpt->surfaceDesc = *pSurfaceDesc;
+    pEvoSyncpt->hSyncpt = hSyncpt;
+    pEvoSyncpt->allocated = TRUE;
+
+    return TRUE;
+
+cleanEverythingAndFail:
+    pDevEvo->hal->FreeSurfaceDescriptor(pDevEvo,
+                                        pDevEvo->deviceHandle,
+                                        pSurfaceDesc);
+
+cleanSyncptHandleAndFail:
+    nvRmApiFree(nvEvoGlobal.clientHandle, pDevEvo->deviceHandle, hSyncpt);
+
+cleanHandleAndFail:
+    nvFreeUnixRmHandle(&pDevEvo->handleAllocator, hSyncpt);
+
+skipEverythingAndFail:
     return FALSE;
 }
 
@@ -3734,65 +3834,23 @@ void nvRmEvoFreeSyncpt(
     nvRmFreeSyncptHandle(pDevEvo, pEvoSyncpt);
 }
 
-void nvRmEvoUnMapVideoMemory(NVDevEvoPtr pDevEvo, NvU32 memoryHandle,
-                             void *subDeviceAddress[NVKMS_MAX_SUBDEVICES])
-{
-    unsigned int sd;
-    NvU32 ret;
-
-    if (memoryHandle == 0) {
-        return;
-    }
-
-    for (sd = 0; sd < pDevEvo->numSubDevices; sd++) {
-        if (subDeviceAddress[sd] != NULL) {
-            ret = nvRmApiUnmapMemory(nvEvoGlobal.clientHandle,
-                                     pDevEvo->pSubDevices[sd]->handle,
-                                     memoryHandle,
-                                     subDeviceAddress[sd],
-                                     0);
-
-            if (ret != NVOS_STATUS_SUCCESS) {
-                nvAssert(!"UnmapMemory() failed");
-            }
-        }
-
-        subDeviceAddress[sd] = NULL;
-    }
-}
-
 NvBool nvRmEvoMapVideoMemory(NVDevEvoPtr pDevEvo,
                              NvU32 memoryHandle, NvU64 size,
-                             void *subDeviceAddress[NVKMS_MAX_SUBDEVICES],
-                             NvU32 subDeviceMask)
+                             void **ptr)
 {
-    NvU32 ret;
+    NvU32 ret = nvRmApiMapMemory(nvEvoGlobal.clientHandle,
+                                 pDevEvo->pSubDevices[0]->handle,
+                                 memoryHandle,
+                                 0,
+                                 size,
+                                 ptr,
+                                 0);
 
-    unsigned int sd;
-
-    nvkms_memset(subDeviceAddress, 0, sizeof(void*) * NVKMS_MAX_SUBDEVICES);
-
-    for (sd = 0; sd < pDevEvo->numSubDevices; sd++) {
-        void *address = NULL;
-
-        if (((1 << sd) & subDeviceMask) == 0) {
-            continue;
-        }
-
-        ret = nvRmApiMapMemory(nvEvoGlobal.clientHandle,
-                               pDevEvo->pSubDevices[sd]->handle,
-                               memoryHandle,
-                               0,
-                               size,
-                               &address,
-                               0);
-
-        if (ret != NVOS_STATUS_SUCCESS) {
-            nvRmEvoUnMapVideoMemory(pDevEvo, memoryHandle, subDeviceAddress);
-            return FALSE;
-        }
-        subDeviceAddress[sd] = address;
+    if (ret != NVOS_STATUS_SUCCESS) {
+        *ptr = NULL;
+        return FALSE;
     }
+
     return TRUE;
 }
 
@@ -4070,7 +4128,7 @@ static void CloseDevice(NVDevEvoPtr pDevEvo)
             break;
         }
 
-        nvkms_close_gpu(gpuId);
+        nvkms_close_gpu(gpuId, NV_TRUE /* reset_aware */);
         pDevEvo->openedGpuIds[i] = NV0000_CTRL_GPU_INVALID_ID;
     }
 }
@@ -4103,7 +4161,7 @@ static NvBool OpenTegraDevice(NVDevEvoPtr pDevEvo)
         goto fail;
     }
 
-    if (!nvkms_open_gpu(gpu_info[0].gpu_id)) {
+    if (!nvkms_open_gpu(gpu_info[0].gpu_id, NV_TRUE /* reset_aware */)) {
         nvEvoLogDev(pDevEvo, EVO_LOG_ERROR, "Failed to open GPU");
         goto fail;
     }
@@ -4178,7 +4236,7 @@ static NvBool OpenDevice(NVDevEvoPtr pDevEvo)
             continue;
         }
 
-        if (!nvkms_open_gpu(gpuId)) {
+        if (!nvkms_open_gpu(gpuId, NV_TRUE /* reset_aware */)) {
             nvEvoLogDev(pDevEvo, EVO_LOG_ERROR, "Failed to open GPU");
             goto fail;
         }
@@ -4335,7 +4393,6 @@ NvBool nvRmAllocDeviceEvo(NVDevEvoPtr pDevEvo,
                           const struct NvKmsAllocDeviceRequest *pRequest)
 {
     NV0080_ALLOC_PARAMETERS allocParams = { 0 };
-    NV0080_CTRL_GPU_GET_NUM_SUBDEVICES_PARAMS getNumSubDevicesParams = { 0 };
     NvU32 ret, sd;
     NvU32 handleSpace = pRequest->deviceId.rmDeviceId;
 
@@ -4406,7 +4463,6 @@ NvBool nvRmAllocDeviceEvo(NVDevEvoPtr pDevEvo,
 
     pDevEvo->deviceId.rmDeviceId = pRequest->deviceId.rmDeviceId;
     pDevEvo->deviceId.migDevice = pRequest->deviceId.migDevice;
-    pDevEvo->sli.mosaic = pRequest->sliMosaic;
 
     if (pRequest->deviceId.rmDeviceId == NVKMS_DEVICE_ID_TEGRA) {
         /*
@@ -4439,28 +4495,7 @@ NvBool nvRmAllocDeviceEvo(NVDevEvoPtr pDevEvo,
         goto failure;
     }
 
-    ret = nvRmApiControl(nvEvoGlobal.clientHandle,
-                         pDevEvo->deviceHandle,
-                         NV0080_CTRL_CMD_GPU_GET_NUM_SUBDEVICES,
-                         &getNumSubDevicesParams,
-                         sizeof(getNumSubDevicesParams));
-
-    if (ret != NVOS_STATUS_SUCCESS) {
-        nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
-                    "Failed to determine number of GPUs");
-        goto failure;
-    }
-
-    ct_assert(NVKMS_MAX_SUBDEVICES == NV_MAX_SUBDEVICES);
-    if ((getNumSubDevicesParams.numSubDevices == 0) ||
-        (getNumSubDevicesParams.numSubDevices >
-         ARRAY_LEN(pDevEvo->pSubDevices))) {
-        nvEvoLogDev(pDevEvo, EVO_LOG_ERROR, "Unsupported number of GPUs: %d",
-                    getNumSubDevicesParams.numSubDevices);
-        goto failure;
-    }
-
-    pDevEvo->numSubDevices = getNumSubDevicesParams.numSubDevices;
+    pDevEvo->numSubDevices = 1;
 
     for (sd = 0; sd < pDevEvo->numSubDevices; sd++) {
         pDevEvo->pSubDevices[sd] = AllocSubDevice(pDevEvo, sd);
@@ -4618,6 +4653,10 @@ NvBool nvRmIsPossibleToActivateDpyIdList(NVDispEvoPtr pDispEvo,
     NV0073_CTRL_SYSTEM_GET_HEAD_ROUTING_MAP_PARAMS mapParams = { 0 };
     NvU32 ret = 0;
 
+    if (pDevEvo->displaylessHw) {
+        return TRUE;
+    }
+
     /* Trivially accept an empty dpyIdList. */
 
     if (nvDpyIdListIsEmpty(dpyIdList)) {
@@ -4631,8 +4670,6 @@ NvBool nvRmIsPossibleToActivateDpyIdList(NVDispEvoPtr pDispEvo,
     }
 
     /* build a mask of all the displays to use */
-
-    mapParams.subDeviceInstance = pDispEvo->displayOwner;
 
     mapParams.displayMask = nvDpyIdListToNvU32(dpyIdList);
 
@@ -4964,7 +5001,6 @@ NvBool nvRmQueryDpAuxLog(NVDispEvoRec *pDispEvo, NvS64 *pValue)
         return FALSE;
     }
 
-    pParams->subDeviceInstance = pDispEvo->displayOwner;
     pParams->dpAuxBufferReadSize = MAX_LOGS_PER_POLL;
 
     status = nvRmApiControl(nvEvoGlobal.clientHandle,
@@ -5167,7 +5203,6 @@ nvRmAddRgLine1Callback(NVDispEvoRec *pDispEvo,
     pRmCallback->pDispEvo = pDispEvo;
     pRmCallback->head = head;
 
-    rgLineParams.subDeviceInstance = pDispEvo->displayOwner;
     rgLineParams.head = head;
     rgLineParams.rgLineNum = 1;
     rgLineParams.pCallbkFn = RGLine1InterruptCallback;
@@ -5316,6 +5351,235 @@ void nvRmRemoveVBlankCallback(const NVDispEvoRec *pDispEvo,
     nvFreeUnixRmHandle(&pDevEvo->handleAllocator, callbackObjectHandle);
 }
 
+
+static NvU64 GetVblankTimestamp(NVDispEvoPtr pDispEvo, NvU32 apiHead)
+{
+    NVDispApiHeadStateEvoRec *pApiHeadState = &pDispEvo->apiHeadState[apiHead];
+    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
+    const NvU32 head = nvGetPrimaryHwHead(pDispEvo, apiHead);
+    NVEvoDmaPtr pDma;
+    volatile const NvGpuSemaphore *pSema;
+    NvU64 rgHwTimestamp = 0;
+    NvU64 rgCpuTimestamp = 0;
+    NvU64 adjustedTimestamp = 0;
+
+    if (head == NV_INVALID_HEAD) {
+        return 0;
+    }
+
+    pDma = &pDevEvo->rgSemaDma[head].dma;
+    if (pDma->memoryHandle == 0 ||
+        (!pDma->surfaceDesc.bValid && pDma->surfaceDesc.ctxDmaHandle == 0)) {
+        return 0;
+    }
+
+    pSema = (volatile const NvGpuSemaphore *)(pDma->cpuAddress);
+    if (pSema == NULL) {
+        return 0;
+    }
+
+    /*
+     * RG timestamp cannot be converted with invalid gpuCpuTimeDiff value '0'.
+     * In this case, return 0 to indicate an invalid timestamp to client. (DRM
+     * can fall back to use best estimate by ktime_get())
+     */
+    if (pDevEvo->gpuCpuTimeDiff == 0) {
+        return 0;
+    }
+
+    /*
+     * Convert RG timestamp to CPU timestamp:
+     * - Read the RG semaphore timestamp (gpu timer domain)
+     * - Subtract the gpu to cpu time diff to convert to CPU time domain
+     */
+    rgHwTimestamp = ((NvU64)pSema->timeStamp.nanoseconds[1] << 32) |
+                    (NvU64)pSema->timeStamp.nanoseconds[0];
+    rgCpuTimestamp = rgHwTimestamp - pDevEvo->gpuCpuTimeDiff;
+
+    /*
+     * Adjust timestamp from RG trigger line to first active line (top of display).
+     * DRM core expects vblank timestamps to correspond to the "physical top of display"
+     * which is the first active/visible line, not the RG semaphore trigger line.
+     */
+    adjustedTimestamp = rgCpuTimestamp + pApiHeadState->rgSemaInfo.triggerToActiveOffsetNs;
+
+    return adjustedTimestamp;
+}
+
+static void RgVBlankDeferredWork(void *dataPtr, NvU32 dataU32)
+{
+    NVDispEvoPtr pDispEvo = dataPtr;
+    NvU32 notifiedHead = ((dataU32 >> 8) & 0xff);
+    NvU32 notifiedRgSem = (dataU32 & 0xff);
+    NvU32 apiHead;
+    NvU64 vblankTimestamp;
+    NVRgInterruptCallbackRec *pCallbackRec;
+
+    if (notifiedRgSem != NVKMS_VBLANK_INTR_SEMAPHORE_INDEX) {
+        return;
+    }
+
+    // Find the apiHead that uses this hwHead
+    for (apiHead = 0; apiHead < NVKMS_MAX_HEADS_PER_DISP; apiHead++) {
+        if (nvGetPrimaryHwHead(pDispEvo, apiHead) == notifiedHead) {
+            // Check if there are any callbacks registered for this apiHead
+            if (!nvListIsEmpty(&pDispEvo->rgInterruptCallbackList[apiHead])) {
+                break;
+            }
+        }
+    }
+
+    if (apiHead >= NVKMS_MAX_HEADS_PER_DISP) {
+        return;
+    }
+
+    // Call ALL registered callbacks for this apiHead
+    vblankTimestamp = GetVblankTimestamp(pDispEvo, apiHead);
+    nvListForEachEntry(pCallbackRec, &pDispEvo->rgInterruptCallbackList[apiHead],
+                       rgInterruptCallbackListEntry) {
+        pCallbackRec->pCallback(pCallbackRec->param, vblankTimestamp);
+    }
+}
+
+static void RgVBlankCallback(void *arg, void *pEventDataVoid,
+                             NvU32 hEvent, NvU32 Data, NV_STATUS Status)
+{
+    NVC370_RG_SEM_NOTIFICATION_PARAMS *params =
+        (NVC370_RG_SEM_NOTIFICATION_PARAMS *) pEventDataVoid;
+    NvU32 rgSemData = (((params->headId & 0xff) << 8) | (params->rgSemId & 0xff));
+
+    (void) nvkms_alloc_timer_with_ref_ptr(
+        RgVBlankDeferredWork, /* callback */
+        arg,                  /* argument (ref_ptr to a NVVBlankIntrCallbackRec) */
+        rgSemData,            /* dataU32 */
+        0);                   /* timeout: schedule the work immediately */
+}
+
+/*!
+ * Register RG VBlank callback (cross-head event notification).
+ *
+ * C370 event notification is cross-head: one registration covers all heads.
+ * This is called unconditionally when the display is allocated and kept
+ * registered until the display is freed. RgVBlankDeferredWork routes events
+ * from hwHeads to the correct apiHead.
+ */
+NvBool nvRmRegisterRgInterruptCallback(NVDispEvoPtr pDispEvo)
+{
+    NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
+    NvU32 handle;
+    NvU32 ret;
+    NVC370_CTRL_EVENT_SET_NOTIFICATION_PARAMS params = {0};
+
+    /* Allocate handle */
+    handle = nvGenerateUnixRmHandle(&pDevEvo->handleAllocator);
+
+    /*
+     * Register one callback for all heads
+     * Use pDispEvo->ref_ptr (all apiHeads share the same ref_ptr to pDispEvo)
+     */
+    if (!nvRmRegisterCallback(pDevEvo,
+                              &pDispEvo->rgInterruptEventCallback,
+                              pDispEvo->ref_ptr,
+                              pDevEvo->displayHandle,
+                              handle,
+                              RgVBlankCallback,
+                              NVC370_NOTIFIERS_RG_SEM_NOTIFICATION)) {
+        nvEvoLogDisp(pDispEvo, EVO_LOG_ERROR,
+                     "Failed to register RM callback");
+        nvFreeUnixRmHandle(&pDevEvo->handleAllocator, handle);
+        return FALSE;
+    }
+
+    /* Enable event notification for all heads */
+    params.hEvent = handle;
+    params.event = NVC370_NOTIFIERS_RG_SEM_NOTIFICATION;
+    params.action = NVC370_CTRL_EVENT_SET_NOTIFICATION_ACTION_REPEAT;
+
+    ret = nvRmApiControl(nvEvoGlobal.clientHandle,
+                         pDevEvo->displayHandle,
+                         NVC370_CTRL_CMD_EVENT_SET_NOTIFICATION,
+                         &params,
+                         sizeof(params));
+
+    if (ret != NVOS_STATUS_SUCCESS) {
+        nvEvoLogDisp(pDispEvo, EVO_LOG_ERROR,
+                     "Failed to enable notification, error: 0x%x", ret);
+        nvFreeUnixRmHandle(&pDevEvo->handleAllocator, handle);
+        return FALSE;
+    }
+
+    pDispEvo->rmRgInterruptCallbackHandle = handle;
+    return TRUE;
+}
+
+/*!
+ * Unregister RG VBlank callback (cross-head event notification).
+ *
+ * This is called unconditionally when the display is freed.
+ */
+void nvRmUnregisterRgInterruptCallback(NVDispEvoPtr pDispEvo)
+{
+    NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
+    NvU32 ret;
+    NvU32 handle;
+    NVC370_CTRL_EVENT_SET_NOTIFICATION_PARAMS params = { 0 };
+
+    /* Check if already unregistered */
+    if (pDispEvo->rmRgInterruptCallbackHandle == 0) {
+        return;
+    }
+
+    handle = pDispEvo->rmRgInterruptCallbackHandle;
+
+    /* Disable the event notification for all heads */
+    params.hEvent = handle;
+    params.event = NVC370_NOTIFIERS_RG_SEM_NOTIFICATION;
+    params.action = NVC370_CTRL_EVENT_SET_NOTIFICATION_ACTION_DISABLE;
+
+    ret = nvRmApiControl(nvEvoGlobal.clientHandle,
+                         pDevEvo->displayHandle,
+                         NVC370_CTRL_CMD_EVENT_SET_NOTIFICATION,
+                         &params,
+                         sizeof(params));
+
+    if (ret != NVOS_STATUS_SUCCESS) {
+        /*
+         * NV_ERR_INVALID_STATE indicating the event notification list was freed
+         * for disabling notificaiton. rmRgInterruptCallbackHandle != 0 check above
+         * shows that the error is not due to unsuccessful registration.
+         * This happens during driver unload when heads are shut down via modeset
+         * after the notifier has been cleaned up.
+         * Log at INFO level since this is expected during cleanup.
+         */
+        if (ret == NV_ERR_INVALID_STATE) {
+            nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
+                         "RG VBlank event notification already disabled, "
+                         "handle 0x%x (expected during cleanup)",
+                         handle);
+        } else {
+            nvEvoLogDisp(pDispEvo, EVO_LOG_WARN,
+                         "Failed to disable RG VBlank event notification, "
+                         "handle 0x%x, error: 0x%x (%s)",
+                         handle, ret, nvstatusToString(ret));
+        }
+    }
+
+    /* Free the RM callback object */
+    ret = nvRmApiFree(nvEvoGlobal.clientHandle,
+                      pDevEvo->displayHandle,
+                      handle);
+
+    if (ret != NVOS_STATUS_SUCCESS) {
+        nvEvoLogDisp(pDispEvo, EVO_LOG_WARN,
+                     "Failed to free RG VBlank callback handle 0x%x, "
+                     "error: 0x%x (%s)",
+                     handle, ret, nvstatusToString(ret));
+    }
+
+    nvFreeUnixRmHandle(&pDevEvo->handleAllocator, handle);
+    pDispEvo->rmRgInterruptCallbackHandle = 0;
+}
+
 /*!
  * Initialize the dynamic display mux on supported systems.
  *
@@ -5329,7 +5593,6 @@ static void MuxInit(const NVDpyEvoRec *pDpyEvo)
 
     NvU32 ret;
 
-    params.subDeviceInstance = pDispEvo->displayOwner;
     params.displayId = nvDpyEvoGetConnectorId(pDpyEvo);
 
     if (pDpyEvo->internal) {
@@ -5410,8 +5673,6 @@ static NVDpyIdList GetValidMuxDpys(NVDispEvoPtr pDispEvo)
 {
     NV0073_CTRL_CMD_SYSTEM_QUERY_DISPLAY_IDS_WITH_MUX_PARAMS params = { 0 };
 
-    params.subDeviceInstance = pDispEvo->displayOwner;
-
     nvRmApiControl(nvEvoGlobal.clientHandle,
                    pDispEvo->pDevEvo->displayCommonHandle,
                    NV0073_CTRL_CMD_SYSTEM_QUERY_DISPLAY_IDS_WITH_MUX,
@@ -5457,7 +5718,6 @@ NvBool nvRmMuxPre(const NVDpyEvoRec *pDpyEvo, NvMuxState state)
         return FALSE;
     }
 
-    params.subDeviceInstance = pDispEvo->displayOwner;
     params.displayId = nvDpyIdToNvU32(pDpyEvo->pConnectorEvo->displayId);
     params.flags = DRF_DEF(0073_CTRL_DFP, _DISP_MUX_FLAGS, _SR_ENTER_SKIP, _NO);
 
@@ -5501,7 +5761,6 @@ NvBool nvRmMuxSwitch(const NVDpyEvoRec *pDpyEvo, NvMuxState state)
         return FALSE;
     }
 
-    params.subDeviceInstance = pDispEvo->displayOwner;
     params.displayId = nvDpyIdToNvU32(pDpyEvo->pConnectorEvo->displayId);
 
     if (state == MUX_STATE_DISCRETE) {
@@ -5557,7 +5816,6 @@ NvBool nvRmMuxPost(const NVDpyEvoRec *pDpyEvo, NvMuxState state)
         return FALSE;
     }
 
-    params.subDeviceInstance = pDispEvo->displayOwner;
     params.displayId = nvDpyIdToNvU32(pDpyEvo->pConnectorEvo->displayId);
     params.flags = DRF_DEF(0073_CTRL_DFP, _DISP_MUX_FLAGS, _SR_ENTER_SKIP, _NO);
 
@@ -5600,7 +5858,6 @@ NvMuxState nvRmMuxState(const NVDpyEvoRec *pDpyEvo)
         return MUX_STATE_UNKNOWN;
     }
 
-    params.subDeviceInstance = pDispEvo->displayOwner;
     params.displayId = nvDpyIdToNvU32(pDpyEvo->pConnectorEvo->displayId);
 
     if (NVOS_STATUS_SUCCESS == nvRmApiControl(nvEvoGlobal.clientHandle,
@@ -5629,8 +5886,6 @@ void nvRmRegisterBacklight(NVDispEvoRec *pDispEvo)
 
     nvAssert(pDispEvo->backlightDevice == NULL);
 
-    dispParams.subDeviceInstance = pDispEvo->displayOwner;
-
     if (nvRmApiControl(nvEvoGlobal.clientHandle,
                        pDevEvo->displayCommonHandle,
                        NV0073_CTRL_CMD_SYSTEM_GET_INTERNAL_DISPLAYS,
@@ -5647,7 +5902,6 @@ void nvRmRegisterBacklight(NVDispEvoRec *pDispEvo)
 
         displayId = LOWESTBIT(displayMask);
 
-        params.subDeviceInstance = pDispEvo->displayOwner;
         params.displayId         = displayId;
         params.brightnessType = NV0073_CTRL_SPECIFIC_BACKLIGHT_BRIGHTNESS_TYPE_PERCENT100;
 
@@ -5688,7 +5942,8 @@ NvU32 nvRmAllocAndBindSurfaceDescriptor(
     NvU32 hMemory,
     const enum NvKmsSurfaceMemoryLayout layout,
     NvU64 limit,
-    NVSurfaceDescriptor *pSurfaceDesc)
+    NVSurfaceDescriptor *pSurfaceDesc,
+    NvBool mapToDisplayRm)
 {
     NVSurfaceDescriptor surfaceDesc;
     NvU32 flags = DRF_DEF(OS03, _FLAGS, _HASH_TABLE, _DISABLE);
@@ -5706,14 +5961,15 @@ NvU32 nvRmAllocAndBindSurfaceDescriptor(
 
      /* Each surface to be displayed needs its own surface descriptor */
     nvAssert(pDevEvo->displayHandle != 0);
-    nvAssert(pDevEvo->core);
-    nvAssert(pDevEvo->core->pb.channel_handle);
+    if (pDevEvo->core)
+        nvAssert(pDevEvo->core->pb.channel_handle);
     nvAssert(hMemory);
     nvAssert(limit);
 
     ret =
         pDevEvo->hal->AllocSurfaceDescriptor(pDevEvo, &surfaceDesc,
-                                             hMemory, flags, limit);
+                                             hMemory, flags, limit,
+                                             mapToDisplayRm);
 
     if (ret != NVOS_STATUS_SUCCESS) {
         return ret;

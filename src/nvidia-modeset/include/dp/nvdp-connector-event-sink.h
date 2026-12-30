@@ -35,6 +35,8 @@ void nvDPLibSetAdaptiveSync(const NVDispEvoRec *pDispEvo, NvU32 head,
 void nvDPLibUpdateDpyLinkConfiguration(NVDpyEvoPtr pDpyEvo);
 NvBool nvDPLibDpyIsConnected(NVDpyEvoPtr pDpyEvo);
 NvBool nvDPLibDpyIsYuv420ModeSupported(const NVDpyEvoRec *pDpyEvo);
+NvBool nvDPLibDpyUsesHDMIActivePcon(const NVDpyEvoRec *pDpyEvo);
+NvBool nvDPLibDpyIsAdaptiveSyncSdpSupported(const NVDpyEvoRec *pDpyEvo);
 
 #ifdef __cplusplus
 };

@@ -27,6 +27,7 @@
 #include "uvm_api.h"
 #include "uvm_gpu.h"
 #include "uvm_hal.h"
+#include "uvm_hmm.h"
 #include "uvm_kvmalloc.h"
 #include "uvm_tools.h"
 #include "uvm_va_block.h"
@@ -126,15 +127,15 @@ static uvm_access_counter_buffer_t *parent_gpu_access_counter_buffer_get(uvm_par
 {
     UVM_ASSERT(parent_gpu->access_counters_supported);
     UVM_ASSERT(notif_buf_index < parent_gpu->rm_info.accessCntrBufferCount);
-    UVM_ASSERT(parent_gpu->access_counter_buffer);
+    UVM_ASSERT(parent_gpu->access_counters.buffer);
 
-    return &parent_gpu->access_counter_buffer[notif_buf_index];
+    return &parent_gpu->access_counters.buffer[notif_buf_index];
 }
 
 static uvm_access_counter_buffer_t *parent_gpu_access_counter_buffer_get_or_null(uvm_parent_gpu_t *parent_gpu,
                                                                                  NvU32 notif_buf_index)
 {
-    if (parent_gpu->access_counter_buffer)
+    if (parent_gpu->access_counters.buffer)
         return parent_gpu_access_counter_buffer_get(parent_gpu, notif_buf_index);
     return NULL;
 }
@@ -221,9 +222,70 @@ static NV_STATUS parent_gpu_clear_tracker_wait(uvm_parent_gpu_t *parent_gpu)
 {
     NV_STATUS status;
 
-    uvm_mutex_lock(&parent_gpu->access_counters_clear_tracker_lock);
-    status = uvm_tracker_wait(&parent_gpu->access_counters_clear_tracker);
-    uvm_mutex_unlock(&parent_gpu->access_counters_clear_tracker_lock);
+    uvm_mutex_lock(&parent_gpu->access_counters.clear_tracker_lock);
+    status = uvm_tracker_wait(&parent_gpu->access_counters.clear_tracker);
+    uvm_mutex_unlock(&parent_gpu->access_counters.clear_tracker_lock);
+
+    return status;
+}
+
+static NV_STATUS access_counters_push_begin(uvm_gpu_t *gpu, uvm_push_t *push, uvm_access_counter_clear_op_t clear_op)
+{
+    NV_STATUS status;
+    uvm_tracker_t *pending_clear_op_tracker = NULL;
+    static const char *push_info_msg[2] = { "Clear access counter: batch",
+                                            "Clear access counter: all" };
+
+    if (gpu->parent->access_counters_serialize_clear_ops_by_type) {
+        // The following logic only works when we have 2 clear_op options.
+        // Otherwise, we must select the pending clear op tracker.
+        BUILD_BUG_ON(UVM_ACCESS_COUNTER_CLEAR_OP_COUNT != 2);
+        pending_clear_op_tracker = &gpu->parent->access_counters.serialize_clear_tracker[!clear_op];
+
+        // On push_begin (below) success, this lock is released in
+        // access_counters_push_end();
+        uvm_mutex_lock(&gpu->parent->access_counters.serialize_clear_lock);
+    }
+
+    // uvm_push_begin_acquire() is converted to uvm_push_begin() when
+    // pending_clear_op_tracker is NULL. Otherwise, it adds a semaphore acquire
+    // at the push prologue. The semaphore acquire waits until all pending clear
+    // ops are finished before processing the different type clear op. The wait
+    // could be none, if there is no pending clear ops in flight.
+    status = uvm_push_begin_acquire(gpu->channel_manager,
+                                    UVM_CHANNEL_TYPE_MEMOPS,
+                                    pending_clear_op_tracker,
+                                    push,
+                                    push_info_msg[clear_op]);
+    if (status != NV_OK && gpu->parent->access_counters_serialize_clear_ops_by_type)
+        uvm_mutex_unlock(&gpu->parent->access_counters.serialize_clear_lock);
+
+    return status;
+}
+
+static NV_STATUS access_counters_push_end(uvm_push_t *push, uvm_access_counter_clear_op_t clear_op)
+{
+    NV_STATUS status = NV_OK;
+
+    uvm_push_end(push);
+
+    if (push->gpu->parent->access_counters_serialize_clear_ops_by_type) {
+        uvm_tracker_t *tracker = &push->gpu->parent->access_counters.serialize_clear_tracker[clear_op];
+
+        uvm_tracker_remove_completed(tracker);
+        status = uvm_tracker_add_push_safe(tracker, push);
+
+        // This lock is acquired in access_counters_push_begin();
+        uvm_mutex_unlock(&push->gpu->parent->access_counters.serialize_clear_lock);
+
+        if (status != NV_OK)
+            return status;
+    }
+
+    uvm_mutex_lock(&push->gpu->parent->access_counters.clear_tracker_lock);
+    uvm_tracker_remove_completed(&push->gpu->parent->access_counters.clear_tracker);
+    status = uvm_tracker_add_push_safe(&push->gpu->parent->access_counters.clear_tracker, push);
+    uvm_mutex_unlock(&push->gpu->parent->access_counters.clear_tracker_lock);
 
     return status;
 }
@@ -235,28 +297,19 @@ static NV_STATUS access_counter_clear_all(uvm_gpu_t *gpu, uvm_access_counter_buf
     NV_STATUS status;
     uvm_push_t push;
 
-    status = uvm_push_begin(gpu->channel_manager,
-                            UVM_CHANNEL_TYPE_MEMOPS,
-                            &push,
-                            "Clear access counter: all");
+    status = access_counters_push_begin(gpu, &push, UVM_ACCESS_COUNTER_CLEAR_OP_ALL);
     if (status != NV_OK) {
         UVM_ERR_PRINT("Error creating push to clear access counters: %s, GPU %s, notif buf index %u\n",
                       nvstatusToString(status),
                       uvm_gpu_name(gpu),
                       access_counters->index);
+
         return status;
     }
 
     gpu->parent->host_hal->access_counter_clear_all(&push);
 
-    uvm_push_end(&push);
-
-    uvm_mutex_lock(&gpu->parent->access_counters_clear_tracker_lock);
-    uvm_tracker_remove_completed(&gpu->parent->access_counters_clear_tracker);
-    status = uvm_tracker_add_push_safe(&gpu->parent->access_counters_clear_tracker, &push);
-    uvm_mutex_unlock(&gpu->parent->access_counters_clear_tracker_lock);
-
-    return status;
+    return access_counters_push_end(&push, UVM_ACCESS_COUNTER_CLEAR_OP_ALL);
 }
 
 // Clear the access counter notifications and add it to the per-GPU clear
@@ -277,26 +330,20 @@ static NV_STATUS access_counter_clear_notifications(uvm_gpu_t *gpu,
 
     UVM_ASSERT(clear_op == UVM_ACCESS_COUNTER_CLEAR_OP_TARGETED);
 
-    status = uvm_push_begin(gpu->channel_manager, UVM_CHANNEL_TYPE_MEMOPS, &push, "Clear access counter batch");
+    status = access_counters_push_begin(gpu, &push, UVM_ACCESS_COUNTER_CLEAR_OP_TARGETED);
     if (status != NV_OK) {
         UVM_ERR_PRINT("Error creating push to clear access counters: %s, GPU %s, notif buf index %u\n",
                       nvstatusToString(status),
                       uvm_gpu_name(gpu),
                       access_counters->index);
+
         return status;
     }
 
     for (i = 0; i < num_notifications; i++)
         gpu->parent->host_hal->access_counter_clear_targeted(&push, notification_start[i]);
 
-    uvm_push_end(&push);
-
-    uvm_mutex_lock(&gpu->parent->access_counters_clear_tracker_lock);
-    uvm_tracker_remove_completed(&gpu->parent->access_counters_clear_tracker);
-    status = uvm_tracker_add_push_safe(&gpu->parent->access_counters_clear_tracker, &push);
-    uvm_mutex_unlock(&gpu->parent->access_counters_clear_tracker_lock);
-
-    return status;
+    return access_counters_push_end(&push, UVM_ACCESS_COUNTER_CLEAR_OP_TARGETED);
 }
 
 bool uvm_parent_gpu_access_counters_pending(uvm_parent_gpu_t *parent_gpu, NvU32 index)
@@ -413,7 +460,7 @@ NV_STATUS uvm_parent_gpu_init_access_counters(uvm_parent_gpu_t *parent_gpu, NvU3
                        access_counters->max_batch_size);
     }
 
-    if (uvm_enable_builtin_tests && parent_gpu->test.access_counters_batch_context_notification_cache) {
+    if (uvm_enable_builtin_tests && parent_gpu->test.inject_error.access_counters_batch_context_notification_cache) {
         status = NV_ERR_NO_MEMORY;
         goto fail;
     }
@@ -425,7 +472,7 @@ NV_STATUS uvm_parent_gpu_init_access_counters(uvm_parent_gpu_t *parent_gpu, NvU3
         goto fail;
     }
 
-    if (uvm_enable_builtin_tests && parent_gpu->test.access_counters_batch_context_notifications) {
+    if (uvm_enable_builtin_tests && parent_gpu->test.inject_error.access_counters_batch_context_notifications) {
         status = NV_ERR_NO_MEMORY;
         goto fail;
     }
@@ -603,7 +650,7 @@ NV_STATUS uvm_gpu_access_counters_enable(uvm_gpu_t *gpu, uvm_va_space_t *va_spac
 
     UVM_ASSERT(gpu->parent->access_counters_supported);
 
-    uvm_mutex_lock(&gpu->parent->access_counters_enablement_lock);
+    uvm_mutex_lock(&gpu->parent->access_counters.enablement_lock);
 
     if (uvm_parent_processor_mask_test(&va_space->access_counters_enabled_processors, gpu->parent->id)) {
         status = NV_OK;
@@ -631,7 +678,7 @@ NV_STATUS uvm_gpu_access_counters_enable(uvm_gpu_t *gpu, uvm_va_space_t *va_spac
         uvm_parent_processor_mask_set_atomic(&va_space->access_counters_enabled_processors, gpu->parent->id);
     }
 
-    uvm_mutex_unlock(&gpu->parent->access_counters_enablement_lock);
+    uvm_mutex_unlock(&gpu->parent->access_counters.enablement_lock);
 
     return status;
 
@@ -646,7 +693,7 @@ cleanup:
         uvm_access_counters_isr_unlock(access_counters);
     }
 
-    uvm_mutex_unlock(&gpu->parent->access_counters_enablement_lock);
+    uvm_mutex_unlock(&gpu->parent->access_counters.enablement_lock);
 
     return status;
 }
@@ -703,7 +750,7 @@ void uvm_gpu_access_counters_disable(uvm_gpu_t *gpu, uvm_va_space_t *va_space)
 
     UVM_ASSERT(gpu->parent->access_counters_supported);
 
-    uvm_mutex_lock(&gpu->parent->access_counters_enablement_lock);
+    uvm_mutex_lock(&gpu->parent->access_counters.enablement_lock);
 
     if (uvm_parent_processor_mask_test_and_clear_atomic(&va_space->access_counters_enabled_processors,
                                                         gpu->parent->id)) {
@@ -719,7 +766,7 @@ void uvm_gpu_access_counters_disable(uvm_gpu_t *gpu, uvm_va_space_t *va_space)
         }
     }
 
-    uvm_mutex_unlock(&gpu->parent->access_counters_enablement_lock);
+    uvm_mutex_unlock(&gpu->parent->access_counters.enablement_lock);
 }
 
 static void write_get(uvm_access_counter_buffer_t *access_counters, NvU32 get)
@@ -1076,35 +1123,42 @@ static NV_STATUS notify_tools_and_process_flags(uvm_va_space_t *va_space,
     return status;
 }
 
-static NV_STATUS service_va_block_locked(uvm_processor_id_t processor,
+static NV_STATUS service_va_block_locked(uvm_gpu_t *gpu,
                                          uvm_va_block_t *va_block,
                                          uvm_va_block_retry_t *va_block_retry,
                                          uvm_service_block_context_t *service_context,
-                                         uvm_page_mask_t *accessed_pages)
+                                         uvm_page_mask_t *accessed_pages,
+                                         bool *did_migrate)
 {
     NV_STATUS status = NV_OK;
-    uvm_va_space_t *va_space = uvm_va_block_get_va_space(va_block);
-    uvm_range_group_range_iter_t iter;
     uvm_page_index_t page_index;
     uvm_page_index_t first_page_index;
     uvm_page_index_t last_page_index;
     NvU32 page_count = 0;
     const uvm_page_mask_t *residency_mask;
     const bool hmm_migratable = true;
+    uvm_processor_id_t processor = gpu ? gpu->id : UVM_ID_CPU;
 
     uvm_assert_mutex_locked(&va_block->lock);
 
-    // GPU VA space could be gone since we received the notification. We handle
-    // this case by skipping service if processor is not in the mapped mask.
-    // Using this approach we also filter out notifications for pages that
-    // moved since they were reported by the GPU. This is fine because:
+    // Filter out notifications for pages that moved since they were reported by
+    // the GPU. This is fine because:
     // - If the GPU is still accessing them, it should have faulted
     // - If the GPU gets remote mappings in the future, we will get new
     //   notifications and we will act accordingly
     // - If the GPU does not access the pages again, we do not want to migrate
     //   them
-    if (!uvm_processor_mask_test(&va_block->mapped, processor))
-        return NV_OK;
+    //
+    // Skip this check for coherent GPUs since the coherent GPU would never be
+    // in the mapped list of the va_block.
+    //
+    // gpu_va_space is obtained under va_space lock with uvm_gpu_va_space_get().
+    // gpu_va_space can't be destroyed from under us.This code is only reached
+    // iff gpu_va_space is active, valid and non-null.
+    if (!(uvm_parent_gpu_is_coherent(gpu->parent) && uvm_va_block_is_hmm(va_block)) &&
+        !uvm_processor_mask_test(&va_block->mapped, processor)) {
+            return NV_OK;
+    }
 
     if (uvm_processor_mask_test(&va_block->resident, processor))
         residency_mask = uvm_va_block_resident_mask_get(va_block, processor, NUMA_NO_NODE);
@@ -1124,24 +1178,12 @@ static NV_STATUS service_va_block_locked(uvm_processor_id_t processor,
     if (residency_mask)
         uvm_page_mask_andnot(accessed_pages, accessed_pages, residency_mask);
 
-    uvm_range_group_range_migratability_iter_first(va_space, va_block->start, va_block->end, &iter);
-
     for_each_va_block_page_in_mask(page_index, accessed_pages, va_block) {
         uvm_perf_thrashing_hint_t thrashing_hint;
         NvU64 address = uvm_va_block_cpu_page_address(va_block, page_index);
         bool read_duplicate = false;
         uvm_processor_id_t new_residency;
         const uvm_va_policy_t *policy;
-
-        // Ensure that the migratability iterator covers the current address
-        while (iter.end < address)
-            uvm_range_group_range_migratability_iter_next(va_space, &iter, va_block->end);
-
-        UVM_ASSERT(iter.start <= address && iter.end >= address);
-
-        // If the range is not migratable, skip the page
-        if (!iter.migratable)
-            continue;
 
         thrashing_hint = uvm_perf_thrashing_get_hint(va_block, service_context->block_context, address, processor);
         if (thrashing_hint.type == UVM_PERF_THRASHING_HINT_TYPE_THROTTLE) {
@@ -1231,16 +1273,34 @@ static NV_STATUS service_va_block_locked(uvm_processor_id_t processor,
                                                                    &policy,
                                                                    &outer);
                     }
-                    if (status != NV_OK)
-                        break;
+                    if (status != NV_OK) {
+                        if (uvm_va_block_is_hmm(va_block)) {
+                            // HMM va_blocks may be backed by multiple VMAs with
+                            // different protections.
+                            // uvm_hmm_find_policy_vma_and_outer() can return
+                            // NV_ERR_INVALID_ADDRESS if one of the VMAs doesn't
+                            // even have VM_READ or if there's no backing VMA.
+                            status = NV_OK;
+                            first_page_index++;
+                            continue;
+                        }
+                        else {
+                            break;
+                        }
+                    }
                 }
 
                 service_context->region = uvm_va_block_region(first_page_index, outer);
                 first_page_index = outer;
 
-                status = uvm_va_block_service_locked(processor, va_block, va_block_retry, service_context);
+                status = uvm_va_block_service_locked(gpu, va_block, va_block_retry, service_context);
                 if (status != NV_OK)
                     break;
+
+                if (did_migrate &&
+                    !uvm_page_mask_empty(&service_context->block_context->make_resident.pages_changed_residency)) {
+                    *did_migrate = true;
+                }
             }
         }
     }
@@ -1260,12 +1320,15 @@ static NV_STATUS service_va_block_locked(uvm_processor_id_t processor,
 
 static NV_STATUS service_notification_va_block_helper(struct mm_struct *mm,
                                                       uvm_va_block_t *va_block,
-                                                      uvm_processor_id_t processor,
-                                                      uvm_access_counter_service_batch_context_t *batch_context)
+                                                      uvm_gpu_t *gpu,
+                                                      uvm_access_counter_service_batch_context_t *batch_context,
+                                                      bool *did_migrate)
 {
     uvm_va_block_retry_t va_block_retry;
     uvm_page_mask_t *accessed_pages = &batch_context->accessed_pages;
     uvm_service_block_context_t *service_context = &batch_context->block_service_context;
+
+    *did_migrate = false;
 
     if (uvm_page_mask_empty(accessed_pages))
         return NV_OK;
@@ -1277,14 +1340,16 @@ static NV_STATUS service_notification_va_block_helper(struct mm_struct *mm,
 
     return UVM_VA_BLOCK_RETRY_LOCKED(va_block,
                                      &va_block_retry,
-                                     service_va_block_locked(processor,
+                                     service_va_block_locked(gpu,
                                                              va_block,
                                                              &va_block_retry,
                                                              service_context,
-                                                             accessed_pages));
+                                                             accessed_pages,
+                                                             did_migrate));
 }
 
 static void expand_notification_block(uvm_gpu_va_space_t *gpu_va_space,
+                                      struct mm_struct *mm,
                                       uvm_va_block_t *va_block,
                                       const uvm_access_counter_buffer_t *access_counters,
                                       uvm_va_block_context_t *va_block_context,
@@ -1293,10 +1358,10 @@ static void expand_notification_block(uvm_gpu_va_space_t *gpu_va_space,
 {
     NvU64 addr;
     NvU64 granularity = 0;
-    uvm_gpu_t *resident_gpu = NULL;
     uvm_processor_id_t resident_id;
     uvm_page_index_t page_index;
     uvm_gpu_t *gpu = gpu_va_space->gpu;
+    const bool is_hmm = uvm_va_block_is_hmm(va_block);
 
     config_granularity_to_bytes(access_counters->current_config.rm.granularity, &granularity);
 
@@ -1314,16 +1379,28 @@ static void expand_notification_block(uvm_gpu_va_space_t *gpu_va_space,
 
     resident_id = uvm_va_block_page_get_closest_resident(va_block, va_block_context, page_index, gpu->id);
 
-    // resident_id might be invalid or might already be the same as the GPU
-    // which received the notification if the memory was already migrated before
-    // acquiring the locks either during the servicing of previous notifications
-    // or during faults or because of explicit migrations or if the VA range was
-    // freed after receiving the notification. Return NV_OK in such cases.
+    // For managed memory, resident_id might be invalid or might already be the
+    // same as the GPU which received the notification if the memory was already
+    // migrated before acquiring the locks either during the servicing of
+    // previous notifications or during faults or because of explicit migrations
+    // or if the VA range was freed after receiving the notification. Return
+    // NV_OK in such cases.
+    //
+    // For HMM/CDMM system memory, resident_id might be invalid if there were no
+    // associated va_blocks before the access counter notifications were
+    // triggered. This implies resident_id was CPU.
+    if (is_hmm) {
+        if (!UVM_ID_IS_VALID(resident_id)) {
+            NV_STATUS status = uvm_hmm_va_block_update_residency_info(va_block, mm, addr, false);
+            if (status != NV_OK)
+                return;
+
+            resident_id = uvm_va_block_page_get_closest_resident(va_block, va_block_context, page_index, gpu->id);
+        }
+    }
+
     if (!UVM_ID_IS_VALID(resident_id) || uvm_id_equal(resident_id, gpu->id))
         return;
-
-    if (UVM_ID_IS_GPU(resident_id))
-        resident_gpu = uvm_gpu_get(resident_id);
 
     if (uvm_va_block_get_physical_size(va_block, resident_id, page_index) != granularity) {
         uvm_page_mask_set(accessed_pages, page_index);
@@ -1357,6 +1434,7 @@ static NV_STATUS service_notifications_in_block(uvm_gpu_va_space_t *gpu_va_space
                                                 struct mm_struct *mm,
                                                 uvm_access_counter_buffer_t *access_counters,
                                                 uvm_va_block_t *va_block,
+                                                struct vm_area_struct *vma,
                                                 NvU32 index,
                                                 NvU32 *out_index)
 {
@@ -1364,12 +1442,16 @@ static NV_STATUS service_notifications_in_block(uvm_gpu_va_space_t *gpu_va_space
     NvU32 flags = 0;
     NV_STATUS status = NV_OK;
     NV_STATUS flags_status;
+    bool did_migrate = false;
+    bool has_accessed_pages;
+    NvU64 end;
     uvm_gpu_t *gpu = gpu_va_space->gpu;
     uvm_va_space_t *va_space = gpu_va_space->va_space;
     uvm_access_counter_service_batch_context_t *batch_context = &access_counters->batch_service_context;
     uvm_page_mask_t *accessed_pages = &batch_context->accessed_pages;
     uvm_access_counter_buffer_entry_t **notifications = batch_context->notifications;
     uvm_service_block_context_t *service_context = &batch_context->block_service_context;
+    const bool is_hmm = uvm_va_block_is_hmm(va_block);
 
     UVM_ASSERT(va_block);
     UVM_ASSERT(index < batch_context->num_notifications);
@@ -1380,6 +1462,19 @@ static NV_STATUS service_notifications_in_block(uvm_gpu_va_space_t *gpu_va_space
 
     uvm_va_block_context_init(service_context->block_context, mm);
 
+    if (is_hmm) {
+        NvU64 base;
+        uvm_access_counter_buffer_entry_t *current_entry = notifications[index];
+        NvU64 address = current_entry->address;
+
+        uvm_hmm_migrate_begin_wait(va_block);
+
+        UVM_ASSERT(vma);
+
+        base = UVM_VA_BLOCK_ALIGN_DOWN(address);
+        end = min(base + UVM_VA_BLOCK_SIZE, (NvU64)vma->vm_end);
+    }
+
     uvm_mutex_lock(&va_block->lock);
 
     for (i = index; i < batch_context->num_notifications; i++) {
@@ -1389,7 +1484,11 @@ static NV_STATUS service_notifications_in_block(uvm_gpu_va_space_t *gpu_va_space
         if (current_entry->va_space != va_space || current_entry->gpu != gpu || address > va_block->end)
             break;
 
+        if (is_hmm && (address >= end))
+            break;
+
         expand_notification_block(gpu_va_space,
+                                  mm,
                                   va_block,
                                   access_counters,
                                   batch_context->block_service_context.block_context,
@@ -1404,11 +1503,16 @@ static NV_STATUS service_notifications_in_block(uvm_gpu_va_space_t *gpu_va_space
 
     batch_context->block_service_context.access_counters_buffer_index = access_counters->index;
 
-    status = service_notification_va_block_helper(mm, va_block, gpu->id, batch_context);
+    has_accessed_pages = !uvm_page_mask_empty(accessed_pages);
+
+    status = service_notification_va_block_helper(mm, va_block, gpu, batch_context, &did_migrate);
 
     uvm_mutex_unlock(&va_block->lock);
 
-    if (status == NV_OK)
+    if (is_hmm)
+        uvm_hmm_migrate_finish(va_block);
+
+    if (status == NV_OK && (!is_hmm || !has_accessed_pages || did_migrate))
         flags |= UVM_ACCESS_COUNTER_ACTION_BATCH_CLEAR;
 
     flags_status = notify_tools_and_process_flags(va_space,
@@ -1489,6 +1593,8 @@ static NV_STATUS service_notification_ats(uvm_gpu_va_space_t *gpu_va_space,
     // Atleast one notification should have been processed.
     UVM_ASSERT(index < *out_index);
 
+    ats_context->access_counters.buffer_index = access_counters->index;
+
     // TODO: Bug 2113632: [UVM] Don't clear access counters when the preferred
     //                    location is set
     // If no pages were actually migrated, don't clear the access counters.
@@ -1554,12 +1660,7 @@ static NV_STATUS service_notifications_batch(uvm_gpu_va_space_t *gpu_va_space,
         }
 
         if (va_block) {
-            status = service_notifications_in_block(gpu_va_space,
-                                                    mm,
-                                                    access_counters,
-                                                    va_block,
-                                                    index,
-                                                    out_index);
+            status = service_notifications_in_block(gpu_va_space, mm, access_counters, va_block, NULL, index, out_index);
         }
         else {
             status = notify_tools_and_process_flags(va_space,
@@ -1573,42 +1674,55 @@ static NV_STATUS service_notifications_batch(uvm_gpu_va_space_t *gpu_va_space,
             *out_index = index + 1;
         }
     }
+    else if (!gpu_va_space->va_space->pageable.migrations_enabled) {
+        status = notify_tools_and_process_flags(va_space,
+                                                gpu_va_space->gpu,
+                                                access_counters,
+                                                0,
+                                                &batch_context->notifications[index],
+                                                1,
+                                                0,
+                                                NULL);
+
+        *out_index = index + 1;
+    }
     else if (uvm_ats_can_service_faults(gpu_va_space, mm)) {
         status = service_notification_ats(gpu_va_space, mm, access_counters, index, out_index);
     }
     else {
         NvU32 flags;
         uvm_va_block_t *va_block = NULL;
+        struct vm_area_struct *vma = NULL;
 
-        status = uvm_hmm_va_block_find(va_space, address, &va_block);
+        // HMM and CDMM pageable memory are serviced through HMM VA blocks.
+        status = uvm_hmm_va_block_find_create(va_space, address, &vma, &va_block);
 
-        // TODO: Bug 4309292: [UVM][HMM] Re-enable access counter HMM block
-        //                    migrations for virtual notifications
-        //
-        // - If the va_block is HMM, don't clear the notification since HMM
-        // migrations are currently disabled.
-        //
-        // - If the va_block isn't HMM, the notification belongs to a recently
-        // freed va_range. Clear the notification entry to continue receiving
-        // notifications when a new va_range is allocated in this region.
-        flags = va_block ? 0 : UVM_ACCESS_COUNTER_ACTION_BATCH_CLEAR;
+        if (va_block) {
+            UVM_ASSERT(uvm_va_block_is_hmm(va_block));
 
-        UVM_ASSERT((status == NV_ERR_OBJECT_NOT_FOUND) ||
-                   (status == NV_ERR_INVALID_ADDRESS)  ||
-                   uvm_va_block_is_hmm(va_block));
+            status = service_notifications_in_block(gpu_va_space, mm, access_counters, va_block, vma, index, out_index);
+        }
+        else {
+            // If no va_block was found, the notifications was for a recently
+            // freed memory region. Clear the notification entry to continue
+            // receiving notifications when a new region is allocated.
+            UVM_ASSERT(status == NV_ERR_INVALID_ADDRESS);
 
-        // Clobber status to continue processing the rest of the notifications
-        // in the batch.
-        status = notify_tools_and_process_flags(va_space,
-                                                gpu_va_space->gpu,
-                                                access_counters,
-                                                0,
-                                                batch_context->notifications,
-                                                1,
-                                                flags,
-                                                NULL);
+            flags = UVM_ACCESS_COUNTER_ACTION_BATCH_CLEAR;
 
-        *out_index = index + 1;
+            // Clobber status to continue processing the rest of the
+            // notifications in the batch.
+            status = notify_tools_and_process_flags(va_space,
+                                                    gpu_va_space->gpu,
+                                                    access_counters,
+                                                    0,
+                                                    &batch_context->notifications[index],
+                                                    1,
+                                                    flags,
+                                                    NULL);
+
+            *out_index = index + 1;
+        }
     }
 
     return status;
@@ -1811,8 +1925,9 @@ static NV_STATUS access_counters_config_from_test_params(const UVM_TEST_RECONFIG
     if (config_granularity_to_bytes(params->granularity, &tracking_size) != NV_OK)
         return NV_ERR_INVALID_ARGUMENT;
 
-    // Since values for granularity are shared between tests and nv_uvm_types.h,
-    // the value will be checked in the call to nvUvmInterfaceEnableAccessCntr
+    // Since values for granularity are shared between tests and
+    // nv_uvm_user_types.h, the value will be checked in the call to
+    // nvUvmInterfaceEnableAccessCntr
     config->granularity = params->granularity;
     config->threshold = params->threshold;
 
@@ -2038,7 +2153,7 @@ NV_STATUS uvm_test_reconfigure_access_counters(UVM_TEST_RECONFIGURE_ACCESS_COUNT
         goto exit_release_gpu;
     }
 
-    uvm_mutex_lock(&gpu->parent->access_counters_enablement_lock);
+    uvm_mutex_lock(&gpu->parent->access_counters.enablement_lock);
 
     for (notif_buf_index = 0; notif_buf_index < gpu->parent->rm_info.accessCntrBufferCount; notif_buf_index++) {
         uvm_access_counter_buffer_t *access_counters = parent_gpu_access_counter_buffer_get(gpu->parent,
@@ -2056,7 +2171,7 @@ NV_STATUS uvm_test_reconfigure_access_counters(UVM_TEST_RECONFIGURE_ACCESS_COUNT
     uvm_parent_processor_mask_set_atomic(&va_space->access_counters_enabled_processors, gpu->parent->id);
 
 exit_ac_lock:
-    uvm_mutex_unlock(&gpu->parent->access_counters_enablement_lock);
+    uvm_mutex_unlock(&gpu->parent->access_counters.enablement_lock);
 
 exit_release_gpu:
     uvm_gpu_release(gpu);
@@ -2085,15 +2200,15 @@ NV_STATUS uvm_test_reset_access_counters(UVM_TEST_RESET_ACCESS_COUNTERS_PARAMS *
         goto exit_release_gpu;
     }
 
-    uvm_mutex_lock(&gpu->parent->access_counters_enablement_lock);
+    uvm_mutex_lock(&gpu->parent->access_counters.enablement_lock);
 
     // Access counters not enabled. Nothing to reset
     if (!uvm_parent_processor_mask_test(&va_space->access_counters_enabled_processors, gpu->parent->id)) {
-        uvm_mutex_unlock(&gpu->parent->access_counters_enablement_lock);
+        uvm_mutex_unlock(&gpu->parent->access_counters.enablement_lock);
         goto exit_release_gpu;
     }
 
-    uvm_mutex_unlock(&gpu->parent->access_counters_enablement_lock);
+    uvm_mutex_unlock(&gpu->parent->access_counters.enablement_lock);
 
     // Clear operations affect all notification buffers, we use the
     // notif_buf_index = 0;
@@ -2131,6 +2246,76 @@ NV_STATUS uvm_test_reset_access_counters(UVM_TEST_RESET_ACCESS_COUNTERS_PARAMS *
 
 exit_isr_unlock:
     uvm_access_counters_isr_unlock(access_counters);
+
+exit_release_gpu:
+    uvm_gpu_release(gpu);
+
+    return status;
+}
+
+static bool access_counters_any_pending(uvm_parent_gpu_t *parent_gpu)
+{
+    NvU32 notif_buf_index;
+    uvm_access_counter_buffer_t *access_counters;
+    bool pending = false;
+
+    for (notif_buf_index = 0; notif_buf_index < parent_gpu->rm_info.accessCntrBufferCount; notif_buf_index++) {
+        access_counters = parent_gpu_access_counter_buffer_get(parent_gpu, notif_buf_index);
+
+        uvm_access_counters_isr_lock(access_counters);
+
+        if (parent_gpu->isr.access_counters[notif_buf_index].handling_ref_count > 0 &&
+            uvm_parent_gpu_access_counters_pending(parent_gpu, notif_buf_index)) {
+            pending = true;
+        }
+
+        uvm_access_counters_isr_unlock(access_counters);
+
+        if (pending)
+            break;
+    }
+
+    return pending;
+}
+
+NV_STATUS uvm_test_drain_access_counters(UVM_TEST_DRAIN_ACCESS_COUNTERS_PARAMS *params, struct file *filp)
+{
+    NV_STATUS status = NV_OK;
+    uvm_gpu_t *gpu = NULL;
+    uvm_parent_gpu_t *parent_gpu = NULL;
+    uvm_va_space_t *va_space = uvm_va_space_get(filp);
+    uvm_spin_loop_t spin;
+    bool pending = true;
+
+    gpu = uvm_va_space_retain_gpu_by_uuid(va_space, &params->gpu_uuid);
+    if (!gpu)
+        return NV_ERR_INVALID_DEVICE;
+
+    parent_gpu = gpu->parent;
+
+    if (!parent_gpu->access_counters_supported) {
+        status = NV_ERR_NOT_SUPPORTED;
+        goto exit_release_gpu;
+    }
+
+    uvm_spin_loop_init(&spin);
+
+    do {
+        pending = access_counters_any_pending(parent_gpu);
+
+        if (!pending)
+            break;
+
+        if (fatal_signal_pending(current)) {
+            status = NV_ERR_SIGNAL_PENDING;
+            break;
+        }
+
+        UVM_SPIN_LOOP(&spin);
+    } while (uvm_spin_loop_elapsed(&spin) < params->timeout_ns);
+
+    if (pending && status == NV_OK)
+        status = NV_ERR_TIMEOUT;
 
 exit_release_gpu:
     uvm_gpu_release(gpu);
@@ -2217,16 +2402,117 @@ NV_STATUS uvm_test_query_access_counters(UVM_TEST_QUERY_ACCESS_COUNTERS_PARAMS *
         goto exit_release_gpu;
     }
 
-    buffer_size = gpu->parent->access_counter_buffer[0].rm_info.bufferSize;
+    buffer_size = gpu->parent->access_counters.buffer[0].rm_info.bufferSize;
 
     for (index = 1; index < gpu->parent->rm_info.accessCntrBufferCount; index++)
-        UVM_ASSERT(gpu->parent->access_counter_buffer[index].rm_info.bufferSize == buffer_size);
+        UVM_ASSERT(gpu->parent->access_counters.buffer[index].rm_info.bufferSize == buffer_size);
 
     params->num_notification_buffers = gpu->parent->rm_info.accessCntrBufferCount;
     params->num_notification_entries = buffer_size / gpu->parent->access_counter_buffer_hal->entry_size(gpu->parent);
 
+    // All notification buffers of a GPU are enabled together and are expected
+    // to use the same threshold. Report the threshold of buffer 0 and check
+    // that the other enabled buffers match it.
+    params->threshold = 0;
+    uvm_mutex_lock(&gpu->parent->access_counters.enablement_lock);
+    for (index = 0; index < gpu->parent->rm_info.accessCntrBufferCount; index++) {
+        uvm_access_counter_buffer_t *buffer;
+
+        buffer = parent_gpu_access_counter_buffer_get(gpu->parent, index);
+
+        uvm_access_counters_isr_lock(buffer);
+        if (gpu->parent->isr.access_counters[index].handling_ref_count != 0) {
+            if (index == 0)
+                params->threshold = buffer->current_config.threshold;
+            else if (params->threshold != buffer->current_config.threshold)
+                status = NV_ERR_INVALID_STATE;
+        }
+        uvm_access_counters_isr_unlock(buffer);
+    }
+    uvm_mutex_unlock(&gpu->parent->access_counters.enablement_lock);
+
 exit_release_gpu:
     uvm_gpu_release(gpu);
 
+    return status;
+}
+
+NvU32 uvm_gpu_access_counters_get_default_threshold(void)
+{
+    return g_default_config.threshold;
+}
+
+NV_STATUS uvm_gpu_access_counters_reconfigure_threshold_gpu(uvm_gpu_t *gpu, NvU32 new_threshold)
+{
+    uvm_parent_gpu_t *parent_gpu;
+    NvU32 index;
+    NV_STATUS status = NV_ERR_INVALID_STATE;
+
+    if (!gpu)
+        return NV_ERR_INVALID_DEVICE;
+    if (new_threshold < UVM_PERF_ACCESS_COUNTER_THRESHOLD_MIN ||
+        new_threshold > UVM_PERF_ACCESS_COUNTER_THRESHOLD_MAX)
+        return NV_ERR_INVALID_ARGUMENT;
+
+    parent_gpu = gpu->parent;
+    if (!parent_gpu->access_counters_supported || !parent_gpu->access_counters.buffer ||
+        parent_gpu->smc.enabled)
+        return NV_ERR_NOT_SUPPORTED;
+
+    uvm_mutex_lock(&parent_gpu->access_counters.enablement_lock);
+
+    // A multi-die GPU may expose multiple access-counter buffers.
+    for (index = 0; index < parent_gpu->rm_info.accessCntrBufferCount; ++index) {
+        uvm_access_counter_buffer_t *buffer;
+
+        buffer = parent_gpu_access_counter_buffer_get(parent_gpu, index);
+
+        uvm_access_counters_isr_lock(buffer);
+        // Skip inactive notification buffers.
+        if (parent_gpu->isr.access_counters[index].handling_ref_count == 0) {
+            uvm_access_counters_isr_unlock(buffer);
+            continue;
+        }
+
+        // Leave the configuration alone while an access-counter test owns it.
+        if (buffer->test.reconfiguration_owner) {
+            uvm_access_counters_isr_unlock(buffer);
+            status = NV_ERR_IN_USE;
+            break;
+        }
+
+        status = NV_OK;
+        if (buffer->current_config.threshold != new_threshold) {
+            UvmGpuAccessCntrConfig config = {};
+
+            // Reconfigure without disabling. Repeated enable calls are safe.
+            // UVM ownership, counts, and queued notifications are preserved.
+            config.granularity = buffer->current_config.rm.granularity;
+            config.threshold = new_threshold;
+            status = uvm_rm_locked_call(nvUvmInterfaceEnableAccessCntr(parent_gpu->rm_device,
+                                                                      &buffer->rm_info,
+                                                                      &config));
+            if (status == NV_OK) {
+                buffer->current_config.threshold = new_threshold;
+            }
+            else {
+                // Keep servicing notifications after a failed update. Mark
+                // the current threshold as unknown (0) so the next update
+                // retries.
+                buffer->current_config.threshold = 0;
+                UVM_ERR_PRINT_ALWAYS_RL("Failed to update access-counter threshold: %s, GPU %s, "
+                                        "buffer %u, threshold %u\n",
+                                        nvstatusToString(status),
+                                        uvm_gpu_name(gpu),
+                                        index,
+                                        new_threshold);
+            }
+        }
+        uvm_access_counters_isr_unlock(buffer);
+        if (status != NV_OK)
+            break;
+    }
+
+    uvm_mutex_unlock(&parent_gpu->access_counters.enablement_lock);
     return status;
 }

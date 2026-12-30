@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2016-2022, NVIDIA CORPORATION. All rights reserved.
+ * Copyright (c) 2016-2026, NVIDIA CORPORATION. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -25,9 +25,13 @@
 
 #include "nvidia-drm-conftest.h"
 
-#if defined(NV_DRM_ATOMIC_MODESET_AVAILABLE)
+#if defined(NV_DRM_AVAILABLE)
 
 #include "nvidia-drm-helper.h"
+
+#if defined(NV_DRM_HAS_COLOROP)
+#include "nvidia-drm-color-pipeline.h"
+#endif
 
 #if defined(NV_DRM_DRMP_H_PRESENT)
 #include <drm/drmP.h>
@@ -37,16 +41,25 @@
 
 #include "nvtypes.h"
 #include "nvkms-kapi.h"
-
-enum nv_drm_transfer_function {
-    NV_DRM_TRANSFER_FUNCTION_DEFAULT,
-    NV_DRM_TRANSFER_FUNCTION_LINEAR,
-    NV_DRM_TRANSFER_FUNCTION_PQ,
-    NV_DRM_TRANSFER_FUNCTION_MAX,
-};
+#include "nv_drm_common_ioctl.h"
 
 struct nv_drm_crtc {
     NvU32 head;
+
+#if defined(NV_DRM_CRTC_FUNCS_HAS_GET_VBLANK_TIMESTAMP)
+    /* Last vblank timestamp stored when callback occurs (nanoseconds) */
+    NvU64 last_vblank_time;
+#endif
+
+    /* True if a real vblank interrupt has fired since vblank was enabled.
+     *
+     * It is protected by dev->vblank_time_lock that is DRM core's designated
+     * spinlock for protecting vblank timestamps. The flag's validity is
+     * dependent on the timestamp data itself, protecting both with the same
+     * lock prevents race where the flag might indicate "valid" while the
+     * timestamp is stale.
+     */
+    bool vblank_intr_fired;
 
     /**
      * @flip_list:
@@ -55,6 +68,8 @@ struct nv_drm_crtc {
      * Protected by @flip_list_lock.
      */
     struct list_head flip_list;
+
+    struct mutex vblank_q_lock;
 
     /**
      * @flip_list_lock:
@@ -69,6 +84,11 @@ struct nv_drm_crtc {
      * The filep using this crtc with DRM_IOCTL_NVIDIA_GRANT_PERMISSIONS.
      */
     struct drm_file *modeset_permission_filep;
+
+    struct NvKmsKapiVblankIntrCallback *vblankIntrCallback;
+
+    nv_drm_work disable_vblank_work;
+    nv_drm_work enable_vblank_work;
 
     struct NvKmsLUTCaps olut_caps;
 
@@ -157,6 +177,9 @@ struct nv_drm_crtc_state {
     uint64_t regamma_divisor;
     struct nv_drm_lut_surface *regamma_drm_lut_surface;
     NvBool regamma_changed;
+
+    NvBool postcomp_color_passthrough;
+    NvBool postcomp_color_passthrough_changed;
 };
 
 static inline struct nv_drm_crtc_state *to_nv_crtc_state(struct drm_crtc_state *state)
@@ -191,15 +214,13 @@ struct nv_drm_plane {
      */
     uint32_t layer_idx;
 
-    /**
-     * @supportsColorProperties
-     *
-     * If true, supports the COLOR_ENCODING and COLOR_RANGE properties.
-     */
-    bool supportsColorProperties;
-
     struct NvKmsLUTCaps ilut_caps;
     struct NvKmsLUTCaps tmo_caps;
+
+#if defined(NV_DRM_HAS_COLOROP)
+    struct nv_drm_color_pipeline *color_pipelines[NV_DRM_PLANE_MAX_COLOR_PIPELINES];
+    int num_color_pipelines;
+#endif
 };
 
 static inline struct nv_drm_plane *to_nv_plane(struct drm_plane *plane)
@@ -228,6 +249,8 @@ struct nv_drm_nvkms_surface_params {
 struct nv_drm_lut_surface {
     struct nv_drm_nvkms_surface base;
     struct {
+        NvU32 vssSegmentEntries;
+
         NvU32 vssSegments;
         enum NvKmsLUTVssType vssType;
 
@@ -235,7 +258,14 @@ struct nv_drm_lut_surface {
         enum NvKmsLUTFormat entryFormat;
 
     } properties;
+
+    struct nv_drm_device *nv_dev;
+    struct list_head pool_entry;
 };
+
+void nv_free_drm_lut_surface_pool(struct nv_drm_device *nv_dev);
+
+#define NV_DRM_TMO_SAT_CORR_ENABLE_DEFAULT false
 
 struct nv_drm_plane_state {
     struct drm_plane_state base;
@@ -244,10 +274,12 @@ struct nv_drm_plane_state {
 #if defined(NV_DRM_HAS_HDR_OUTPUT_METADATA)
     struct drm_property_blob *hdr_output_metadata;
 #endif
+    struct drm_property_blob *fmt_ctm;
     struct drm_property_blob *lms_ctm;
     struct drm_property_blob *lms_to_itp_ctm;
     struct drm_property_blob *itp_to_lms_ctm;
     struct drm_property_blob *blend_ctm;
+    NvBool ctms_default_to_identity;
 
     enum nv_drm_transfer_function degamma_tf;
     struct drm_property_blob *degamma_lut;
@@ -257,7 +289,11 @@ struct nv_drm_plane_state {
 
     struct drm_property_blob *tmo_lut;
     struct nv_drm_lut_surface *tmo_drm_lut_surface;
+    NvBool tmo_sat_corr_enable;
     NvBool tmo_changed;
+
+    NvBool precomp_color_passthrough;
+    NvBool precomp_color_passthrough_changed;
 };
 
 static inline struct nv_drm_plane_state *to_nv_drm_plane_state(struct drm_plane_state *state)
@@ -349,6 +385,6 @@ int nv_drm_get_crtc_crc32_ioctl(struct drm_device *dev,
 int nv_drm_get_crtc_crc32_v2_ioctl(struct drm_device *dev,
                                    void *data, struct drm_file *filep);
 
-#endif /* NV_DRM_ATOMIC_MODESET_AVAILABLE */
+#endif /* NV_DRM_AVAILABLE */
 
 #endif /* __NVIDIA_DRM_CRTC_H__ */

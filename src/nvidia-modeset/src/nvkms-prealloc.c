@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2020 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2020-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -32,12 +32,13 @@
 #include "nvkms-api.h"
 
 #include <nvmisc.h>
+#include <ctrl/ctrlc372/ctrlc372chnc.h>
 
 static size_t GetSizeForType(NVDevEvoPtr pDevEvo, enum NVPreallocType type)
 {
     switch (type) {
     case PREALLOC_TYPE_IMP_PARAMS:
-        return pDevEvo->hal->caps.impStructSize;
+        return sizeof(NVC372_CTRL_IS_MODE_POSSIBLE_PARAMS);
     case PREALLOC_TYPE_SHUT_DOWN_HEADS_SET_MODE: /* fall through */
     case PREALLOC_TYPE_RESTORE_CONSOLE_SET_MODE:
         return sizeof(struct NvKmsSetModeParams);
@@ -57,6 +58,8 @@ static size_t GetSizeForType(NVDevEvoPtr pDevEvo, enum NVPreallocType type)
         return sizeof(NVDscInfoEvoRec);
     case PREALLOC_TYPE_HS_PATCHED_MODESET_REQUEST:
         return sizeof(struct NvKmsSetModeRequest);
+    case PREALLOC_TYPE_HS_DOWNGRADE_ONE_HEAD_MODESET_REQUEST:
+        return sizeof(struct NvKmsSetModeOneHeadRequest);
     case PREALLOC_TYPE_MODE_SET_REPLY_TMP_USAGE_BOUNDS:
         return sizeof(struct NvKmsUsageBounds);
     case PREALLOC_TYPE_VALIDATE_MODE_IMP_OUT_HW_MODE_TIMINGS:

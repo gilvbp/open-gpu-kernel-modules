@@ -40,7 +40,7 @@
 #include <class/cl0040.h> /* NV01_MEMORY_LOCAL_USER */
 #include <class/cl003e.h> /* NV01_MEMORY_SYSTEM */
 #include <class/cla06fsubch.h>
-#include <class/clb06f.h> /* MAXWELL_CHANNEL_GPFIFO_A */
+#include <class/clc46f.h> /* TURING_CHANNEL_GPFIFO */
 
 static NvBool AllocNotifiers(NVHsDeviceEvoRec *pHsDevice);
 static void FreeNotifiers(NVHsDeviceEvoRec *pHsDevice);
@@ -476,13 +476,9 @@ static NvU32 HsGetSemaphoreIndex(
     const NVFlipNIsoSurfaceEvoHwState *pSemaSurface)
 {
     const NvU32 offsetInBytes = pSemaSurface->offsetInWords * 4;
-    const enum NvKmsNIsoFormat format = pSemaSurface->format;
-    const NvU32 sizeOfSemaphore = nvKmsSizeOfSemaphore(format);
+    const NvU32 sizeOfSemaphore = nvKmsSizeOfSemaphore();
 
-    /*
-     * The semaphore size must be greater than zero.  Flip validation should
-     * prevent us from getting here with an invalid NvKmsNIsoFormat.
-     */
+    /* The semaphore size must be greater than zero. */
     nvAssert(sizeOfSemaphore > 0);
 
     /* The semaphore offset should be a multiple of the semaphore size. */
@@ -495,26 +491,23 @@ static NvU32 HsGetSemaphoreIndex(
  * Read the payload of the semaphore described in the pSemaSurface.
  */
 static NvU32 HsFlipQueueReadSemaphore(
-    const NVHsChannelEvoRec *pHsChannel,
     const NVFlipNIsoSurfaceEvoHwState *pSemaSurface)
 {
-    const enum NvKmsNIsoFormat format = pSemaSurface->format;
     const NvU32 semaphoreIndex = HsGetSemaphoreIndex(pSemaSurface);
-    const NvU32 sd = pHsChannel->pDispEvo->displayOwner;
     const void *ptr;
     struct nvKmsParsedSemaphore parsedSemaphore = { };
 
     /* We should only get here if we have a valid semaphore surface. */
     nvAssert(pSemaSurface->pSurfaceEvo != NULL);
 
-    ptr = pSemaSurface->pSurfaceEvo->cpuAddress[sd];
+    ptr = pSemaSurface->pSurfaceEvo->cpuAddress[0];
 
     if (ptr == NULL) {
         nvAssert(!"Semaphore surface without CPU mapping!");
         return 0;
     }
 
-    nvKmsParseSemaphore(format, semaphoreIndex, ptr, &parsedSemaphore);
+    nvKmsParseSemaphore(semaphoreIndex, ptr, &parsedSemaphore);
 
     return parsedSemaphore.payload;
 }
@@ -539,7 +532,7 @@ static NvBool HsFlipQueueEntryIsReady(
      */
     if (pSemaSurface->pSurfaceEvo != NULL) {
         const NvU32 semaphoreValue =
-            HsFlipQueueReadSemaphore(pHsChannel, pSemaSurface);
+            HsFlipQueueReadSemaphore(pSemaSurface);
 
         if (pHsChannel->swapGroupFlipping) {
             // With swap group flipping, the client semaphore should be
@@ -610,7 +603,6 @@ static void HsReleaseFlipQueueEntry(
 
         nvHs3dReleaseSemaphore(pHsChannel,
                                pFlipState->syncObject.u.semaphores.releaseSurface.pSurfaceEvo,
-                               pFlipState->syncObject.u.semaphores.releaseSurface.format,
                                pFlipState->syncObject.u.semaphores.releaseSurface.offsetInWords,
                                pFlipState->syncObject.u.semaphores.releaseValue,
                                TRUE /* allPreceedingReads */);
@@ -1032,22 +1024,6 @@ static NvBool RegisterNotifiersWithNvKms(NVHsDeviceEvoRec *pHsDevice)
     return (pHsDevice->notifiers.pSurfaceEvo != NULL);
 }
 
-static void AssignNIsoFormat(NVHsDeviceEvoRec *pHsDevice)
-{
-    const NVDevEvoRec *pDevEvo = pHsDevice->pDevEvo;
-
-    if (pDevEvo->caps.validNIsoFormatMask &
-        NVBIT(NVKMS_NISO_FORMAT_FOUR_WORD_NVDISPLAY)) {
-        /* If available, use the "nvdisplay" format. */
-        pHsDevice->notifiers.nIsoFormat = NVKMS_NISO_FORMAT_FOUR_WORD_NVDISPLAY;
-    } else {
-        /* Otherwise, use the "legacy" format. */
-        nvAssert((pDevEvo->caps.validNIsoFormatMask &
-                  NVBIT(NVKMS_NISO_FORMAT_LEGACY)) != 0);
-        pHsDevice->notifiers.nIsoFormat = NVKMS_NISO_FORMAT_LEGACY;
-    }
-}
-
 static NvBool AllocNotifiers(NVHsDeviceEvoRec *pHsDevice)
 {
     NvU32 ret;
@@ -1079,7 +1055,7 @@ static NvBool AllocNotifiers(NVHsDeviceEvoRec *pHsDevice)
         goto fail;
     }
 
-    AssignNIsoFormat(pHsDevice);
+    pHsDevice->notifiers.nIsoFormat = NVKMS_NISO_FORMAT_FOUR_WORD_NVDISPLAY;
 
     return TRUE;
 
@@ -1146,15 +1122,11 @@ static void HsInitNotifiers(
     NvU8 slot, buffer;
 
     for (slot = 0; slot < NVKMS_HEAD_SURFACE_MAX_NOTIFIERS_PER_HEAD; slot++) {
-        nvKmsResetNotifier(pHsNotifiers->nIsoFormat,
-                           FALSE /* overlay */,
-                           slot,
-                           pHsNotifiersOneSd->notifier[apiHead]);
+        nvKmsResetNotifier(slot, pHsNotifiersOneSd->notifier[apiHead]);
     }
 
     for (buffer = 0; buffer < NVKMS_HEAD_SURFACE_MAX_BUFFERS; buffer++) {
-        nvKmsResetSemaphore(pHsNotifiers->nIsoFormat,
-                            buffer, pHsNotifiersOneSd->semaphore[apiHead],
+        nvKmsResetSemaphore(buffer, pHsNotifiersOneSd->semaphore[apiHead],
                             NVKMS_HEAD_SURFACE_FRAME_SEMAPHORE_RENDERABLE);
     }
 }
@@ -1186,8 +1158,7 @@ static NvU16 PrepareNextNotifier(
     NvU32 sd,
     NvU32 apiHead)
 {
-    const NvU32 notifierSize =
-        nvKmsSizeOfNotifier(pHsNotifiers->nIsoFormat, FALSE /* overlay */);
+    const NvU32 notifierSize = nvKmsSizeOfNotifier();
 
     const NvU8 nextSlot = pHsNotifiers->sd[sd].apiHead[apiHead].nextSlot;
 
@@ -1201,8 +1172,7 @@ static NvU16 PrepareNextNotifier(
 
     nvAssert(notifierSize <= NVKMS_HEAD_SURFACE_MAX_NOTIFIER_SIZE);
 
-    nvKmsResetNotifier(pHsNotifiers->nIsoFormat, FALSE /* overlay */,
-                       nextSlot, pHsNotifiersOneSd->notifier[apiHead]);
+    nvKmsResetNotifier(nextSlot, pHsNotifiersOneSd->notifier[apiHead]);
 
     pHsNotifiers->sd[sd].apiHead[apiHead].nextSlot =
         (nextSlot + 1) % NVKMS_HEAD_SURFACE_MAX_NOTIFIERS_PER_HEAD;
@@ -1245,7 +1215,6 @@ static void HsFlipHelper(
 
     nvkms_memset(pFlipHead, 0, sizeof(*pFlipHead));
 
-    pFlipHead->sd = sd;
     pFlipHead->head = apiHead;
     pParamsOneHead = &pFlipHead->flip;
 
@@ -1648,10 +1617,10 @@ static void HsFlushL2(
 
     NvPushChannelPtr p = &pHsChannel->nvPush.channel;
     /* Host WFI */
-    nvPushImmedVal(p, NVA06F_SUBCHANNEL_2D, NVB06F_WFI, 0);
+    nvPushImmedVal(p, NVA06F_SUBCHANNEL_2D, NVC46F_WFI, 0);
     /* Flush L2 to backing store */
-    nvPushMethod(p, NVA06F_SUBCHANNEL_2D, NVB06F_MEM_OP_D, 1);
-    nvPushSetMethodData(p, DRF_DEF(B06F, _MEM_OP_D, _OPERATION, _L2_FLUSH_DIRTY));
+    nvPushMethod(p, NVA06F_SUBCHANNEL_2D, NVC46F_MEM_OP_D, 1);
+    nvPushSetMethodData(p, DRF_DEF(C46F, _MEM_OP_D, _OPERATION, _L2_FLUSH_DIRTY));
 }
 
 /*!
@@ -1766,7 +1735,6 @@ void nvHsNextFrame(
         nvHs3dReleaseSemaphore(
             pHsChannel,
             pHsDevice->notifiers.pSurfaceEvo,
-            pHsDevice->notifiers.nIsoFormat,
             HsGetFrameSemaphoreOffsetInWords(pHsChannel),
             NVKMS_HEAD_SURFACE_FRAME_SEMAPHORE_DISPLAYABLE,
             FALSE /* allPreceedingReads */);
@@ -1866,7 +1834,7 @@ static void HsProcFsRecordScanline(
     const NVDispEvoRec *pDispEvo,
     const NvU32 apiHead)
 {
-#if NVKMS_PROCFS_ENABLE
+#if NVKMS_HEADSURFACE_STATS
     NVHsChannelEvoRec *pHsChannel = pDispEvo->pHsChannel[apiHead];
     NvU16 scanLine = 0;
     NvBool inBlankingPeriod = FALSE;
@@ -1890,13 +1858,13 @@ static void HsProcFsRecordScanline(
                 scanLine, pHsChannel->statistics.scanLine.vVisible);
         }
     }
-#endif /* NVKMS_PROCFS_ENABLE */
+#endif /* NVKMS_HEADSURFACE_STATS */
 }
 
 static void HsProcFsRecordPreviousFrameNotDone(
     NVHsChannelEvoPtr pHsChannel)
 {
-#if NVKMS_PROCFS_ENABLE
+#if NVKMS_HEADSURFACE_STATS
     pHsChannel->statistics.nPreviousFrameNotDone++;
 #endif
 }
@@ -1905,19 +1873,19 @@ static void HsProcFsRecordFullscreenSgFrames(
     NVHsChannelEvoPtr pHsChannel,
     NvBool isFullscreen)
 {
-#if NVKMS_PROCFS_ENABLE
+#if NVKMS_HEADSURFACE_STATS
     if (isFullscreen) {
         pHsChannel->statistics.nFullscreenSgFrames++;
     } else {
         pHsChannel->statistics.nNonFullscreenSgFrames++;
     }
-#endif /* NVKMS_PROCFS_ENABLE */
+#endif /* NVKMS_HEADSURFACE_STATS */
 }
 
 static void HsProcFsRecordOmittedNonSgHsUpdate(
     NVHsChannelEvoPtr pHsChannel)
 {
-#if NVKMS_PROCFS_ENABLE
+#if NVKMS_HEADSURFACE_STATS
     pHsChannel->statistics.nOmittedNonSgHsUpdates++;
 #endif
 }
@@ -1946,8 +1914,7 @@ static NvBool IsPreviousFlipDone(NVHsChannelEvoPtr pHsChannel)
         A_minus_b_with_wrap_U8(nextSlot, 1,
                                NVKMS_HEAD_SURFACE_MAX_NOTIFIERS_PER_HEAD);
 
-    nvKmsParseNotifier(pHsNotifiers->nIsoFormat, FALSE /* overlay */,
-                       prevSlot, pHsNotifiersOneSd->notifier[apiHead], &parsed);
+    nvKmsParseNotifier(prevSlot, pHsNotifiersOneSd->notifier[apiHead], &parsed);
 
     return parsed.status == NVKMS_NOTIFIER_STATUS_BEGUN;
 }
@@ -2032,22 +1999,13 @@ static void HsUpdateClientNotifier(NVHsChannelEvoPtr pHsChannel)
         A_minus_b_with_wrap_U8(nextSlot, 1,
                                NVKMS_HEAD_SURFACE_MAX_NOTIFIERS_PER_HEAD);
 
-    nvKmsParseNotifier(pHsNotifiers->nIsoFormat, FALSE /* overlay */,
-                       prevSlot, pHsNotifiersOneSd->notifier[apiHead], &parsed);
+    nvKmsParseNotifier(prevSlot, pHsNotifiersOneSd->notifier[apiHead], &parsed);
 
     nvAssert(parsed.status == NVKMS_NOTIFIER_STATUS_BEGUN);
-
-    /*
-     * XXX NVKMS HEADSURFACE TODO: Get valid timestamp through other means to
-     * support this on platforms with legacy HW semaphores without valid
-     * HW notifier timestamps in the main channel.
-     */
     nvAssert(parsed.timeStampValid);
 
-    nvKmsSetNotifier(pClientNotifier->format,
-                     FALSE /* overlay */,
-                     pClientNotifier->offsetInWords / 4,
-                     pClientNotifier->pSurfaceEvo->cpuAddress[sd],
+    nvKmsSetNotifier(pClientNotifier->offsetInWords / 4,
+                     pClientNotifier->pSurfaceEvo->cpuAddress[0],
                      parsed.timeStamp);
 }
 
@@ -2416,7 +2374,7 @@ void nvHsRemoveVBlankCallback(NVHsChannelEvoPtr pHsChannel)
 void nvHsAllocStatistics(
     NVHsChannelEvoRec *pHsChannel)
 {
-#if NVKMS_PROCFS_ENABLE
+#if NVKMS_HEADSURFACE_STATS
     const NVDispEvoRec *pDispEvo = pHsChannel->pDispEvo;
     const NvU32 apiHead = pHsChannel->apiHead;
     const NVHwModeTimingsEvo *pTimings =
@@ -2430,19 +2388,19 @@ void nvHsAllocStatistics(
     n = pHsChannel->statistics.scanLine.vVisible + 1;
 
     pHsChannel->statistics.scanLine.pHistogram = nvCalloc(1, sizeof(NvU64) * n);
-#endif /* NVKMS_PROCFS_ENABLE */
+#endif /* NVKMS_HEADSURFACE_STATS */
 }
 
 void nvHsFreeStatistics(
     NVHsChannelEvoRec *pHsChannel)
 {
-#if NVKMS_PROCFS_ENABLE
+#if NVKMS_HEADSURFACE_STATS
     nvFree(pHsChannel->statistics.scanLine.pHistogram);
     nvkms_memset(&pHsChannel->statistics, 0, sizeof(pHsChannel->statistics));
-#endif /* NVKMS_PROCFS_ENABLE */
+#endif /* NVKMS_HEADSURFACE_STATS */
 }
 
-#if NVKMS_PROCFS_ENABLE
+#if NVKMS_HEADSURFACE_STATS
 
 static const struct {
     const char *before;
@@ -2972,4 +2930,4 @@ void nvHsProcFs(
 
     HsProcFsScanLine(pInfoString, pHsChannel);
 }
-#endif /* NVKMS_PROCFS_ENABLE */
+#endif /* NVKMS_HEADSURFACE_STATS */

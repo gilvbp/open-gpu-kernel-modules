@@ -16,7 +16,7 @@ extern "C" {
 #endif
 
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -47,56 +47,38 @@ extern "C" {
 #include "core/prelude.h"
 #include "poolalloc.h"
 
-
+#include "gpu/mem_mgr/rm_page_size.h"
+#include "os/nv_memory_iterator.h"
 
 struct OBJVASPACE;
 
-#ifndef __NVOC_CLASS_OBJVASPACE_TYPEDEF__
-#define __NVOC_CLASS_OBJVASPACE_TYPEDEF__
-typedef struct OBJVASPACE OBJVASPACE;
-#endif /* __NVOC_CLASS_OBJVASPACE_TYPEDEF__ */
-
 #ifndef __nvoc_class_id_OBJVASPACE
-#define __nvoc_class_id_OBJVASPACE 0x6c347f
+#define __nvoc_class_id_OBJVASPACE 0x6c347fu
+typedef struct OBJVASPACE OBJVASPACE;
 #endif /* __nvoc_class_id_OBJVASPACE */
-
 
 
 struct OBJGPU;
 
-#ifndef __NVOC_CLASS_OBJGPU_TYPEDEF__
-#define __NVOC_CLASS_OBJGPU_TYPEDEF__
-typedef struct OBJGPU OBJGPU;
-#endif /* __NVOC_CLASS_OBJGPU_TYPEDEF__ */
-
 #ifndef __nvoc_class_id_OBJGPU
-#define __nvoc_class_id_OBJGPU 0x7ef3cb
+#define __nvoc_class_id_OBJGPU 0x7ef3cbu
+typedef struct OBJGPU OBJGPU;
 #endif /* __nvoc_class_id_OBJGPU */
-
 
 
 struct Heap;
 
-#ifndef __NVOC_CLASS_Heap_TYPEDEF__
-#define __NVOC_CLASS_Heap_TYPEDEF__
-typedef struct Heap Heap;
-#endif /* __NVOC_CLASS_Heap_TYPEDEF__ */
-
 #ifndef __nvoc_class_id_Heap
-#define __nvoc_class_id_Heap 0x556e9a
+#define __nvoc_class_id_Heap 0x556e9au
+typedef struct Heap Heap;
 #endif /* __nvoc_class_id_Heap */
-
 
 
 struct RsClient;
 
-#ifndef __NVOC_CLASS_RsClient_TYPEDEF__
-#define __NVOC_CLASS_RsClient_TYPEDEF__
-typedef struct RsClient RsClient;
-#endif /* __NVOC_CLASS_RsClient_TYPEDEF__ */
-
 #ifndef __nvoc_class_id_RsClient
-#define __nvoc_class_id_RsClient 0x8f87e5
+#define __nvoc_class_id_RsClient 0x8f87e5u
+typedef struct RsClient RsClient;
 #endif /* __nvoc_class_id_RsClient */
 
 
@@ -117,12 +99,12 @@ typedef NvU32      NV_ADDRESS_SPACE;
 #define ADDR_REGMEM     3         // NV register memory space
 #define ADDR_VIRTUAL    4         // Virtual address space only
 #define ADDR_FABRIC_V2  6         // Fabric address space for the FLA based addressing. Will replace ADDR_FABRIC.
-#define ADDR_EGM        7         // Extended GPU Memory (EGM)
-#define ADDR_FABRIC_MC  8         // Multicast fabric address space (MCFLA)
+#define ADDR_FABRIC_MC  7         // Multicast fabric address space (MCFLA)
 
 typedef NvU32 MEMDESC_CUSTOM_HEAP;
 #define MEMDESC_CUSTOM_HEAP_NONE                0
 #define MEMDESC_CUSTOM_HEAP_ACR                 1
+#define MEMDESC_CUSTOM_HEAP_SCANOUT_CARVEOUT    2
 
 //
 // Address translation identifiers:
@@ -217,7 +199,7 @@ typedef struct ADDRESS_TRANSLATION_ *ADDRESS_TRANSLATION;
 // Defines for commonly used transformations for page size
 //
 #define GET_PAGE_SHIFT(val) (BIT_IDX_32(val))
-#define GET_PAGE_MASK(val) ((1ULL << GET_PAGE_SHIFT(val)) - 1)
+#define GET_PAGE_MASK(val) (val - 1)
 #define GET_SIZE_FROM_PAGE_AND_COUNT(pageCount, pageSize) (((NvU64) pageCount) << (GET_PAGE_SHIFT(pageSize)))
 
 // Invalid PTE value
@@ -227,8 +209,6 @@ typedef struct ADDRESS_TRANSLATION_ *ADDRESS_TRANSLATION;
 // External flags:
 //   ALLOC_PER_SUBDEVICE    Allocate independent system memory for each GPU
 //   LOST_ON_SUSPEND        PM code will skip this allocation during S/R
-//   LOCKLESS_SYSMEM_ALLOC  System memory should be allocated unprotected by
-//                          the  RM lock
 //   GPU_PRIVILEGED         This memory will be marked as privileged in the GPU
 //                          page tables.  When set only GPU requestors who are
 //                          "privileged" are allowed to access this memory.
@@ -271,8 +251,6 @@ typedef struct ADDRESS_TRANSLATION_ *ADDRESS_TRANSLATION;
 #define MEMDESC_FLAGS_LOST_ON_SUSPEND              NVBIT64(2)
 #define MEMDESC_FLAGS_PRE_ALLOCATED                NVBIT64(3)
 #define MEMDESC_FLAGS_FIXED_ADDRESS_ALLOCATE       NVBIT64(4)
-#define MEMDESC_FLAGS_LOCKLESS_SYSMEM_ALLOC        NVBIT64(5)
-#define MEMDESC_FLAGS_GPU_IN_RESET                 NVBIT64(6)
 #define MEMDESC_ALLOC_FLAGS_PROTECTED              NVBIT64(7)
 #define MEMDESC_FLAGS_GUEST_ALLOCATED              NVBIT64(8)
 #define MEMDESC_FLAGS_KERNEL_MODE                  NVBIT64(9)
@@ -281,7 +259,6 @@ typedef struct ADDRESS_TRANSLATION_ *ADDRESS_TRANSLATION;
 #define MEMDESC_FLAGS_PAGED_SYSMEM                 NVBIT64(12)
 #define MEMDESC_FLAGS_GPU_PRIVILEGED               NVBIT64(13)
 #define MEMDESC_FLAGS_PRESERVE_CONTENT_ON_SUSPEND  NVBIT64(14)
-#define MEMDESC_FLAGS_DUMMY_TOPLEVEL               NVBIT64(15)
 
 // Don't use the below two flags. For memdesc internal use only.
 // These flags will be removed on memory allocation refactoring in RM
@@ -293,9 +270,6 @@ typedef struct ADDRESS_TRANSLATION_ *ADDRESS_TRANSLATION;
 // Allocate in "fast" or "slow" memory, if there are multiple grades of memory (like mixed density)
 #define MEMDESC_FLAGS_HIGH_PRIORITY                NVBIT64(19)
 #define MEMDESC_FLAGS_LOW_PRIORITY                 NVBIT64(20)
-
-// Flag to specify if requested size should be rounded to page size
-#define MEMDESC_FLAGS_PAGE_SIZE_ALIGN_IGNORE       NVBIT64(21)
 
 #define MEMDESC_FLAGS_CPU_ONLY                     NVBIT64(22)
 
@@ -383,11 +357,7 @@ typedef struct ADDRESS_TRANSLATION_ *ADDRESS_TRANSLATION;
 
 // unused                                          NVBIT64(42)
 
-//
-// If this flag is set then it indicates that the memory associated with
-// this descriptor was allocated from local EGM.
-//
-#define MEMDESC_FLAGS_ALLOC_FROM_EGM               NVBIT64(43)
+// unused                                          NVBIT64(43)
 
 //
 // Indicates that this memdesc is tracking client sysmem allocation as
@@ -426,10 +396,27 @@ typedef struct ADDRESS_TRANSLATION_ *ADDRESS_TRANSLATION;
 //
 #define MEMDESC_FLAGS_ALLOC_AS_LOCALIZED           NVBIT64(50)
 
+// Indicate whether memdesc tracks the memory allocated from the scanout-carevout heap.
 #define MEMDESC_FLAGS_ALLOC_FROM_SCANOUT_CARVEOUT  NVBIT64(51)
 
 // Force-compress pte kind when mapping with virtual pte kind
 #define MEMDESC_FLAGS_MAP_FORCE_COMPRESSED_MAP     NVBIT64(52)
+
+//
+// RM will allow to map the ext sysmem memory into user space (cpu mapping).
+// ClassId == NV01_MEMORY_SYSTEM_OS_DESCRIPTOR is treated as
+// ext sysmem memory.
+//
+#define MEMDESC_FLAGS_ALLOW_EXT_SYSMEM_USER_CPU_MAPPING NVBIT64(53)
+
+// Indicate if memdesc is allocated for non IO-coherent memory.
+#define MEMDESC_FLAGS_NON_IO_COHERENT              NVBIT64(54)
+
+// Indicate if memdesc is tracking the uefi carveout memory.
+#define MEMDESC_FLAGS_ALLOC_FROM_UEFI_CARVEOUT     NVBIT64(55)
+
+// Indicate if FABRIC_V2 memdesc can be mapped to have traffic over NVLink fabric loopback.
+#define MEMDESC_FLAGS_ALLOW_FABRIC_LOOPBACK_MAPPING NVBIT64(56)
 
 //
 // RM internal allocations owner tags
@@ -608,21 +595,21 @@ typedef enum
     NV_FB_ALLOC_RM_INTERNAL_OWNER_GSP_NOTIFY_OP_SURFACE = 177U,
     NV_FB_ALLOC_RM_INTERNAL_OWNER_FAKE_WPR_RSVD         = 178U,
     NV_FB_ALLOC_RM_INTERNAL_OWNER_GR_SCRUB_CHANNEL      = 179U,
-    NV_FB_ALLOC_RM_INTERNAL_OWNER_UNNAMED_TAG_147       = 180U,
+    NV_FB_ALLOC_RM_INTERNAL_OWNER_CMC_LOG_BUFFER        = 180U,
     NV_FB_ALLOC_RM_INTERNAL_OWNER_UNNAMED_TAG_148       = 181U,
     NV_FB_ALLOC_RM_INTERNAL_OWNER_PMU_ACR_SHADOW_COPY   = 182U,
     NV_FB_ALLOC_RM_INTERNAL_OWNER_FLCN_BACKING_STORE    = 183U,
     NV_FB_ALLOC_RM_INTERNAL_OWNER_UNNAMED_TAG_151       = 184U,
+    NV_FB_ALLOC_RM_INTERNAL_OWNER_UNNAMED_TAG_152       = 185U,
+    NV_FB_ALLOC_RM_INTERNAL_OWNER_UNNAMED_TAG_153       = 186U,
+    NV_FB_ALLOC_RM_INTERNAL_OWNER_GSP_TRACE_CRASH_BUFFER = 187U,
+    NV_FB_ALLOC_RM_INTERNAL_OWNER_GSP_OOM_REPORT_BUFFER = 188U,
+    NV_FB_ALLOC_RM_INTERNAL_OWNER_GSP_CTXSW_HANG_DUMP_BUFFER = 189U,
 
     //
     // Unused tags from here, for any new use-case it's required 
     // to replace the below tags with known verbose strings
     //
-    NV_FB_ALLOC_RM_INTERNAL_OWNER_UNNAMED_TAG_152       = 185U,
-    NV_FB_ALLOC_RM_INTERNAL_OWNER_UNNAMED_TAG_153       = 186U,
-    NV_FB_ALLOC_RM_INTERNAL_OWNER_UNNAMED_TAG_154       = 187U,
-    NV_FB_ALLOC_RM_INTERNAL_OWNER_UNNAMED_TAG_155       = 188U,
-    NV_FB_ALLOC_RM_INTERNAL_OWNER_UNNAMED_TAG_156       = 189U,
     NV_FB_ALLOC_RM_INTERNAL_OWNER_UNNAMED_TAG_157       = 190U,
     NV_FB_ALLOC_RM_INTERNAL_OWNER_UNNAMED_TAG_158       = 191U,
     NV_FB_ALLOC_RM_INTERNAL_OWNER_UNNAMED_TAG_159       = 192U,
@@ -647,6 +634,13 @@ typedef enum
     NV_FB_ALLOC_RM_INTERNAL_OWNER__MAX                  = 211U,
 } NV_FB_ALLOC_RM_INTERNAL_OWNER;
 
+// Enums defining CPU/GPU snooping behavior
+typedef enum {
+    MEMDESC_CACHE_SNOOP_DEFER_TO_MAP = 0,    // Choice was made at allocation time
+    MEMDESC_CACHE_SNOOP_DISABLE = 1,         // No GPU cache snooping takes place (SYS_NCOH)
+    MEMDESC_CACHE_SNOOP_ENABLE = 2           // GPU cache is snooped (SYS_COH)
+} MEMDESC_CACHE_SNOOP;
+
 //
 // Overrides address translation in SR-IOV enabled usecases
 //
@@ -669,6 +663,44 @@ typedef enum
 typedef struct _memdescDestroyCallback MEM_DESC_DESTROY_CALLBACK;
 
 typedef void (MEM_DATA_RELEASE_CALL_BACK)(struct MEMORY_DESCRIPTOR *);
+
+// Opaque pointer for the OS layer to use
+typedef struct OS_IOVA_MAPPING_DATA *POS_IOVA_MAPPING_DATA;
+
+typedef struct IOVAMAPPING
+{
+    NvU32 iovaspaceId;
+
+    //
+    // Each memdescMapIommu() call increments the refcount, and each
+    // memdescUnmapIommu() call decrements it. Additionally, submappings
+    // increment the refcount of their root mapping on creation and only
+    // decrement it when they are destroyed.
+    //
+    NvU32 refcount;
+
+    struct MEMORY_DESCRIPTOR *pPhysMemDesc;
+
+    // For submappings, points to the parent mapping in the same IOVA space.
+    // NULL for root mappings.
+    struct IOVAMAPPING *pParent;
+
+    // Links this mapping into pPhysMemDesc->iommuMappings.
+    ListNode node;
+
+    // OS data associated with this mapping. Core RM doesn't touch this.
+    POS_IOVA_MAPPING_DATA pOsData;
+
+    //
+    // If the memory is contiguous, this array consists of one element.
+    // If the memory is discontiguous, this array is actually larger and has
+    // one entry for each physical page in pPhysMemDesc.
+    //
+    RmPhysAddr iovaArray[1];
+    // WARNING: DO NOT place anything behind the IOVA array!
+} IOVAMAPPING, *PIOVAMAPPING;
+
+MAKE_INTRUSIVE_LIST(IOVAMAPPING_LIST, IOVAMAPPING, node);
 
 //
 // A memory descriptor is an object that describes and can be used to manipulate
@@ -709,7 +741,6 @@ typedef struct MEMORY_DESCRIPTOR
     NvU64 ActualSize;
 
     // The information returned from osAllocPages
-    NvP64 _address;
     void *_pMemData;
     MEM_DATA_RELEASE_CALL_BACK *_pMemDataReleaseCallback;
 
@@ -738,12 +769,6 @@ typedef struct MEMORY_DESCRIPTOR
     // Has the memory been allocated yet?
     NvBool Allocated;
 
-    //
-    // Marks that a request to deallocate memory has been called on this memdesc while it had multiple references
-    // NV_TRUE denotes that memFree will be called when refcount reaches 0.
-    //
-    NvBool bDeferredFree;
-
     // Does this use SUBALLOCATOR?
     NvBool bUsingSuballocator;
 
@@ -759,14 +784,33 @@ typedef struct MEMORY_DESCRIPTOR
     // One of NV_MEMORY_CACHED, NV_MEMORY_UNCACHED, NV_MEMORY_WRITECOMBINED
     NvU32 _cpuCacheAttrib;
 
+    //
+    // This field is used on fully coherent platforms (like Blackwell+ Tegra) to decide
+    // whether memory should be mapped as COH/NCOH.
+    //
+    // For fully coherent platforms, the aperture fields have been repurposed
+    // to specify whether the GPU cache will be snooped by the CPU or other IO devices.
+    //
+    // Setting MEMDESC_CACHE_SNOOP_DEFER_TO_MAP defers making the choice to map time.
+    //
+    MEMDESC_CACHE_SNOOP gpuCacheSnoop;
+
+    //
+    // This field is used on non-fully coherent platforms (like dGPU and preBlackwell Tegra) to decide
+    // whether memory should be mapped as COH/NCOH.
+    //
+    // For non-fully coherent platforms, these settings specify whether the CPU cache will be
+    // snooped by the GPU.
+    //
+    // Setting MEMDESC_CACHE_SNOOP_DEFER_TO_MAP defers making the choice to map time.
+    //
+    MEMDESC_CACHE_SNOOP cpuCacheSnoop;
+
+    NvBool bInvalidateL2OnFree;
+
     // The page kind of this memory
     NvU32 _pteKind;
     NvU32 _pteKindCompressed;
-
-    //
-    // Scale memory allocation by this value
-    //
-    NvU32 _subDeviceAllocCount;
 
     //
     // Reference count for the object.
@@ -816,9 +860,6 @@ typedef struct MEMORY_DESCRIPTOR
     // Count used for sanity check
     NvU32 childDescriptorCnt;
 
-    // Next memory descriptor in subdevice list
-    struct MEMORY_DESCRIPTOR *_pNext;
-
     // Pointer to system Memory descriptor which used to back some FB content across S3/S4.
     struct MEMORY_DESCRIPTOR *_pStandbyBuffer;
 
@@ -831,12 +872,16 @@ typedef struct MEMORY_DESCRIPTOR
     // If strung in a intrusive linked list
     ListNode   node;
 
+    // IOVA mappings used to back the IOMMU VAs for different IOVA spaces.
+    IOVAMAPPING_LIST iommuMappings;
+
     //
-    // Pointer to IOVA mappings used to back the IOMMU VAs for different IOVA spaces
-    // Submemory descriptors only have on mapping, but the root descriptor will have
-    // one per IOVA space that the memory is mapped into.
+    // TODO Bug 1811006: This is a temporary WAR to unblock Fabric cross-GPU
+    // sysmem mapping for the FLA+sysmem case. Properly fix this as part of
+    // deviceless sysmem. Only sysmem memdescs allocate this lock, and GSP-RM
+    // skips it.
     //
-    struct IOVAMAPPING *_pIommuMappings;
+    PORT_MUTEX *pFabricIommuMappingLock;
 
     // Kernel mapping of the memory
     NvP64 _kernelMapping;
@@ -850,7 +895,6 @@ typedef struct MEMORY_DESCRIPTOR
     // Static BAR1 mapping
     NvU32 staticBar1MappingRefCount;
     NvU32 staticBar1MappingKind;
-    NvU32 staticBar1DmaFlags;
 
     // Array to hold SPA addresses when memdesc is allocated from GPA. Valid only for SRIOV cases
     RmPhysAddr *pPteSpaMappings;
@@ -867,6 +911,12 @@ typedef struct MEMORY_DESCRIPTOR
 
     // We verified that memdesc is safe to be mapped as large pages
     NvBool bForceHugePages;
+
+    //
+    // If MEMDESC_FLAGS_ALLOC_AS_LOCALIZED, OR the physical address against this to
+    // get the address to be programmed into HW.
+    //
+    NvU64 localizedMask;
 
     // Indicates granularity of mapping. Will be used to implement dynamic page sizes.
     NvU32 pageArrayGranularity;
@@ -911,9 +961,6 @@ NV_STATUS memdescCreate(MEMORY_DESCRIPTOR **ppMemDesc, OBJGPU *pGpu, NvU64 Size,
                         NvU64 alignment, NvBool PhysicallyContiguous,
                         NV_ADDRESS_SPACE AddressSpace, NvU32 CpuCacheAttrib, NvU64 Flags);
 
-#define MEMDESC_FLAGS_ALLOC_PER_SUBDEVICE_FB_BC_ONLY(pGpu, addressSpace) \
-    ((gpumgrGetBcEnabledStatus(pGpu) && (pGpu != NULL) && (addressSpace == ADDR_FBMEM)) ?  MEMDESC_FLAGS_ALLOC_PER_SUBDEVICE : MEMDESC_FLAGS_NONE)
-
 // Initialize a caller supplied memory descriptor for use with memdescDescribe()
 void memdescCreateExisting(MEMORY_DESCRIPTOR *pMemDesc, OBJGPU *pGpu, NvU64 Size,
                            NV_ADDRESS_SPACE AddressSpace,
@@ -951,8 +998,8 @@ NV_STATUS memdescAlloc(MEMORY_DESCRIPTOR *pMemDesc);
 // Allocate memory from one of the possible locations specified in pList.
 NV_STATUS memdescAllocList(MEMORY_DESCRIPTOR *pMemDesc, const NV_ADDRESS_SPACE *pList);
 
-// Free physical storage for a memory descriptor
-void memdescFree(MEMORY_DESCRIPTOR *pMemDesc);
+// deprecated, to be removed
+static inline void memdescFree(MEMORY_DESCRIPTOR *pMemDesc) {}
 
 // Lock the paged virtual memory
 NV_STATUS memdescLock(MEMORY_DESCRIPTOR *pMemDesc);
@@ -966,7 +1013,7 @@ NV_STATUS memdescMap(MEMORY_DESCRIPTOR *pMemDesc, NvU64 Offset, NvU64 Size,
                      NvBool Kernel, NvU32 Protect, NvP64 *pAddress, NvP64 *pPriv);
 
 // Free a CPU mapping of an arbitrary subrange of the memory.
-void memdescUnmap(MEMORY_DESCRIPTOR *pMemDesc, NvBool Kernel, NvU32 ProcessId,
+void memdescUnmap(MEMORY_DESCRIPTOR *pMemDesc, NvBool Kernel,
                   NvP64 Address, NvP64 Priv);
 
 // Allocate a CPU mapping of an arbitrary subrange of the memory.
@@ -975,7 +1022,7 @@ NV_STATUS memdescMapOld(MEMORY_DESCRIPTOR *pMemDesc, NvU64 Offset, NvU64 Size,
                         NvBool Kernel, NvU32 Protect, void **pAddress, void **pPriv);
 
 // Free a CPU mapping of an arbitrary subrange of the memory.
-void memdescUnmapOld(MEMORY_DESCRIPTOR *pMemDesc, NvBool Kernel, NvU32 ProcessId,
+void memdescUnmapOld(MEMORY_DESCRIPTOR *pMemDesc, NvBool Kernel,
                      void *Address, void *Priv);
 
 // Fill in a MEMORY_DESCRIPTOR with a description of a preexisting contiguous
@@ -1010,6 +1057,15 @@ void memdescGetPhysAddrs(MEMORY_DESCRIPTOR *pMemDesc,
                          NvU64 stride,
                          NvU64 count,
                          RmPhysAddr *pAddresses);
+
+// Compute count physical addresses for a PTE or HW within a MEMORY_DESCRIPTOR. Starting at the
+// given offset and advancing it by stride for each consecutive address.
+void memdescGetPtePhysAddrs(MEMORY_DESCRIPTOR *pMemDesc,
+                            ADDRESS_TRANSLATION addressTranslation,
+                            NvU64 offset,
+                            NvU64 stride,
+                            NvU64 count,
+                            RmPhysAddr *pAddresses);
 
 // Compute count physical addresses within a MEMORY_DESCRIPTOR for a specific
 // GPU. Starting at the given offset and advancing it by stride for each
@@ -1066,29 +1122,14 @@ const char* memdescGetApertureString(NV_ADDRESS_SPACE addrSpace);
 // Return true if two MEMORY_DESCRIPTOR are equal
 NvBool memdescDescIsEqual(MEMORY_DESCRIPTOR *pMemDescOne, MEMORY_DESCRIPTOR *pMemDescTwo);
 
-// Retrieve the per-GPU memory descriptor for a subdevice
-MEMORY_DESCRIPTOR *memdescGetMemDescFromSubDeviceInst(MEMORY_DESCRIPTOR *pMemDesc, NvU32 subDeviceInst);
-
 // Retrieve the per-GPU memory descriptor for a GPU
 MEMORY_DESCRIPTOR *memdescGetMemDescFromGpu(MEMORY_DESCRIPTOR *pMemDesc, OBJGPU *pGpu);
-
-// Retrieve the per-GPU memory descriptor at an index
-MEMORY_DESCRIPTOR *memdescGetMemDescFromIndex(MEMORY_DESCRIPTOR *pMemDesc, NvU32 index);
 
 // Print information on memory descriptor
 void memdescPrintMemdesc(MEMORY_DESCRIPTOR *pMemDesc, NvBool bPrintIndividualPages, const char *pPrefixMessage);
 
 // Get the page offset for an arbitrary power of two page size
 NvU64 memdescGetPageOffset(MEMORY_DESCRIPTOR *pMemDesc, NvU64 pageSize);
-
-//
-// Internal APIs for the IOVASPACE to manage IOMMU mappings in a memdesc.
-//
-// Note that the external APIs are memdescMapIommu(),
-// memdescUnmapIommu() and memdescGetIommuMap().
-//
-NV_STATUS memdescAddIommuMap(PMEMORY_DESCRIPTOR pMemDesc, struct IOVAMAPPING *pIommuMap);
-void memdescRemoveIommuMap(PMEMORY_DESCRIPTOR pMemDesc, struct IOVAMAPPING *pIommuMap);
 
 //
 // Map and unmap IOMMU for the specified VA space
@@ -1106,16 +1147,6 @@ void memdescUnmapIommu(PMEMORY_DESCRIPTOR pMemDesc, NvU32 vaspaceId);
 
 // Returns the IOVA mapping created by memdescMapIommu().
 struct IOVAMAPPING *memdescGetIommuMap(PMEMORY_DESCRIPTOR pMemDesc, NvU32 vaspaceId);
-
-//
-// Check subdevice consistency functions
-//
-void memdescCheckSubDevicePageSizeConsistency(OBJGPU *pGpu, PMEMORY_DESCRIPTOR pMemDesc, struct OBJVASPACE *pVAS,
-                                              NvU64 pageSize, NvU64 pageOffset);
-void memdescCheckSubDeviceMemContiguityConsistency(OBJGPU *pGpu, PMEMORY_DESCRIPTOR pMemDesc, struct OBJVASPACE *pVAS,
-                                                   NvBool bIsMemContiguous);
-NV_STATUS memdescCheckSubDeviceKindComprConsistency(OBJGPU *pGpu, PMEMORY_DESCRIPTOR pMemDesc, struct OBJVASPACE *pVAS,
-                                                    NvU32 kind, COMPR_INFO *pComprInfo);
 
 //
 // Accessor functions
@@ -1139,9 +1170,8 @@ void memdescSetDestroyCallbackList(MEMORY_DESCRIPTOR *pMemDesc, MEM_DESC_DESTROY
 NvU64 memdescGetGuestId(MEMORY_DESCRIPTOR *pMemDesc);
 void memdescSetGuestId(MEMORY_DESCRIPTOR *pMemDesc, NvU64 guestId);
 NvBool memdescGetFlag(MEMORY_DESCRIPTOR *pMemDesc, NvU64 flag);
+NvBool memdescIsReadOnlyForDevice(MEMORY_DESCRIPTOR *pMemDesc);
 void memdescSetFlag(MEMORY_DESCRIPTOR *pMemDesc, NvU64 flag, NvBool bValue);
-NvP64 memdescGetAddress(MEMORY_DESCRIPTOR *pMemDesc);
-void memdescSetAddress(MEMORY_DESCRIPTOR *pMemDesc, NvP64 pAddress);
 void *memdescGetMemData(MEMORY_DESCRIPTOR *pMemDesc);
 void memdescSetMemData(MEMORY_DESCRIPTOR *pMemDesc, void *pMemData, MEM_DATA_RELEASE_CALL_BACK *pMemDataReleaseCallback);
 NvBool memdescGetVolatility(MEMORY_DESCRIPTOR *pMemDesc);
@@ -1157,10 +1187,20 @@ MEMDESC_CUSTOM_HEAP memdescGetCustomHeap(PMEMORY_DESCRIPTOR);
 NV_STATUS memdescSetPageArrayGranularity(MEMORY_DESCRIPTOR *pMemDesc, NvU64 pageArrayGranularity);
 NvBool memdescAcquireRmExclusiveUse(MEMORY_DESCRIPTOR *pMemDesc);
 NV_STATUS memdescFillMemdescForPhysAttr(MEMORY_DESCRIPTOR *pMemDesc, ADDRESS_TRANSLATION addressTranslation,
-                                        NvU64 *pOffset,NvU32 *pMemAperture, NvU32 *pMemKind, NvU32 *pZCullId,
+                                        NvU64 *pOffset,NvU32 *pMemAperture, NvU32 *pMemKind,
                                         NvU32 *pGpuCacheAttr, NvU32 *pGpuP2PCacheAttr, NvU64 *contigSegmentSize);
 NvBool memdescIsEgm(MEMORY_DESCRIPTOR *pMemDesc);
 NvU64 memdescGetAdjustedPageSize(MEMORY_DESCRIPTOR *pMemDesc);
+
+#define IS_DISCONTIG_AND_DYNGRAN_ENABLED(pMemDesc) \
+    (SYS_GET_INSTANCE()->bEnableDynamicGranularityPageArrays && !memdescGetContiguity(pMemDesc, AT_CPU))
+
+static inline NvBool
+memdescIsCarveoutMemory(MEMORY_DESCRIPTOR *pMemDesc)
+{
+    return !!(pMemDesc->_flags & (MEMDESC_FLAGS_ALLOC_FROM_SCANOUT_CARVEOUT |
+                                  MEMDESC_FLAGS_ALLOC_FROM_UEFI_CARVEOUT));
+}
 
 /*!
  *  @brief Get PTE kind
@@ -1297,19 +1337,6 @@ memdescGetPteAdjust(PMEMORY_DESCRIPTOR pMemDesc)
 }
 
 /*!
- *  @brief Get subdevice allocation count.
- *
- *  @param[in]  pMemDesc    Memory descriptor pointer
- *
- *  @returns Current subdevice allocation count value.
- */
-static inline NvU32
-memdescGetSubDeviceAllocCount (MEMORY_DESCRIPTOR *pMemDesc)
-{
-    return pMemDesc->_subDeviceAllocCount;
-}
-
-/*!
  *  @brief Get memory descriptor of parent
  *
  *  @param[in]  pMemDesc    Memory descriptor pointer
@@ -1378,17 +1405,17 @@ memdescGetNumaNode(MEMORY_DESCRIPTOR *pMemDesc)
 /*!
  *  @brief Checks if subdevice memory descriptors are present
  *
- *  See memdescGetMemDescFromSubDeviceInst for an explanation of subdevice memory
- *  descriptors
+ *  Per-subdevice memory descriptors were an SLI construct, so this is always
+ *  NV_FALSE.
  *
  *  @param[in]  pMemDesc  Memory descriptor to query
  *
- *  @returns NV_TRUE if subdevice memory descriptors exist
+ *  @returns NV_FALSE
  */
 static NV_INLINE NvBool
 memdescHasSubDeviceMemDescs(MEMORY_DESCRIPTOR *pMemDesc)
 {
-    return (pMemDesc->_subDeviceAllocCount > 1);
+    return NV_FALSE;
 }
 
 /*!
@@ -1424,25 +1451,6 @@ void memdescOverrideInstLocList(NvU32 loc, const char *name, const NV_ADDRESS_SP
 */
 void memdescOverridePhysicalAddressWidthWindowsWAR(OBJGPU *pGpu, MEMORY_DESCRIPTOR *pMemDesc, NvU32 addressWidth);
 
-/*!
-* @brief Send memory descriptor from CPU-RM to GSP
-*
-* This function will create a MemoryList object with the MEMORY_DESCRIPTOR information on CPU-RM
-* It will then use memRegisterWithGsp API to create a corresponding MemoryList object on GSP-RM
-* with the same Handle as that on CPU-RM
-*
-* This MemoryList object has the same MEMORY_DESCRIPTOR info as the input pMemDesc
-* The CPU-RM handle can be sent to GSP-RM and then used on GSP end to retrieve the MemoryList object
-* and then the corresponding MEMORY_DESCRIPTOR
-*
-* @param[in]  pGpu          OBJGPU pointer
-* @param[in]  pMemDesc      MemDesc pointer
-* @param[out] pHandle       Pointer to handle of MemoryList object
-*
-* @returns NV_STATUS
-*/
-NV_STATUS memdescSendMemDescToGSP(OBJGPU *pGpu, MEMORY_DESCRIPTOR *pMemDesc, NvHandle *pHandle);
-
 // cache maintenance functions
 void memdescFlushGpuCaches(OBJGPU *pGpu, MEMORY_DESCRIPTOR *pMemDesc);
 void memdescFlushCpuCaches(OBJGPU *pGpu, MEMORY_DESCRIPTOR *pMemDesc);
@@ -1472,6 +1480,11 @@ void memdescSetName(OBJGPU*, MEMORY_DESCRIPTOR *pMemDesc, const char *name, cons
 static NV_INLINE NV_STATUS
 memdescSetAllocSizeFields(MEMORY_DESCRIPTOR *pMemDesc, NvU64 actualSize, NvU32 granularity)
 {
+    if (granularity != RM_PAGE_SIZE && memdescGetContiguity(pMemDesc, AT_CPU)) 
+    {
+        granularity = RM_PAGE_SIZE;
+    }
+
     NvU64 pageCount = actualSize >> GET_PAGE_SHIFT(granularity);
 
     if (!(pMemDesc->_flags & MEMDESC_FLAGS_PHYSICALLY_CONTIGUOUS) &&
@@ -1486,6 +1499,82 @@ memdescSetAllocSizeFields(MEMORY_DESCRIPTOR *pMemDesc, NvU64 actualSize, NvU32 g
 
     return NV_OK;
 }
+
+/*!
+ *  @brief Get GPU cache snoop setting
+ *
+ *  @param[in]  pMemDesc    Memory descriptor pointer
+ *
+ *  @returns Current GPU cache snoop setting
+ */
+static NV_INLINE MEMDESC_CACHE_SNOOP
+memdescGetGpuCacheSnoop(MEMORY_DESCRIPTOR *pMemDesc)
+{
+    return pMemDesc->gpuCacheSnoop;
+}
+
+/*!
+ *  @brief Set GPU cache snoop setting
+ *
+ *  @param[in]  pMemDesc           Memory descriptor pointer
+ *  @param[in]  gpuCacheSnoop      New GPU cache snoop setting
+ *
+ *  @returns nothing
+ */
+static NV_INLINE void
+memdescSetGpuCacheSnoop(MEMORY_DESCRIPTOR *pMemDesc, MEMDESC_CACHE_SNOOP gpuCacheSnoop)
+{
+    pMemDesc->gpuCacheSnoop = gpuCacheSnoop;
+}
+
+/*!
+ *  @brief Get CPU cache snoop setting
+ *
+ *  @param[in]  pMemDesc    Memory descriptor pointer
+ *
+ *  @returns Current CPU cache snoop setting
+ */
+static NV_INLINE MEMDESC_CACHE_SNOOP
+memdescGetCpuCacheSnoop(MEMORY_DESCRIPTOR *pMemDesc)
+{
+    return pMemDesc->cpuCacheSnoop;
+}
+
+/*!
+ *  @brief Set CPU cache snoop setting
+ *
+ *  @param[in]  pMemDesc           Memory descriptor pointer
+ *  @param[in]  cpuCacheSnoop      New CPU cache snoop setting
+ *
+ *  @returns nothing
+ */
+static NV_INLINE void
+memdescSetCpuCacheSnoop(MEMORY_DESCRIPTOR *pMemDesc, MEMDESC_CACHE_SNOOP cpuCacheSnoop)
+{
+    pMemDesc->cpuCacheSnoop = cpuCacheSnoop;
+}
+
+/*!
+ *  @brief Calculate the actual size of the memory descriptor
+ *
+ *  @param[in]  pMemDesc         Memory descriptor pointer
+ *  @param[in]  requestedSize    Requested size of the memory descriptor (pMemDesc->Size)
+ *  @param[out] allocSizeOutput  Pointer to the actual size of the memory descriptor
+ *
+ *  @returns NV_STATUS
+ */
+NV_STATUS memdescCalculateActualSize(MEMORY_DESCRIPTOR *pMemDesc, NvU64 requestedSize, NvU64 *allocSizeOutput);
+
+/*!
+ *  @brief Initialize a memory iterator for the memory descriptor
+ *
+ *  @param[in] pMemDesc           Memory descriptor pointer
+ *  @param[in] addressTranslation Address translation to use
+ *  @param[in] pMemRange          Memory range within the memdesc to iterate over
+ *
+ *  @returns The initialized memory iterator
+ */
+MemoryIterator memdescIteratorInit(MEMORY_DESCRIPTOR *pMemDesc, ADDRESS_TRANSLATION addressTranslation, MemoryRange range);
 
 #endif // _MEMDESC_H_
 

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2005-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2005-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -39,6 +39,8 @@
  * NV2080_CTRL_CMD_BUS_GET_PCI_INFO
  *
  * This command returns PCI bus identifier information for the specified GPU.
+ * This v1 control is retained only for existing clients. New clients should
+ * use NV2080_CTRL_CMD_BUS_GET_PCI_INFO_V2 instead.
  *
  *   pciDeviceId
  *       This parameter specifies the internal PCI device and vendor
@@ -70,6 +72,53 @@ typedef struct NV2080_CTRL_BUS_GET_PCI_INFO_PARAMS {
     NvU32 pciRevisionId;
     NvU32 pciExtDeviceId;
 } NV2080_CTRL_BUS_GET_PCI_INFO_PARAMS;
+
+/**
+ * NV2080_CTRL_CMD_BUS_GET_PCI_INFO_V2
+ *
+ * This command returns PCI bus identifier and class information for the
+ * specified GPU.
+ *
+ *   pciDeviceId[OUT]
+ *       This parameter specifies the internal PCI device and vendor
+ *       identifiers for the GPU.
+ *   pciSubSystemId[OUT]
+ *       This parameter specifies the internal PCI subsystem identifier for
+ *       the GPU.
+ *   pciRevisionId[OUT]
+ *       This parameter specifies the internal PCI device-specific revision
+ *       identifier for the GPU.
+ *   pciExtDeviceId[OUT]
+ *       This parameter specifies the external PCI device identifier for
+ *       the GPU.  It contains only the 16-bit device identifier.  This
+ *       value is identical to the device identifier portion of
+ *       pciDeviceId since non-transparent bridges are no longer supported.
+ *   pciProgrammingInterface[OUT]
+ *       This parameter specifies the PCI programming interface code.
+ *   pciSubClass[OUT]
+ *       This parameter specifies the PCI sub class code.
+ *   pciBaseClass[OUT]
+ *       This parameter specifies the PCI base class code.
+ *
+ * Possible status values returned are:
+ *   NV_OK
+ *   NV_ERR_INVALID_PARAM_STRUCT
+ *   NV_ERR_INVALID_ARGUMENT
+ *   NV_ERR_NOT_SUPPORTED
+ */
+#define NV2080_CTRL_CMD_BUS_GET_PCI_INFO_V2 (0x2080183c) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_BUS_INTERFACE_ID << 8) | NV2080_CTRL_BUS_GET_PCI_INFO_V2_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_BUS_GET_PCI_INFO_V2_PARAMS_MESSAGE_ID (0x3CU)
+
+typedef struct NV2080_CTRL_BUS_GET_PCI_INFO_V2_PARAMS {
+    NvU32 pciDeviceId;
+    NvU32 pciSubSystemId;
+    NvU32 pciRevisionId;
+    NvU32 pciExtDeviceId;
+    NvU32 pciProgrammingInterface;
+    NvU32 pciSubClass;
+    NvU32 pciBaseClass;
+} NV2080_CTRL_BUS_GET_PCI_INFO_V2_PARAMS;
 
 /*
  * NV2080_CTRL_BUS_INFO
@@ -1045,56 +1094,6 @@ typedef struct NV2080_CTRL_BUS_CLEAR_PEX_UTIL_COUNTERS_PARAMS {
     NvU32 pexCounterMask;
 } NV2080_CTRL_BUS_CLEAR_PEX_UTIL_COUNTERS_PARAMS;
 
-#define NV2080_CTRL_CMD_BUS_GET_BFD (0x20801821) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_BUS_INTERFACE_ID << 8) | NV2080_CTRL_BUS_GET_BFD_PARAMSARR_MESSAGE_ID" */
-
-typedef struct NV2080_CTRL_BUS_GET_BFD_PARAMS {
-    NvBool valid;
-    NvU16  deviceID;
-    NvU16  vendorID;
-    NvU32  domain;
-    NvU16  bus;
-    NvU16  device;
-    NvU8   function;
-} NV2080_CTRL_BUS_GET_BFD_PARAMS;
-
-#define NV2080_CTRL_BUS_GET_BFD_PARAMSARR_MESSAGE_ID (0x21U)
-
-typedef struct NV2080_CTRL_BUS_GET_BFD_PARAMSARR {
-    NV2080_CTRL_BUS_GET_BFD_PARAMS params[32];
-} NV2080_CTRL_BUS_GET_BFD_PARAMSARR;
-
-/*
- * NV2080_CTRL_CMD_BUS_GET_ASPM_DISABLE_FLAGS
- *  This command gets the following mentioned PDB Properties
- * 
- * aspmDisableFlags[] 
- *  NvBool array stores each of the properties' state. the array size can
- *  be increased as per requirement.
- *
- * NOTE: When adding more properties, increment NV2080_CTRL_ASPM_DISABLE_FLAGS_MAX_FLAGS.
- */
-
-#define NV2080_CTRL_ASPM_DISABLE_FLAGS_L1_MASK_REGKEY_OVERRIDE                0x00000000
-#define NV2080_CTRL_ASPM_DISABLE_FLAGS_OS_RM_MAKES_POLICY_DECISIONS           0x00000001
-#define NV2080_CTRL_ASPM_DISABLE_FLAGS_GPU_BEHIND_BRIDGE                      0x00000002
-#define NV2080_CTRL_ASPM_DISABLE_FLAGS_GPU_UPSTREAM_PORT_L1_UNSUPPORTED       0x00000003
-#define NV2080_CTRL_ASPM_DISABLE_FLAGS_GPU_UPSTREAM_PORT_L1_POR_SUPPORTED     0x00000004
-#define NV2080_CTRL_ASPM_DISABLE_FLAGS_GPU_UPSTREAM_PORT_L1_POR_MOBILE_ONLY   0x00000005
-#define NV2080_CTRL_ASPM_DISABLE_FLAGS_CL_ASPM_L1_CHIPSET_DISABLED            0x00000006
-#define NV2080_CTRL_ASPM_DISABLE_FLAGS_CL_ASPM_L1_CHIPSET_ENABLED_MOBILE_ONLY 0x00000007
-#define NV2080_CTRL_ASPM_DISABLE_FLAGS_BIF_ENABLE_ASPM_DT_L1                  0x00000008
-//append properties here
-
-#define NV2080_CTRL_ASPM_DISABLE_FLAGS_MAX_FLAGS                              9
-
-#define NV2080_CTRL_CMD_BUS_GET_ASPM_DISABLE_FLAGS                            (0x20801822) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_BUS_INTERFACE_ID << 8) | NV2080_CTRL_BUS_GET_ASPM_DISABLE_FLAGS_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_BUS_GET_ASPM_DISABLE_FLAGS_PARAMS_MESSAGE_ID (0x22U)
-
-typedef struct NV2080_CTRL_BUS_GET_ASPM_DISABLE_FLAGS_PARAMS {
-    NvBool aspmDisableFlags[NV2080_CTRL_ASPM_DISABLE_FLAGS_MAX_FLAGS];
-} NV2080_CTRL_BUS_GET_ASPM_DISABLE_FLAGS_PARAMS;
-
 #define NV2080_CTRL_CMD_BUS_CONTROL_PUBLIC_ASPM_BITS (0x20801824) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_BUS_INTERFACE_ID << 8) | NV2080_CTRL_CMD_BUS_CONTROL_PUBLIC_ASPM_BITS_PARAMS_MESSAGE_ID" */
 
 #define NV2080_CTRL_CMD_BUS_CONTROL_PUBLIC_ASPM_BITS_PARAMS_MESSAGE_ID (0x24U)
@@ -1380,11 +1379,19 @@ typedef struct NV2080_CTRL_CMD_BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS_PARAMS {
 
 #define NV2080_CTRL_CMD_BUS_GET_C2C_INFO                            (0x2080182b) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_BUS_INTERFACE_ID << 8) | NV2080_CTRL_CMD_BUS_GET_C2C_INFO_PARAMS_MESSAGE_ID" */
 
+#define NV2080_CTRL_CMD_BUS_GET_C2C_INFO_MAX_C2C_INSTANCES          2
+#define NV2080_CTRL_CMD_BUS_GET_C2C_INFO_MAX_C2C_LINKS_PER_INSTANCE 7
+#define NV2080_CTRL_CMD_BUS_GET_C2C_INFO_MAX_C2C_LINKS              (0xe) /* finn: Evaluated from "NV2080_CTRL_CMD_BUS_GET_C2C_INFO_MAX_C2C_INSTANCES * NV2080_CTRL_CMD_BUS_GET_C2C_INFO_MAX_C2C_LINKS_PER_INSTANCE" */
+
 #define NV2080_CTRL_CMD_BUS_GET_C2C_INFO_PARAMS_MESSAGE_ID (0x2BU)
 
 typedef struct NV2080_CTRL_CMD_BUS_GET_C2C_INFO_PARAMS {
     NvBool bIsLinkUp;
     NvBool bLinkInHS;
+
+    NvBool bEncryptionEnabled;
+
+
     NvU32  nrLinks;
     NvU32  maxNrLinks;
     NvU32  linkMask;
@@ -1430,8 +1437,7 @@ typedef struct NV2080_CTRL_BUS_SYSMEM_ACCESS_PARAMS {
  * errCnts[OUT]
  *  Array of structure that contains the error counts for
  *  number of times one of C2C fatal error interrupt has happened.
- *  The array size should be NV2080_CTRL_BUS_GET_C2C_ERR_INFO_MAX_NUM_C2C_INSTANCES
- *  * NV2080_CTRL_BUS_GET_C2C_ERR_INFO_MAX_C2C_LINKS_PER_INSTANCE.
+ *  The array size should be NV2080_CTRL_CMD_BUS_GET_C2C_INFO_MAX_C2C_LINKS.
  *
  *  nrCrcErrIntr[OUT]
  *   Number of times CRC error interrupt triggered.
@@ -1446,10 +1452,7 @@ typedef struct NV2080_CTRL_BUS_SYSMEM_ACCESS_PARAMS {
  *  NV_ERR_NOT_SUPPORTED
  */
 
-#define NV2080_CTRL_CMD_BUS_GET_C2C_ERR_INFO                        (0x2080182d) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_BUS_INTERFACE_ID << 8) | NV2080_CTRL_BUS_GET_C2C_ERR_INFO_PARAMS_MESSAGE_ID" */
-
-#define NV2080_CTRL_BUS_GET_C2C_ERR_INFO_MAX_NUM_C2C_INSTANCES      2
-#define NV2080_CTRL_BUS_GET_C2C_ERR_INFO_MAX_C2C_LINKS_PER_INSTANCE 7
+#define NV2080_CTRL_CMD_BUS_GET_C2C_ERR_INFO (0x2080182d) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_BUS_INTERFACE_ID << 8) | NV2080_CTRL_BUS_GET_C2C_ERR_INFO_PARAMS_MESSAGE_ID" */
 
 #define NV2080_CTRL_BUS_GET_C2C_ERR_INFO_PARAMS_MESSAGE_ID (0x2DU)
 
@@ -1458,7 +1461,7 @@ typedef struct NV2080_CTRL_BUS_GET_C2C_ERR_INFO_PARAMS {
         NvU32 nrCrcErrIntr;
         NvU32 nrReplayErrIntr;
         NvU32 nrReplayB2bErrIntr;
-    } errCnts[NV2080_CTRL_BUS_GET_C2C_ERR_INFO_MAX_NUM_C2C_INSTANCES * NV2080_CTRL_BUS_GET_C2C_ERR_INFO_MAX_C2C_LINKS_PER_INSTANCE];
+    } errCnts[NV2080_CTRL_CMD_BUS_GET_C2C_INFO_MAX_C2C_LINKS];
 } NV2080_CTRL_BUS_GET_C2C_ERR_INFO_PARAMS;
 
 /*
@@ -1611,6 +1614,8 @@ typedef struct NV2080_CTRL_CMD_BUS_GET_PCIE_CPL_ATOMICS_CAPS_PARAMS {
  *       Average exit latency for CL3 state.
  *   cl3PstateSupportMask[OUT]
         Pstate Support Mask for CL3 state
+ *   cl3IdleThresholdUs[OUT]
+ *       Get idle threshold for CL3 state.
  *   cl4EntryCount[OUT]
  *       Count of the number of times CL4 state has been entered.
  *   cl4ResidentTimeUs[OUT]
@@ -1621,6 +1626,8 @@ typedef struct NV2080_CTRL_CMD_BUS_GET_PCIE_CPL_ATOMICS_CAPS_PARAMS {
  *       Average exit latency for CL4 state.
  *   cl4PstateSupportMask[OUT]
         Pstate Support Mask for CL4 state
+ *   cl4IdleThresholdUs[OUT]
+ *       Get idle threshold for CL4 state.
  *   localPowerState[OUT]
  *       Power state of the local end of the C2C link.
  *       Valid values are :
@@ -1671,6 +1678,8 @@ typedef struct NV2080_CTRL_CMD_BUS_GET_C2C_LPWR_STATS_PARAMS {
     NvU32  c2cLpwrStateAllowedMask;
     NvU32  localPowerState;
     NvU32  remotePowerState;
+    NvU32  cl3IdleThresholdUs;
+    NvU32  cl4IdleThresholdUs;
 } NV2080_CTRL_CMD_BUS_GET_C2C_LPWR_STATS_PARAMS;
 
 #define NV2080_CTRL_CMD_BUS_GET_C2C_STATE_FULL_POWER 0x0
@@ -1695,4 +1704,203 @@ typedef struct NV2080_CTRL_CMD_BUS_SET_C2C_LPWR_STATE_VOTE_PARAMS {
     NvBool bAllowed;
 } NV2080_CTRL_CMD_BUS_SET_C2C_LPWR_STATE_VOTE_PARAMS;
 
+/*
+ * NV2080_CTRL_CMD_BUS_SET_C2C_INTERRUPTS
+ *
+ * This command is used to disable/enable C2C interrupts.
+ *
+ *   bEnable[in]
+ *      If NV_FALSE disable C2C interrupts.
+ *      If NV_TRUE enable the C2C interrupts if previously disabled.
+ *
+ * Possible status values returned are:
+ *  NV_OK
+ *  NV_ERR_INVALID_STATE
+ *  NV_ERR_NOT_SUPPORTED
+ */
+
+#define NV2080_CTRL_CMD_BUS_SET_C2C_INTERRUPTS (0x20801833) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_BUS_INTERFACE_ID << 8) | NV2080_CTRL_BUS_SET_C2C_INTERRUPTS_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_BUS_SET_C2C_INTERRUPTS_PARAMS_MESSAGE_ID (0x33U)
+
+typedef struct NV2080_CTRL_BUS_SET_C2C_INTERRUPTS_PARAMS {
+    NvBool bEnable;
+} NV2080_CTRL_BUS_SET_C2C_INTERRUPTS_PARAMS;
+
+/*
+ * NV2080_CTRL_CMD_BUS_SET_C2C_ERR_CLEAR_MODE
+ *
+ * This command is used to disable/enable
+ * periodic HW clear for C2C error counters.
+ *
+ *   bEnable[in]
+ *      If NV_FALSE disable periodic HW clear.
+ *      If NV_TRUE enable periodic HW clear.
+ *
+ * Possible status values returned are:
+ *  NV_OK
+ *  NV_ERR_INVALID_STATE
+ *  NV_ERR_NOT_SUPPORTED
+ */
+
+#define NV2080_CTRL_CMD_BUS_SET_C2C_ERR_CLEAR_MODE (0x20801834) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_BUS_INTERFACE_ID << 8) | NV2080_CTRL_BUS_SET_C2C_ERR_CLEAR_MODE_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_BUS_SET_C2C_ERR_CLEAR_MODE_PARAMS_MESSAGE_ID (0x34U)
+
+typedef struct NV2080_CTRL_BUS_SET_C2C_ERR_CLEAR_MODE_PARAMS {
+    NvBool bEnable;
+} NV2080_CTRL_BUS_SET_C2C_ERR_CLEAR_MODE_PARAMS;
+
+/*
+ * NV2080_CTRL_CMD_BUS_CLEAR_C2C_ERR_COUNTS
+ *
+ * This command clears the C2C error counts for all C2C links.
+ *
+ * Possible status values returned are:
+ *  NV_OK
+ *  NV_ERR_INVALID_STATE
+ *  NV_ERR_NOT_SUPPORTED
+ */
+
+#define NV2080_CTRL_CMD_BUS_CLEAR_C2C_ERR_COUNTS        (0x20801835) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_BUS_INTERFACE_ID << 8) | 0x35" */
+
+/*
+ * NV2080_CTRL_CMD_BUS_SET_C2C_LPWR_IDLE_THRESHOLD
+ *
+ * This command sets the idle threshold for C2C Lpwr States.
+ *   c2cLpwrStateId[IN]
+ *      C2C LowPower State Id : NV2080_CTRL_LPWR_C2C_STATE_ID_CLx
+ *   idleThresholdUs[in]
+ *      The Idle Threshold for the C2C Ctrl in Micro Seconds
+ */
+#define NV2080_CTRL_CMD_BUS_SET_C2C_LPWR_IDLE_THRESHOLD (0x20801836) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_BUS_INTERFACE_ID << 8) | NV2080_CTRL_CMD_BUS_SET_C2C_LPWR_IDLE_THRESHOLD_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_CMD_BUS_SET_C2C_LPWR_IDLE_THRESHOLD_PARAMS_MESSAGE_ID (0x36U)
+
+typedef struct NV2080_CTRL_CMD_BUS_SET_C2C_LPWR_IDLE_THRESHOLD_PARAMS {
+    NvU32 c2cLpwrStateId;
+    NvU32 idleThresholdUs;
+} NV2080_CTRL_CMD_BUS_SET_C2C_LPWR_IDLE_THRESHOLD_PARAMS;
+
+/*
+ * NV2080_CTRL_CMD_BUS_GET_C2C_PACKET_COUNTERS
+ *
+ * This command gets packet counter values for all C2C links. This
+ * is intended for testing and debug only. These values cannot be used to
+ * measure bandwidth.
+ *   packetCounters[OUT]
+ *      An array of C2C packet counters
+ *
+ */
+#define NV2080_CTRL_CMD_BUS_GET_C2C_PACKET_COUNTERS (0x20801837) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_BUS_INTERFACE_ID << 8) | NV2080_CTRL_CMD_BUS_GET_C2C_PACKET_COUNTERS_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_CMD_BUS_GET_C2C_PACKET_COUNTERS_PARAMS_MESSAGE_ID (0x37U)
+
+typedef struct NV2080_CTRL_CMD_BUS_GET_C2C_PACKET_COUNTERS_PARAMS {
+    NvU32 packetCounters[NV2080_CTRL_CMD_BUS_GET_C2C_INFO_MAX_C2C_LINKS];
+} NV2080_CTRL_CMD_BUS_GET_C2C_PACKET_COUNTERS_PARAMS;
+
+
+
+/*
+ * NV2080_CTRL_CMD_BUS_GET_C2C_DEBUG_INTR_INFO
+ *
+ * This command returns the RM test-only C2C_DEBUG interrupt counts for
+ * each C2C link.
+ *
+ *   debugIntrCnts[OUT]
+ *       Array of C2C_DEBUG interrupt counts.
+ *
+ * Possible status values returned are:
+ *   NV_OK
+ *   NV_ERR_INVALID_ARGUMENT
+ *   NV_ERR_INVALID_STATE
+ *   NV_ERR_TEST_ONLY_CODE_NOT_ENABLED
+ *   NV_ERR_NOT_SUPPORTED
+ */
+
+#define NV2080_CTRL_CMD_BUS_GET_C2C_DEBUG_INTR_INFO (0x2080183d) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_BUS_INTERFACE_ID << 8) | NV2080_CTRL_BUS_GET_C2C_DEBUG_INTR_INFO_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_BUS_GET_C2C_DEBUG_INTR_INFO_PARAMS_MESSAGE_ID (0x3DU)
+
+typedef struct NV2080_CTRL_BUS_GET_C2C_DEBUG_INTR_INFO_PARAMS {
+    NvU32 debugIntrCnts[NV2080_CTRL_CMD_BUS_GET_C2C_INFO_MAX_C2C_LINKS];
+} NV2080_CTRL_BUS_GET_C2C_DEBUG_INTR_INFO_PARAMS;
+
+/*
+ * NV2080_CTRL_CMD_BUS_CLEAR_C2C_DEBUG_INTR_COUNTS
+ *
+ * This command clears the RM test-only C2C_DEBUG interrupt counts for all
+ * C2C links. It only clears RM state and does not program hardware.
+ *
+ * Possible status values returned are:
+ *   NV_OK
+ *   NV_ERR_INVALID_STATE
+ *   NV_ERR_TEST_ONLY_CODE_NOT_ENABLED
+ *   NV_ERR_NOT_SUPPORTED
+ */
+
+#define NV2080_CTRL_CMD_BUS_CLEAR_C2C_DEBUG_INTR_COUNTS (0x2080183e) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_BUS_INTERFACE_ID << 8) | 0x3E" */
+
+/*
+ * NV2080_CTRL_CMD_BUS_ENABLE_C2C_DEBUG_INTR
+ *
+ * This command enables C2C_DEBUG interrupt routing on all active C2C links
+ * by setting the C2C_DEBUG bit in the INTR enable and INTR1 mask registers.
+ *
+ * Possible status values returned are:
+ *   NV_OK
+ *   NV_ERR_INVALID_STATE
+ *   NV_ERR_TEST_ONLY_CODE_NOT_ENABLED
+ *   NV_ERR_NOT_SUPPORTED
+ */
+
+#define NV2080_CTRL_CMD_BUS_ENABLE_C2C_DEBUG_INTR       (0x2080183f) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_BUS_INTERFACE_ID << 8) | 0x3F" */
+
+/*
+ * NV2080_CTRL_CMD_BUS_TRIGGER_C2C_DEBUG_INTR
+ *
+ * This command triggers a C2C_DEBUG interrupt on a selected C2C link and
+ * waits until INTR2 status shows C2C_DEBUG pending or RM services it.
+ * C2C_DEBUG interrupt routing must be enabled before calling this command.
+ *
+ *   linkId[IN]
+ *       C2C link to trigger.
+ *   intr2StatusCount[OUT]
+ *       1 if INTR2 pending was observed before RM serviced and cleared it;
+ *       0 otherwise.
+ *
+ * Possible status values returned are:
+ *   NV_OK
+ *   NV_ERR_INVALID_ARGUMENT
+ *   NV_ERR_INVALID_STATE
+ *   NV_ERR_TEST_ONLY_CODE_NOT_ENABLED
+ *   NV_ERR_NOT_SUPPORTED
+ *   NV_ERR_STATE_IN_USE
+ *   NV_ERR_TIMEOUT
+ */
+
+#define NV2080_CTRL_CMD_BUS_TRIGGER_C2C_DEBUG_INTR      (0x20801840) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_BUS_INTERFACE_ID << 8) | NV2080_CTRL_BUS_TRIGGER_C2C_DEBUG_INTR_PARAMS_MESSAGE_ID" */
+
+#define NV2080_CTRL_BUS_TRIGGER_C2C_DEBUG_INTR_PARAMS_MESSAGE_ID (0x40U)
+
+typedef struct NV2080_CTRL_BUS_TRIGGER_C2C_DEBUG_INTR_PARAMS {
+    NvU32 linkId;
+    NvU32 intr2StatusCount;
+} NV2080_CTRL_BUS_TRIGGER_C2C_DEBUG_INTR_PARAMS;
+
+/*
+ * NV2080_CTRL_CMD_BUS_DISABLE_C2C_DEBUG_INTR
+ *
+ * This command disables C2C_DEBUG interrupt routing on all active C2C links by
+ * clearing the C2C_DEBUG bit in the INTR enable and INTR1 mask registers.
+ *
+ * Possible status values returned are:
+ *   NV_OK
+ *   NV_ERR_INVALID_STATE
+ *   NV_ERR_TEST_ONLY_CODE_NOT_ENABLED
+ *   NV_ERR_NOT_SUPPORTED
+ */
+
+#define NV2080_CTRL_CMD_BUS_DISABLE_C2C_DEBUG_INTR (0x20801841) /* finn: Evaluated from "(FINN_NV20_SUBDEVICE_0_BUS_INTERFACE_ID << 8) | 0x41" */
 

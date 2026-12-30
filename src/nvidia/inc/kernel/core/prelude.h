@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -24,7 +24,7 @@
 #define __PRELUDE_H__
 
 /* ------------------------ C library --------------------------------------- */
-#include <stddef.h>                 // NULL
+#include <nv_stddef.h>                 // NULL
 
 /* ------------------------ SDK includes ------------------------------------ */
 
@@ -87,8 +87,6 @@ typedef struct THREAD_STATE_NODE THREAD_STATE_NODE; // FW declare thread state
                                          (((a) & 0x00ff0000)>>8)  |  \
                                          (((a) & 0x0000ff00)<<8)  |  \
                                          (((a) & 0x000000ff)<<24))
-#define NV_TO_LOWER(c)                  (((c)>='A'&&(c)<='Z')?(c)+('a'-'A'):(c))
-#define NV_TO_UPPER(c)                  (((c)>='a'&&(c)<='z')?((c)-'a'+'A'):(c))
 
 /*!
  *  Creates a byte mask for a word at given offset.

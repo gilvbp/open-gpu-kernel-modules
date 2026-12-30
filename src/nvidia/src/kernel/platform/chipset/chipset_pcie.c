@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2000-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2000-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -45,7 +45,6 @@
 #include "gpu/mem_mgr/virt_mem_allocator_common.h"
 #include "ctrl/ctrl2080/ctrl2080bus.h" // NV2080_CTRL_BUS_INFO_PCIE_LINK_ERRORS_*
 #include "core/thread_state.h"
-#include "Nvcm.h"
 #include "nvdevid.h"
 #include "nvmisc.h"
 
@@ -73,10 +72,15 @@ static void      objClGpuMapEnhCfgSpace(OBJGPU *, OBJCL *);
 static void      objClGpuUnmapEnhCfgSpace(OBJGPU *);
 static NV_STATUS objClGpuIs3DController(OBJGPU *);
 static void      objClLoadPcieVirtualP2PApproval(OBJGPU *);
+static void      objClLoadPcieVirtualConfigBits(OBJGPU *);
 static void      _objClAdjustTcVcMap(OBJGPU *, OBJCL *, PORTDATA *);
 static void      _objClGetDownstreamAtomicsEnabledMask(void  *, NvU32, NvU32 *);
 static void      _objClGetUpstreamAtomicRoutingCap(void  *, NvU32, NvBool *);
 static void      _objClGetDownstreamAtomicRoutingCap(void  *, NvU32, NvBool *);
+static void      _objClIsPciePowerControlPresent(OBJGPU *, KernelBif *);
+static void      _objClPushBus(OBJCL *, NvS16);
+static NvU32     _objClPopBus(OBJCL *, NvS16 *);
+static NV_STATUS _objClScanPcieBusDfs(OBJGPU *, OBJCL *, NvU32, BUSTOPOLOGYINFO *);
 
 extern void _Set_ASPM_L0S_L1(OBJCL *, NvBool, NvBool);
 
@@ -89,6 +93,227 @@ static NV_STATUS addHwbcToList(OBJGPU *, OBJHWBC *);
 #define NV_ACPI_TABLE_SIGNATURE_GFCM NvU32_BUILD('G','F','C','M')
 #define NV_ACPI_TABLE_SIGNATURE_TDSR NvU32_BUILD('T','D','S','R')
 #define NV_ACPI_TABLE_SIGNATURE_TDSX NvU32_BUILD('T','D','S','X')
+
+#define PEER_ACCESS_CAPS_CAPABLE_NONE       0x00
+#define PEER_ACCESS_CAPS_CAPABLE_READ       0x01
+#define PEER_ACCESS_CAPS_CAPABLE_WRITE      0x02
+#define PEER_ACCESS_CAPS_CAPABLE_READWRITE  (PEER_ACCESS_CAPS_CAPABLE_READ | PEER_ACCESS_CAPS_CAPABLE_WRITE)
+
+#define PEER_ACCESS_CAPS_CHIPSET_ANY        ~0
+
+#define PEER_CAPS(xx)  PEER_ACCESS_CAPS_##xx
+
+typedef struct
+{
+    NvU32 chipsetId;                         // Chipset ID
+    NvU16 chipsetDevId;                      // Chipset device ID
+    NvU16 chipsetVenId;                      // Chipset vendor ID
+    NvU16 chipsetSSDevId;                    // Chipset SS device ID
+    NvU16 chipsetSSVenId;                    // Chipset SS vendor
+    NvU8  caps;                              // PEER_ACCESS_CAPS_CAPABLE_* defines
+} CHIPSET_PEER_ACCESS_CAPS;
+
+//
+// This chipset table doesn't take into account the presence of any PCIe switches.
+// The check for PCIe switch needs to be done separately.
+// The table indicates that the chipset supports PCIe P2P between 2 devices with
+// the P2P transactions going over the root ports.
+//
+static
+CHIPSET_PEER_ACCESS_CAPS pciePeerAccessCaps[] =
+{
+    //
+    // System specific black list below - No PCIE P2P allowed
+    //
+
+    // Intel - C422 - Foxconn Einstein 64 [8086:a1c1][105b:7270]: no P2P - Bug 200433941
+    {CS_INTEL_A242, FOXCONN_EINSTEIN_64_DEVID, NV_PCI_SUBID_VENDOR_INTEL,
+     FOXCONN_EINSTEIN_64_SSDEVID, NV_PCI_SUBID_VENDOR_FOXCONN, PEER_CAPS(CAPABLE_NONE)},
+
+    // Intel - Clevo Mobile X58
+    {CS_INTEL_3400, X58_MOBILE_DEVID, PEER_CAPS(CHIPSET_ANY),
+     X58_MOBILE_CLEVO_7200_SSDEVID, PCI_VENDOR_ID_CLEVO, PEER_CAPS(CAPABLE_NONE)},
+
+    // Cavium, Inc. CN99xx [ThunderX2]
+    {PEER_CAPS(CHIPSET_ANY), CAVIUM_X2_DEVID, NV_PCI_SUBID_VENDOR_CAVIUM,
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_NONE)},
+
+    // NVIDIA Grace chipset - P2P enabled with PCIe switches but disabled otherwise.
+    {CS_NVIDIA_TH500, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_NONE)},
+
+    // Ampere Computing - Altra
+    {CS_AMPERE_ALTRA, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_NONE)},
+
+    // Amazon.com - Graviton2
+    {CS_AMAZON_GRAVITRON2, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_NONE)},
+
+    // Ampere - AmpereOne-160
+    {CS_AMPERE_AMPEREONE160, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_NONE)},
+
+    // Phytium S5000
+    {CS_PHYTIUM_S5000,  PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_NONE)},
+
+    //
+    // White list below - P2P allowed with specified mode (P2P reads, writes or both)
+    //
+    // Intel - GreenCreek - Writes only
+    {CS_INTEL_25E0, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_WRITE)},
+
+    // Intel - BearlakeX - Writes only
+    {CS_INTEL_29E0, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_WRITE)},
+
+    // Intel - Tumwater - Writes only
+    {CS_INTEL_359E, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_WRITE)},
+
+    // Intel - Stoakley - Writes only
+    {CS_INTEL_4000, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_WRITE)},
+
+    // Intel - Skulltrail - Writes only
+    {CS_INTEL_4003, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_WRITE)},
+
+    // Intel - X58
+    {CS_INTEL_3400, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_READWRITE)},
+
+    // Intel - Desktop P55 (Mobile P55 implicitly disabled as not listed)
+    {CS_INTEL_3B42, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_READWRITE)},
+
+    // Intel - P67
+    {CS_INTEL_1C46, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_READWRITE)},
+
+    // Intel - X79
+    {CS_INTEL_1D40, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_READWRITE)},
+
+    // Intel - Z75
+    {CS_INTEL_1E10, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_READWRITE)},
+
+    // Intel - Z87
+    {CS_INTEL_8C4B, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_READWRITE)},
+
+    // Intel - Z97
+    {CS_INTEL_8CC4, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_READWRITE)},
+
+    // Intel - X99
+    {CS_INTEL_8D47, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_READWRITE)},
+
+    // Intel - Z170
+    {CS_INTEL_A145, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_READWRITE)},
+
+    // Intel - Z270
+    {CS_INTEL_A2C5, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_READWRITE)},
+
+    // Intel - X299
+    {CS_INTEL_A2D2, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_READWRITE)},
+
+    // Intel - C62x/C422
+    {CS_INTEL_A242, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_READWRITE)},
+
+    // Intel - Z370
+    {CS_INTEL_A2C9, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_READWRITE)},
+
+    // Intel - CometLake
+    {CS_INTEL_0685, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_READWRITE)},
+
+    // Intel - IceLake
+    {CS_INTEL_C620, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_READWRITE)},
+
+    {CS_INTEL_18DC, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_READWRITE)},
+
+    // Intel - RocketLake
+    {CS_INTEL_4381, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_READWRITE)},
+
+    // Intel - AlderLake
+    {CS_INTEL_7A82, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_READWRITE)},
+
+    // Intel - SapphireRapids
+    {CS_INTEL_1B81, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_READWRITE)},
+
+    // Intel - Intel-RaptorLake
+    {CS_INTEL_7A04, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_READWRITE)},
+
+    // Intel - Intel-GraniteRapids
+    {CS_INTEL_5795, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_READWRITE)},
+
+    // AMD - 990FX
+    {CS_ATI_FX990, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_READWRITE)},
+
+    // AMD - RD850
+    {CS_ATI_RD850, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_READWRITE)},
+
+    // AMD - RD870
+    {CS_ATI_RD870, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_READWRITE)},
+
+    // AMD - RD890
+    {CS_ATI_RD890, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_READWRITE)},
+
+    // AMD - X370
+    {CS_AMD_X370, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_READWRITE)},
+
+    // IBM - Venice/Naples - Writes only
+    {CS_IBM_VENICE, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_WRITE)},
+
+    // NVIDIA - nForce4 - Reads only
+    {CS_NVIDIA_C19, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_READ)},
+
+    // Hygon-C86-7151
+    {CS_HYGON_C86, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_READWRITE)},
+
+    // Ampere - AmpereOne-192
+    {CS_AMPERE_AMPEREONE192, PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_READWRITE)},
+
+    //
+    // General rules after the specifics above
+    //
+
+    // NVIDIA chipsets - all
+    {PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PCI_VENDOR_ID_NVIDIA,
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_READWRITE)},
+
+    //
+    // Last entry - default = not supported
+    //
+    {PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY),
+     PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CHIPSET_ANY), PEER_CAPS(CAPABLE_NONE)},
+};
 
 NV_STATUS
 clInitDeviceInfo_IMPL(OBJCL *pCl, OBJGPU *pGpu)
@@ -242,6 +467,62 @@ objClBuildPcieAtomicsAllowList(OBJGPU *pGpu, OBJCL *pCl)
     return;
 }
 
+void
+clInitChipsetGpuPeerAccessCaps_IMPL
+(
+    OBJCL  *pCl
+)
+{
+    NvU32 index;
+
+    for (index = 0; index < NV_ARRAY_ELEMENTS(pciePeerAccessCaps); index ++)
+    {
+        if ((pciePeerAccessCaps[index].chipsetId != (NvU32)PEER_CAPS(CHIPSET_ANY)) &&
+            (pciePeerAccessCaps[index].chipsetId != pCl->Chipset))
+        {
+            continue;
+        }
+        if ((pciePeerAccessCaps[index].chipsetDevId != (NvU16)PEER_CAPS(CHIPSET_ANY)) &&
+            (!pCl->FHBAddr.valid || (pciePeerAccessCaps[index].chipsetDevId != pCl->FHBBusInfo.deviceID)) &&
+            (!pCl->chipsetIDBusAddr.valid || (pciePeerAccessCaps[index].chipsetDevId != pCl->chipsetIDInfo.deviceID)))
+        {
+            continue;
+        }
+        if ((pciePeerAccessCaps[index].chipsetVenId != (NvU16)PEER_CAPS(CHIPSET_ANY)) &&
+            (!pCl->FHBAddr.valid || (pciePeerAccessCaps[index].chipsetVenId != pCl->FHBBusInfo.vendorID)) &&
+            (!pCl->chipsetIDBusAddr.valid || (pciePeerAccessCaps[index].chipsetVenId != pCl->chipsetIDInfo.vendorID)))
+        {
+            continue;
+        }
+        if ((pciePeerAccessCaps[index].chipsetSSDevId != (NvU16)PEER_CAPS(CHIPSET_ANY)) &&
+            (!pCl->FHBAddr.valid || (pciePeerAccessCaps[index].chipsetSSDevId != pCl->FHBBusInfo.subdeviceID)) &&
+            (!pCl->chipsetIDBusAddr.valid || (pciePeerAccessCaps[index].chipsetSSDevId != pCl->chipsetIDInfo.subdeviceID)))
+        {
+            continue;
+        }
+        if ((pciePeerAccessCaps[index].chipsetSSVenId != (NvU16)PEER_CAPS(CHIPSET_ANY)) &&
+            (!pCl->FHBAddr.valid || (pciePeerAccessCaps[index].chipsetSSVenId != pCl->FHBBusInfo.subvendorID)) &&
+            (!pCl->chipsetIDBusAddr.valid || (pciePeerAccessCaps[index].chipsetSSVenId != pCl->chipsetIDInfo.subvendorID)))
+        {
+            continue;
+        }
+
+        // Match found
+        pCl->bPciePeerWriteCapable = ((pciePeerAccessCaps[index].caps & PEER_CAPS(CAPABLE_WRITE)) != 0);
+        pCl->bPciePeerReadCapable  = ((pciePeerAccessCaps[index].caps & PEER_CAPS(CAPABLE_READ)) != 0);
+
+        break;
+    }
+
+    if (index == NV_ARRAY_ELEMENTS(pciePeerAccessCaps))
+    {
+        pCl->bPciePeerWriteCapable = NV_FALSE;
+        pCl->bPciePeerReadCapable = NV_FALSE;
+
+        NV_ASSERT_FAILED("Unable to find a match in the chipset P2P table");
+    }
+}
+
 //
 // Determine which chipset we're using (from available options)
 // and initialize chipset-specific functions
@@ -267,7 +548,7 @@ objClInitPcieChipset(OBJGPU *pGpu, OBJCL *pCl)
     {
         domain = gpuGetDomain(pGpu);
 
-        if (clStoreBusTopologyCache(pCl, domain, PCI_MAX_BUSES) != NV_OK)
+        if (clStoreBusTopologyCache(pGpu, pCl, domain, PCI_MAX_BUSES, pGpu->PDB_PROP_GPU_BUG_5395859_DFS_SCAN_PCIE_BUS) != NV_OK)
         {
             return NV_ERR_GENERIC;
         }
@@ -520,7 +801,40 @@ objClInitPcieChipset(OBJGPU *pGpu, OBJCL *pCl)
     // Cache L1SS enablement info from chipset side
     kbifCacheChipsetL1SubstatesEnable(pGpu, pKernelBif);
 
+    clInitChipsetGpuPeerAccessCaps(pCl);
+
     return NV_OK;
+}
+
+/*! @brief Check if we have PciePowerControl present and 
+ *         cache it for ASPM override
+ *
+ * @param[in]   pGpu       GPU object pointer
+ * @param[in]   pKernelBif KernelBif object pointer
+ */
+static void
+_objClIsPciePowerControlPresent
+(
+    OBJGPU    *pGpu,
+    KernelBif *pKernelBif
+)
+{
+    NvU32      pciePowerControlMask = 0;
+    NV_STATUS  status;
+
+    // Cache PCIe Power Control variable for ASPM override
+    status = kbifGetPciePowerControlValue(pGpu, pKernelBif, &pciePowerControlMask);
+    if (status != NV_OK)
+    {
+        pKernelBif->pciePowerControlInfo.bPciePowerControlPresent = NV_FALSE;
+        pKernelBif->pciePowerControlInfo.pciePowerControlValue    = 0;
+        NV_PRINTF(LEVEL_INFO, "None of the PCIe Power Control for ASPM override are available\n");
+    }
+    else
+    {
+        pKernelBif->pciePowerControlInfo.bPciePowerControlPresent = NV_TRUE;
+        pKernelBif->pciePowerControlInfo.pciePowerControlValue    = pciePowerControlMask;
+    }    
 }
 
 /*! @brief Check LTR capability throughout the hierarchy of
@@ -553,7 +867,7 @@ clCheckUpstreamLtrSupport_IMPL
     if (!pCl->getProperty(pCl, PDB_PROP_CL_PCIE_CONFIG_ACCESSIBLE))
     {
         {
-            NV_PRINTF(LEVEL_ERROR, "PCIE config space is inaccessible!\n");
+            NV_PRINTF(LEVEL_NOTICE, "PCIE config space is inaccessible!\n");
             status = NV_ERR_NOT_SUPPORTED;
             goto clCheckUpstreamLtrSupport_exit;
         }
@@ -933,7 +1247,7 @@ clUpdatePcieConfig_IMPL(OBJGPU *pGpu, OBJCL *pCl)
     OBJPFM    *pPfm       = SYS_GET_PFM(pSys);
     KernelBif *pKernelBif = GPU_GET_KERNEL_BIF(pGpu);
     NvBool     bIsMultiGpu;
-    NvU32      busIntfType = kbifGetBusIntfType_HAL(pKernelBif);
+    NvU32      busIntfType = gpuGetBusIntfType_HAL(pGpu);
 
     // verify we're an PCI Express graphics card
     if (busIntfType != NV2080_CTRL_BUS_INFO_TYPE_PCI_EXPRESS &&
@@ -957,6 +1271,9 @@ clUpdatePcieConfig_IMPL(OBJGPU *pGpu, OBJCL *pCl)
     // Load PCI Express virtual P2P approval config
     objClLoadPcieVirtualP2PApproval(pGpu);
 
+    // Load additional configuraiton bits from virtualized cfg space
+    objClLoadPcieVirtualConfigBits(pGpu);
+
     //
     // Disable NOSNOOP bit for Passthrough.
     //
@@ -969,12 +1286,20 @@ clUpdatePcieConfig_IMPL(OBJGPU *pGpu, OBJCL *pCl)
 
     objClInitPcieChipset(pGpu, pCl);
 
+    _objClIsPciePowerControlPresent(pGpu, pKernelBif);
+
     //
     // Now that chipset capabilities have been initialized, configure the
     // device's config space device control status bits to match. This should
     // happen before any DMA.
     //
     kbifInitPcieDeviceControlStatus(pGpu, pKernelBif);
+
+    // Initialize LTR from config space
+    kbifInitLtr_HAL(pGpu, pKernelBif);
+
+    // Cache the device control status 2 register in the global variable.
+    kbifCacheDeviceControlStatus2Reg_HAL(pGpu, pKernelBif);
 
     //
     // Probe root port PCIe atomic capabilities.
@@ -983,6 +1308,7 @@ clUpdatePcieConfig_IMPL(OBJGPU *pGpu, OBJCL *pCl)
     // discovery to build the allow list for enabling PCIe atomics feature.
     //
     kbifProbePcieReqAtomicCaps_HAL(pGpu, pKernelBif);
+
     //
     // Read device atomic completer capabilities early so they can be
     // passed to GSP.
@@ -1101,7 +1427,7 @@ NV_STATUS clInitPcie_IMPL
         return NV_ERR_NOT_SUPPORTED;
     }
 
-    busIntfType = kbifGetBusIntfType_HAL(GPU_GET_KERNEL_BIF(pGpu));
+    busIntfType = gpuGetBusIntfType_HAL(pGpu);
 
     // verify we're an PCI Express graphics card
     if (busIntfType != NV2080_CTRL_BUS_INFO_TYPE_PCI_EXPRESS &&
@@ -1187,8 +1513,7 @@ objClInitGpuPortData
         //
         // For MODS debug breakpoints are always fatal and MODS is sometimes run
         // on systems where the up stream port cannot be determined
-        if ((kbifGetBusIntfType_HAL(GPU_GET_KERNEL_BIF(pGpu)) !=
-             NV2080_CTRL_BUS_INFO_TYPE_FPCI) &&
+        if ((gpuGetBusIntfType_HAL(pGpu) != NV2080_CTRL_BUS_INFO_TYPE_FPCI) &&
             (!pHypervisor || !pHypervisor->bDetected) &&
             !RMCFG_FEATURE_MODS_FEATURES)
         {
@@ -1460,7 +1785,7 @@ clFindP2PBrdg_IMPL
     }
 
     // If the bus topology is not cached, do it here
-    if (clStoreBusTopologyCache(pCl, domain, secBus16) != NV_OK)
+    if (clStoreBusTopologyCache(pGpu, pCl, domain, secBus16, pGpu->PDB_PROP_GPU_BUG_5395859_DFS_SCAN_PCIE_BUS) != NV_OK)
     {
         return NULL;
     }
@@ -1498,7 +1823,7 @@ objClGpuMapRootPort
     OBJOS  *pOS = SYS_GET_OS(pSys);
     NBADDR *pRoot = &pGpu->gpuClData.rootPort.addr;
     void   *vAddr;
-    RmPhysAddr pcieConfigSpaceBase;
+    NvU64 pcieConfigSpaceBase;
 
     NV_ASSERT_OR_RETURN_VOID(!pOS->getProperty(pOS, PDB_PROP_OS_DOES_NOT_ALLOW_DIRECT_PCIE_MAPPINGS));
 
@@ -1562,7 +1887,7 @@ objClGpuMapEnhCfgSpace
     NvU8 bus;
     NvU8 device;
     NvU32 domain;
-    RmPhysAddr pcieConfigSpaceBase;
+    NvU64 pcieConfigSpaceBase;
 
     NV_ASSERT_OR_RETURN_VOID(!pOS->getProperty(pOS, PDB_PROP_OS_DOES_NOT_ALLOW_DIRECT_PCIE_MAPPINGS));
 
@@ -1736,7 +2061,7 @@ clPcieReadPortConfigReg_IMPL
     NvU32    *value
 )
 {
-    if ((kbifGetBusIntfType_HAL(GPU_GET_KERNEL_BIF(pGpu)) !=
+    if ((gpuGetBusIntfType_HAL(pGpu) !=
          NV2080_CTRL_BUS_INFO_TYPE_PCI_EXPRESS) ||
         !pPort->addr.valid)
     {
@@ -1842,7 +2167,7 @@ objClBR03Exists
     NvU32 gpuDomain;
     NvU16 vendor, device;
 
-    if ((kbifGetBusIntfType_HAL(GPU_GET_KERNEL_BIF(pGpu)) !=
+    if ((gpuGetBusIntfType_HAL(pGpu) !=
          NV2080_CTRL_BUS_INFO_TYPE_PCI_EXPRESS) ||
         !pGpu->gpuClData.upstreamPort.addr.valid)
     {
@@ -1881,7 +2206,7 @@ objClBR04Exists
     NvU32 gpuDomain;
     NvU16 vendor, device;
 
-    if ((kbifGetBusIntfType_HAL(GPU_GET_KERNEL_BIF(pGpu)) !=
+    if ((gpuGetBusIntfType_HAL(pGpu) !=
          NV2080_CTRL_BUS_INFO_TYPE_PCI_EXPRESS) ||
         !pGpu->gpuClData.upstreamPort.addr.valid)
     {
@@ -1927,7 +2252,7 @@ clFindBrdgUpstreamPort_IMPL
     NvU32 domain = 0;
     NvU16 vendor = 0, device = 0;
 
-    if ((kbifGetBusIntfType_HAL(GPU_GET_KERNEL_BIF(pGpu)) !=
+    if ((gpuGetBusIntfType_HAL(pGpu) !=
          NV2080_CTRL_BUS_INFO_TYPE_PCI_EXPRESS) ||
         !pGpu->gpuClData.upstreamPort.addr.valid)
     {
@@ -2532,6 +2857,166 @@ clFreeBusTopologyCache_IMPL(OBJCL *pCl)
     pCl->pBusTopologyInfo = NULL;
 }
 
+/*!
+ * @brief Helper function to push bus numbers in the stack
+ */
+static void _objClPushBus(OBJCL *pCl, NvS16 bus)
+{
+    NvS32 stackTop = pCl->stackTop;
+
+    if (stackTop < PCI_MAX_STACK_DEPTH - 1)
+    {
+        pCl->busStack[++stackTop].bus = bus;
+        pCl->stackTop = stackTop;
+    }
+}
+
+/*!
+ * @brief Helper function to pop out bus numbers from the stack
+ */
+static NvU32 _objClPopBus(OBJCL *pCl, NvS16 *pBus)
+{
+    NvS32 stackTop = pCl->stackTop;
+
+    if (stackTop < 0)
+    {
+        return 0;
+    }
+
+    *pBus = pCl->busStack[stackTop--].bus;
+    pCl->stackTop = stackTop;
+
+    return 1;
+}
+
+/*!
+ * @brief Scan PCIe bus topology using DFS (Depth First Search)
+ *        algorithm applied on bus
+ */
+static NV_STATUS
+_objClScanPcieBusDfs
+(
+    OBJGPU *pGpu,
+    OBJCL  *pCl,
+    NvU32   domain,
+    BUSTOPOLOGYINFO *pBusTopologyInfoLast
+)
+{
+    NvS16 bus;
+    NvS8  secBus;
+    NvS8  dev;
+    NvS8  func;
+    NvU8  classCode;
+    NvU8  multifunction;
+    NvU8  headerType;
+    void *handle;
+    NvU16 vendorID;
+    NvU16 deviceID;
+    NvU16 pciSubBaseClass;
+    PBUSTOPOLOGYINFO pBusTopologyInfo     = NULL;
+    NvBool bGpuArchIsZeroFb = NV_FALSE;
+    
+    if ((pGpu != NULL) && (pGpu->pGpuArch != NULL))
+    {
+        bGpuArchIsZeroFb = pGpu->pGpuArch->bGpuArchIsZeroFb;
+    }
+    
+    pCl->stackTop = -1;
+
+    // Start from root bus 0
+    _objClPushBus(pCl, 0);
+
+    while (_objClPopBus(pCl, &bus))
+    {
+        for (dev = 0; dev < PCI_MAX_DEVICES; dev++)
+        {
+            handle = osPciInitHandle(domain, bus, dev, 0, &vendorID, &deviceID);
+            if (!handle || (!PCI_IS_VENDORID_VALID(vendorID)))
+                continue;
+
+            secBus = osPciReadByte(handle, PCI_TYPE_1_SECONDARY_BUS_NUMBER);
+
+            // Check for PCI-to-PCI bridge
+            classCode = osPciReadByte(handle, PCI_HEADER_TYPE0_BASECLASS);
+            if (classCode == PCI_CLASS_BRIDGE_DEV) 
+            {
+                if (secBus != 0) 
+                {
+                    // DFS behavior: push child bus
+                    _objClPushBus(pCl, secBus);
+                }
+            }
+
+            headerType = osPciReadByte(handle, PCI_HEADER_TYPE0_HEADER_TYPE);
+            multifunction = headerType & PCI_MULTIFUNCTION;
+
+            for (func = 0; func < (multifunction ? PCI_MAX_FUNCTIONS : 1); func++) 
+            {
+                handle = osPciInitHandle(domain, bus, dev, func, &vendorID, &deviceID);
+                if ((!handle) || (!PCI_IS_VENDORID_VALID(vendorID)))
+                    continue;
+
+                // Add device to the list
+                pBusTopologyInfo = portMemAllocNonPaged(sizeof(BUSTOPOLOGYINFO));
+                if (pBusTopologyInfo == NULL)
+                {
+                    NV_PRINTF(LEVEL_ERROR,
+                              "Buffer Allocation for clStoreBusTopologyCache FAILED\n");
+                    clFreeBusTopologyCache(pCl);
+
+                    return NV_ERR_INSUFFICIENT_RESOURCES;
+                }
+
+                portMemSet(pBusTopologyInfo, 0, sizeof(BUSTOPOLOGYINFO));
+
+                //
+                // Append the new node to the end of the cache linked list.
+                // NOTE: pBusTopologyInfoLast holds either the last node in the
+                // cache or is NULL, in which case pCl's cache list does not exist.
+                //
+                if (!pBusTopologyInfoLast)
+                {
+                    pCl->pBusTopologyInfo = pBusTopologyInfo;
+                }
+                else
+                {
+                    pBusTopologyInfoLast->next = pBusTopologyInfo;
+                }
+                pBusTopologyInfo->next = NULL;
+                pBusTopologyInfoLast = pBusTopologyInfo;
+
+                pciSubBaseClass = osPciReadWord(handle, PCI_COMMON_CLASS_SUBCLASS);
+
+                pBusTopologyInfo->handle              = handle;
+                pBusTopologyInfo->domain              = domain;
+                pBusTopologyInfo->bus                 = (NvU8) bus;
+                pBusTopologyInfo->device              = dev;
+                pBusTopologyInfo->func                = func;
+                pBusTopologyInfo->pciSubBaseClass     = pciSubBaseClass;
+                pBusTopologyInfo->busInfo.vendorID    = vendorID;
+                pBusTopologyInfo->busInfo.deviceID    = deviceID;
+                pBusTopologyInfo->busInfo.subvendorID = osPciReadWord(handle, PCI_COMMON_SUBSYSTEM_VENDOR_ID);
+                pBusTopologyInfo->busInfo.subdeviceID = osPciReadWord(handle, PCI_COMMON_SUBSYSTEM_ID);
+                pBusTopologyInfo->busInfo.revisionID  = osPciReadByte(handle, PCI_HEADER_TYPE0_REVISION_ID);
+
+                if ((pciSubBaseClass == PCI_COMMON_CLASS_SUBBASECLASS_P2P) ||
+                    (pciSubBaseClass == PCI_COMMON_CLASS_SUBBASECLASS_HOST) ||
+                    (bGpuArchIsZeroFb && (pciSubBaseClass == PCI_COMMON_CLASS_SUBBASECLASS_3DCTRL)))
+                {
+                    pBusTopologyInfo->secBus = secBus;
+                    pBusTopologyInfo->bVgaAdapter = NV_FALSE;
+                }
+                else
+                {
+                    pBusTopologyInfo->bVgaAdapter = NV_TRUE;
+                }
+            }
+        }
+    }
+
+    return NV_OK;
+}
+
 //
 // Cache the bus topology
 // Do not perform per-gpu memory tracking as pCl remains
@@ -2541,9 +3026,11 @@ clFreeBusTopologyCache_IMPL(OBJCL *pCl)
 NV_STATUS
 clStoreBusTopologyCache_IMPL
 (
-    OBJCL *pCl,
-    NvU32  domain,
-    NvU16  secBus
+    OBJGPU *pGpu,
+    OBJCL  *pCl,
+    NvU32   domain,
+    NvU16   secBus,
+    NvBool  bScanPcieBusDfs
 )
 {
     void *handle;
@@ -2552,6 +3039,13 @@ clStoreBusTopologyCache_IMPL
     NvS8  device = 0, func = 0;
     NvU16 pciSubBaseClass;
     PBUSTOPOLOGYINFO pBusTopologyInfo = NULL, pBusTopologyInfoLast = NULL;
+    NV_STATUS status = NV_OK;
+    NvBool bGpuArchIsZeroFb = NV_FALSE;
+    
+    if ((pGpu != NULL) && (pGpu->pGpuArch != NULL))
+    {
+        bGpuArchIsZeroFb = pGpu->pGpuArch->bGpuArchIsZeroFb;
+    }
 
     if (pCl->pBusTopologyInfo)
     {
@@ -2561,13 +3055,26 @@ clStoreBusTopologyCache_IMPL
             if (pBusTopologyInfo->domain == domain)
             {
                 // Already cached
-                return NV_OK;
+                return status;
             }
 
             // Keep track of the current node  This will capture the last node on exit.
             pBusTopologyInfoLast = pBusTopologyInfo;
             pBusTopologyInfo = pBusTopologyInfo->next;
         }
+    }
+
+    if (bScanPcieBusDfs)
+    {
+        // Todo : Bug 5819532 - optimize this further and clean up the legacy code
+        //
+        // pBusTopologyInfoLast is the tail of the existing cache (other
+        // domains). The DFS scan must append to it, otherwise it replaces
+        // pCl->pBusTopologyInfo, leaking the previous domains and forcing
+        // them to be rescanned on the next lookup.
+        //
+        status = _objClScanPcieBusDfs(pGpu, pCl, domain, pBusTopologyInfoLast);
+        goto clStoreBusTopologyCache_exit;
     }
 
     // We did not find our domain, so enumerate devices again and update cache.
@@ -2608,7 +3115,8 @@ clStoreBusTopologyCache_IMPL
                               "Buffer Allocation for clStoreBusTopologyCache FAILED\n");
                     clFreeBusTopologyCache(pCl);
 
-                    return NV_ERR_INSUFFICIENT_RESOURCES;
+                    status = NV_ERR_INSUFFICIENT_RESOURCES;
+                    return status;
                 }
 
                 portMemSet(pBusTopologyInfo, 0, sizeof(BUSTOPOLOGYINFO));
@@ -2641,9 +3149,11 @@ clStoreBusTopologyCache_IMPL
                 pBusTopologyInfo->busInfo.subdeviceID = osPciReadWord(handle, PCI_COMMON_SUBSYSTEM_ID);
                 pBusTopologyInfo->busInfo.revisionID  = osPciReadByte(handle, PCI_HEADER_TYPE0_REVISION_ID);
 
+                // Bug 5889487 - Allow 3D controller dGPU should be validated in rmCheckAioPreApprovedList
+                // The bGpuArchIsZeroFb is set only for iGPU.
                 if ((pciSubBaseClass == PCI_COMMON_CLASS_SUBBASECLASS_P2P) ||
                     (pciSubBaseClass == PCI_COMMON_CLASS_SUBBASECLASS_HOST) ||
-                    (pciSubBaseClass == PCI_COMMON_CLASS_SUBBASECLASS_3DCTRL))
+                    (bGpuArchIsZeroFb && (pciSubBaseClass == PCI_COMMON_CLASS_SUBBASECLASS_3DCTRL)))
                 {
                     pBusTopologyInfo->secBus = (NvU8)osPciReadByte(handle, PCI_TYPE_1_SECONDARY_BUS_NUMBER);
                     pBusTopologyInfo->bVgaAdapter = NV_FALSE;
@@ -2660,6 +3170,8 @@ clStoreBusTopologyCache_IMPL
             }
         }
     }
+
+clStoreBusTopologyCache_exit:
     //
     // Adding thread reset timeout here to fix Cisco bug 1277168.
     // Enumerating pcie bus topology in cisco host c240 takes too long
@@ -2667,9 +3179,8 @@ clStoreBusTopologyCache_IMPL
     //
     threadStateResetTimeout(NULL);
 
-    return NV_OK;
+    return status;
 }
-
 
 NV_STATUS
 clPcieWriteRootPortConfigReg_IMPL
@@ -2680,7 +3191,7 @@ clPcieWriteRootPortConfigReg_IMPL
     NvU32   value
 )
 {
-    if ((kbifGetBusIntfType_HAL(GPU_GET_KERNEL_BIF(pGpu)) !=
+    if ((gpuGetBusIntfType_HAL(pGpu) !=
          NV2080_CTRL_BUS_INFO_TYPE_PCI_EXPRESS) ||
         !pGpu->gpuClData.rootPort.addr.valid)
     {
@@ -2958,7 +3469,7 @@ objClPcieMapEnhCfgSpace
     OBJOS  *pOS     = SYS_GET_OS(pSys);
     OBJGPU *pGpu    = NULL;
     NvU32 gpuAttachCnt, gpuAttachMask, gpuInstance;
-    RmPhysAddr pcieConfigSpaceBase;
+    NvU64 pcieConfigSpaceBase;
 
     NV_ASSERT_OR_RETURN(!pOS->getProperty(pOS, PDB_PROP_OS_DOES_NOT_ALLOW_DIRECT_PCIE_MAPPINGS), NULL);
 
@@ -3498,6 +4009,15 @@ NV_STATUS AMD_RP1630_setupFunc(OBJGPU *pGpu, OBJCL *pCl)
 }
 
 
+//
+// Setup function for Qualcomm root port 010E
+// Qualcomm Snapdragon Makena
+//
+NV_STATUS Qualcomm_Snapdragon8cx_RP_setupFunc(OBJGPU *pGpu, OBJCL *pCl)
+{
+    return NV_OK;
+}
+
 static NV_STATUS
 objClGpuIs3DController(OBJGPU *pGpu)
 {
@@ -3540,7 +4060,7 @@ clPcieGetMaxCapableLinkWidth_IMPL
     // Taking care only mobile systems about system max capable link width issue
     // of bug 427155.
     //
-    if ((kbifGetBusIntfType_HAL(GPU_GET_KERNEL_BIF(pGpu)) ==
+    if ((gpuGetBusIntfType_HAL(pGpu) ==
          NV2080_CTRL_BUS_INFO_TYPE_PCI_EXPRESS) &&
         pGpu->gpuClData.rootPort.addr.valid)
     {
@@ -3834,14 +4354,11 @@ GetMcfgTableFromOS
 
             // Second call to actually get the table
             if (osGetAcpiTable(NV_ACPI_TABLE_SIGNATURE_GFCM, ppMcfgTable,
-                               *pTableSize, &retSize) == NV_OK)
-            {
-                pOS->setProperty(pOS, PDB_PROP_OS_GET_ACPI_TABLE_FROM_UEFI, NV_TRUE);
-            }
-            else
+                               *pTableSize, &retSize) != NV_OK)
             {
                 portMemFree(*ppMcfgTable);
                 *pTableSize = 0;
+                return NV_FALSE;
             }
         }
 
@@ -4019,13 +4536,12 @@ typedef struct
 /*
  * @brief Store PCI-E config space base addresses for all domain numbers
  *
- * @param[in]  pOS            OBJOS pointer
  * @param[in]  pCl            OBJCL pointer
  * @param[in]  pMcfgTable     Pointer to buffer for MCFG table
  * @param[in]  len            Length of MCFG table
  *
  */
-static NV_STATUS storePcieGetConfigSpaceBaseFromMcfgTable(OBJOS *pOS, OBJCL *pCl, NvU8 *pMcfgTable, NvU32 len)
+static NV_STATUS storePcieGetConfigSpaceBaseFromMcfgTable(OBJCL *pCl, NvU8 *pMcfgTable, NvU32 len)
 {
     MCFG_ADDRESS_ALLOCATION_STRUCTURE *pMcfgAddressAllocationStructure;
     MCFG_ADDRESS_ALLOCATION_STRUCTURE mcfgAddressAllocationStructure;
@@ -4142,7 +4658,13 @@ clStorePcieConfigSpaceBaseFromMcfg_IMPL(OBJCL *pCl)
         return NV_ERR_INVALID_DATA;
     }
 
-    if (GetMcfgTableFromOS(pCl, pOS, (void **)&pData, &len) == NV_FALSE)
+    if (GetMcfgTableFromOS(pCl, pOS, (void **)&pData, &len))
+    {
+        status = storePcieGetConfigSpaceBaseFromMcfgTable(pCl, pData, len);
+        portMemFree(pData);
+        return status;
+    }
+    else
     {
         //
         // If OS api doesn't provide MCFG table then MCFG table address
@@ -4203,21 +4725,14 @@ clStorePcieConfigSpaceBaseFromMcfg_IMPL(OBJCL *pCl)
             goto clStorePcieConfigSpaceBaseFromMcfg_exit;
         }
 
+        status = storePcieGetConfigSpaceBaseFromMcfgTable(pCl, pData, len);
     }
 
-    status = storePcieGetConfigSpaceBaseFromMcfgTable(pOS, pCl, pData, len);
-
 clStorePcieConfigSpaceBaseFromMcfg_exit:
-    if (pData)
+
+    if (pData != NULL)
     {
-        if (pOS->getProperty(pOS, PDB_PROP_OS_GET_ACPI_TABLE_FROM_UEFI))
-        {
-            portMemFree(pData);
-        }
-        else
-        {
-            osUnmapKernelSpace((void*)pData, len);
-        }
+        osUnmapKernelSpace(pData, len);
     }
 
     return status;
@@ -4226,11 +4741,11 @@ clStorePcieConfigSpaceBaseFromMcfg_exit:
 NV_STATUS
 clInsertPcieConfigSpaceBase_IMPL
 (
-    OBJCL     *pCl,
-    RmPhysAddr baseAddress,
-    NvU32      domain,
-    NvU8       startBusNumber,
-    NvU8       endBusNumber
+    OBJCL *pCl,
+    NvU64  baseAddress,
+    NvU32  domain,
+    NvU8   startBusNumber,
+    NvU8   endBusNumber
 )
 {
     PPCIECONFIGSPACEBASE pPcieConfigSpaceBase;
@@ -4258,7 +4773,7 @@ clInsertPcieConfigSpaceBase_IMPL
 }
 
 
-RmPhysAddr
+NvU64
 clFindPcieConfigSpaceBase_IMPL
 (
     OBJCL *pCl,
@@ -4371,6 +4886,57 @@ objClLoadPcieVirtualP2PApproval(OBJGPU *pGpu)
     NV_PRINTF(LEVEL_INFO,
               "Hypervisor has assigned GPU%u to peer clique %u\n",
               gpuGetInstance(pGpu), pGpu->pciePeerClique.id);
+}
+
+static void
+objClLoadPcieVirtualConfigBits(OBJGPU *pGpu)
+{
+    void *handle;
+    NvU32 data32;
+    NvU8  cap;
+    NvU8  bus    = gpuGetBus(pGpu);
+    NvU8  device = gpuGetDevice(pGpu);
+    NvU32 domain = gpuGetDomain(pGpu);
+    NvU32 offset = 0;
+    NvU32 sig    = 0;
+
+    if (!IS_PASSTHRU(pGpu))
+    {
+        NV_PRINTF(LEVEL_INFO,
+                  "Skipping non-pass-through GPU%u\n", gpuGetInstance(pGpu));
+        return;
+    }
+
+    handle = osPciInitHandle(domain, bus, device, 0, NULL, NULL);
+
+    //
+    // Walk the list and find enable bits
+    //
+    cap = osPciReadByte(handle, PCI_CAPABILITY_LIST);
+    while ((cap != 0) && (sig != NV_PCI_VIRTUAL_CONFIG_BITS_SIGNATURE))
+    {
+        offset = cap;
+        data32 = osPciReadDword(handle, offset);
+        cap = (NvU8)((data32 >> 8) & 0xFF);
+
+        if ((data32 & CAP_ID_MASK) != CAP_ID_VENDOR_SPECIFIC)
+            continue;
+
+        sig = DRF_VAL(_PCI, _VIRTUAL_CONFIG_BITS_CAP_0, _SIG_LO, data32);
+        data32 = osPciReadDword(handle, offset + 4);
+        sig |= (DRF_VAL(_PCI, _VIRTUAL_CONFIG_BITS_CAP_1, _SIG_HI, data32) << 8);
+    }
+
+    if (sig == NV_PCI_VIRTUAL_CONFIG_BITS_SIGNATURE)
+    {
+        // data32 now contains the second dword of the capability structure.
+        pGpu->virtualConfigBits =
+            (NvU16) DRF_VAL(_PCI, _VIRTUAL_CONFIG_BITS_CAP_1, _VALUE, data32);
+
+        NV_PRINTF(LEVEL_INFO,
+                  "Hypervisor has specified config bits %u for GPU%u\n",
+                  pGpu->virtualConfigBits, gpuGetInstance(pGpu));
+    }
 }
 
 /*!
@@ -5133,7 +5699,7 @@ NvU16 _clPcieSavePcieDiagnosticBlock(void *pDeviceHandle, CL_PCIE_DC_DIAGNOSTIC_
  */
 NvU16 _clPcieGetDiagnosticData(OBJGPU *pGpu, CL_PCIE_DC_DIAGNOSTIC_COLLECTION_ENTRY *pScript, NvU16 count, NvU8 * pBuffer, NvU32 size)
 {
-    static volatile NvS32   capMapWriteLock = 0;
+    static PORT_ATOMIC NvS32   capMapWriteLock = 0;
     static volatile NvBool  capMapInitialized = NV_FALSE;
     static CL_PCIE_DC_CAPABILITY_MAP
                             capMap[RM_PCIE_DEVICE_COUNT][RM_PCIE_DC_CAP_TYPE_COUNT];

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2015-2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2015-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -174,10 +174,18 @@ struct NvKmsKapiDeviceResourcesInfo {
 
         NvBool  supportsSyncpts;
 
-        NvBool requiresVrrSemaphores;
+        NvBool supportsColorPassthrough;
 
-        NvBool  supportsInputColorRange;
-        NvBool  supportsInputColorSpace;
+        NvBool contiguousPhysicalMappings;
+
+        /*
+         * Whether this device is an SoC product whose display is driven by
+         * the dGPU-style display class and needs the resume connector
+         * re-probe workaround (bug 6422321).  Do not use this for anything
+         * else: it exists only for that workaround and is tracked for
+         * removal by bug 6556017.
+         */
+        NvBool isSocDgpuDisplayNeedingWar;
     } caps;
 
     NvU64 supportedSurfaceMemoryFormats[NVKMS_KAPI_LAYER_MAX];
@@ -212,6 +220,7 @@ struct NvKmsKapiConnectorInfo {
     NvU32        numIncompatibleConnectors;
     NvKmsKapiConnector incompatibleConnectorHandles[NVKMS_KAPI_MAX_CONNECTORS];
 
+    NvBool dynamicDpyIdListValid;
     NVDpyIdList dynamicDpyIdList;
 };
 
@@ -300,42 +309,48 @@ struct NvKmsKapiLayerConfig {
         NvU64 offset;
         NvU32 vssSegments;
         NvU32 lutEntries;
+        NvBool satCorrEnable;
     } tmo;
 
     struct NvKmsCscMatrix csc;
     NvBool cscUseMain;
 
     struct {
+        struct NvKmsCscMatrix fmtCtm;
         struct NvKmsCscMatrix lmsCtm;
         struct NvKmsCscMatrix lmsToItpCtm;
         struct NvKmsCscMatrix itpToLmsCtm;
         struct NvKmsCscMatrix blendCtm;
         struct {
+            NvBool fmtCtm      : 1;
             NvBool lmsCtm      : 1;
             NvBool lmsToItpCtm : 1;
             NvBool itpToLmsCtm : 1;
             NvBool blendCtm    : 1;
         } enabled;
     } matrixOverrides;
+
+    NvBool precompColorPassthrough;
 };
 
 struct NvKmsKapiLayerRequestedConfig {
     struct NvKmsKapiLayerConfig config;
     struct {
-        NvBool surfaceChanged          : 1;
-        NvBool srcXYChanged            : 1;
-        NvBool srcWHChanged            : 1;
-        NvBool dstXYChanged            : 1;
-        NvBool dstWHChanged            : 1;
-        NvBool cscChanged              : 1;
-        NvBool inputTfChanged          : 1;
-        NvBool outputTfChanged         : 1;
-        NvBool inputColorSpaceChanged  : 1;
-        NvBool inputColorRangeChanged  : 1;
-        NvBool hdrMetadataChanged      : 1;
-        NvBool matrixOverridesChanged  : 1;
-        NvBool ilutChanged             : 1;
-        NvBool tmoChanged              : 1;
+        NvBool surfaceChanged                 : 1;
+        NvBool srcXYChanged                   : 1;
+        NvBool srcWHChanged                   : 1;
+        NvBool dstXYChanged                   : 1;
+        NvBool dstWHChanged                   : 1;
+        NvBool cscChanged                     : 1;
+        NvBool inputTfChanged                 : 1;
+        NvBool outputTfChanged                : 1;
+        NvBool inputColorSpaceChanged         : 1;
+        NvBool inputColorRangeChanged         : 1;
+        NvBool hdrMetadataChanged             : 1;
+        NvBool matrixOverridesChanged         : 1;
+        NvBool ilutChanged                    : 1;
+        NvBool tmoChanged                     : 1;
+        NvBool precompColorPassthroughChanged : 1;
     } flags;
 };
 
@@ -386,21 +401,11 @@ struct NvKmsKapiHeadModeSetConfig {
         struct NvKmsHDRStaticMetadata staticMetadata;
     } hdrInfoFrame;
 
+    struct NvKmsHdmiVsifMetadata hdmiVsifMetadata;
+
+    enum NvKmsAllmMode allmMode;
+
     enum NvKmsOutputColorimetry colorimetry;
-
-    struct {
-        struct {
-            NvU32 depth;
-            NvU32 start;
-            NvU32 end;
-            struct NvKmsLutRamps *pRamps;
-        } input;
-
-        struct {
-            NvBool enabled;
-            struct NvKmsLutRamps *pRamps;
-        } output;
-    } lut;
 
     struct {
         NvBool enabled;
@@ -411,20 +416,48 @@ struct NvKmsKapiHeadModeSetConfig {
     } olut;
 
     NvU32 olutFpNormScale;
+
+    struct {
+        enum NvKmsDpyAttributeRequestedDitheringValue state;
+        enum NvKmsDpyAttributeRequestedDitheringModeValue mode;
+    } dithering;
+
+    NvBool postcompColorPassthrough;
+
+    /*!
+     * Output color format selection. Maps to
+     * NvKmsDpyAttributeRequestedColorFormatValue.
+     * NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN means "no
+     * preference" -- NVKMS chooses based on its own heuristics.
+     */
+    NvU32 colorFormat;
+
+    /*!
+     * Output color bit depth selection. Maps to
+     * NvKmsDpyAttributeColorBpcValue.
+     * NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN means "no
+     * preference" -- NVKMS chooses based on its own heuristics.
+     */
+    NvU32 colorBpc;
 };
 
 struct NvKmsKapiHeadRequestedConfig {
     struct NvKmsKapiHeadModeSetConfig modeSetConfig;
     struct {
-        NvBool activeChanged          : 1;
-        NvBool displaysChanged        : 1;
-        NvBool modeChanged            : 1;
-        NvBool hdrInfoFrameChanged    : 1;
-        NvBool colorimetryChanged     : 1;
-        NvBool legacyIlutChanged      : 1;
-        NvBool legacyOlutChanged      : 1;
-        NvBool olutChanged            : 1;
-        NvBool olutFpNormScaleChanged : 1;
+        NvBool activeChanged                   : 1;
+        NvBool displaysChanged                 : 1;
+        NvBool modeChanged                     : 1;
+        NvBool hdrInfoFrameChanged             : 1;
+        NvBool colorimetryChanged              : 1;
+        NvBool olutChanged                     : 1;
+        NvBool olutFpNormScaleChanged          : 1;
+        NvBool ditheringChanged                : 1;
+        NvBool hdmiVsifMetadataChanged         : 1;
+        NvBool allmModeChanged                 : 1;
+        NvBool postcompColorPassthroughChanged : 1;
+        NvBool colorFormatChanged              : 1;
+        NvBool colorBpcChanged                 : 1;
+        NvBool vrrEnabledChanged               : 1;
     } flags;
 
     struct NvKmsKapiCursorRequestedConfig cursorRequestedConfig;
@@ -451,13 +484,22 @@ struct NvKmsKapiHeadReplyConfig {
 struct NvKmsKapiModeSetReplyConfig {
     enum NvKmsFlipResult flipResult;
     NvBool vrrFlip;
-    NvS32 vrrSemaphoreIndex;
     struct NvKmsKapiHeadReplyConfig
         headReplyConfig[NVKMS_KAPI_MAX_HEADS];
 };
 
 struct NvKmsKapiEventDisplayChanged {
     NvKmsKapiDisplay display;
+};
+
+struct NvKmsKapiEventDisplayCpChanged {
+    NvKmsKapiDisplay display;
+    enum NvKmsContentProtection cp;
+};
+
+struct NvKmsKapiEventDisplayCpTopologyChanged {
+    NvKmsKapiDisplay display;
+    const void *topology;
 };
 
 struct NvKmsKapiEventDynamicDisplayConnected {
@@ -491,6 +533,8 @@ struct NvKmsKapiEvent {
         struct NvKmsKapiEventDisplayChanged displayChanged;
         struct NvKmsKapiEventDynamicDisplayConnected dynamicDisplayConnected;
         struct NvKmsKapiEventFlipOccurred flipOccurred;
+        struct NvKmsKapiEventDisplayCpChanged displayCpChanged;
+        struct NvKmsKapiEventDisplayCpTopologyChanged displayCpTopologyChanged;
     } u;
 };
 
@@ -516,11 +560,18 @@ struct NvKmsKapiDynamicDisplayParams {
     /* [OUT] VRR status */
     NvBool vrrSupported;
 
+    /* [OUT] ALLM capability (display advertises ALLM support in EDID) */
+    NvBool allmCapable;
+
     /* [IN/OUT] EDID of connected monitor/ Input to override EDID */
     struct {
         NvU16  bufferSize;
         NvU8   buffer[NVKMS_KAPI_EDID_BUFFER_SIZE];
     } edid;
+
+    /* [OUT] Max resolution allowed for modelist */
+    NvU32 maxWidthInPixels;
+    NvU32 maxHeightInPixels;
 
     /* [IN] Set true to override EDID */
     NvBool overrideEdid;
@@ -562,9 +613,6 @@ struct NvKmsKapiCreateSurfaceParams {
      *      explicit_layout is NV_TRUE and layout is
      *      NvKmsSurfaceMemoryLayoutBlockLinear */
     NvU8 log2GobsPerBlockY;
-
-    /* [IN] Whether a surface can be updated directly on the screen */
-    NvBool noDisplayCaching;
 };
 
 enum NvKmsKapiAllocationType {
@@ -573,17 +621,53 @@ enum NvKmsKapiAllocationType {
     NVKMS_KAPI_ALLOCATION_TYPE_OFFSCREEN = 2,
 };
 
+struct NvKmsKapiAllocateMemoryParams {
+    /* [IN] BlockLinear or Pitch */
+    enum NvKmsSurfaceMemoryLayout layout;
+
+    /* [IN] Allocation type */
+    enum NvKmsKapiAllocationType type;
+
+    /* [IN] Size, in bytes, of the memory to allocate */
+    NvU64 size;
+
+    /* [IN] Whether memory can be updated directly on the screen */
+    NvBool noDisplayCaching;
+
+    /* [IN] Whether to allocate memory from video memory or system memory */
+    NvBool useVideoMemory;
+
+    /* [IN/OUT] For input, non-zero if compression backing store should be
+     * allocated for the memory, for output, non-zero if compression backing
+     * store was allocated for the memory */
+    NvU8 *compressible;
+};
+
 typedef enum NvKmsKapiRegisterWaiterResultRec {
     NVKMS_KAPI_REG_WAITER_FAILED,
     NVKMS_KAPI_REG_WAITER_SUCCESS,
     NVKMS_KAPI_REG_WAITER_ALREADY_SIGNALLED,
 } NvKmsKapiRegisterWaiterResult;
 
-typedef void NvKmsKapiSuspendResumeCallbackFunc(NvBool suspend);
-
 struct NvKmsKapiGpuInfo {
     nv_gpu_info_t gpuInfo;
     MIGDeviceId   migDevice;
+};
+
+/*
+ * Linux kernel options CONFIG_RANDSTRUCT_* randomize structs that are composed
+ * entirely of function pointers, but can only control struct layout for sources
+ * built by kbuild. NvKmsKapiCallbacks is shared between kbuild-built
+ * nvidia-drm.ko, and the "OS-agnostic" portions of nvidia-modeset.ko (not built
+ * by kbuild). Add a _padding member to disable struct randomization.
+ *
+ * Refer to https://github.com/NVIDIA/open-gpu-kernel-modules/issues/1033
+ */
+struct NvKmsKapiCallbacks {
+    int  _padding;
+    void (*suspendResume)(NvBool suspend);
+    void (*remove)(NvU32 gpuId);
+    void (*probe)(const struct NvKmsKapiGpuInfo *gpu_info);
 };
 
 struct NvKmsKapiFunctionsTable {
@@ -602,14 +686,19 @@ struct NvKmsKapiFunctionsTable {
     } systemInfo;
 
     /*!
-     * Enumerate the available physical GPUs that can be used with NVKMS.
+     * Enumerate the available GPUs that can be used with NVKMS.
      *
-     * \param [out]  gpuInfo  The information of the enumerated GPUs.
-     *                        It is an array of NVIDIA_MAX_GPUS elements.
+     * The gpuCallback will be called with a NvKmsKapiGpuInfo for each
+     * physical and MIG GPU currently available in the system.
+     *
+     * \param [in] gpuCallback          Client function to handle each GPU.
      *
      * \return  Count of enumerated gpus.
      */
-    NvU32 (*enumerateGpus)(struct NvKmsKapiGpuInfo *kapiGpuInfo);
+    NvU32 (*enumerateGpus)
+    (
+        void (*gpuCallback)(const struct NvKmsKapiGpuInfo *info)
+    );
 
     /*!
      * Allocate an NVK device using which you can query/allocate resources on
@@ -839,66 +928,22 @@ struct NvKmsKapiFunctionsTable {
     );
 
     /*!
-     * Allocate some unformatted video memory of the specified size.
+     * Allocate some unformatted video or system memory of the specified size.
      *
-     * This function allocates video memory on the specified GPU.
-     * It should be suitable for mapping on the CPU as a pitch
-     * linear or block-linear surface.
+     * This function allocates video or system memory on the specified GPU. It
+     * should be suitable for mapping on the CPU as a pitch linear or
+     * block-linear surface.
      *
-     * \param [in] device  A device allocated using allocateDevice().
+     * \param [in]     device  A device allocated using allocateDevice().
      *
-     * \param [in] layout  BlockLinear or Pitch.
-     * 
-     * \param [in] type    Allocation type.
-     *
-     * \param [in] size    Size, in bytes, of the memory to allocate.
-     *
-     * \param [in/out] compressible For input, non-zero if compression
-     *                              backing store should be allocated for
-     *                              the memory, for output, non-zero if
-     *                              compression backing store was
-     *                              allocated for the memory.
+     * \param [in/out] params  Parameters required for memory allocation.
      *
      * \return An valid memory handle on success, NULL on failure.
      */
-    struct NvKmsKapiMemory* (*allocateVideoMemory)
+    struct NvKmsKapiMemory* (*allocateMemory)
     (
         struct NvKmsKapiDevice *device,
-        enum NvKmsSurfaceMemoryLayout layout,
-        enum NvKmsKapiAllocationType type,
-        NvU64 size,
-        NvU8 *compressible
-    );
-
-    /*!
-     * Allocate some unformatted system memory of the specified size.
-     *
-     * This function allocates system memory . It should be suitable
-     * for mapping on the CPU as a pitch linear or block-linear surface.
-     *
-     * \param [in] device  A device allocated using allocateDevice().
-     *
-     * \param [in] layout  BlockLinear or Pitch.
-     * 
-     * \param [in] type    Allocation type.
-     *
-     * \param [in] size    Size, in bytes, of the memory to allocate.
-     *
-     * \param [in/out] compressible For input, non-zero if compression
-     *                              backing store should be allocated for
-     *                              the memory, for output, non-zero if
-     *                              compression backing store was
-     *                              allocated for the memory.
-     *
-     * \return An valid memory handle on success, NULL on failure.
-     */
-    struct NvKmsKapiMemory* (*allocateSystemMemory)
-    (
-        struct NvKmsKapiDevice *device,
-        enum NvKmsSurfaceMemoryLayout layout,
-        enum NvKmsKapiAllocationType type,
-        NvU64 size,
-        NvU8 *compressible
+        struct NvKmsKapiAllocateMemoryParams *params
     );
 
     /*!
@@ -1046,6 +1091,43 @@ struct NvKmsKapiFunctionsTable {
      */
     NvBool (*isVidmem)(
         const struct NvKmsKapiMemory *memory
+    );
+
+    /*!
+     * Check if memory object allocated is guaranteed to be physically
+     * contiguous.
+     *
+     * \param [in]  memory           Memory allocated using allocateMemory()
+     *
+     * \return NV_TRUE if memory is guaranteed to be physically contiguous,
+     * NV_FALSE otherwise.
+     */
+    NvBool (*isContiguous)(
+        const struct NvKmsKapiMemory *memory
+    );
+
+    /*!
+     * Increment the GC6 blocker reference count to prevent the GPU from
+     * entering GC6 power state.
+     *
+     * \param [in]  device           A device allocated using allocateDevice().
+     *
+     * \return NV_TRUE on success, NV_FALSE on failure.
+     */
+    NvBool (*gc6BlockerRefCntInc)(
+        const struct NvKmsKapiDevice *device
+    );
+
+    /*!
+     * Decrement the GC6 blocker reference count to allow the GPU to
+     * enter GC6 power state.
+     *
+     * \param [in]  device           A device allocated using allocateDevice().
+     *
+     * \return NV_TRUE on success, NV_FALSE on failure.
+     */
+    NvBool (*gc6BlockerRefCntDec)(
+        const struct NvKmsKapiDevice *device
     );
 
     /*!
@@ -1493,12 +1575,12 @@ struct NvKmsKapiFunctionsTable {
     );
 
     /*!
-     * Set the callback function for suspending and resuming the display system.
+     * Set the pointer to the callback function table.
      */
     void
-    (*setSuspendResumeCallback)
+    (*setCallbacks)
     (
-        NvKmsKapiSuspendResumeCallbackFunc *function
+        const struct NvKmsKapiCallbacks *callbacks
     );
 
     /*!
@@ -1566,42 +1648,6 @@ struct NvKmsKapiFunctionsTable {
         NvU32 semaphoreIndex
     );
 
-    /*!
-     * Signal the VRR semaphore at the specified index from the CPU.
-     * If device does not support VRR semaphores, this is a no-op.
-     * Returns true if signal is success or no-op, otherwise returns false.
-     *
-     * \param [in]  device  A device allocated using allocateDevice().
-     *
-     * \param [in]  index   The VRR semaphore index to be signalled.
-     */
-    NvBool
-    (*signalVrrSemaphore)
-    (
-        struct NvKmsKapiDevice *device,
-        NvS32 index
-    );
-
-    /*!
-     * Check or wait on a head's LUT notifier.
-     *
-     * \param [in]  device              A device allocated using allocateDevice().
-     *
-     * \param [in]  head                The head to check for LUT completion.
-     *
-     * \param [in]  waitForCompletion   If true, wait for the notifier in NvKms
-     *                                  before returning.
-     *
-     * \param [out] complete            Returns whether the notifier has completed.
-     */
-    NvBool
-    (*checkLutNotifier)
-    (
-        struct NvKmsKapiDevice *device,
-        NvU32 head,
-        NvBool waitForCompletion
-    );
-
     /*
      * Notify NVKMS that the system's framebuffer console has been disabled and
      * the reserved allocation for the old framebuffer console can be unmapped.
@@ -1611,6 +1657,46 @@ struct NvKmsKapiFunctionsTable {
     (
         struct NvKmsKapiDevice *device
     );
+
+
+    /*
+     * Register a VBlank interrupt callback for a specific head.
+     *
+     * This function registers a callback that will be invoked on every VBlank
+     * interrupt for the specified head.
+     *
+     * \param[in]  device     The NVKMS-KAPI device handle.
+     *
+     * \param[in]  head       The head number (0-based) to monitor for VBlank.
+     *
+     * \param[in]  pCallback  The callback function to be invoked on VBlank.
+     *
+     * \param[in]  param      User-defined parameter passed to the callback.
+     *
+     */
+    struct NvKmsKapiVblankIntrCallback*
+    (*registerVblankIntrCallback)(struct NvKmsKapiDevice *device,
+                                  const NvU32 head,
+                                  NVRgInterruptCallbackProc pCallback,
+                                  NvU64 param);
+
+    /*
+     * Unregister a VBlank interrupt callback.
+     *
+     * This function removes a previously registered VBlank interrupt callback
+     * and releases associated resources.
+     *
+     * \param[in]  device     The NVKMS-KAPI device handle.
+     *
+     * \param[in]  head       The head number that the callback was registered for.
+     *
+     * \param[in]  pCallback  The callback handle returned by a previous
+     *                        RegisterVblankIntrCallback() call.
+     */
+    void (*unregisterVblankIntrCallback)(
+        struct NvKmsKapiDevice *device,
+        const NvU32 head,
+        struct NvKmsKapiVblankIntrCallback *pCallback);
 };
 
 /** @} */

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -49,12 +49,13 @@
 
 #include "gpu/gr/kernel_sm_debugger_session.h"
 #include "kernel/gpu/rc/kernel_rc.h"
-#include "Nvcm.h"
 #include "diagnostics/gpu_acct.h"
 #include "gpu/perf/kern_cuda_limit.h"
 
 static NV_STATUS _deviceTeardown(Device *pDevice, CALL_CONTEXT *pCallContext);
 static NV_STATUS _deviceTeardownRef(Device *pDevice, CALL_CONTEXT *pCallContext);
+static NV_STATUS _deviceValidateClientShare(Device *pDevice, CALL_CONTEXT *pCallContext,
+                                            NvHandle hClientShare);
 static NV_STATUS _deviceInit(Device *pDevice, CALL_CONTEXT *pCallContext,
                              NvHandle hClient, NvHandle hDevice, NvU32 deviceInst,
                              NvHandle hClientShare, NvHandle hTargetClient, NvHandle hTargetDevice,
@@ -166,10 +167,10 @@ deviceConstruct_IMPL
         // If using thwap to generate an allocation failure here, fail the alloc
         // right away
         //
-        KernelRc *pKernelRc = GPU_GET_KERNEL_RC(pGpu);
-        if (pKernelRc != NULL &&
-            !krcTestAllowAlloc(pGpu, pKernelRc,
-                               NV_ROBUST_CHANNEL_ALLOCFAIL_DEVICE))
+        KernelWatchdog *pKernelWatchdog = gpuGetKernelWatchdogFromDevice(pGpu, pDevice);
+        if (pKernelWatchdog != NULL &&
+            !kwdtTestAllowAlloc(pGpu, pKernelWatchdog,
+                                NV_ROBUST_CHANNEL_ALLOCFAIL_DEVICE))
         {
             _deviceTeardownRef(pDevice, pCallContext);
             _deviceTeardown(pDevice, pCallContext);
@@ -177,7 +178,7 @@ deviceConstruct_IMPL
         }
     }
 
-    if (IS_VIRTUAL(pGpu) || IS_GSP_CLIENT(pGpu))
+    if (IS_VIRTUAL(pGpu) || IS_FW_CLIENT(pGpu))
     {
         physicalAllocFlags = flags & ~(NV_DEVICE_ALLOCATION_FLAGS_PLUGIN_CONTEXT
             | NV_DEVICE_ALLOCATION_FLAGS_HOST_VGPU_DEVICE);
@@ -193,6 +194,38 @@ deviceConstruct_IMPL
 
     return rmStatus;
 } // end of deviceConstruct_IMPL
+
+static NV_STATUS
+_deviceValidateClientShare
+(
+    Device       *pDevice,
+    CALL_CONTEXT *pCallContext,
+    NvHandle      hClientShare
+)
+{
+    OBJGPU *pGpu = GPU_RES_GET_GPU(pDevice);
+    RsClient *pClientShare = NULL;
+    NV_STATUS status;
+
+    if ((hClientShare == NV01_NULL_OBJECT) ||
+        (hClientShare == pCallContext->pClient->hClient))
+    {
+        return NV_OK;
+    }
+
+    if (IS_VIRTUAL_WITH_SRIOV(pGpu) &&
+        gpuIsSplitVasManagementServerClientRmEnabled(pGpu) &&
+        (hClientShare == pGpu->hDefaultClientShare))
+    {
+        return NV_OK;
+    }
+
+    status = serverGetClientUnderLock(&g_resServ, hClientShare, &pClientShare);
+    if (status != NV_OK)
+        return status;
+
+    return clientValidate(pClientShare, &pCallContext->secInfo);
+}
 
 void
 deviceDestruct_IMPL
@@ -233,7 +266,7 @@ deviceDestruct_IMPL
     {
         OBJGPU *pGpu = GPU_RES_GET_GPU(pDevice);
         // vGpu support
-        if (IS_VIRTUAL(pGpu) || IS_GSP_CLIENT(pGpu))
+        if (IS_VIRTUAL(pGpu) || IS_FW_CLIENT(pGpu))
         {
             RsResourceRef *pResourceRef = pCallContext->pResourceRef;
             NvHandle       hDevice = pResourceRef->hResource;
@@ -410,6 +443,10 @@ _deviceInit
             hClientShare = pGpu->hDefaultClientShare;
         }
     }
+
+    status = _deviceValidateClientShare(pDevice, pCallContext, hClientShare);
+    if (status != NV_OK)
+        goto done;
 
     status = deviceSetClientShare(pDevice, hClientShare, vaSize,
                                   vaStartInternal, vaLimitInternal, allocFlags);
@@ -652,7 +689,7 @@ CliSetGpuContext
 /**
  * WARNING: This function is deprecated! Please use gpuGetByRef()
  */
-POBJGPU
+OBJGPU *
 CliGetGpuFromContext
 (
     RsResourceRef *pContextRef,
@@ -670,7 +707,7 @@ CliGetGpuFromContext
 /**
  * WARNING: This function is deprecated! Please use gpuGetByHandle()
  */
-POBJGPU
+OBJGPU *
 CliGetGpuFromHandle
 (
     NvHandle hClient,

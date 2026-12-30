@@ -1,5 +1,5 @@
 /*******************************************************************************
-    Copyright (c) 2015-2025 NVIDIA Corporation
+    Copyright (c) 2015-2026 NVIDIA Corporation
 
     Permission is hereby granted, free of charge, to any person obtaining a copy
     of this software and associated documentation files (the "Software"), to
@@ -47,11 +47,12 @@
 // Each root chunk has a tracker for any pending operations on the root chunk
 // (including all of its subchunks in case it's split) to support asynchronous
 // alloc and free. Each tracker is protected by a separate bitlock (see
-// root_chunk_lock()) as synchronizing any pending operations might take a long
-// time and it would be undesirable for that to block other operations of PMM.
-// Notably some synchronization is required as part of allocation to handle GPU
-// lifetime issues across VA spaces (see comments in pmm_gpu_alloc()). Bit
-// locks (instead of a mutex in each root chunk) are used to save space.
+// uvm_pmm_gpu_root_chunk_lock()) as synchronizing any pending operations
+// might take a long time and it would be undesirable for that to block other
+// operations of PMM. Notably some synchronization is required as part of
+// allocation to handle GPU lifetime issues across VA spaces (see comments in
+// pmm_gpu_alloc()). Bit locks (instead of a mutex in each root chunk) are used
+// to save space.
 //
 // All free chunks (UVM_PMM_GPU_CHUNK_STATE_FREE) are kept on free lists, with
 // one list per each combination of memory type and chunk size (see usage of
@@ -98,14 +99,16 @@
 //
 // When a memory allocation from PMA fails and eviction is requested, PMM will
 // check whether it can evict any user memory chunks to satisfy the request.
-// All allocated user memory root chunks are tracked in an LRU list
-// (root_chunks.va_block_used). A root chunk is moved to the tail of that list
-// whenever any of its subchunks is allocated (unpinned) by a VA block (see
-// uvm_pmm_gpu_unpin_allocated()). When a root chunk is selected for eviction,
-// it has the eviction flag set (see pick_root_chunk_to_evict()). This flag
-// affects many of the PMM operations on all of the subchunks of the root chunk
-// being evicted. See usage of (root_)chunk_is_in_eviction(), in particular in
-// chunk_free_locked() and claim_free_chunk().
+// All allocated user memory root chunks are tracked in one of several LRU lists
+// (root_chunks.alloc_list[n]). The list used depends on the state of the chunk
+// (see uvm_pmm_alloc_list_t). A root chunk is moved to the tail of the used
+// list (UVM_PMM_ALLOC_LIST_USED) whenever any of its subchunks is allocated
+// (unpinned) by a VA block (see uvm_pmm_gpu_unpin_allocated()). When a root
+// chunk is selected for eviction, it has the eviction flag set
+// (see pick_root_chunk_to_evict()). This flag affects many of the PMM
+// operations on all of the subchunks of the root chunk being evicted. See usage
+// of (root_)chunk_is_in_eviction(), in particular in chunk_free_locked() and
+// claim_free_chunk().
 //
 // To evict a root chunk, all of its free subchunks are pinned, then all
 // resident pages backed by it are moved to the CPU one VA block at a time.
@@ -143,17 +146,15 @@
 //
 // == Trade-offs ===
 //
-// In general, PMM is optimized towards Pascal+ and 2M VA blocks (that's also
-// the UVM_CHUNK_SIZE_MAX) as Pascal+ makes much heavier use of PMM:
-//  - Oversubscription is Pascal+ only
-//  - On pre-Pascal (UVM-Lite) CUDA currently pre-populates all managed memory
-//    and hence performance matters mostly only during CUDA memory allocation.
-//  - On Pascal+ CUDA doesn't pre-populate and memory is allocated on first
+// In general, PMM is optimized towards Turing+ and 2M VA blocks (that's also
+// the UVM_CHUNK_SIZE_MAX) as Turing+ makes much heavier use of PMM:
+//  - Oversubscription is Turing+ only
+//  - On Turing+ CUDA doesn't pre-populate and memory is allocated on first
 //    touch.
 //
 // The root chunk size matching the VA block chunk size allows PMM to avoid
 // having to split and merge for the hopefully (HMM might make this hard) common
-// allocation size of 2M on Pascal+.
+// allocation size of 2M on Turing+.
 //
 // Careful benchmarks and tweaking of PMM are yet to be performed, but there is
 // some evidence for PMA to potentially cause issues for oversubscription (see
@@ -174,10 +175,6 @@
 #include "uvm_va_range.h"
 #include "uvm_test.h"
 #include "uvm_linux.h"
-
-#if defined(CONFIG_PCI_P2PDMA) && defined(NV_STRUCT_PAGE_HAS_ZONE_DEVICE_DATA)
-#include <linux/pci-p2pdma.h>
-#endif
 
 static int uvm_global_oversubscription = 1;
 module_param(uvm_global_oversubscription, int, S_IRUGO);
@@ -329,7 +326,7 @@ static size_t root_chunk_index(uvm_pmm_gpu_t *pmm, uvm_gpu_root_chunk_t *root_ch
     return index;
 }
 
-static void root_chunk_lock(uvm_pmm_gpu_t *pmm, uvm_gpu_root_chunk_t *root_chunk)
+void uvm_pmm_gpu_root_chunk_lock(uvm_pmm_gpu_t *pmm, uvm_gpu_root_chunk_t *root_chunk)
 {
     uvm_bit_lock(&pmm->root_chunks.bitlocks, root_chunk_index(pmm, root_chunk));
 }
@@ -339,7 +336,7 @@ static void uvm_assert_root_chunk_locked(uvm_pmm_gpu_t *pmm, uvm_gpu_root_chunk_
     uvm_assert_bit_locked(&pmm->root_chunks.bitlocks, root_chunk_index(pmm, root_chunk));
 }
 
-static void root_chunk_unlock(uvm_pmm_gpu_t *pmm, uvm_gpu_root_chunk_t *root_chunk)
+void uvm_pmm_gpu_root_chunk_unlock(uvm_pmm_gpu_t *pmm, uvm_gpu_root_chunk_t *root_chunk)
 {
     uvm_bit_unlock(&pmm->root_chunks.bitlocks, root_chunk_index(pmm, root_chunk));
 }
@@ -348,7 +345,12 @@ static void root_chunk_unlock(uvm_pmm_gpu_t *pmm, uvm_gpu_root_chunk_t *root_chu
 // have an opt-out.
 static bool gpu_supports_pma_eviction(uvm_gpu_t *gpu)
 {
-    return uvm_global_oversubscription && uvm_parent_gpu_supports_eviction(gpu->parent);
+    return uvm_global_oversubscription;
+}
+
+static bool pma_uses_protected_memory(void)
+{
+    return g_uvm_global.conf_computing_enabled || g_uvm_global.tdisp_enabled;
 }
 
 uvm_gpu_t *uvm_pmm_to_gpu(uvm_pmm_gpu_t *pmm)
@@ -406,12 +408,18 @@ static void chunk_pin(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk)
 {
     uvm_gpu_root_chunk_t *root_chunk = root_chunk_from_chunk(pmm, chunk);
 
-    uvm_assert_spinlock_locked(&pmm->list_lock);
+    // The PMM list_lock must be held, but calling uvm_assert_spinlock_locked()
+    // is not possible here due to the absence of the UVM context pointer in
+    // the interrupt context when called from devmem_page_free().
+
     UVM_ASSERT(chunk->state != UVM_PMM_GPU_CHUNK_STATE_TEMP_PINNED);
     chunk->state = UVM_PMM_GPU_CHUNK_STATE_TEMP_PINNED;
 
-    if (chunk_is_root_chunk(chunk))
+
+    if (chunk_is_root_chunk(chunk)) {
+        ++pmm->root_chunks.pinned_count;
         return;
+    }
 
     // For subchunks, update the pinned leaf chunks count tracked in the
     // suballoc of the root chunk.
@@ -426,6 +434,11 @@ static void chunk_pin(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk)
     chunk->suballoc->pinned_leaf_chunks++;
 }
 
+void uvm_pmm_gpu_chunk_pin(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk)
+{
+    chunk_pin(pmm, chunk);
+}
+
 // Unpin a chunk and update its root chunk's pinned leaf chunks count if the
 // chunk is not a root chunk.
 static void chunk_unpin(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk, uvm_pmm_gpu_chunk_state_t new_state)
@@ -434,14 +447,15 @@ static void chunk_unpin(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk, uvm_pmm_gpu_
 
     uvm_assert_spinlock_locked(&pmm->list_lock);
     UVM_ASSERT(chunk->state == UVM_PMM_GPU_CHUNK_STATE_TEMP_PINNED);
-    UVM_ASSERT(chunk->va_block == NULL);
     UVM_ASSERT(chunk_is_root_chunk_pinned(pmm, chunk));
     UVM_ASSERT(new_state != UVM_PMM_GPU_CHUNK_STATE_TEMP_PINNED);
 
     chunk->state = new_state;
 
-    if (chunk_is_root_chunk(chunk))
+    if (chunk_is_root_chunk(chunk)) {
+        --pmm->root_chunks.pinned_count;
         return;
+    }
 
     // For subchunks, update the pinned leaf chunks count tracked in the
     // suballoc of the root chunk.
@@ -460,7 +474,7 @@ static void chunk_unpin(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk, uvm_pmm_gpu_
 static void uvm_gpu_chunk_set_in_eviction(uvm_gpu_chunk_t *chunk, bool in_eviction)
 {
     UVM_ASSERT(uvm_gpu_chunk_is_user(chunk));
-    UVM_ASSERT(uvm_gpu_chunk_get_size(chunk) == UVM_CHUNK_SIZE_MAX);
+    UVM_ASSERT(chunk_is_root_chunk(chunk));
 
     chunk->in_eviction = in_eviction;
 }
@@ -480,14 +494,18 @@ uvm_gpu_t *uvm_gpu_chunk_get_gpu(const uvm_gpu_chunk_t *chunk)
     return gpu;
 }
 
-struct page *uvm_gpu_chunk_to_page(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk)
+NvU64 uvm_gpu_chunk_to_sys_addr(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk)
 {
     uvm_gpu_t *gpu = uvm_pmm_to_gpu(pmm);
     NvU64 sys_addr = chunk->address + gpu->parent->system_bus.memory_window_start;
-    unsigned long pfn = sys_addr >> PAGE_SHIFT;
 
     UVM_ASSERT(sys_addr + uvm_gpu_chunk_get_size(chunk) <= gpu->parent->system_bus.memory_window_end + 1);
-    UVM_ASSERT(gpu->mem_info.numa.enabled);
+    return sys_addr;
+}
+
+struct page *uvm_gpu_chunk_to_page(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk)
+{
+    unsigned long pfn = uvm_gpu_chunk_to_sys_addr(pmm, chunk) >> PAGE_SHIFT;
 
     return pfn_to_page(pfn);
 }
@@ -505,13 +523,13 @@ void uvm_pmm_gpu_sync(uvm_pmm_gpu_t *pmm)
     for (i = 0; i < pmm->root_chunks.count; ++i) {
         uvm_gpu_root_chunk_t *root_chunk = &pmm->root_chunks.array[i];
 
-        root_chunk_lock(pmm, root_chunk);
+        uvm_pmm_gpu_root_chunk_lock(pmm, root_chunk);
         if (root_chunk->chunk.state != UVM_PMM_GPU_CHUNK_STATE_PMA_OWNED) {
             NV_STATUS status = uvm_tracker_wait(&root_chunk->tracker);
             if (status != NV_OK)
                 UVM_ASSERT(status == uvm_global_get_status());
         }
-        root_chunk_unlock(pmm, root_chunk);
+        uvm_pmm_gpu_root_chunk_unlock(pmm, root_chunk);
     }
 }
 
@@ -548,10 +566,10 @@ static NV_STATUS pmm_gpu_alloc(uvm_pmm_gpu_t *pmm,
 
         root_chunk = root_chunk_from_chunk(pmm, chunks[i]);
 
-        root_chunk_lock(pmm, root_chunk);
+        uvm_pmm_gpu_root_chunk_lock(pmm, root_chunk);
         uvm_tracker_remove_completed(&root_chunk->tracker);
         status = uvm_tracker_add_tracker_safe(&local_tracker, &root_chunk->tracker);
-        root_chunk_unlock(pmm, root_chunk);
+        uvm_pmm_gpu_root_chunk_unlock(pmm, root_chunk);
 
         if (status != NV_OK) {
             i++;
@@ -603,8 +621,6 @@ NV_STATUS uvm_pmm_gpu_alloc_kernel(uvm_pmm_gpu_t *pmm,
         return status;
 
     for (i = 0; i < num_chunks; ++i) {
-        UVM_ASSERT(chunks[i]->state == UVM_PMM_GPU_CHUNK_STATE_TEMP_PINNED);
-
         uvm_spin_lock(&pmm->list_lock);
         chunk_unpin(pmm, chunks[i], UVM_PMM_GPU_CHUNK_STATE_ALLOCATED);
         chunks[i]->is_referenced = false;
@@ -639,7 +655,7 @@ static void chunk_update_lists_locked(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk
         else if (root_chunk->chunk.state != UVM_PMM_GPU_CHUNK_STATE_FREE) {
             UVM_ASSERT(root_chunk->chunk.state == UVM_PMM_GPU_CHUNK_STATE_IS_SPLIT ||
                        root_chunk->chunk.state == UVM_PMM_GPU_CHUNK_STATE_ALLOCATED);
-            list_move_tail(&root_chunk->chunk.list, &pmm->root_chunks.va_block_used);
+            list_move_tail(&root_chunk->chunk.list, &pmm->root_chunks.alloc_list[UVM_PMM_ALLOC_LIST_USED]);
         }
     }
 
@@ -650,45 +666,28 @@ static void chunk_update_lists_locked(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk
         list_del_init(&chunk->list);
 }
 
-static void gpu_unpin_temp(uvm_pmm_gpu_t *pmm,
-                           uvm_gpu_chunk_t *chunk,
-                           uvm_va_block_t *va_block,
-                           bool is_referenced)
+void uvm_pmm_gpu_unpin_allocated(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk, uvm_va_block_t *va_block)
 {
     UVM_ASSERT(chunk->state == UVM_PMM_GPU_CHUNK_STATE_TEMP_PINNED);
     UVM_ASSERT(uvm_gpu_chunk_is_user(chunk));
-
-    INIT_LIST_HEAD(&chunk->list);
+    UVM_ASSERT(list_empty(&chunk->list));
+    UVM_ASSERT(va_block);
+    UVM_ASSERT(chunk->va_block == va_block);
 
     uvm_spin_lock(&pmm->list_lock);
 
-    UVM_ASSERT(!chunk->va_block);
-    UVM_ASSERT(va_block);
-    UVM_ASSERT(chunk->va_block_page_index < uvm_va_block_num_cpu_pages(va_block));
-
     chunk_unpin(pmm, chunk, UVM_PMM_GPU_CHUNK_STATE_ALLOCATED);
-    chunk->is_referenced = is_referenced;
-    chunk->va_block = va_block;
     chunk_update_lists_locked(pmm, chunk);
 
     uvm_spin_unlock(&pmm->list_lock);
-}
-
-void uvm_pmm_gpu_unpin_allocated(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk, uvm_va_block_t *va_block)
-{
-    gpu_unpin_temp(pmm, chunk, va_block, false);
-}
-
-void uvm_pmm_gpu_unpin_referenced(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk, uvm_va_block_t *va_block)
-{
-    gpu_unpin_temp(pmm, chunk, va_block, true);
 }
 
 void uvm_pmm_gpu_free(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk, uvm_tracker_t *tracker)
 {
     NV_STATUS status;
 
-    if (!chunk)
+    // Referenced chunks are freed by Linux when the reference is released.
+    if (!chunk || chunk->is_referenced)
         return;
 
     UVM_ASSERT(chunk->state == UVM_PMM_GPU_CHUNK_STATE_ALLOCATED ||
@@ -700,7 +699,7 @@ void uvm_pmm_gpu_free(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk, uvm_tracker_t 
         uvm_tracker_remove_completed(tracker);
 
         root_chunk = root_chunk_from_chunk(pmm, chunk);
-        root_chunk_lock(pmm, root_chunk);
+        uvm_pmm_gpu_root_chunk_lock(pmm, root_chunk);
 
         // Remove any completed entries from the root tracker to prevent it from
         // growing too much over time.
@@ -710,7 +709,7 @@ void uvm_pmm_gpu_free(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk, uvm_tracker_t 
         if (status != NV_OK)
             UVM_ASSERT(status == uvm_global_get_status());
 
-        root_chunk_unlock(pmm, root_chunk);
+        uvm_pmm_gpu_root_chunk_unlock(pmm, root_chunk);
     }
 
     free_chunk(pmm, chunk);
@@ -754,6 +753,10 @@ static bool assert_chunk_mergeable(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk)
     size_t i;
 
     UVM_ASSERT(chunk->state == UVM_PMM_GPU_CHUNK_STATE_IS_SPLIT);
+    UVM_ASSERT_MSG(chunk->suballoc->allocated == num_subchunks(chunk),
+                   "%u != %u\n",
+                   chunk->suballoc->allocated,
+                   num_subchunks(chunk));
     UVM_ASSERT(first_child->state == UVM_PMM_GPU_CHUNK_STATE_TEMP_PINNED ||
                first_child->state == UVM_PMM_GPU_CHUNK_STATE_ALLOCATED);
 
@@ -763,23 +766,9 @@ static bool assert_chunk_mergeable(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk)
         UVM_ASSERT(child->state == first_child->state);
 
         if ((first_child->state == UVM_PMM_GPU_CHUNK_STATE_ALLOCATED) && uvm_gpu_chunk_is_user(first_child)) {
-            uvm_gpu_chunk_t *prev_child = chunk->suballoc->subchunks[i-1];
-
             UVM_ASSERT(child->va_block == child_va_block);
-            UVM_ASSERT(child->va_block_page_index ==
-                       prev_child->va_block_page_index + uvm_gpu_chunk_get_size(prev_child) / PAGE_SIZE);
-            UVM_ASSERT(child->is_referenced == prev_child->is_referenced);
+            UVM_ASSERT(child->is_referenced == first_child->is_referenced);
         }
-    }
-
-    if (first_child->state == UVM_PMM_GPU_CHUNK_STATE_FREE) {
-        UVM_ASSERT(chunk->suballoc->allocated == 0);
-    }
-    else {
-        UVM_ASSERT_MSG(chunk->suballoc->allocated == num_subchunks(chunk),
-                       "%u != %u\n",
-                       chunk->suballoc->allocated,
-                       num_subchunks(chunk));
     }
 
     return true;
@@ -789,7 +778,8 @@ static bool assert_chunk_mergeable(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk)
 // uniform state. This only merges leaves, so none of the children can be in the
 // split state themselves.
 //
-// The children need to be removed from any lists before the merge.
+// Removes all children from any lists they are on under list_lock before
+// freeing them.
 //
 // The merged chunk inherits the former state of its children.
 static void merge_gpu_chunk(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk)
@@ -807,6 +797,15 @@ static void merge_gpu_chunk(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk)
     // the subchunk state.
     uvm_spin_lock(&pmm->list_lock);
 
+    // A concurrent devmem_page_free_gpu_chunk() may have added a sub-chunk to
+    // va_block_lazy_free The lazy-free kthread acquires pmm->lock before
+    // dequeuing, so it is blocked for now. Remove every sub-chunk from any list
+    // here, under list_lock, so that when the kthread runs after pmm->lock is
+    // released it finds nothing to dequeue and avoids any potential
+    // use-after-free.
+    for (i = 0; i < num_sub; i++)
+        list_del_init(&chunk->suballoc->subchunks[i]->list);
+
     subchunk = chunk->suballoc->subchunks[0];
     child_state = subchunk->state;
 
@@ -814,12 +813,16 @@ static void merge_gpu_chunk(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk)
         UVM_ASSERT(subchunk->va_block);
 
         chunk->va_block = subchunk->va_block;
-        chunk->va_block_page_index = subchunk->va_block_page_index;
+        chunk->va_space = subchunk->va_space;
         chunk->is_referenced = subchunk->is_referenced;
     }
     else if (child_state == UVM_PMM_GPU_CHUNK_STATE_TEMP_PINNED) {
         UVM_ASSERT(root_chunk->chunk.suballoc->pinned_leaf_chunks >= num_sub);
         root_chunk->chunk.suballoc->pinned_leaf_chunks += 1 - num_sub;
+        chunk->va_block = subchunk->va_block;
+        chunk->va_space = subchunk->va_space;
+        if (chunk_is_root_chunk(chunk))
+            ++pmm->root_chunks.pinned_count;
     }
 
     chunk->state = child_state;
@@ -838,12 +841,8 @@ static void merge_gpu_chunk(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk)
     for (i = 0; i < num_sub; i++) {
         subchunk = suballoc->subchunks[i];
 
-        // The subchunks should have been removed from their lists prior to the
-        // merge.
-        UVM_ASSERT(list_empty(&subchunk->list));
-
         if ((child_state == UVM_PMM_GPU_CHUNK_STATE_ALLOCATED) && uvm_gpu_chunk_is_user(subchunk))
-            UVM_ASSERT(subchunk->va_block != NULL);
+            UVM_ASSERT(subchunk->va_block);
 
         kmem_cache_free(CHUNK_CACHE, subchunk);
     }
@@ -1192,9 +1191,9 @@ static NV_STATUS evict_root_chunk_from_va_block(uvm_pmm_gpu_t *pmm,
     uvm_va_block_release(va_block);
 
     if (status == NV_OK) {
-        root_chunk_lock(pmm, root_chunk);
+        uvm_pmm_gpu_root_chunk_lock(pmm, root_chunk);
         status = uvm_tracker_add_tracker_safe(&root_chunk->tracker, &tracker);
-        root_chunk_unlock(pmm, root_chunk);
+        uvm_pmm_gpu_root_chunk_unlock(pmm, root_chunk);
     }
 
     uvm_tracker_deinit(&tracker);
@@ -1210,10 +1209,10 @@ void uvm_pmm_gpu_mark_chunk_evicted(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk)
 
     UVM_ASSERT(chunk_is_in_eviction(pmm, chunk));
     UVM_ASSERT(chunk->state == UVM_PMM_GPU_CHUNK_STATE_ALLOCATED);
-    UVM_ASSERT(chunk->va_block != NULL);
+    UVM_ASSERT(chunk->va_block);
 
     chunk->va_block = NULL;
-    chunk->va_block_page_index = PAGES_PER_UVM_VA_BLOCK;
+    chunk->va_space = NULL;
     chunk_pin(pmm, chunk);
 
     uvm_spin_unlock(&pmm->list_lock);
@@ -1342,6 +1341,7 @@ static NV_STATUS evict_root_chunk(uvm_pmm_gpu_t *pmm, uvm_gpu_root_chunk_t *root
 
     UVM_ASSERT(chunk->state == UVM_PMM_GPU_CHUNK_STATE_TEMP_PINNED);
     uvm_gpu_chunk_set_in_eviction(chunk, false);
+    --pmm->root_chunks.in_eviction_count;
 
     chunk->is_zero = false;
 
@@ -1374,6 +1374,7 @@ error:
     uvm_spin_lock(&pmm->list_lock);
 
     uvm_gpu_chunk_set_in_eviction(chunk, false);
+    --pmm->root_chunks.in_eviction_count;
 
     // In case we didn't manage to evict any chunks and hence the root is still
     // unpinned, we need to put it back on an eviction list.
@@ -1425,9 +1426,10 @@ static void chunk_start_eviction(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk)
 
     list_del_init(&chunk->list);
     uvm_gpu_chunk_set_in_eviction(chunk, true);
+    ++pmm->root_chunks.in_eviction_count;
 }
 
-static void root_chunk_update_eviction_list(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk, struct list_head *list)
+static void root_chunk_update_eviction_list(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk, uvm_pmm_alloc_list_t alloc_list)
 {
     uvm_spin_lock(&pmm->list_lock);
 
@@ -1441,7 +1443,7 @@ static void root_chunk_update_eviction_list(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t 
         // eviction lists.
         UVM_ASSERT(!list_empty(&chunk->list));
 
-        list_move_tail(&chunk->list, list);
+        list_move_tail(&chunk->list, &pmm->root_chunks.alloc_list[alloc_list]);
     }
 
     uvm_spin_unlock(&pmm->list_lock);
@@ -1449,12 +1451,49 @@ static void root_chunk_update_eviction_list(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t 
 
 void uvm_pmm_gpu_mark_root_chunk_used(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk)
 {
-    root_chunk_update_eviction_list(pmm, chunk, &pmm->root_chunks.va_block_used);
+    root_chunk_update_eviction_list(pmm, chunk, UVM_PMM_ALLOC_LIST_USED);
 }
 
 void uvm_pmm_gpu_mark_root_chunk_unused(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk)
 {
-    root_chunk_update_eviction_list(pmm, chunk, &pmm->root_chunks.va_block_unused);
+    root_chunk_update_eviction_list(pmm, chunk, UVM_PMM_ALLOC_LIST_UNUSED);
+}
+
+void uvm_pmm_gpu_mark_root_chunk_discarded(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk)
+{
+    root_chunk_update_eviction_list(pmm, chunk, UVM_PMM_ALLOC_LIST_DISCARDED);
+}
+
+static uvm_pmm_alloc_list_t get_alloc_list(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk)
+{
+    uvm_pmm_alloc_list_t alloc_list;
+
+    uvm_assert_spinlock_locked(&pmm->list_lock);
+
+    for (alloc_list = 0; alloc_list < UVM_PMM_ALLOC_LIST_COUNT; alloc_list++) {
+        uvm_gpu_chunk_t *entry;
+        list_for_each_entry(entry, &pmm->root_chunks.alloc_list[alloc_list], list) {
+            if (entry == chunk)
+                return alloc_list;
+        }
+    }
+
+    return UVM_PMM_ALLOC_LIST_COUNT;
+}
+
+static uvm_gpu_chunk_t *get_first_allocated_chunk(uvm_pmm_gpu_t *pmm)
+{
+    uvm_pmm_alloc_list_t alloc_list;
+
+    uvm_assert_spinlock_locked(&pmm->list_lock);
+
+    for (alloc_list = 0; alloc_list < UVM_PMM_ALLOC_LIST_COUNT; alloc_list++) {
+        uvm_gpu_chunk_t *chunk = list_first_chunk(&pmm->root_chunks.alloc_list[alloc_list]);
+        if (chunk)
+            return chunk;
+    }
+
+    return NULL;
 }
 
 static uvm_gpu_root_chunk_t *pick_root_chunk_to_evict(uvm_pmm_gpu_t *pmm)
@@ -1481,13 +1520,10 @@ static uvm_gpu_root_chunk_t *pick_root_chunk_to_evict(uvm_pmm_gpu_t *pmm)
             UVM_ASSERT(chunk->is_zero);
     }
 
-    if (!chunk)
-        chunk = list_first_chunk(&pmm->root_chunks.va_block_unused);
-
     // TODO: Bug 1765193: Move the chunks to the tail of the used list whenever
     // they get mapped.
     if (!chunk)
-        chunk = list_first_chunk(&pmm->root_chunks.va_block_used);
+        chunk = get_first_allocated_chunk(pmm);
 
     if (chunk)
         chunk_start_eviction(pmm, chunk);
@@ -1496,6 +1532,7 @@ static uvm_gpu_root_chunk_t *pick_root_chunk_to_evict(uvm_pmm_gpu_t *pmm)
 
     if (chunk)
         return root_chunk_from_chunk(pmm, chunk);
+
     return NULL;
 }
 
@@ -1504,18 +1541,25 @@ static NV_STATUS pick_and_evict_root_chunk(uvm_pmm_gpu_t *pmm,
                                            uvm_pmm_context_t pmm_context,
                                            uvm_gpu_chunk_t **out_chunk)
 {
-    uvm_gpu_t *gpu = uvm_pmm_to_gpu(pmm);
     NV_STATUS status;
     uvm_gpu_chunk_t *chunk;
     uvm_gpu_root_chunk_t *root_chunk;
 
-    UVM_ASSERT(uvm_parent_gpu_supports_eviction(gpu->parent));
-
     uvm_assert_mutex_locked(&pmm->lock);
 
     root_chunk = pick_root_chunk_to_evict(pmm);
-    if (!root_chunk)
+    if (!root_chunk) {
+        if (pmm_context == PMM_CONTEXT_DEFAULT && type == UVM_PMM_GPU_MEMORY_TYPE_USER && \
+            (READ_ONCE(pmm->root_chunks.pinned_count) > 0 || READ_ONCE(pmm->root_chunks.in_eviction_count) > 0)) {
+
+            // There are UVM managed root chunks that are currently 'in-flight'
+            // and not tracked on any of the lists. Try again after returning
+            // from PMM.
+            return NV_ERR_MORE_PROCESSING_REQUIRED;
+        }
+
         return NV_ERR_NO_MEMORY;
+    }
 
     status = evict_root_chunk(pmm, root_chunk, pmm_context);
     if (status != NV_OK)
@@ -1663,13 +1707,12 @@ static NV_STATUS alloc_or_evict_root_chunk(uvm_pmm_gpu_t *pmm,
                                            uvm_pmm_alloc_flags_t flags,
                                            uvm_gpu_chunk_t **chunk_out)
 {
-    uvm_gpu_t *gpu = uvm_pmm_to_gpu(pmm);
     NV_STATUS status;
     uvm_gpu_chunk_t *chunk;
 
     status = alloc_root_chunk(pmm, type, flags, &chunk);
     if (status != NV_OK) {
-        if ((flags & UVM_PMM_ALLOC_FLAGS_EVICT) && uvm_parent_gpu_supports_eviction(gpu->parent))
+        if (flags & UVM_PMM_ALLOC_FLAGS_EVICT)
             status = pick_and_evict_root_chunk_retry(pmm, type, PMM_CONTEXT_DEFAULT, chunk_out);
 
         return status;
@@ -1685,13 +1728,12 @@ static NV_STATUS alloc_or_evict_root_chunk_unlocked(uvm_pmm_gpu_t *pmm,
                                                     uvm_pmm_alloc_flags_t flags,
                                                     uvm_gpu_chunk_t **chunk_out)
 {
-    uvm_gpu_t *gpu = uvm_pmm_to_gpu(pmm);
     NV_STATUS status;
     uvm_gpu_chunk_t *chunk;
 
     status = alloc_root_chunk(pmm, type, flags, &chunk);
     if (status != NV_OK) {
-        if ((flags & UVM_PMM_ALLOC_FLAGS_EVICT) && uvm_parent_gpu_supports_eviction(gpu->parent)) {
+        if (flags & UVM_PMM_ALLOC_FLAGS_EVICT) {
             uvm_mutex_lock(&pmm->lock);
             status = pick_and_evict_root_chunk_retry(pmm, type, PMM_CONTEXT_DEFAULT, chunk_out);
             uvm_mutex_unlock(&pmm->lock);
@@ -1856,7 +1898,7 @@ static void init_root_chunk(uvm_pmm_gpu_t *pmm,
 
     uvm_assert_rwsem_locked(&pmm->pma_lock);
 
-    root_chunk_lock(pmm, root_chunk);
+    uvm_pmm_gpu_root_chunk_lock(pmm, root_chunk);
 
     uvm_tracker_init(&root_chunk->tracker);
 
@@ -1868,10 +1910,9 @@ static void init_root_chunk(uvm_pmm_gpu_t *pmm,
                    uvm_pmm_gpu_chunk_state_string(chunk->state),
                    uvm_gpu_name(gpu));
 
-    UVM_ASSERT(chunk->parent == NULL);
-    UVM_ASSERT(chunk->suballoc == NULL);
-    UVM_ASSERT(chunk->va_block == NULL);
-    UVM_ASSERT(chunk->va_block_page_index == PAGES_PER_UVM_VA_BLOCK);
+    UVM_ASSERT(!chunk->parent);
+    UVM_ASSERT(!chunk->suballoc);
+    UVM_ASSERT(!chunk->va_block);
     UVM_ASSERT(list_empty(&chunk->list));
     UVM_ASSERT(uvm_gpu_chunk_get_size(chunk) == UVM_CHUNK_SIZE_MAX);
     UVM_ASSERT(!root_chunk_has_elevated_page(pmm, root_chunk));
@@ -1883,11 +1924,14 @@ static void init_root_chunk(uvm_pmm_gpu_t *pmm,
     chunk->state = initial_state;
     chunk->is_zero = is_zero;
 
+    if (initial_state == UVM_PMM_GPU_CHUNK_STATE_TEMP_PINNED)
+        ++pmm->root_chunks.pinned_count;
+
     chunk_update_lists_locked(pmm, chunk);
 
     uvm_spin_unlock(&pmm->list_lock);
 
-    root_chunk_unlock(pmm, root_chunk);
+    uvm_pmm_gpu_root_chunk_unlock(pmm, root_chunk);
 }
 
 NV_STATUS alloc_root_chunk(uvm_pmm_gpu_t *pmm,
@@ -1928,10 +1972,10 @@ NV_STATUS alloc_root_chunk(uvm_pmm_gpu_t *pmm,
     if (gpu->mem_info.numa.enabled)
         flags |= UVM_PMM_ALLOC_FLAGS_DONT_BATCH;
 
-    // In Confidential Computing, the PMA allocator exposes not only regular
-    // ("protected") vidmem, but also another type called ""unprotected" vidmem.
+    // In Confidential Computing and TDISP, the PMA allocator exposes not only
+    // regular ("protected") vidmem, but also another type called "unprotected" vidmem.
     // UVM has no use for the latter type.
-    if (g_uvm_global.conf_computing_enabled)
+    if (pma_uses_protected_memory())
         options.flags |= UVM_PMA_ALLOCATE_PROTECTED_REGION;
 
     if (!gpu->parent->rm_info.isSimulated &&
@@ -2017,7 +2061,7 @@ void free_root_chunk(uvm_pmm_gpu_t *pmm, uvm_gpu_root_chunk_t *root_chunk, free_
     // flush out any pending frees.
     uvm_down_read(&pmm->pma_lock);
 
-    root_chunk_lock(pmm, root_chunk);
+    uvm_pmm_gpu_root_chunk_lock(pmm, root_chunk);
 
     status = uvm_tracker_wait_deinit(&root_chunk->tracker);
     if (status != NV_OK) {
@@ -2039,7 +2083,7 @@ void free_root_chunk(uvm_pmm_gpu_t *pmm, uvm_gpu_root_chunk_t *root_chunk, free_
 
     uvm_spin_unlock(&pmm->list_lock);
 
-    root_chunk_unlock(pmm, root_chunk);
+    uvm_pmm_gpu_root_chunk_unlock(pmm, root_chunk);
 
     if (free_mode == FREE_ROOT_CHUNK_MODE_SKIP_PMA_FREE) {
         uvm_up_read(&pmm->pma_lock);
@@ -2113,7 +2157,6 @@ NV_STATUS split_gpu_chunk(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk)
         subchunk->type = chunk->type;
         uvm_gpu_chunk_set_size(subchunk, subchunk_size);
         subchunk->parent = chunk;
-        subchunk->va_block_page_index = PAGES_PER_UVM_VA_BLOCK;
         subchunk->is_zero = chunk->is_zero;
         INIT_LIST_HEAD(&subchunk->list);
 
@@ -2125,8 +2168,12 @@ NV_STATUS split_gpu_chunk(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk)
             uvm_assert_mutex_locked(&chunk->va_block->lock);
 
             subchunk->va_block = chunk->va_block;
-            subchunk->va_block_page_index = chunk->va_block_page_index + (i * subchunk_size) / PAGE_SIZE;
+            subchunk->va_space = chunk->va_space;
             subchunk->is_referenced = chunk->is_referenced;
+        }
+        else if (chunk->state == UVM_PMM_GPU_CHUNK_STATE_TEMP_PINNED) {
+            subchunk->va_block = chunk->va_block;
+            subchunk->va_space = chunk->va_space;
         }
     }
 
@@ -2141,7 +2188,7 @@ NV_STATUS split_gpu_chunk(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk)
 
     if (chunk->state == UVM_PMM_GPU_CHUNK_STATE_ALLOCATED) {
         chunk->va_block = NULL;
-        chunk->va_block_page_index = PAGES_PER_UVM_VA_BLOCK;
+        chunk->va_space = NULL;
         chunk->is_referenced = false;
     }
     else if (chunk->state == UVM_PMM_GPU_CHUNK_STATE_TEMP_PINNED) {
@@ -2151,8 +2198,14 @@ NV_STATUS split_gpu_chunk(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk)
 
         // When a pinned root chunk gets split, the count starts at 0 not
         // accounting for the root chunk itself so add the 1 back.
-        if (chunk_is_root_chunk(chunk))
+        if (chunk_is_root_chunk(chunk)) {
             root_chunk->chunk.suballoc->pinned_leaf_chunks += 1;
+            --pmm->root_chunks.pinned_count;
+        }
+
+        chunk->va_block = NULL;
+        chunk->va_space = NULL;
+        chunk->is_referenced = false;
     }
 
     chunk->state = UVM_PMM_GPU_CHUNK_STATE_IS_SPLIT;
@@ -2234,16 +2287,16 @@ static void chunk_free_locked(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk)
 
     if (root_chunk->chunk.in_eviction) {
         // A root chunk with pinned subchunks would never be picked for eviction
-        // so this one has to be in the allocated state. Pin it and let the
-        // evicting thread pick it up.
-        UVM_ASSERT(chunk->state == UVM_PMM_GPU_CHUNK_STATE_ALLOCATED);
-        UVM_ASSERT(chunk->va_block != NULL);
-        UVM_ASSERT(chunk->va_block_page_index != PAGES_PER_UVM_VA_BLOCK);
-        UVM_ASSERT(list_empty(&chunk->list));
-        chunk->va_block = NULL;
-        chunk->va_block_page_index = PAGES_PER_UVM_VA_BLOCK;
-        chunk->is_zero = false;
-        chunk_pin(pmm, chunk);
+        // but HMM evictions will end up here so leave the chunk pinned (or pin
+        // it) and let the eviction thread pick it up.
+        if (chunk->state == UVM_PMM_GPU_CHUNK_STATE_ALLOCATED) {
+            UVM_ASSERT(chunk->va_block);
+            UVM_ASSERT(list_empty(&chunk->list));
+            chunk->va_block = NULL;
+            chunk->va_space = NULL;
+            chunk->is_zero = false;
+            chunk_pin(pmm, chunk);
+        }
         return;
     }
 
@@ -2257,16 +2310,14 @@ static void chunk_free_locked(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk)
         }
     }
 
-    if (chunk->state == UVM_PMM_GPU_CHUNK_STATE_TEMP_PINNED) {
-        chunk_unpin(pmm, chunk, UVM_PMM_GPU_CHUNK_STATE_FREE);
-    }
-    else {
-        chunk->state = UVM_PMM_GPU_CHUNK_STATE_FREE;
-        chunk->va_block = NULL;
-    }
-
-    chunk->va_block_page_index = PAGES_PER_UVM_VA_BLOCK;
+    chunk->va_block = NULL;
+    chunk->va_space = NULL;
     chunk->is_zero = false;
+
+    if (chunk->state == UVM_PMM_GPU_CHUNK_STATE_TEMP_PINNED)
+        chunk_unpin(pmm, chunk, UVM_PMM_GPU_CHUNK_STATE_FREE);
+    else
+        chunk->state = UVM_PMM_GPU_CHUNK_STATE_FREE;
 
     chunk_update_lists_locked(pmm, chunk);
 }
@@ -2496,13 +2547,13 @@ static NV_STATUS uvm_pmm_gpu_pma_evict_pages(void *void_pmm,
     UVM_ASSERT(IS_ALIGNED(UVM_CHUNK_SIZE_MAX, page_size));
     UVM_ASSERT(UVM_CHUNK_SIZE_MAX >= page_size);
 
-    // In Confidential Computing, RM should only request eviction of protected
-    // vidmem.
+    // In Confidential Computing and TDISP, RM should only request eviction of
+    // protected vidmem.
     //
     // TODO: Bug 4287430: there shouldn't be any memory type argument, because
     // the callback can only relate to protected vidmem. This check can be
     // removed alongside the parameter.
-    if (g_uvm_global.conf_computing_enabled && (mem_type != UVM_PMA_GPU_MEMORY_TYPE_PROTECTED))
+    if (pma_uses_protected_memory() && (mem_type != UVM_PMA_GPU_MEMORY_TYPE_PROTECTED))
         return NV_ERR_INVALID_ARGUMENT;
 
     while (num_pages_left_to_evict > 0) {
@@ -2639,13 +2690,13 @@ static NV_STATUS uvm_pmm_gpu_pma_evict_range(void *void_pmm,
                    phys_begin,
                    phys_end);
 
-    // In Confidential Computing, RM should only request eviction of protected
-    // vidmem.
+    // In Confidential Computing and TDISP, RM should only request eviction of
+    // protected vidmem.
     //
     // TODO: Bug 4287430: there shouldn't be any memory type argument, because
     // the callback can only relate to protected vidmem. This check can be
     // removed alongside the parameter.
-    if (g_uvm_global.conf_computing_enabled && (mem_type != UVM_PMA_GPU_MEMORY_TYPE_PROTECTED))
+    if (pma_uses_protected_memory() && (mem_type != UVM_PMA_GPU_MEMORY_TYPE_PROTECTED))
         return NV_ERR_INVALID_ARGUMENT;
 
     // Make sure that all pending allocations, that could have started before
@@ -2773,7 +2824,9 @@ static NV_STATUS init_chunk_split_cache_level(uvm_pmm_gpu_t *pmm, size_t level)
             size_t size;
             size_t align;
             if (level == 0) {
-                strncpy(chunk_split_cache[level].name, "uvm_gpu_chunk_t", sizeof(chunk_split_cache[level].name) - 1);
+                snprintf(chunk_split_cache[level].name,
+                         sizeof(chunk_split_cache[level].name),
+                         "uvm_gpu_chunk_t");
                 size = sizeof(uvm_gpu_chunk_t);
                 align = __alignof__(uvm_gpu_chunk_t);
             } else {
@@ -2912,501 +2965,50 @@ cleanup:
     return status;
 }
 
-typedef struct
+void uvm_pmm_gpu_process_lazy_free(uvm_pmm_gpu_t *pmm)
 {
-    // Start/end of the physical region to be traversed (IN)
-    NvU64 phys_start;
-    NvU64 phys_end;
+    // Process entries one at a time, holding pmm->lock across each dequeue and
+    // free. This closes the race with every path that can call
+    // merge_gpu_chunk() on this chunk's parent while we hold a pointer to it.
+    while (1) {
+        uvm_gpu_chunk_t *chunk;
+        uvm_pmm_gpu_memory_type_t type;
+        bool free_root;
+        NvU32 test_delay_us = pmm->root_chunks.test_lazy_free_delay_us;
 
-    // Pointer to the array of mappins where to store results (OUT)
-    uvm_reverse_map_t *mappings;
+        uvm_mutex_lock(&pmm->lock);
+        uvm_spin_lock(&pmm->list_lock);
 
-    // Number of entries written to mappings (OUT)
-    NvU32 num_mappings;
-} get_chunk_mappings_data_t;
-
-// Chunk traversal function used for phys-to-virt translation. These are the
-// possible return values.
-//
-// - NV_ERR_OUT_OF_RANGE: no allocated physical chunks were found
-// - NV_ERR_MORE_DATA_AVAILABLE: allocated physical chunks were found
-// - NV_OK: allocated physical chunks may have been found. Check num_mappings
-static NV_STATUS get_chunk_mappings_in_range(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk, void *data)
-{
-    uvm_gpu_t *gpu = uvm_pmm_to_gpu(pmm);
-    get_chunk_mappings_data_t *get_chunk_mappings_data = (get_chunk_mappings_data_t *)data;
-    NvU64 chunk_end = chunk->address + uvm_gpu_chunk_get_size(chunk) - 1;
-
-    uvm_assert_mutex_locked(&pmm->lock);
-
-    // Kernel chunks do not have assigned VA blocks so we can just skip them
-    if (chunk->type == UVM_PMM_GPU_MEMORY_TYPE_KERNEL)
-        return NV_WARN_NOTHING_TO_DO;
-
-    // This chunk is located before the requested physical range. Skip its
-    // children and keep going
-    if (chunk_end < get_chunk_mappings_data->phys_start)
-        return NV_WARN_NOTHING_TO_DO;
-
-    // We are beyond the search phys range. Stop traversing.
-    if (chunk->address > get_chunk_mappings_data->phys_end) {
-        if (get_chunk_mappings_data->num_mappings > 0)
-            return NV_ERR_MORE_DATA_AVAILABLE;
-        else
-            return NV_ERR_OUT_OF_RANGE;
-    }
-
-    uvm_spin_lock(&pmm->list_lock);
-
-    // Return results for allocated leaf chunks, only
-    if (chunk->state == UVM_PMM_GPU_CHUNK_STATE_ALLOCATED) {
-        uvm_reverse_map_t *reverse_map;
-
-        UVM_ASSERT(chunk->va_block);
-        uvm_va_block_retain(chunk->va_block);
-
-        reverse_map = &get_chunk_mappings_data->mappings[get_chunk_mappings_data->num_mappings];
-
-        reverse_map->va_block = chunk->va_block;
-        reverse_map->region = uvm_va_block_region(chunk->va_block_page_index,
-                                                  chunk->va_block_page_index + uvm_gpu_chunk_get_size(chunk) / PAGE_SIZE);
-        reverse_map->owner = gpu->id;
-
-        // If we land in the middle of a chunk, adjust the offset
-        if (get_chunk_mappings_data->phys_start > chunk->address) {
-            NvU64 offset = get_chunk_mappings_data->phys_start - chunk->address;
-
-            reverse_map->region.first += offset / PAGE_SIZE;
-        }
-
-        // If the physical range doesn't cover the whole chunk, adjust num_pages
-        if (get_chunk_mappings_data->phys_end < chunk_end)
-            reverse_map->region.outer -= (chunk_end - get_chunk_mappings_data->phys_end) / PAGE_SIZE;
-
-        ++get_chunk_mappings_data->num_mappings;
-    }
-
-    uvm_spin_unlock(&pmm->list_lock);
-
-    return NV_OK;
-}
-
-NvU32 uvm_pmm_gpu_phys_to_virt(uvm_pmm_gpu_t *pmm, NvU64 phys_addr, NvU64 region_size, uvm_reverse_map_t *out_mappings)
-{
-    NvU64 chunk_base_addr = UVM_ALIGN_DOWN(phys_addr, UVM_CHUNK_SIZE_MAX);
-    NvU64 size_in_chunk = min(UVM_CHUNK_SIZE_MAX - (phys_addr - chunk_base_addr), region_size);
-    NvU32 num_mappings = 0;
-
-    UVM_ASSERT(PAGE_ALIGNED(phys_addr));
-    UVM_ASSERT(PAGE_ALIGNED(region_size));
-
-    uvm_mutex_lock(&pmm->lock);
-
-    // Traverse the whole requested region
-    do {
-        NV_STATUS status = NV_OK;
-        uvm_gpu_root_chunk_t *root_chunk = root_chunk_from_address(pmm, phys_addr);
-        uvm_gpu_chunk_t *chunk = &root_chunk->chunk;
-        get_chunk_mappings_data_t get_chunk_mappings_data;
-
-        get_chunk_mappings_data.phys_start = phys_addr;
-        get_chunk_mappings_data.phys_end = phys_addr + size_in_chunk - 1;
-        get_chunk_mappings_data.mappings = out_mappings + num_mappings;
-        get_chunk_mappings_data.num_mappings = 0;
-
-        // Walk the chunks for the current root chunk
-        status = chunk_walk_pre_order(pmm,
-                                      chunk,
-                                      get_chunk_mappings_in_range,
-                                      &get_chunk_mappings_data);
-        if (status == NV_ERR_OUT_OF_RANGE)
-            break;
-
-        if (get_chunk_mappings_data.num_mappings > 0) {
-            UVM_ASSERT(status == NV_OK || status == NV_ERR_MORE_DATA_AVAILABLE);
-            num_mappings += get_chunk_mappings_data.num_mappings;
-        }
-        else {
-            UVM_ASSERT(status == NV_OK);
-        }
-
-        region_size -= size_in_chunk;
-        phys_addr += size_in_chunk;
-        size_in_chunk = min((NvU64)UVM_CHUNK_SIZE_MAX, region_size);
-    } while (region_size > 0);
-
-    uvm_mutex_unlock(&pmm->lock);
-
-    return num_mappings;
-}
-
-#if UVM_IS_CONFIG_HMM()
-
-uvm_gpu_chunk_t *uvm_pmm_devmem_page_to_chunk(struct page *page)
-{
-    UVM_ASSERT(is_device_private_page(page));
-
-    return page->zone_device_data;
-}
-
-uvm_va_space_t *uvm_pmm_devmem_page_to_va_space(struct page *page)
-{
-    uvm_gpu_chunk_t *gpu_chunk = uvm_pmm_devmem_page_to_chunk(page);
-
-    // uvm_hmm_unregister_gpu() needs to do a racy check here so
-    // page->zone_device_data might be NULL.
-    if (!gpu_chunk || !gpu_chunk->va_block)
-        return NULL;
-
-    return gpu_chunk->va_block->hmm.va_space;
-}
-
-// Check there are no orphan pages. This should be only called as part of
-// removing a GPU: after all work is stopped and all va_blocks have been
-// destroyed. By now there should be no device-private page references left as
-// there are no va_space's left on this GPU and orphan pages should be removed
-// by va_space destruction or unregistration from the GPU.
-static bool uvm_pmm_gpu_check_orphan_pages(uvm_pmm_gpu_t *pmm)
-{
-    size_t i;
-    bool ret = true;
-    uvm_gpu_t *gpu = uvm_pmm_to_gpu(pmm);
-    unsigned long devmem_start;
-    unsigned long devmem_end;
-    unsigned long pfn;
-
-    if (!pmm->initialized || !uvm_hmm_is_enabled_system_wide())
-        return ret;
-
-    devmem_start = gpu->parent->devmem->pagemap.range.start + gpu->mem_info.phys_start;
-    devmem_end = devmem_start + gpu->mem_info.size;
-
-    // Scan all the root chunks looking for subchunks which are still
-    // referenced.
-    for (i = 0; i < pmm->root_chunks.count; i++) {
-        uvm_gpu_root_chunk_t *root_chunk = &pmm->root_chunks.array[i];
-
-        root_chunk_lock(pmm, root_chunk);
-        if (root_chunk->chunk.state == UVM_PMM_GPU_CHUNK_STATE_IS_SPLIT)
-            ret = false;
-        root_chunk_unlock(pmm, root_chunk);
-    }
-
-    for (pfn = __phys_to_pfn(devmem_start); pfn <= __phys_to_pfn(devmem_end); pfn++) {
-        struct page *page = pfn_to_page(pfn);
-
-        if (!is_device_private_page(page)) {
-            ret = false;
+        if (list_empty(&pmm->root_chunks.va_block_lazy_free)) {
+            uvm_spin_unlock(&pmm->list_lock);
+            uvm_mutex_unlock(&pmm->lock);
             break;
         }
 
-        if (page_count(page)) {
-            ret = false;
-            break;
-        }
-    }
-
-    return ret;
-}
-
-static void devmem_page_free(struct page *page)
-{
-    uvm_gpu_chunk_t *chunk = uvm_pmm_devmem_page_to_chunk(page);
-    uvm_gpu_t *gpu = uvm_gpu_chunk_get_gpu(chunk);
-
-    page->zone_device_data = NULL;
-
-    // We should be calling free_chunk() except that it acquires a mutex and
-    // we may be in an interrupt context where we can't do that. Instead,
-    // do a lazy free. Note that we have to use a "normal" spin lock because
-    // the UVM context is not available.
-    spin_lock(&gpu->pmm.list_lock.lock);
-
-    UVM_ASSERT(chunk->is_referenced);
-    chunk->is_referenced = false;
-    list_add_tail(&chunk->list, &gpu->pmm.root_chunks.va_block_lazy_free);
-
-    spin_unlock(&gpu->pmm.list_lock.lock);
-
-    nv_kthread_q_schedule_q_item(&gpu->parent->lazy_free_q,
-                                 &gpu->pmm.root_chunks.va_block_lazy_free_q_item);
-}
-
-// This is called by HMM when the CPU faults on a ZONE_DEVICE private entry.
-static vm_fault_t devmem_fault(struct vm_fault *vmf)
-{
-    uvm_va_space_t *va_space = uvm_pmm_devmem_page_to_va_space(vmf->page);
-
-    if (!va_space)
-        return VM_FAULT_SIGBUS;
-
-    return uvm_va_space_cpu_fault_hmm(va_space, vmf->vma, vmf);
-}
-
-static vm_fault_t devmem_fault_entry(struct vm_fault *vmf)
-{
-    UVM_ENTRY_RET(devmem_fault(vmf));
-}
-
-static const struct dev_pagemap_ops uvm_pmm_devmem_ops =
-{
-    .page_free = devmem_page_free,
-    .migrate_to_ram = devmem_fault_entry,
-};
-
-// Allocating and initialising device private pages takes a significant amount
-// of time on very large systems. So rather than do that everytime a GPU is
-// registered we do it once and keep track of the range when the GPU is
-// unregistered for later reuse.
-//
-// This function tries to find an exsiting range of device private pages and if
-// available allocates and returns it for reuse.
-static uvm_pmm_gpu_devmem_t *devmem_reuse_pagemap(unsigned long size)
-{
-    uvm_pmm_gpu_devmem_t *devmem;
-
-    list_for_each_entry(devmem, &g_uvm_global.devmem_ranges.list, list_node) {
-        if (devmem->size == size) {
-            list_del(&devmem->list_node);
-            return devmem;
-        }
-    }
-
-    return NULL;
-}
-
-static uvm_pmm_gpu_devmem_t *devmem_alloc_pagemap(unsigned long size)
-{
-    uvm_pmm_gpu_devmem_t *devmem;
-    struct resource *res;
-    void *ptr;
-    NV_STATUS status;
-
-    res = request_free_mem_region(&iomem_resource, size, "nvidia-uvm-hmm");
-    if (IS_ERR(res)) {
-        UVM_ERR_PRINT("request_free_mem_region() err %ld\n", PTR_ERR(res));
-        status = errno_to_nv_status(PTR_ERR(res));
-        return NULL;
-    }
-
-    devmem = kzalloc(sizeof(*devmem), GFP_KERNEL);
-    if (!devmem)
-        goto err;
-
-    devmem->size = size;
-    devmem->pagemap.type = MEMORY_DEVICE_PRIVATE;
-    devmem->pagemap.range.start = res->start;
-    devmem->pagemap.range.end = res->end;
-    devmem->pagemap.nr_range = 1;
-    devmem->pagemap.ops = &uvm_pmm_devmem_ops;
-    devmem->pagemap.owner = &g_uvm_global;
-
-    // Numa node ID doesn't matter for ZONE_DEVICE private pages.
-    ptr = memremap_pages(&devmem->pagemap, NUMA_NO_NODE);
-    if (IS_ERR(ptr)) {
-        UVM_ERR_PRINT("memremap_pages() err %ld\n", PTR_ERR(ptr));
-        status = errno_to_nv_status(PTR_ERR(ptr));
-        goto err_free;
-    }
-
-    return devmem;
-
-err_free:
-    kfree(devmem);
-
-err:
-    release_mem_region(res->start, resource_size(res));
-    return NULL;
-}
-
-NV_STATUS uvm_pmm_devmem_init(uvm_parent_gpu_t *gpu)
-{
-    // Create a DEVICE_PRIVATE page for every GPU page available on the parent.
-    unsigned long size = gpu->max_allocatable_address;
-
-    if (!uvm_hmm_is_enabled_system_wide()) {
-        gpu->devmem = NULL;
-        return NV_OK;
-    }
-
-    gpu->devmem = devmem_reuse_pagemap(size);
-    if (!gpu->devmem)
-        gpu->devmem = devmem_alloc_pagemap(size);
-
-    if (!gpu->devmem)
-        return NV_ERR_NO_MEMORY;
-
-    return NV_OK;
-}
-
-void uvm_pmm_devmem_deinit(uvm_parent_gpu_t *gpu)
-{
-    if (!gpu->devmem)
-        return;
-
-    list_add_tail(&gpu->devmem->list_node, &g_uvm_global.devmem_ranges.list);
-    gpu->devmem = NULL;
-}
-
-void uvm_pmm_devmem_exit(void)
-{
-    uvm_pmm_gpu_devmem_t *devmem, *devmem_next;
-
-    list_for_each_entry_safe(devmem, devmem_next, &g_uvm_global.devmem_ranges.list, list_node) {
-        list_del(&devmem->list_node);
-        memunmap_pages(&devmem->pagemap);
-        release_mem_region(devmem->pagemap.range.start, range_len(&devmem->pagemap.range));
-        kfree(devmem);
-    }
-}
-
-unsigned long uvm_pmm_gpu_devmem_get_pfn(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk)
-{
-    uvm_gpu_t *gpu = uvm_pmm_to_gpu(pmm);
-    unsigned long devmem_start = gpu->parent->devmem->pagemap.range.start;
-
-    return (devmem_start + chunk->address) >> PAGE_SHIFT;
-}
-
-#endif // UVM_IS_CONFIG_HMM()
-
-#if !UVM_IS_CONFIG_HMM()
-NV_STATUS uvm_pmm_devmem_init(uvm_parent_gpu_t *gpu)
-{
-    return NV_OK;
-}
-
-void uvm_pmm_devmem_deinit(uvm_parent_gpu_t *gpu)
-{
-}
-
-static bool uvm_pmm_gpu_check_orphan_pages(uvm_pmm_gpu_t *pmm)
-{
-    return true;
-}
-#endif // UVM_IS_CONFIG_HMM()
-
-#if defined(CONFIG_PCI_P2PDMA) && defined(NV_STRUCT_PAGE_HAS_ZONE_DEVICE_DATA)
-static void device_p2p_page_free_wake(struct nv_kref *ref)
-{
-    uvm_device_p2p_mem_t *p2p_mem = container_of(ref, uvm_device_p2p_mem_t, refcount);
-    wake_up(&p2p_mem->waitq);
-}
-
-static void device_p2p_page_free(struct page *page)
-{
-    uvm_device_p2p_mem_t *p2p_mem = page->zone_device_data;
-
-    page->zone_device_data = NULL;
-    nv_kref_put(&p2p_mem->refcount, device_p2p_page_free_wake);
-}
-
-static const struct dev_pagemap_ops uvm_device_p2p_pgmap_ops =
-{
-    .page_free = device_p2p_page_free,
-};
-
-void uvm_pmm_gpu_device_p2p_init(uvm_gpu_t *gpu)
-{
-    unsigned long pci_start_pfn = pci_resource_start(gpu->parent->pci_dev,
-                                                     uvm_device_p2p_static_bar(gpu)) >> PAGE_SHIFT;
-    unsigned long pci_end_pfn = pci_start_pfn + (gpu->mem_info.static_bar1_size >> PAGE_SHIFT);
-    struct page *p2p_page;
-
-    gpu->device_p2p_initialised = false;
-    uvm_mutex_init(&gpu->device_p2p_lock, UVM_LOCK_ORDER_GLOBAL);
-
-    if (uvm_parent_gpu_is_coherent(gpu->parent)) {
-        // A coherent system uses normal struct pages.
-        gpu->device_p2p_initialised = true;
-        return;
-    }
-
-    // RM sets this when it has created a contiguous BAR mapping large enough to
-    // cover all of GPU memory that will be allocated to userspace buffers. This
-    // is required to support the P2PDMA feature to ensure we have a P2PDMA page
-    // available for every mapping.
-    if (!gpu->mem_info.static_bar1_size)
-        return;
-
-    if (pci_p2pdma_add_resource(gpu->parent->pci_dev, uvm_device_p2p_static_bar(gpu), 0, 0)) {
-        UVM_ERR_PRINT("Unable to initialse PCI P2PDMA pages\n");
-        return;
-    }
-
-    // The current upstream PCIe P2PDMA architecture does not allow drivers to
-    // specify a page_free callback. We plan to work with upstream maintainers
-    // to resolve this but in the mean time we can work around the issue by
-    // overwriting the existing dev_pagemap_ops struct with our own.
-    // TODO: Bug 4672502: [Linux Upstream][UVM] Allow drivers to manage and
-    // allocate PCI P2PDMA pages directly
-    p2p_page = pfn_to_page(pci_start_pfn);
-    page_pgmap(p2p_page)->ops = &uvm_device_p2p_pgmap_ops;
-    for (; page_to_pfn(p2p_page) < pci_end_pfn; p2p_page++)
-        p2p_page->zone_device_data = NULL;
-
-    gpu->device_p2p_initialised = true;
-}
-
-void uvm_pmm_gpu_device_p2p_deinit(uvm_gpu_t *gpu)
-{
-    unsigned long pci_start_pfn = pci_resource_start(gpu->parent->pci_dev,
-                                                     uvm_device_p2p_static_bar(gpu)) >> PAGE_SHIFT;
-    struct page *p2p_page;
-
-    if (gpu->device_p2p_initialised && !uvm_parent_gpu_is_coherent(gpu->parent)) {
-        p2p_page = pfn_to_page(pci_start_pfn);
-        devm_memunmap_pages(&gpu->parent->pci_dev->dev, page_pgmap(p2p_page));
-    }
-
-    gpu->device_p2p_initialised = false;
-}
-#else // CONFIG_PCI_P2PDMA
-
-// Coherent platforms can do P2PDMA without CONFIG_PCI_P2PDMA
-void uvm_pmm_gpu_device_p2p_init(uvm_gpu_t *gpu)
-{
-    gpu->device_p2p_initialised = false;
-    uvm_mutex_init(&gpu->device_p2p_lock, UVM_LOCK_ORDER_GLOBAL);
-
-    if (uvm_parent_gpu_is_coherent(gpu->parent)) {
-        // A coherent system uses normal struct pages.
-        gpu->device_p2p_initialised = true;
-        return;
-    }
-}
-
-void uvm_pmm_gpu_device_p2p_deinit(uvm_gpu_t *gpu)
-{
-    gpu->device_p2p_initialised = false;
-}
-#endif // CONFIG_PCI_P2PDMA
-
-static void process_lazy_free(uvm_pmm_gpu_t *pmm)
-{
-    uvm_gpu_chunk_t *chunk;
-
-    uvm_spin_lock(&pmm->list_lock);
-
-    // Note: We can't use list_for_each_safe_entry() because we drop the lock
-    // in the loop. Instead, just keep removing the first entry until the list
-    // is empty.
-    while (!list_empty(&pmm->root_chunks.va_block_lazy_free)) {
         chunk = list_first_entry(&pmm->root_chunks.va_block_lazy_free, uvm_gpu_chunk_t, list);
+        UVM_ASSERT(chunk->state == UVM_PMM_GPU_CHUNK_STATE_TEMP_PINNED);
+        type = chunk->type;
+
+        free_root = chunk_is_root_chunk(chunk) || chunk_is_last_allocated_child(pmm, chunk);
         list_del_init(&chunk->list);
+
         uvm_spin_unlock(&pmm->list_lock);
 
-        free_chunk(pmm, chunk);
+        if (unlikely(test_delay_us))
+            usleep_range(test_delay_us, test_delay_us + 1000);
 
-        uvm_spin_lock(&pmm->list_lock);
+        free_chunk_with_merges(pmm, chunk);
+
+        uvm_mutex_unlock(&pmm->lock);
+
+        if (free_root)
+            free_next_available_root_chunk(pmm, type);
     }
-
-    uvm_spin_unlock(&pmm->list_lock);
 }
 
 static void process_lazy_free_entry(void *args)
 {
-    UVM_ENTRY_VOID(process_lazy_free(args));
+    UVM_ENTRY_VOID(uvm_pmm_gpu_process_lazy_free(args));
 }
 
 NV_STATUS uvm_pmm_gpu_init(uvm_pmm_gpu_t *pmm)
@@ -3418,6 +3020,7 @@ NV_STATUS uvm_pmm_gpu_init(uvm_pmm_gpu_t *pmm)
         { 0, uvm_mem_kernel_chunk_sizes(gpu)},
     };
     NV_STATUS status = NV_OK;
+    uvm_pmm_alloc_list_t alloc_list;
     size_t i, j, k;
 
     // UVM_CHUNK_SIZE_INVALID is UVM_CHUNK_SIZE_MAX shifted left by 1. This
@@ -3432,10 +3035,14 @@ NV_STATUS uvm_pmm_gpu_init(uvm_pmm_gpu_t *pmm)
                 INIT_LIST_HEAD(&pmm->free_list[i][j][k]);
         }
     }
-    INIT_LIST_HEAD(&pmm->root_chunks.va_block_used);
-    INIT_LIST_HEAD(&pmm->root_chunks.va_block_unused);
+
+    for (alloc_list = 0; alloc_list < UVM_PMM_ALLOC_LIST_COUNT; alloc_list++)
+        INIT_LIST_HEAD(&pmm->root_chunks.alloc_list[alloc_list]);
+
     INIT_LIST_HEAD(&pmm->root_chunks.va_block_lazy_free);
     nv_kthread_q_item_init(&pmm->root_chunks.va_block_lazy_free_q_item, process_lazy_free_entry, pmm);
+    pmm->root_chunks.pinned_count = 0;
+    pmm->root_chunks.in_eviction_count = 0;
 
     uvm_mutex_init(&pmm->lock, UVM_LOCK_ORDER_PMM);
     uvm_init_rwsem(&pmm->pma_lock, UVM_LOCK_ORDER_PMM_PMA);
@@ -3491,7 +3098,6 @@ NV_STATUS uvm_pmm_gpu_init(uvm_pmm_gpu_t *pmm)
         chunk->state = UVM_PMM_GPU_CHUNK_STATE_PMA_OWNED;
         uvm_gpu_chunk_set_size(chunk, UVM_CHUNK_SIZE_MAX);
         chunk->address = i * UVM_CHUNK_SIZE_MAX;
-        chunk->va_block_page_index = PAGES_PER_UVM_VA_BLOCK;
     }
 
     status = uvm_bit_locks_init(&pmm->root_chunks.bitlocks, pmm->root_chunks.count, UVM_LOCK_ORDER_PMM_ROOT_CHUNK);
@@ -3549,9 +3155,9 @@ void uvm_pmm_gpu_deinit(uvm_pmm_gpu_t *pmm)
 
     gpu = uvm_pmm_to_gpu(pmm);
 
-    UVM_ASSERT(uvm_pmm_gpu_check_orphan_pages(pmm));
     nv_kthread_q_flush(&gpu->parent->lazy_free_q);
     UVM_ASSERT(list_empty(&pmm->root_chunks.va_block_lazy_free));
+    UVM_ASSERT(uvm_devmem_check_orphan_pages(pmm));
     release_free_root_chunks(pmm);
 
     if (gpu->mem_info.size != 0 && gpu_supports_pma_eviction(gpu))
@@ -3605,7 +3211,7 @@ NV_STATUS uvm_test_evict_chunk(UVM_TEST_EVICT_CHUNK_PARAMS *params, struct file 
     uvm_va_space_down_read(va_space);
 
     gpu = uvm_va_space_get_gpu_by_uuid(va_space, &params->gpu_uuid);
-    if (!gpu || !uvm_parent_gpu_supports_eviction(gpu->parent)) {
+    if (!gpu) {
         uvm_va_space_up_read(va_space);
         uvm_va_space_mm_or_current_release_unlock(va_space, mm);
         return NV_ERR_INVALID_DEVICE;
@@ -3942,5 +3548,108 @@ NV_STATUS uvm_test_pmm_query_pma_stats(UVM_TEST_PMM_QUERY_PMA_STATS_PARAMS *para
     }
 
     uvm_gpu_release(gpu);
+    return NV_OK;
+}
+
+NV_STATUS uvm_test_pmm_get_alloc_list(UVM_TEST_PMM_GET_ALLOC_LIST_PARAMS *params, struct file *filp)
+{
+    uvm_va_space_t *va_space = uvm_va_space_get(filp);
+    uvm_gpu_t *gpu;
+    uvm_va_block_t *va_block;
+    uvm_gpu_chunk_t *chunk;
+    NV_STATUS status = NV_OK;
+
+    // -Wall implies -Wenum-compare, so cast through int to avoid warnings
+    BUILD_BUG_ON((int)UVM_TEST_PMM_ALLOC_LIST_UNUSED    != (int)UVM_PMM_ALLOC_LIST_UNUSED);
+    BUILD_BUG_ON((int)UVM_TEST_PMM_ALLOC_LIST_DISCARDED != (int)UVM_PMM_ALLOC_LIST_DISCARDED);
+    BUILD_BUG_ON((int)UVM_TEST_PMM_ALLOC_LIST_USED      != (int)UVM_PMM_ALLOC_LIST_USED);
+    BUILD_BUG_ON((int)UVM_TEST_PMM_ALLOC_LIST_COUNT     != (int)UVM_PMM_ALLOC_LIST_COUNT);
+
+    uvm_va_space_down_read(va_space);
+
+    gpu = uvm_va_space_get_gpu_by_uuid(va_space, &params->gpu_uuid);
+    if (!gpu) {
+        status = NV_ERR_INVALID_DEVICE;
+        goto out;
+    }
+
+    status = uvm_va_block_find(va_space, params->address, &va_block);
+    if (status != NV_OK)
+        goto out;
+
+    // No chunk or chunk not on an alloc list
+    status = NV_ERR_INVALID_STATE;
+
+    uvm_mutex_lock(&va_block->lock);
+
+    chunk = uvm_va_block_lookup_gpu_chunk(va_block, gpu, params->address);
+    if (chunk) {
+        uvm_pmm_alloc_list_t alloc_list;
+
+        uvm_spin_lock(&gpu->pmm.list_lock);
+        alloc_list = get_alloc_list(&gpu->pmm, chunk);
+        uvm_spin_unlock(&gpu->pmm.list_lock);
+
+        if (alloc_list != UVM_PMM_ALLOC_LIST_COUNT) {
+            params->list_type = alloc_list;
+            status = NV_OK;
+        }
+    }
+
+    uvm_mutex_unlock(&va_block->lock);
+
+out:
+    uvm_va_space_up_read(va_space);
+    return status;
+}
+
+NV_STATUS uvm_test_pmm_lazy_free_set_delay(UVM_TEST_PMM_LAZY_FREE_SET_DELAY_PARAMS *params, struct file *filp)
+{
+    uvm_va_space_t *va_space = uvm_va_space_get(filp);
+    uvm_gpu_t *gpu;
+
+    gpu = uvm_va_space_retain_gpu_by_uuid(va_space, &params->gpu_uuid);
+    if (!gpu)
+        return NV_ERR_INVALID_DEVICE;
+
+    gpu->pmm.root_chunks.test_lazy_free_delay_us = params->delay_us;
+
+    uvm_gpu_release(gpu);
+
+    return NV_OK;
+}
+
+NV_STATUS uvm_test_pmm_evict_temp_pinned(UVM_TEST_PMM_EVICT_TEMP_PINNED_PARAMS *params, struct file *filp)
+{
+    uvm_va_space_t *va_space = uvm_va_space_get(filp);
+    uvm_gpu_t *gpu;
+    uvm_pmm_gpu_t *pmm;
+    size_t i;
+
+    gpu = uvm_va_space_retain_gpu_by_uuid(va_space, &params->gpu_uuid);
+    if (!gpu)
+        return NV_ERR_INVALID_DEVICE;
+
+    pmm = &gpu->pmm;
+
+    uvm_mutex_lock(&pmm->lock);
+
+    for (i = 0; i < pmm->root_chunks.count; i++) {
+        uvm_gpu_chunk_t *root = &pmm->root_chunks.array[i].chunk;
+        NV_STATUS walk_status;
+
+        if (root->state != UVM_PMM_GPU_CHUNK_STATE_IS_SPLIT)
+            continue;
+
+        do {
+            walk_status = chunk_walk_pre_order(pmm, root, free_first_pinned_chunk_func, NULL);
+        } while (walk_status == NV_ERR_MORE_DATA_AVAILABLE);
+        UVM_ASSERT(walk_status == NV_OK);
+    }
+
+    uvm_mutex_unlock(&pmm->lock);
+
+    uvm_gpu_release(gpu);
+
     return NV_OK;
 }

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -37,6 +37,7 @@
 #include "kernel/gpu/mmu/kern_gmmu.h"
 #include "kernel/gpu/bus/kern_bus.h"
 #include "kernel/gpu/mem_mgr/heap.h"
+#include "gpu/mem_mgr/phys_mem_allocator/phys_mem_allocator.h"
 #include "kernel/gpu/nvlink/kernel_nvlink.h"
 #include "kernel/gpu/gpu_engine_type.h"
 #include "kernel/gpu/gpu_fabric_probe.h"
@@ -811,11 +812,13 @@ kmigmgrFreeGPUInstanceHandles_IMPL
 NvBool
 kmigmgrIsGPUInstanceReadyToBeDestroyed_IMPL
 (
+    OBJGPU *pGpu,
     KERNEL_MIG_GPU_INSTANCE *pKernelMIGGpuInstance
 )
 {
     NvS32 targetRefCount;
     NvS32 actualRefCount;
+
 
     NV_CHECK_OR_RETURN(LEVEL_SILENT, pKernelMIGGpuInstance->pShare != NULL, NV_TRUE);
 
@@ -838,6 +841,7 @@ kmigmgrIsGPUInstanceReadyToBeDestroyed_IMPL
         targetRefCount++;
 
     actualRefCount = serverGetShareRefCount(&g_resServ, pKernelMIGGpuInstance->pShare);
+
     if (actualRefCount > targetRefCount)
         return NV_FALSE;
 
@@ -859,6 +863,7 @@ kmigmgrConstructEngine_IMPL
 
     pKernelMIGManager->bMIGEnabled = NV_FALSE;
     pKernelMIGManager->swizzIdInUseMask = 0x0;
+    pKernelMIGManager->deviceProfilingSubscriptionRefCount = 0;
 
     pPrivate = portMemAllocNonPaged(sizeof(*pPrivate));
     NV_CHECK_OR_RETURN(LEVEL_ERROR, pPrivate != NULL, NV_ERR_NO_MEMORY);
@@ -1033,13 +1038,6 @@ _kmigmgrHandlePostSchedulingEnableCallback
         // Initialize static info derived from physical RM
         NV_ASSERT_OK_OR_RETURN(kmigmgrLoadStaticInfo_HAL(pGpu, pKernelMIGManager));
 
-        //
-        // Populate static GPU instance memory config which will be used to manage
-        // GPU instance memory
-        //
-        KernelMemorySystem *pKernelMemorySystem = GPU_GET_KERNEL_MEMORY_SYSTEM(pGpu);
-        NV_ASSERT_OK_OR_RETURN(kmemsysPopulateMIGGPUInstanceMemConfig_HAL(pGpu, pKernelMemorySystem));
-
         // KERNEL_ONLY variants require static info to detect reduced configs
         kmigmgrDetectReducedConfig_HAL(pGpu, pKernelMIGManager);
     }
@@ -1060,26 +1058,31 @@ static NV_STATUS _kmigmgrHandlePreSchedulingDisableCallback
     NV_STATUS rmStatus = NV_OK;
     NvBool bDisable = NV_FALSE;
     KernelMIGManager *pKernelMIGManager = GPU_GET_KERNEL_MIG_MANAGER(pGpu);
+    NvBool bLegacyVgpu = IS_VIRTUAL(pGpu) && kmigmgrUseLegacyVgpuPolicy(pGpu, pKernelMIGManager);
+    NvBool bMonolithic = !IS_VIRTUAL(pGpu) && !IS_GSP_CLIENT(pGpu);
 
-    for (GIIdx = 0; GIIdx < NV_ARRAY_ELEMENTS(pKernelMIGManager->kernelMIGGpuInstance); ++GIIdx)
+    if (bLegacyVgpu || bMonolithic)
     {
-        if (pKernelMIGManager->kernelMIGGpuInstance[GIIdx].bValid)
+        for (GIIdx = 0; GIIdx < NV_ARRAY_ELEMENTS(pKernelMIGManager->kernelMIGGpuInstance); ++GIIdx)
         {
-            kmigmgrDestroyGPUInstanceScrubber(pGpu, pKernelMIGManager, &pKernelMIGManager->kernelMIGGpuInstance[GIIdx]);
+            if (pKernelMIGManager->kernelMIGGpuInstance[GIIdx].bValid)
+            {
+                kmigmgrDestroyGPUInstanceScrubber(pGpu, pKernelMIGManager, &pKernelMIGManager->kernelMIGGpuInstance[GIIdx]);
+            }
         }
-    }
 
-    if (IS_VIRTUAL(pGpu) && kmigmgrUseLegacyVgpuPolicy(pGpu, pKernelMIGManager))
+        if (bMonolithic)
+        {
+            NV_ASSERT_OK(kmigmgrSaveToPersistence(pGpu, pKernelMIGManager));
+        }
         return NV_OK;
+    }
 
     //
     // Update persistent instance topology so that we can recreate it on next
     // GPU attach.
     //
     NV_ASSERT_OK(kmigmgrSaveToPersistence(pGpu, pKernelMIGManager));
-
-    if (!IS_VIRTUAL(pGpu) && !IS_GSP_CLIENT(pGpu))
-        return NV_OK;
 
     for (GIIdx = 0; GIIdx < NV_ARRAY_ELEMENTS(pKernelMIGManager->kernelMIGGpuInstance); ++GIIdx)
     {
@@ -1093,7 +1096,7 @@ static NV_STATUS _kmigmgrHandlePreSchedulingDisableCallback
         swizzId = pKernelMIGGpuInstance->swizzId;
 
         // Shouldn't be any valid gpu instances
-        NV_PRINTF(LEVEL_ERROR,
+        NV_PRINTF(LEVEL_INFO,
                   "Invalidating valid gpu instance with swizzId = %d\n",
                   swizzId);
 
@@ -1109,7 +1112,7 @@ static NV_STATUS _kmigmgrHandlePreSchedulingDisableCallback
                 continue;
 
             // Shouldn't be any valid compute instances
-            NV_PRINTF(LEVEL_ERROR,
+            NV_PRINTF(LEVEL_INFO,
                       "Invalidating valid compute instance with id = %d\n",
                       CIIdx);
 
@@ -1134,6 +1137,15 @@ static NV_STATUS _kmigmgrHandlePreSchedulingDisableCallback
                                     sizeof(params)));
             }
         }
+
+        //
+        // All compute instances (and their retained golden image channels) have
+        // now been freed by kmigmgrDeleteComputeInstance. Destroy the partition
+        // scrubber before invalidating the GPU instance so the golden channel's
+        // scrub-on-free vidmem was freed while the scrubber was still valid.
+        // kmigmgrInvalidateGPUInstance also calls this, but it is idempotent.
+        //
+        kmigmgrDestroyGPUInstanceScrubber(pGpu, pKernelMIGManager, pKernelMIGGpuInstance);
 
         NV_ASSERT_OK_OR_CAPTURE_FIRST_ERROR(rmStatus,
             kmigmgrInvalidateGPUInstance(pGpu, pKernelMIGManager, swizzId, NV_TRUE));
@@ -1245,6 +1257,8 @@ kmigmgrInitRegistryOverrides_IMPL
 )
 {
     NvU32 data32;
+
+    NV_CHECK_OR_RETURN_VOID(LEVEL_INFO, kmigmgrIsMIGSupported(pGpu, pKernelMIGManager));
 
     //
     // Try reading boot config feature flags regkey from NvGlobal regkeys first.
@@ -1387,8 +1401,10 @@ kmigmgrIsMIGNvlinkP2PSupported_IMPL
         return NV_TRUE;
     }
 
-    // MIG+NVLINK not supported by default
-    return NV_FALSE;
+    //
+    // Check if we have NvLink and P2P enabled by override in production config.
+    //
+    return pKernelMIGManager->bMIGNvlinkP2PSupportOverride;
 }
 
 /*! Retrieve immutable static data */
@@ -1499,7 +1515,10 @@ kmigmgrLoadStaticInfo_VF
         NvU32 entryCount = 0;
         NvU32 i;
 
-        NV_ASSERT(pVSI->ciProfiles.profileCount <= NV_ARRAY_ELEMENTS(pPrivate->staticInfo.pCIProfiles->profiles));
+        NV_ASSERT_OR_ELSE(
+            pVSI->ciProfiles.profileCount <= NV_ARRAY_ELEMENTS(pPrivate->staticInfo.pCIProfiles->profiles),
+            status = NV_ERR_INVALID_DATA;
+            goto failed;);
 
         for (i = 0; i < pVSI->ciProfiles.profileCount; i++)
         {
@@ -1516,6 +1535,7 @@ kmigmgrLoadStaticInfo_VF
             pCIProfile->physicalSlots = pVSI->ciProfiles.profiles[i].gpcCount;
             pCIProfile->veidCount     = pVSI->ciProfiles.profiles[i].veidCount;
             pCIProfile->smCount       = pVSI->ciProfiles.profiles[i].smCount;
+            pCIProfile->flags         = pVSI->ciProfiles.profiles[i].flags;
 
             entryCount++;
         }
@@ -1561,6 +1581,7 @@ kmigmgrLoadStaticInfo_KERNEL
     NV2080_CTRL_INTERNAL_STATIC_MIGMGR_GET_PARTITIONABLE_ENGINES_PARAMS params = {0};
     ENGTYPE_BIT_VECTOR partitionableNv2080Engines;
     NvU32 nv2080EngineType;
+    KernelMemorySystem *pKernelMemorySystem = GPU_GET_KERNEL_MEMORY_SYSTEM(pGpu);
 
     NV_ASSERT_OR_RETURN(pPrivate != NULL, NV_ERR_INVALID_STATE);
 
@@ -1621,6 +1642,38 @@ kmigmgrLoadStaticInfo_KERNEL
                         sizeof(*pPrivate->staticInfo.pSkylineInfo)),
         failed);
 
+    pPrivate->staticInfo.pSwizzIdFbMemPageRanges = portMemAllocNonPaged(sizeof(*pPrivate->staticInfo.pSwizzIdFbMemPageRanges));
+    NV_CHECK_OR_ELSE(LEVEL_ERROR,
+        pPrivate->staticInfo.pSwizzIdFbMemPageRanges != NULL,
+        status = NV_ERR_NO_MEMORY;
+        goto failed;);
+    portMemSet(pPrivate->staticInfo.pSwizzIdFbMemPageRanges, 0x0, sizeof(*pPrivate->staticInfo.pSwizzIdFbMemPageRanges));
+
+    status = pRmApi->Control(pRmApi,
+                             pGpu->hInternalClient,
+                             pGpu->hInternalSubdevice,
+                             NV2080_CTRL_CMD_INTERNAL_STATIC_KMIGMGR_GET_SWIZZ_ID_FB_MEM_PAGE_RANGES,
+                             pPrivate->staticInfo.pSwizzIdFbMemPageRanges,
+                             sizeof(*pPrivate->staticInfo.pSwizzIdFbMemPageRanges));
+
+    if (status == NV_ERR_NOT_SUPPORTED)
+    {
+        // Only supported on specific GPU's
+        status = NV_OK;
+        portMemFree(pPrivate->staticInfo.pSwizzIdFbMemPageRanges);
+        pPrivate->staticInfo.pSwizzIdFbMemPageRanges = NULL;
+    }
+    else if (status != NV_OK)
+    {
+        NV_CHECK_OK_OR_GOTO(status, LEVEL_ERROR, status, failed);
+    }
+
+    //
+    // Populate static GPU instance memory config which will be used to manage
+    // GPU instance memory
+    //
+    NV_ASSERT_OK_OR_RETURN(kmemsysPopulateMIGGPUInstanceMemConfig_HAL(pGpu, pKernelMemorySystem));
+
     pPrivate->staticInfo.pCIProfiles = portMemAllocNonPaged(sizeof(*pPrivate->staticInfo.pCIProfiles));
     NV_CHECK_OR_ELSE(LEVEL_ERROR,
         pPrivate->staticInfo.pCIProfiles != NULL,
@@ -1656,32 +1709,6 @@ kmigmgrLoadStaticInfo_KERNEL
     if (IS_GSP_CLIENT(pGpu))
     {
         NV_CHECK(LEVEL_ERROR, kmigmgrEnableAllLCEs(pGpu, pKernelMIGManager, NV_FALSE) == NV_OK);
-    }
-
-    pPrivate->staticInfo.pSwizzIdFbMemPageRanges = portMemAllocNonPaged(sizeof(*pPrivate->staticInfo.pSwizzIdFbMemPageRanges));
-    NV_CHECK_OR_ELSE(LEVEL_ERROR,
-        pPrivate->staticInfo.pSwizzIdFbMemPageRanges != NULL,
-        status = NV_ERR_NO_MEMORY;
-        goto failed;);
-    portMemSet(pPrivate->staticInfo.pSwizzIdFbMemPageRanges, 0x0, sizeof(*pPrivate->staticInfo.pSwizzIdFbMemPageRanges));
-
-    status = pRmApi->Control(pRmApi,
-                             pGpu->hInternalClient,
-                             pGpu->hInternalSubdevice,
-                             NV2080_CTRL_CMD_INTERNAL_STATIC_KMIGMGR_GET_SWIZZ_ID_FB_MEM_PAGE_RANGES,
-                             pPrivate->staticInfo.pSwizzIdFbMemPageRanges,
-                             sizeof(*pPrivate->staticInfo.pSwizzIdFbMemPageRanges));
-
-    if (status == NV_ERR_NOT_SUPPORTED)
-    {
-        // Only supported on specific GPU's
-        status = NV_OK;
-        portMemFree(pPrivate->staticInfo.pSwizzIdFbMemPageRanges);
-        pPrivate->staticInfo.pSwizzIdFbMemPageRanges = NULL;
-    }
-    else if (status != NV_OK)
-    {
-        NV_CHECK_OK_OR_GOTO(status, LEVEL_ERROR, status, failed);
     }
 
     return status;
@@ -1877,6 +1904,7 @@ kmigmgrSaveToPersistenceFromVgpuStaticInfo_VF
 
         pComputeInstanceSave->bValid = NV_TRUE;
         pComputeInstanceSave->ciInfo.sharedEngFlags = pExecPartInfo->sharedEngFlag;
+        pComputeInstanceSave->ciInfo.execPartFlags = pExecPartInfo->execPartFlags;
         pComputeInstanceSave->id = pVSI->execPartitionInfo.execPartId[CIIdx];
 
         //
@@ -1951,6 +1979,12 @@ kmigmgrSaveToPersistenceFromVgpuStaticInfo_VF
         pComputeInstanceSave->ciInfo.computeSize = pExecPartInfo->computeSize;
         pComputeInstanceSave->ciInfo.veidCount = pExecPartInfo->veidCount;
         pComputeInstanceSave->ciInfo.veidOffset = pExecPartInfo->veidStartOffset;
+
+        //
+        // TODO: Consider caching computeModeRules in VGPU_STATIC_INFO for persistence
+        //       across VM migration. Currently defaults to NONE.
+        //
+        pComputeInstanceSave->computeModeRules = NV2080_CTRL_GPU_COMPUTE_MODE_RULES_NONE;
 
         NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
                               osRmCapRegisterSmcExecutionPartition(pGPUInstanceSave->pOsRmCaps,
@@ -2114,6 +2148,10 @@ kmigmgrSetStaticInfo_VF
             }
         }
         FOR_EACH_IN_BITVECTOR_PAIR_END();
+
+        // Print GPU instance info for debug
+        NV_PRINTF(LEVEL_INFO, "CREATING GPU instance\n");
+        kmigmgrPrintGPUInstanceInfo(pGpu, pKernelMIGManager, pKernelMIGGpuInstance);
     }
 
     return NV_OK;
@@ -2129,16 +2167,20 @@ kmigmgrDisableWatchdog_IMPL
     KernelMIGManager *pKernelMigManager
 )
 {
-    KernelRc *pKernelRc = GPU_GET_KERNEL_RC(pGpu);
-    NvU32 wdFlags = pKernelRc->watchdog.flags;
+    KernelWatchdog *pKernelWatchdog = GPU_GET_KERNEL_WATCHDOG(pGpu);
+    NvU32 wdFlags;
     NvS32 enableRequestsRefcount;
     NvS32 disableRequestsRefcount;
     NvS32 softDisableRequestsRefcount;
 
-    krcWatchdogGetReservationCounts(pKernelRc,
-                                    &enableRequestsRefcount,
-                                    &disableRequestsRefcount,
-                                    &softDisableRequestsRefcount);
+    NV_CHECK_OR_RETURN(LEVEL_ERROR, pKernelWatchdog != NULL, NV_ERR_INVALID_STATE);
+
+    wdFlags = pKernelWatchdog->watchdogState.flags;
+
+    kwdtWatchdogGetReservationCounts(pKernelWatchdog,
+                                     &enableRequestsRefcount,
+                                     &disableRequestsRefcount,
+                                     &softDisableRequestsRefcount);
 
     //
     // If clients have made requests to the watchdog, we can't enable MIG until
@@ -2163,7 +2205,7 @@ kmigmgrDisableWatchdog_IMPL
     pKernelMigManager->bRestoreWatchdog = NV_TRUE;
     pKernelMigManager->bReenableWatchdog = (wdFlags & WATCHDOG_FLAGS_DISABLED) == 0x0;
 
-    return krcWatchdogShutdown(pGpu, pKernelRc);
+    return kwdtWatchdogShutdown(pGpu, pKernelWatchdog);
 }
 
 /*!
@@ -2176,19 +2218,20 @@ kmigmgrRestoreWatchdog_IMPL
     KernelMIGManager *pKernelMigManager
 )
 {
-    KernelRc *pKernelRc = GPU_GET_KERNEL_RC(pGpu);
+    KernelWatchdog *pKernelWatchdog = GPU_GET_KERNEL_WATCHDOG(pGpu);
 
+    NV_CHECK_OR_RETURN(LEVEL_ERROR, pKernelWatchdog != NULL, NV_ERR_INVALID_STATE);
     NV_CHECK_OR_RETURN(LEVEL_SILENT, pKernelMigManager->bRestoreWatchdog, NV_OK);
 
     if (pKernelMigManager->bReenableWatchdog)
     {
-        krcWatchdogEnable(pKernelRc, NV_FALSE /* bOverRide */);
+        kwdtWatchdogEnable(pKernelWatchdog, NV_FALSE /* bOverRide */);
     }
 
     pKernelMigManager->bRestoreWatchdog = NV_FALSE;
     pKernelMigManager->bReenableWatchdog = NV_FALSE;
 
-    return krcWatchdogInit_HAL(pGpu, pKernelRc);
+    return kwdtWatchdogInit_HAL(pGpu, pKernelWatchdog);
 }
 
 /*!
@@ -2484,6 +2527,7 @@ kmigmgrCreateGPUInstanceRunlists_FWCLIENT
     NV_ADDRESS_SPACE aperture;
     RM_API *pRmApi = GPU_GET_PHYSICAL_RMAPI(pGpu);
     NV2080_CTRL_INTERNAL_FIFO_PROMOTE_RUNLIST_BUFFERS_PARAMS *pParams;
+    NvU32 maxRunlistEntries;
 
     // TODO: Mem partitioning check should suffice here
     if (!kmigmgrIsMemoryPartitioningNeeded_HAL(pGpu, pKernelMIGManager, pKernelMIGGpuInstance->swizzId) ||
@@ -2539,23 +2583,25 @@ kmigmgrCreateGPUInstanceRunlists_FWCLIENT
             continue;
         }
 
+        maxRunlistEntries = kfifoGetExtendedBestEffortRunlistEntryCapacity(
+                                pGpu, pKernelFifo, rmEngineType);
+
         //
         // Sched is only managed by Physical RM.
         // If running on GSP client, we will instead allocate the runlist buffers from the ctxbuf pool
         // and promote them to GSP later. GSP will skip the runlist buffer allocation during schedInit
         // and wait for the RPC to memdescDescribe the allocation from client RM.
         //
-        // OBJSCHEDMGR is not valid in kernel RM. Allocate and store runlist buffers in OBJFIFO,
+        // SCHEDMGR is not valid in kernel RM. Allocate and store runlist buffers in OBJFIFO,
         // which will be sent to GSP to store in its schedmgr
         //
         NV_ASSERT_OK_OR_GOTO(status,
             kfifoRunlistAllocBuffers(pGpu, pKernelFifo,
-                                     NV_TRUE,
                                      aperture,
                                      runlistId,
                                      attr,
                                      allocFlags,
-                                     0,
+                                     maxRunlistEntries,
                                      NV_TRUE,
                                      pKernelFifo->pppRunlistBufMemDesc[runlistId]),
             failed);
@@ -2582,7 +2628,7 @@ kmigmgrCreateGPUInstanceRunlists_FWCLIENT
                 MEMORY_DESCRIPTOR *pSourceMemDesc = pKernelFifo->pppRunlistBufMemDesc[runlistId][index];
 
                 pParams->rlBuffers[runlistId][index].base = (NvU64)memdescGetPhysAddr(pSourceMemDesc, AT_GPU, 0);
-                pParams->rlBuffers[runlistId][index].size = pSourceMemDesc->ActualSize;
+                pParams->rlBuffers[runlistId][index].size = pSourceMemDesc->Size;
                 pParams->rlBuffers[runlistId][index].alignment = runlistAlign;
                 pParams->rlBuffers[runlistId][index].addressSpace = memdescGetAddressSpace(pSourceMemDesc);
                 pParams->rlBuffers[runlistId][index].cpuCacheAttrib = attr;
@@ -2802,6 +2848,8 @@ kmigmgrRestoreFromPersistence_PF
 
             // Restore capability caps
             pKernelMIGGpuInstance->MIGComputeInstance[pExecPartImportParams->id].pOsRmCaps = pComputeInstanceSave->pOsRmCaps;
+            // And Compute Mode rules
+            pKernelMIGGpuInstance->MIGComputeInstance[pExecPartImportParams->id].computeModeState.computeModeRules = pComputeInstanceSave->computeModeRules;
 
             pRmApi->Free(pRmApi, hClient, hSubscription);
         }
@@ -2922,6 +2970,8 @@ kmigmgrRestoreFromPersistence_VF
 
             // Restore capability caps
             pKernelMIGGPUInstance->MIGComputeInstance[id].pOsRmCaps = pComputeInstanceSave->pOsRmCaps;
+            // And Compute Mode state
+            pKernelMIGGPUInstance->MIGComputeInstance[id].computeModeState.computeModeRules = pComputeInstanceSave->computeModeRules;
         }
     }
 
@@ -3010,36 +3060,46 @@ kmigmgrIsDevinitMIGBitSet_VF
 }
 
 /*!
- * @brief   Function to set device profiling in use
+ * @brief   Function to increment FULL_CHIP subscription refcount
  */
 NV_STATUS
-kmigmgrSetDeviceProfilingInUse_IMPL
+kmigmgrIncDeviceProfilingSubscriptionRefCount_IMPL
 (
     OBJGPU *pGpu,
     KernelMIGManager *pKernelMIGManager
 )
 {
-    NV_ASSERT_OR_RETURN(!kmigmgrIsDeviceProfilingInUse(pGpu, pKernelMIGManager),
-                        NV_ERR_STATE_IN_USE);
-    pKernelMIGManager->bDeviceProfilingInUse = NV_TRUE;
+    NV_ASSERT_OR_RETURN(pKernelMIGManager != NULL, NV_ERR_INVALID_ARGUMENT);
+
+    pKernelMIGManager->deviceProfilingSubscriptionRefCount++;
+
+    // Make sure refCount didn't overflow
+    NV_ASSERT_OR_RETURN(pKernelMIGManager->deviceProfilingSubscriptionRefCount > 0,
+                        NV_ERR_INVALID_STATE);
+    return NV_OK;
+}
+ 
+ /*!
+  * @brief   Function to decrement FULL_CHIP subscription refcount
+  */
+NV_STATUS
+kmigmgrDecDeviceProfilingSubscriptionRefCount_IMPL
+(
+    OBJGPU *pGpu,
+    KernelMIGManager *pKernelMIGManager
+)
+{
+    NV_ASSERT_OR_RETURN(pKernelMIGManager != NULL, NV_ERR_INVALID_ARGUMENT);
+    NV_ASSERT_OR_RETURN(pKernelMIGManager->deviceProfilingSubscriptionRefCount > 0,
+                        NV_ERR_INVALID_STATE);
+
+    pKernelMIGManager->deviceProfilingSubscriptionRefCount--;
+
     return NV_OK;
 }
 
 /*!
- * @brief   Function to clear device profiling in-use
- */
-void
-kmigmgrClearDeviceProfilingInUse_IMPL
-(
-    OBJGPU *pGpu,
-    KernelMIGManager *pKernelMIGManager
-)
-{
-    pKernelMIGManager->bDeviceProfilingInUse = NV_FALSE;
-}
-
-/*!
- * @brief   Function to check if device profiling is in-use
+ * @brief   Function to check if any FULL_CHIP subscription exists
  */
 NvBool
 kmigmgrIsDeviceProfilingInUse_IMPL
@@ -3048,7 +3108,8 @@ kmigmgrIsDeviceProfilingInUse_IMPL
     KernelMIGManager *pKernelMIGManager
 )
 {
-    return pKernelMIGManager->bDeviceProfilingInUse;
+    return (pKernelMIGManager != NULL) &&
+           (pKernelMIGManager->deviceProfilingSubscriptionRefCount != 0);
 }
 
 /*!
@@ -3081,7 +3142,7 @@ kmigmgrIsDeviceUsingDeviceProfiling_IMPL
         subdeviceGetByInstance(pRsClient, RES_GET_HANDLE(pDevice), 0, &pSubdevice),
         return NV_FALSE; );
 
-    NV_CHECK_OK_OR_ELSE(status, LEVEL_ERROR,
+    NV_CHECK_OK_OR_ELSE(status, LEVEL_INFO,
         gisubscriptionGetGPUInstanceSubscription(pRsClient, RES_GET_HANDLE(pSubdevice), &pGPUInstanceSubscription),
         return NV_FALSE; );
 
@@ -3196,13 +3257,11 @@ kmigmgrGetMemoryPartitionHeapFromDevice_IMPL
 {
     MIG_INSTANCE_REF ref;
     NV_STATUS rmStatus = NV_OK;
-    NvHandle hClient;
     RmClient *pRmClient;
 
     NV_ASSERT_OR_RETURN(IS_MIG_IN_USE(pGpu), NV_ERR_INVALID_STATE);
 
     NV_ASSERT_OR_RETURN(pDevice != NULL, NV_ERR_INVALID_ARGUMENT);
-    hClient = RES_GET_CLIENT_HANDLE(pDevice);
     pRmClient = dynamicCast(RES_GET_CLIENT(pDevice), RmClient);
 
     NV_ASSERT_OR_RETURN(pRmClient != NULL, NV_ERR_INVALID_CLIENT);
@@ -3219,9 +3278,9 @@ kmigmgrGetMemoryPartitionHeapFromDevice_IMPL
         }
         else
         {
-            NV_PRINTF(LEVEL_ERROR,
+            NV_PRINTF(LEVEL_INFO,
                       "Failed to get GPU instance for non-privileged client hClient=0x%08x!\n",
-                      hClient);
+                      RES_GET_CLIENT_HANDLE(pDevice));
 
             // if we got here due to a bogus GPU instance info, actually return an error
             if (rmStatus == NV_OK)
@@ -3234,7 +3293,7 @@ kmigmgrGetMemoryPartitionHeapFromDevice_IMPL
         *ppMemoryPartitionHeap = ref.pKernelMIGGpuInstance->pMemoryPartitionHeap;
         NV_PRINTF(LEVEL_INFO,
                   "GPU instance heap found for hClient = 0x%08x with swizzId = %d!\n",
-                  hClient, ref.pKernelMIGGpuInstance->swizzId);
+                  RES_GET_CLIENT_HANDLE(pDevice), ref.pKernelMIGGpuInstance->swizzId);
     }
 
     return rmStatus;
@@ -3282,6 +3341,25 @@ kmigmgrPrintGPUInstanceInfo_IMPL
                                               RM_ENGINE_TYPE_GR(0));
     NvU32 ceCount = kmigmgrCountEnginesInRange(&pKernelMIGGpuInstance->resourceAllocation.engines,
                                                kmigmgrGetAsyncCERange_HAL(pGpu, pKernelMIGManager));
+
+    if (!IS_VIRTUAL(pGpu))
+    {
+        // update CE count to what is actually mapped versus total CEs available
+        KernelCE *pKCe = NULL;
+        NvU32 unused;
+        NvU32 ceMappedCount;
+
+        kceFindFirstInstance(pGpu, &pKCe);
+        if (pKCe != NULL)
+        {
+            kceGetPceConfigForLceMIGGpuInstance(pGpu, pKCe, 0, ceCount, &unused, &ceMappedCount, &unused, &unused);
+            if (ceMappedCount != 0)
+            {
+                ceCount = ceMappedCount;
+            }
+        }
+    }
+
     NvU32 decCount = kmigmgrCountEnginesOfType(&pKernelMIGGpuInstance->resourceAllocation.engines,
                                                RM_ENGINE_TYPE_NVDEC(0));
     NvU32 encCount = kmigmgrCountEnginesOfType(&pKernelMIGGpuInstance->resourceAllocation.engines,
@@ -3340,16 +3418,19 @@ kmigmgrPrintGPUInstanceInfo_IMPL
               pKernelMIGGpuInstance->resourceAllocation.veidCount,
               DRF_MASK64(pKernelMIGGpuInstance->resourceAllocation.veidCount : 0) << pKernelMIGGpuInstance->resourceAllocation.veidOffset);
     NV_PRINTF(LEVEL_INFO, "%s\n", PADDING_STR);
-    NV_PRINTF(LEVEL_INFO, "| %29s | %29s |\n",
+    NV_PRINTF(LEVEL_INFO, "| %18s | %18s | %18s  |\n",
               "Partitionable",
-              "Partitionable");
-    NV_PRINTF(LEVEL_INFO, "| %29s | %29s |\n",
+              "Partitionable",
+              "");
+    NV_PRINTF(LEVEL_INFO, "| %18s | %18s | %18s  |\n",
               "Memory Start Addr",
-              "Memory End Addr");
+              "Memory End Addr",
+              "L2TLB Mask");
     NV_PRINTF(LEVEL_INFO, "%s\n", PADDING_STR);
-    NV_PRINTF(LEVEL_INFO, "| %29llx | %29llx |\n",
+    NV_PRINTF(LEVEL_INFO, "| %18llx | %18llx | %18x  |\n",
               partitionableMemoryRange.lo,
-              partitionableMemoryRange.hi);
+              partitionableMemoryRange.hi,
+              pKernelMIGGpuInstance->validL2tlbMask);
     NV_PRINTF(LEVEL_INFO, "%s\n", PADDING_STR);
     NV_PRINTF(LEVEL_INFO, "| %18s | %18s | %18s  |\n",
               "Local Instance",
@@ -3380,8 +3461,12 @@ kmigmgrPrintGPUInstanceInfo_IMPL
                                                           &pGPUInstanceMemConfig);
     if (status == NV_ERR_NOT_SUPPORTED)
     {
-        // Guest does not populate VMMU segment details.
-        NV_ASSERT_OR_RETURN_VOID(IS_VIRTUAL(pGpu));
+        //
+        // VGPU Guest does not populate VMMU segment details.
+        // There are no VMMU segment details for zero FB GPUs.
+        //
+        NV_ASSERT_OR_RETURN_VOID(IS_VIRTUAL(pGpu) ||
+                                 pGpu->pGpuArch->bGpuArchIsZeroFb);
         NV_PRINTF(LEVEL_INFO, "| %18s | %18s | %18s  |\n", "N/A", "N/A", "N/A");
     }
     else
@@ -3494,10 +3579,6 @@ kmigmgrSetGPUInstanceInfo_IMPL
             // Update engine tracking bitmasks for CI management later
             bitVectorClrAll(&pKernelMIGGpuInstance->exclusiveEngMask);
             bitVectorClrAll(&pKernelMIGGpuInstance->sharedEngMask);
-
-            // Print GPU instance info for debug
-            NV_PRINTF(LEVEL_INFO, "CREATING GPU instance\n");
-            kmigmgrPrintGPUInstanceInfo(pGpu, pKernelMIGManager, pKernelMIGGpuInstance);
 
             break;
         }
@@ -3938,13 +4019,6 @@ kmigmgrSetPartitioningMode_IMPL
         // Initialize static info derived from physical RM
         NV_ASSERT_OK_OR_RETURN(kmigmgrLoadStaticInfo_HAL(pGpu, pKernelMIGManager));
 
-        //
-        // Populate static GPU instance memory config which will be used to manage
-        // GPU instance memory
-        //
-        KernelMemorySystem *pKernelMemorySystem = GPU_GET_KERNEL_MEMORY_SYSTEM(pGpu);
-        NV_ASSERT_OK_OR_RETURN(kmemsysPopulateMIGGPUInstanceMemConfig_HAL(pGpu, pKernelMemorySystem));
-
         NV_ASSERT_OK(gpuDisableAccounting(pGpu, NV_TRUE));
     }
 
@@ -4197,6 +4271,7 @@ kmigmgrSaveComputeInstances_IMPL
         portMemSet(pComputeInstanceSave, 0, sizeof(*pComputeInstanceSave));
         pComputeInstanceSave->bValid = NV_TRUE;
         pComputeInstanceSave->ciInfo.sharedEngFlags = pMIGComputeInstance->sharedEngFlag;
+        pComputeInstanceSave->ciInfo.execPartFlags = pMIGComputeInstance->execPartFlags;
         pComputeInstanceSave->id = CIIdx;
         pComputeInstanceSave->pOsRmCaps = pMIGComputeInstance->pOsRmCaps;
         bitVectorToRaw(&pMIGComputeInstance->resourceAllocation.engines,
@@ -4224,6 +4299,8 @@ kmigmgrSaveComputeInstances_IMPL
 
         portMemCopy(pComputeInstanceSave->ciInfo.uuid, sizeof(pComputeInstanceSave->ciInfo.uuid),
                     pMIGComputeInstance->uuid.uuid, sizeof(pMIGComputeInstance->uuid.uuid));
+
+        pComputeInstanceSave->computeModeRules = pMIGComputeInstance->computeModeState.computeModeRules;
 
         ++ciCount;
     }
@@ -4413,6 +4490,118 @@ kmigmgrGenerateGPUInstanceUuid_VF
 }
 
 /*!
+ * @brief  Helper function to allocate and init KERNEL_WATCHDOG under the CI if it's GFX-capable
+ */
+static NV_STATUS
+_kmigmgrAllocKernelWatchdog
+(
+    OBJGPU *pGpu,
+    KERNEL_MIG_GPU_INSTANCE *pKernelMIGGpuInstance,
+    MIG_COMPUTE_INSTANCE *pMIGComputeInstance
+)
+{
+
+    // Allocate watchdog channel for valid GFX-capable CI
+    if (pMIGComputeInstance->bValid && (pMIGComputeInstance->resourceAllocation.gfxGpcCount > 0))
+    {
+        RM_ENGINE_TYPE globalRmEngType;
+        MIG_INSTANCE_REF ref = kmigmgrMakeCIReference(pKernelMIGGpuInstance, pMIGComputeInstance);
+        RM_API *pRmApi = rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL);
+        RsResourceRef *pKernelWatchdogRef;
+        KernelWatchdog *pKernelWatchdog;
+
+        NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
+            kmigmgrGetLocalToGlobalEngineType(pGpu, GPU_GET_KERNEL_MIG_MANAGER(pGpu), ref,
+                                              RM_ENGINE_TYPE_GR(0), &globalRmEngType));
+
+        if (kgraphicsGetKernelWatchdog(pGpu, GPU_GET_KERNEL_GRAPHICS(pGpu, RM_ENGINE_TYPE_GR_IDX(globalRmEngType))) != NULL)
+        {
+            NV_PRINTF(LEVEL_WARNING, "Allocating Kernel Watchdog while it's already allocated, ignore the allocation.\n");
+            return NV_OK;
+        }
+
+        NV_PRINTF(LEVEL_INFO, "Allocating KERNEL_WATCHDOG object for CI hClient 0x%x, hSubdevice 0x%x, gfxGpcCount(%d)\n",
+                  pMIGComputeInstance->instanceHandles.hClient,
+                  pMIGComputeInstance->instanceHandles.hSubdevice,
+                  pMIGComputeInstance->resourceAllocation.gfxGpcCount);
+
+        NV_ASSERT_OK_OR_RETURN(
+            pRmApi->AllocWithHandle(pRmApi,
+                                    pMIGComputeInstance->instanceHandles.hClient,
+                                    pMIGComputeInstance->instanceHandles.hSubdevice,
+                                    KERNEL_WATCHDOG_OBJECT_ID,
+                                    KERNEL_WATCHDOG,
+                                    NvP64_NULL,
+                                    0));
+
+        NV_ASSERT_OK_OR_RETURN(
+            serverutilGetResourceRefWithType(pMIGComputeInstance->instanceHandles.hClient,
+                                             KERNEL_WATCHDOG_OBJECT_ID,
+                                             classId(KernelWatchdog),
+                                             &pKernelWatchdogRef));
+
+        pKernelWatchdog = dynamicCast(pKernelWatchdogRef->pResource, KernelWatchdog);
+
+        NV_ASSERT_OR_RETURN(pKernelWatchdog != NULL, NV_ERR_INVALID_STATE);
+
+        NV_CHECK_OK_OR_RETURN(LEVEL_ERROR, kwdtWatchdogInit(pGpu, pKernelWatchdog));
+        kgraphicsSetKernelWatchdog(pGpu, GPU_GET_KERNEL_GRAPHICS(pGpu, RM_ENGINE_TYPE_GR_IDX(globalRmEngType)), pKernelWatchdog);
+    }
+
+    return NV_OK;
+}
+
+/*!
+ * @brief  Helper function to shutdown and free KERNEL_WATCHDOG under the CI
+ */
+static NV_STATUS
+_kmigmgrFreeKernelWatchdog
+(
+    OBJGPU *pGpu,
+    KERNEL_MIG_GPU_INSTANCE *pKernelMIGGpuInstance,
+    MIG_COMPUTE_INSTANCE *pMIGComputeInstance
+)
+{
+    if (pMIGComputeInstance->bValid && (pMIGComputeInstance->resourceAllocation.gfxGpcCount > 0))
+    {
+        RM_ENGINE_TYPE globalRmEngType;
+        MIG_INSTANCE_REF ref = kmigmgrMakeCIReference(pKernelMIGGpuInstance, pMIGComputeInstance);
+        RM_API *pRmApi = rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL);
+        RsResourceRef *pKernelWatchdogRef;
+        KernelWatchdog *pKernelWatchdog;
+
+        NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
+            kmigmgrGetLocalToGlobalEngineType(pGpu, GPU_GET_KERNEL_MIG_MANAGER(pGpu), ref,
+                                              RM_ENGINE_TYPE_GR(0), &globalRmEngType));
+
+        if (kgraphicsGetKernelWatchdog(pGpu, GPU_GET_KERNEL_GRAPHICS(pGpu, RM_ENGINE_TYPE_GR_IDX(globalRmEngType))) == NULL)
+        {
+            NV_PRINTF(LEVEL_WARNING, "Freeing Kernel Watchdog while it's already freed.\n");
+            return NV_OK;
+        }
+
+        NV_PRINTF(LEVEL_INFO, "Freeing KERNEL_WATCHDOG object for CI hClient 0x%x, gfxGpcCount(%d)\n",
+                  pMIGComputeInstance->instanceHandles.hClient,
+                  pMIGComputeInstance->resourceAllocation.gfxGpcCount);
+
+        NV_ASSERT_OK_OR_RETURN(
+            serverutilGetResourceRefWithType(pMIGComputeInstance->instanceHandles.hClient,
+                                             KERNEL_WATCHDOG_OBJECT_ID,
+                                             classId(KernelWatchdog),
+                                             &pKernelWatchdogRef));
+
+        pKernelWatchdog = dynamicCast(pKernelWatchdogRef->pResource, KernelWatchdog);
+        NV_ASSERT_OR_RETURN(pKernelWatchdog != NULL, NV_ERR_INVALID_STATE);
+
+        NV_CHECK_OK_OR_RETURN(LEVEL_ERROR, kwdtWatchdogShutdown(pGpu, pKernelWatchdog));
+        pRmApi->Free(pRmApi, pMIGComputeInstance->instanceHandles.hClient, KERNEL_WATCHDOG_OBJECT_ID);
+        kgraphicsSetKernelWatchdog(pGpu, GPU_GET_KERNEL_GRAPHICS(pGpu, RM_ENGINE_TYPE_GR_IDX(globalRmEngType)), NULL);
+    }
+
+    return NV_OK;
+}
+
+/*!
  * @brief   create compute instances
  *
  * @param[IN]  pGpu
@@ -4485,11 +4674,12 @@ kmigmgrCreateComputeInstances_VF
         {
             NvU32 smCount = pMIGComputeInstance->resourceAllocation.smCount;
             NvU32 gpcCount = pMIGComputeInstance->resourceAllocation.gpcCount;
+            NvU32 computeSize = pMIGComputeInstance->computeSize;
 
             NV2080_CTRL_INTERNAL_MIGMGR_COMPUTE_PROFILE ciProfile;
 
             NV_CHECK_OK_OR_ELSE(status, LEVEL_ERROR,
-                kmigmgrGetComputeProfileForRequest(pGpu, pKernelMIGManager, pKernelMIGGpuInstance, smCount, gpcCount, &ciProfile),
+                kmigmgrGetComputeProfileForRequest(pGpu, pKernelMIGManager, pKernelMIGGpuInstance, smCount, gpcCount, computeSize, &ciProfile),
                 goto done; );
 
             inUseGpcCount += ciProfile.gpcCount;
@@ -4532,11 +4722,19 @@ kmigmgrCreateComputeInstances_VF
                 (params.type == KMIGMGR_CREATE_COMPUTE_INSTANCE_PARAMS_TYPE_REQUEST)
                 ? params.inst.request.pReqComputeInstanceInfo[CIIdx].gpcCount
                 : nvPopCount32(params.inst.restore.pComputeInstanceSave->ciInfo.gpcMask);
+        NvU32 computeSize =
+                (params.type == KMIGMGR_CREATE_COMPUTE_INSTANCE_PARAMS_TYPE_REQUEST)
+                ? params.inst.request.pReqComputeInstanceInfo[CIIdx].computeSize
+                : params.inst.restore.pComputeInstanceSave->ciInfo.computeSize;
         pMIGComputeInstance->bValid = NV_TRUE;
         pMIGComputeInstance->sharedEngFlag =
                 (params.type == KMIGMGR_CREATE_COMPUTE_INSTANCE_PARAMS_TYPE_REQUEST)
                 ? params.inst.request.pReqComputeInstanceInfo[CIIdx].sharedEngFlag
                 : params.inst.restore.pComputeInstanceSave->ciInfo.sharedEngFlags;
+        pMIGComputeInstance->execPartFlags =
+                (params.type == KMIGMGR_CREATE_COMPUTE_INSTANCE_PARAMS_TYPE_REQUEST)
+                ? params.inst.request.pReqComputeInstanceInfo[CIIdx].execPartFlags
+                : params.inst.restore.pComputeInstanceSave->ciInfo.execPartFlags;
         NvU32 spanStart;
         NvU32 ctsId;
 
@@ -4568,7 +4766,7 @@ kmigmgrCreateComputeInstances_VF
         pConfigRequestPerCi[CIIdx].veidSpanStart = spanStart;
         pCIProfile = &pConfigRequestPerCi[CIIdx].profile;
         ctsId = KMIGMGR_CTSID_INVALID;
-        if (kmigmgrGetComputeProfileForRequest(pGpu, pKernelMIGManager, pKernelMIGGpuInstance, smCount, gpcCount, pCIProfile) == NV_OK)
+        if (kmigmgrGetComputeProfileForRequest(pGpu, pKernelMIGManager, pKernelMIGGpuInstance, smCount, gpcCount, computeSize, pCIProfile) == NV_OK)
         {
             // CTS and Span allocation is done early to help prevent spurious requests
             if (bIsCTSRequired)
@@ -4599,6 +4797,7 @@ kmigmgrCreateComputeInstances_VF
                                             0x0,
                                             shadowCTSInUseMask,
                                             pCIProfile->computeSize,
+                                            NV_FALSE,
                                             NV_FALSE,
                                             NV_FALSE),
                         done);
@@ -4893,9 +5092,11 @@ kmigmgrCreateComputeInstances_VF
             // We can't use kmigmgrGetLocalToGlobalEngineType because these
             // compute instances aren't committed yet
             //
-            NV_ASSERT_OK(
+            NV_ASSERT_OK_OR_GOTO(status,
                 kmigmgrEngineTypeXlate(&pComputeResourceAllocation->localEngines, RM_ENGINE_TYPE_GR(0),
-                                       &pComputeResourceAllocation->engines, &localEngineType));
+                                       &pComputeResourceAllocation->engines, &localEngineType), done);
+
+            NV_ASSERT_OR_ELSE(RM_ENGINE_TYPE_IS_GR(localEngineType), status = NV_ERR_INVALID_STATE; goto done;);
 
             updateEngMask |= NVBIT32(RM_ENGINE_TYPE_GR_IDX(localEngineType));
         }
@@ -4914,9 +5115,11 @@ kmigmgrCreateComputeInstances_VF
                 RM_ENGINE_TYPE localRmEngineType;
                 MIG_COMPUTE_INSTANCE *pMIGComputeInstance = &pComputeInstanceInfo[CIIdx];
                 MIG_RESOURCE_ALLOCATION *pComputeResourceAllocation = &pMIGComputeInstance->resourceAllocation;
-                NV_ASSERT_OK(
+                NV_ASSERT_OK_OR_GOTO(status,
                     kmigmgrEngineTypeXlate(&pComputeResourceAllocation->localEngines, RM_ENGINE_TYPE_GR(0),
-                                           &pComputeResourceAllocation->engines, &localRmEngineType));
+                                           &pComputeResourceAllocation->engines, &localRmEngineType), done);
+
+                NV_ASSERT_OR_ELSE(RM_ENGINE_TYPE_IS_GR(localRmEngineType), status = NV_ERR_INVALID_STATE; goto done;);
 
                 if (portUtilCountTrailingZeros32(updateEngMaskShadow) == RM_ENGINE_TYPE_GR_IDX(localRmEngineType))
                 {
@@ -4926,7 +5129,9 @@ kmigmgrCreateComputeInstances_VF
                     break;
                 }
             }
-            NV_ASSERT(CIIdx < count);
+            NV_ASSERT_OR_ELSE(CIIdx < count,
+                              status = NV_ERR_INVALID_STATE;
+                              goto done;);
         }
 
         // Configure the GR engines for each compute instance
@@ -5110,13 +5315,24 @@ kmigmgrCreateComputeInstances_VF
             NV_ASSERT_OR_RETURN(pVSI != NULL, NV_ERR_INVALID_ARGUMENT);
             if (pKernelCcu != NULL)
             {
-                //GPM Support Check 
+                //GPM Support Check
                 if (FLD_TEST_DRF(A080, _CTRL_CMD_VGPU_GET_CONFIG,
                                  _PARAMS_VGPU_DEV_CAPS_GPM_ENABLED,
                                  _TRUE, pVSI->vgpuConfig.vgpuDeviceCapsBits))
                 {
-                    NV_ASSERT_OK(kccuInitVgpuMigSharedBuffer(pGpu, pKernelCcu, swizzId, pMIGComputeInstance->id));
+                    if (kccuInitVgpuMigSharedBuffer(pGpu, pKernelCcu, swizzId, pMIGComputeInstance->id) != NV_OK)
+                    {
+                        NV_PRINTF(LEVEL_WARNING, "Initialization process of the MIG GPM buffer for vGPU failed.\n");
+                    }
                 }
+            }
+
+            if (gpuIsClassSupported(pGpu, KERNEL_WATCHDOG) &&
+                !(IS_GSP_CLIENT(pGpu) && IS_VGPU_GSP_PLUGIN_OFFLOAD_ENABLED(pGpu)))
+            {
+                NV_ASSERT_OK_OR_GOTO(status,
+                    _kmigmgrAllocKernelWatchdog(pGpu, pKernelMIGGpuInstance, pMIGComputeInstance),
+                    cleanup_created_instances);
             }
         }
     }
@@ -5226,6 +5442,7 @@ kmigmgrCreateComputeInstances_FWCLIENT
     portMemCopy(pMIGComputeInstance->uuid.uuid, sizeof(pMIGComputeInstance->uuid.uuid),
                 info.uuid, sizeof(info.uuid));
     pMIGComputeInstance->sharedEngFlag = info.sharedEngFlags;
+    pMIGComputeInstance->execPartFlags = info.execPartFlags;
 
     pComputeResourceAllocation->gpcCount = 0;
     tempGpcMask = info.gpcMask;
@@ -5348,6 +5565,14 @@ kmigmgrCreateComputeInstances_FWCLIENT
 
         NV_ASSERT_OK_OR_GOTO(status,
             kgraphicsCreateGoldenImageChannel(pGpu, pKernelGraphics),
+            cleanup_created_instances);
+    }
+
+    if (gpuIsClassSupported(pGpu, KERNEL_WATCHDOG) &&
+        !(IS_GSP_CLIENT(pGpu) && IS_VGPU_GSP_PLUGIN_OFFLOAD_ENABLED(pGpu)))
+    {
+        NV_ASSERT_OK_OR_GOTO(status,
+            _kmigmgrAllocKernelWatchdog(pGpu, pKernelMIGGpuInstance, &pKernelMIGGpuInstance->MIGComputeInstance[CIIdx]),
             cleanup_created_instances);
     }
 
@@ -5479,6 +5704,10 @@ kmigmgrDeleteComputeInstance_IMPL
     KMIGMGR_CONFIGURE_INSTANCE_REQUEST *pConfigRequestPerCi;
     NvU32 updateEngMask;
     NV_STATUS status = NV_OK;
+    KernelGraphics *pKernelGraphics = NULL;
+    RM_ENGINE_TYPE globalRmEngType;
+    MIG_INSTANCE_REF ref;
+    NvS32 refCountThreshold = 2;
 
     NV_ASSERT_OR_RETURN(pKernelMIGGpuInstance != NULL, NV_ERR_INVALID_ARGUMENT);
     NV_ASSERT_OR_RETURN(CIID < NV_ARRAY_ELEMENTS(pKernelMIGGpuInstance->MIGComputeInstance),
@@ -5492,12 +5721,36 @@ kmigmgrDeleteComputeInstance_IMPL
     pMIGComputeInstance = &pKernelMIGGpuInstance->MIGComputeInstance[CIID];
     pComputeResourceAllocation = &pMIGComputeInstance->resourceAllocation;
 
+    if (gpuIsClassSupported(pGpu, KERNEL_WATCHDOG) &&
+        !(IS_GSP_CLIENT(pGpu) && IS_VGPU_GSP_PLUGIN_OFFLOAD_ENABLED(pGpu)))
+    {
+        NV_ASSERT_OK_OR_RETURN(_kmigmgrFreeKernelWatchdog(pGpu, pKernelMIGGpuInstance, pMIGComputeInstance));
+    }
+
+    ref = kmigmgrMakeCIReference(pKernelMIGGpuInstance, pMIGComputeInstance);
+    
+    NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
+        kmigmgrGetLocalToGlobalEngineType(pGpu, pKernelMIGManager, ref,
+                                      RM_ENGINE_TYPE_GR(0), &globalRmEngType));
+    pKernelGraphics = GPU_GET_KERNEL_GRAPHICS(pGpu, RM_ENGINE_TYPE_GR_IDX(globalRmEngType));
+
+    //
+    // A retained golden image channel (vGPU guest MIG) holds one reference on
+    // this CI's share. Account for it so the gate fails only for genuine
+    // external clients; the channel is freed after the gate.
+    //
+    if ((pKernelGraphics != NULL) &&
+                kgraphicsIsGoldenImageChannelConstructed(pGpu, pKernelGraphics))
+    {
+        refCountThreshold++;
+    }
+
     //
     // Initial refCount is increased to "1" when instance is created and then
     // every subscription by a client should increase the refcount
     //
     if ((pMIGComputeInstance->pShare != NULL) &&
-        (serverGetShareRefCount(&g_resServ, pMIGComputeInstance->pShare) > 2))
+        (serverGetShareRefCount(&g_resServ, pMIGComputeInstance->pShare) > refCountThreshold))
     {
         NV_PRINTF(LEVEL_ERROR,
                   "Compute Instance with id - %d still in use by other clients\n",
@@ -5518,6 +5771,14 @@ kmigmgrDeleteComputeInstance_IMPL
         osRmCapUnregister(&pMIGComputeInstance->pOsRmCaps);
     }
 
+
+    // Gate passed: free the retained golden image channel, releasing its CI ref.
+    if ((pKernelGraphics != NULL) &&
+                kgraphicsIsGoldenImageChannelConstructed(pGpu, pKernelGraphics))
+    {
+        kgraphicsDestroyGoldenImageChannel(pGpu, pKernelGraphics);
+    }
+
     // Deconfigure the GR engine for this compute instance
     swizzId = pKernelMIGGpuInstance->swizzId;
 
@@ -5536,14 +5797,6 @@ kmigmgrDeleteComputeInstance_IMPL
         done);
 
     {
-        RM_ENGINE_TYPE globalRmEngType;
-        MIG_INSTANCE_REF ref = kmigmgrMakeCIReference(pKernelMIGGpuInstance, pMIGComputeInstance);
-        NV_ASSERT_OK_OR_GOTO(status,
-            kmigmgrGetLocalToGlobalEngineType(pGpu, pKernelMIGManager, ref,
-                                              RM_ENGINE_TYPE_GR(0),
-                                              &globalRmEngType),
-            done);
-
         // Free up the internal handles for this compute instance
         kmigmgrFreeComputeInstanceHandles(pGpu, pKernelMIGManager, pKernelMIGGpuInstance, pMIGComputeInstance);
 
@@ -5570,21 +5823,25 @@ kmigmgrDeleteComputeInstance_IMPL
     {
         KernelCcu *pKernelCcu = GPU_GET_KERNEL_CCU(pGpu);
         VGPU_STATIC_INFO *pVSI = GPU_GET_STATIC_INFO(pGpu);
-        NV_ASSERT_OR_RETURN(pVSI != NULL, NV_ERR_INVALID_ARGUMENT);
+        NV_ASSERT_TRUE_OR_GOTO(status, pVSI != NULL, NV_ERR_INVALID_ARGUMENT, done);
         if (pKernelCcu != NULL)
         {
-            //GPM Support Check 
+            //GPM Support Check
             if (FLD_TEST_DRF(A080, _CTRL_CMD_VGPU_GET_CONFIG,
                              _PARAMS_VGPU_DEV_CAPS_GPM_ENABLED,
                              _TRUE, pVSI->vgpuConfig.vgpuDeviceCapsBits))
             {
-                NV_ASSERT_OK(kccuDeInitVgpuMigSharedBuffer(pGpu, pKernelCcu, swizzId, pMIGComputeInstance->id));
+                if (kccuDeInitVgpuMigSharedBuffer(pGpu, pKernelCcu, swizzId, pMIGComputeInstance->id) != NV_OK)
+                {
+                    NV_PRINTF(LEVEL_WARNING, "De-initialization process of the MIG GPM buffer for vGPU failed.\n");
+                }
             }
         }
     }
 
     // Now that we no longer need it, clear the shared engine flag
     pMIGComputeInstance->sharedEngFlag = 0x0;
+    pMIGComputeInstance->execPartFlags = 0x0;
     pMIGComputeInstance->id = KMIGMGR_COMPUTE_INSTANCE_ID_INVALID;
 
     pMIGComputeInstance->pOsRmCaps = NULL;
@@ -5774,11 +6031,14 @@ kmigmgrConfigureGPUInstance_IMPL
 
     //
     // Return an error if there are any channels on any engines targeted by this
-    // request
+    // request. Skip this check for GSP fast unload codepath, since we may have channels on engines
+    // but with no active workloads.
     //
-    NV_CHECK_OR_RETURN(LEVEL_SILENT,
-                       !kfifoEngineListHasChannel(pGpu, pKernelFifo, checkGrs, checkGrCount),
-                       NV_ERR_STATE_IN_USE);
+    {
+        NV_CHECK_OR_RETURN(LEVEL_SILENT,
+                        !kfifoEngineListHasChannel(pGpu, pKernelFifo, checkGrs, checkGrCount),
+                        NV_ERR_STATE_IN_USE);
+    }
 
     if (!bAssigning)
     {
@@ -6029,7 +6289,7 @@ kmigmgrInvalidateGPUInstance_IMPL
     }
 
     // Make sure that no client is using this gpu instance
-    if (!kmigmgrIsGPUInstanceReadyToBeDestroyed(pKernelMIGGpuInstance))
+    if (!kmigmgrIsGPUInstanceReadyToBeDestroyed(pGpu, pKernelMIGGpuInstance))
     {
         NV_PRINTF(LEVEL_ERROR,
                   "Gpu instance with SwizzId - %d still in use by other clients\n",
@@ -6064,6 +6324,12 @@ kmigmgrInvalidateGPUInstance_IMPL
         // _gpumgrUnregisterRmCapsForSmcPartitions during driver unload.
         //
         osRmCapUnregister(&pKernelMIGGpuInstance->pOsRmCaps);
+    }
+
+    if (!IS_VIRTUAL(pGpu))
+    {
+        // Clear CE Mappings on this MIG GPU Instance
+        kmigmgrClearMIGGpuInstanceCeMapping_HAL(pGpu, pKernelMIGManager, pKernelMIGGpuInstance);
     }
 
     // Remove GR->GPC mappings in GPU instance Info
@@ -6113,7 +6379,8 @@ kmigmgrInvalidateGPUInstance_IMPL
     kmigmgrDestroyGPUInstancePool(pGpu, pKernelMIGManager, pKernelMIGGpuInstance);
 
     // Clear vgpu placement info
-    if (kvgpumgrIsMigTimeslicingModeEnabled(pGpu))
+    if (kvgpumgrIsMigTimeslicingModeEnabled(pGpu) &&
+        kmigmgrGpuInstanceSupportVgpuTimeslice_HAL(pKernelMIGManager, pKernelMIGGpuInstance->partitionFlag))
     {
         NV_ASSERT_OK_OR_CAPTURE_FIRST_ERROR(rmStatus,
             kvgpuMgrClearVgpuPlacementInfoPerGI(pGpu, swizzId));
@@ -6190,7 +6457,6 @@ kmigmgrDestroyGPUInstanceScrubber_IMPL
     KERNEL_MIG_GPU_INSTANCE *pKernelMIGGpuInstance
 )
 {
-    OBJMEMSCRUB *pMemscrub = NULL;
     MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
 
     if (!pKernelMIGGpuInstance->bMemoryPartitionScrubberInitialized)
@@ -6200,8 +6466,7 @@ kmigmgrDestroyGPUInstanceScrubber_IMPL
          memmgrIsScrubOnFreeEnabled(pMemoryManager) &&
          memmgrIsPmaInitialized(pMemoryManager))
     {
-        pMemscrub = pKernelMIGGpuInstance->pMemoryPartitionHeap->pmaObject.pScrubObj;
-        scrubberDestruct(pGpu, pKernelMIGGpuInstance->pMemoryPartitionHeap, pMemscrub);
+        scrubberDestruct(pGpu, pKernelMIGGpuInstance->pMemoryPartitionHeap);
         pKernelMIGGpuInstance->bMemoryPartitionScrubberInitialized = NV_FALSE;
     }
 }
@@ -6425,6 +6690,7 @@ kmigmgrSetMIGState_FWCLIENT
     KernelFifo *pKernelFifo = GPU_GET_KERNEL_FIFO(pGpu);
     MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
     NvBool bPrevMIGState = pKernelMIGManager->bMIGEnabled;
+    NvBool bRestoreInternalChannels = NV_FALSE;
 
     if (bEnable)
     {
@@ -6440,6 +6706,15 @@ kmigmgrSetMIGState_FWCLIENT
 
         // Before enabling MIG, deconfigure GR0 in legacy mode
         kgraphicsInvalidateStaticInfo(pGpu, pKGr);
+
+        //
+        // Reset GPU-level compute mode state when enabling MIG.
+        // Compute mode is now managed per-CI, not per-GPU.
+        // This ensures any pre-MIG compute mode settings
+        // don't block compute instance creation.
+        //
+        pGpu->computeModeState.computeModeRules = NV2080_CTRL_GPU_COMPUTE_MODE_RULES_NONE;
+        pGpu->computeModeState.hComputeModeReservation = NV01_NULL_OBJECT;
 
         //
         // Destroy all global ctx buffers, we will need to recreate them in
@@ -6481,7 +6756,8 @@ kmigmgrSetMIGState_FWCLIENT
                 NvU32 linkId;
 
                 //TODO: Remove below code once a more robust SRT is available to test for this condition
-                FOR_EACH_INDEX_IN_MASK(32, linkId, knvlinkGetEnabledLinkMask(pGpu, pKernelNvlink))
+                NVLINK_BIT_VECTOR *pEnabledLinkMask = knvlinkGetEnabledLinkMask_IMPL(pGpu, pKernelNvlink);
+                FOR_EACH_IN_BITVECTOR(pEnabledLinkMask, linkId)
                 {
                     NV2080_CTRL_INTERNAL_NVLINK_CORE_CALLBACK_PARAMS params;
 
@@ -6498,7 +6774,7 @@ kmigmgrSetMIGState_FWCLIENT
                         NV_PRINTF(LEVEL_ERROR, "Nvlink %d is not asleep upon enteing MIG mode!\n", linkId);
                     }
                 }
-                FOR_EACH_INDEX_IN_MASK_END
+                FOR_EACH_IN_BITVECTOR_END();
             }
             rmStatus = NV_OK;
 #endif
@@ -6509,13 +6785,6 @@ kmigmgrSetMIGState_FWCLIENT
 
         // Enable ctx buf pool before allocating any resources that uses it.
         pGpu->setProperty(pGpu, PDB_PROP_GPU_MOVE_CTX_BUFFERS_TO_PMA, bMemoryPartitioningNeeded);
-
-        // Add the MIG-specific classes
-        NV_ASSERT_OK_OR_CAPTURE_FIRST_ERROR(rmStatus,
-            gpuAddClassToClassDBByClassId(pGpu, AMPERE_SMC_PARTITION_REF));
-
-        if (rmStatus != NV_OK)
-            goto cleanup_addClassToClassDB;
 
         // Allocate handles for memory partitioning if needed
         if (bMemoryPartitioningNeeded)
@@ -6579,11 +6848,6 @@ cleanup_initialize_runlistBufMemDesc:
 
 cleanup_memsysConfigL2EvictLast:
 
-cleanup_addClassToClassDB:
-        // Delete the MIG GR classes as MIG is disabled
-        NV_ASSERT_OK(
-            gpuDeleteClassFromClassDBByClassId(pGpu, AMPERE_SMC_PARTITION_REF));
-
         //
         // Disable ctx buf pool after freeing any resources that uses it.
         // Leave enabled on platforms that support it outside MIG.
@@ -6618,16 +6882,22 @@ cleanup_disableNvlink:
         }
 
 cleanup_createPartitionCheck:
-        if (!bUnload)
+        bRestoreInternalChannels = NV_TRUE;
+
+cleanup_destroyInternalChannels:
+
+        // Set kmigmgr state to reflect MIG disabled while reconfiguring for NON-MIG
+        pKernelMIGManager->bMIGEnabled = NV_FALSE;
+
+        // Return to non-MIG CE mappings before restoring internal channels.
+        kmigmgrApplyDefaultCeMappings_HAL(pGpu, pKernelMIGManager);
+
+        if (!bUnload && bRestoreInternalChannels)
         {
             // Init top level scrubber if it existed before
             NV_ASSERT_OK_OR_CAPTURE_FIRST_ERROR(rmStatus,
                 memmgrInitInternalChannels(pGpu, pMemoryManager));
         }
-cleanup_destroyInternalChannels:
-
-        // Set kmigmgr state to reflect MIG disabled while reconfiguring for NON-MIG
-        pKernelMIGManager->bMIGEnabled = NV_FALSE;
 
         if (!bUnload)
         {
@@ -6640,6 +6910,19 @@ cleanup_destroyInternalChannels:
                 kmigmgrRestoreWatchdog(pGpu, pKernelMIGManager));
             NV_ASSERT_OK_OR_CAPTURE_FIRST_ERROR(rmStatus,
                 kgraphicsCreateGoldenImageChannel(pGpu, pKGr));
+
+            //
+            // Restore GPU-level compute mode from registry.
+            // This was reset to NONE when MIG was enabled.
+            //
+            {
+                NvU32 computeModeRules;
+                if (osReadRegistryDword(pGpu, NV_REG_STR_RM_COMPUTE_MODE_RULES,
+                                        &computeModeRules) == NV_OK)
+                {
+                    pGpu->computeModeState.computeModeRules = computeModeRules;
+                }
+            }
         }
 
         //
@@ -6770,12 +7053,19 @@ kmigmgrCreateGPUInstance_IMPL
         NV_CHECK_OK_OR_GOTO(rmStatus, LEVEL_ERROR,
             kmigmgrInitGPUInstancePool(pGpu, pKernelMIGManager, pKernelMIGGpuInstance), invalidate);
 
+        if (!IS_VIRTUAL(pGpu))
+        {
+            // Apply CE Mappings on this partition
+            kmigmgrApplyMIGGpuInstanceCeMapping_HAL(pGpu, pKernelMIGManager, pKernelMIGGpuInstance);
+        }
+
         // Init gpu instance scrubber
         NV_CHECK_OK_OR_GOTO(rmStatus, LEVEL_ERROR,
             kmigmgrInitGPUInstanceScrubber(pGpu, pKernelMIGManager, pKernelMIGGpuInstance), invalidate);
 
         // Set vgpu placement info
-        if (kvgpumgrIsMigTimeslicingModeEnabled(pGpu))
+        if (kvgpumgrIsMigTimeslicingModeEnabled(pGpu) &&
+            kmigmgrGpuInstanceSupportVgpuTimeslice_HAL(pKernelMIGManager, pKernelMIGGpuInstance->partitionFlag))
         {
             NV_CHECK_OK_OR_GOTO(rmStatus, LEVEL_ERROR,
                 kvgpuMgrReserveVgpuPlacementInfoPerGI(pGpu, swizzId), invalidate);
@@ -6817,6 +7107,10 @@ kmigmgrCreateGPUInstance_IMPL
                 osRmCapRegisterSmcPartition(pGpu->pOsRmCaps, &pKernelMIGGpuInstance->pOsRmCaps,
                                             pKernelMIGGpuInstance->swizzId), invalidate);
         }
+
+        // Print GPU instance info for debug
+        NV_PRINTF(LEVEL_INFO, "CREATING GPU instance\n");
+        kmigmgrPrintGPUInstanceInfo(pGpu, pKernelMIGManager, pKernelMIGGpuInstance);
     }
     else
     {
@@ -6868,7 +7162,7 @@ kmigmgrInitGPUInstancePool_IMPL
     version = ((pFmt->version == GMMU_FMT_VERSION_1) ? POOL_CONFIG_GMMU_FMT_1 : POOL_CONFIG_GMMU_FMT_2);
 
     NV_ASSERT_OK_OR_RETURN(
-        rmMemPoolSetup((void*)&pKernelMIGGpuInstance->pMemoryPartitionHeap->pmaObject,
+        rmMemPoolSetup((void*)pKernelMIGGpuInstance->pMemoryPartitionHeap->pPmaObject,
                        &pKernelMIGGpuInstance->pPageTableMemPool, version));
 
     // Allocate the pool in CPR in case of Confidential Compute
@@ -6914,12 +7208,12 @@ kmigmgrInitGPUInstanceBufPools_IMPL
     // and hence free memory can not be expected to be same as total memory.
     //
     if (memmgrIsPmaInitialized(pMemoryManager) &&
-        (pmaQueryConfigs(&pHeap->pmaObject, &pmaConfig) == NV_OK) &&
+        (pmaQueryConfigs(pHeap->pPmaObject, &pmaConfig) == NV_OK) &&
         !(pmaConfig & PMA_QUERY_NUMA_ONLINED))
     {
         NvU64 freeSpace, totalSpace;
-        pmaGetFreeMemory(&pHeap->pmaObject, &freeSpace);
-        pmaGetTotalMemory(&pHeap->pmaObject, &totalSpace);
+        pmaGetFreeMemory(pHeap->pPmaObject, &freeSpace);
+        pmaGetTotalMemory(pHeap->pPmaObject, &totalSpace);
         if (freeSpace != totalSpace)
         {
             NV_PRINTF(LEVEL_ERROR, "Assumption that PMA is empty at this time is broken\n");
@@ -6948,15 +7242,17 @@ kmigmgrInitGPUInstanceRunlistBufPools_IMPL
     KERNEL_MIG_GPU_INSTANCE *pKernelMIGGpuInstance
 )
 {
+    NV_STATUS         status = NV_OK;
     RM_ENGINE_TYPE    rmEngineType;
     KernelFifo       *pKernelFifo = GPU_GET_KERNEL_FIFO(pGpu);
-    CTX_BUF_INFO      runlistBufInfo[NUM_BUFFERS_PER_RUNLIST] = {0};
+    CTX_BUF_INFO     *runlistBufInfo = NULL;
     NvU64             rlSize;
     NvU64             rlAlign;
     NvU32             swizzId;
     NvU32             i;
     NvU32             runlistId;
     Heap             *pHeap;
+    NvU32             extendedRunlistEntryCapacity;
 
     NV_ASSERT_OR_RETURN(pKernelMIGGpuInstance != NULL, NV_ERR_INVALID_ARGUMENT);
     swizzId = pKernelMIGGpuInstance->swizzId;
@@ -6968,6 +7264,9 @@ kmigmgrInitGPUInstanceRunlistBufPools_IMPL
 
     for (rmEngineType = 0; rmEngineType < RM_ENGINE_TYPE_LAST; rmEngineType++)
     {
+        NvU32 rlCount            = NUM_BUFFERS_PER_RUNLIST;
+        NvU32 runlistBufInfoSize = 0;
+
         if (!RM_ENGINE_TYPE_IS_VALID(rmEngineType) ||
             !kmigmgrIsEnginePartitionable(pGpu, pKernelMIGManager, rmEngineType) ||
             !kmigmgrIsEngineInInstance(pGpu, pKernelMIGManager, rmEngineType, kmigmgrMakeGIReference(pKernelMIGGpuInstance)))
@@ -6980,32 +7279,73 @@ kmigmgrInitGPUInstanceRunlistBufPools_IMPL
                                                         ENGINE_INFO_TYPE_RM_ENGINE_TYPE, (NvU32)rmEngineType,
                                                         ENGINE_INFO_TYPE_RUNLIST, &runlistId));
 
+        extendedRunlistEntryCapacity =
+            kfifoGetExtendedBestEffortRunlistEntryCapacity(
+                pGpu, pKernelFifo, rmEngineType);
+
+        //
+        // On vGPU, for non-GSP MIG, allocate the number of runlist buffers as
+        // per the supported number of VMsets
+        //
+        if (IS_MIG_IN_USE(pGpu) && !IS_GSP_CLIENT(pGpu))
+        {
+            rlCount = NUM_BUFFERS_PER_RUNLIST * vgpuMgrGetVmsetCountToAllocate(pGpu, rmEngineType);
+        }
+
+        runlistBufInfoSize = sizeof(*runlistBufInfo) * rlCount;
+        runlistBufInfo = (CTX_BUF_INFO *)portMemAllocNonPaged(runlistBufInfoSize);
+        NV_ASSERT_OR_RETURN(runlistBufInfo != NULL, NV_ERR_NO_MEMORY);
+        portMemSet(runlistBufInfo, 0, runlistBufInfoSize);
+
         //
         // ctx buf pools only support HW runlists today
         // we assume TSGs are supported for all runlists which is true for Ampere
         //
-        for (i = 0; i < NUM_BUFFERS_PER_RUNLIST; i++)
+        for (i = 0; i < rlCount; i++)
         {
-            NV_ASSERT_OK_OR_RETURN(kfifoGetRunlistBufInfo(pGpu, pKernelFifo, runlistId, NV_TRUE,
-                                   0, &rlSize, &rlAlign));
+            NvU32 maxRunlistEntries =
+                ((extendedRunlistEntryCapacity != 0) &&
+                 (IS_GSP_CLIENT(pGpu) || (i < NUM_BUFFERS_PER_RUNLIST))) ?
+                    extendedRunlistEntryCapacity : 0;
+
+            NV_ASSERT_OK_OR_GOTO(status,
+                kfifoGetRunlistBufInfo(pGpu, pKernelFifo, runlistId,
+                                      maxRunlistEntries, &rlSize, &rlAlign),
+                cleanup);
+
             runlistBufInfo[i].size = rlSize;
             runlistBufInfo[i].align = rlAlign;
             runlistBufInfo[i].attr = RM_ATTR_PAGE_SIZE_DEFAULT;
             runlistBufInfo[i].bContig = NV_TRUE;
         }
 
-        NV_ASSERT_OK_OR_RETURN(ctxBufPoolInit(pGpu, pHeap, &pKernelFifo->pRunlistBufPool[rmEngineType]));
-        NV_ASSERT_OR_RETURN(pKernelFifo->pRunlistBufPool[rmEngineType] != NULL, NV_ERR_INVALID_STATE);
+        NV_ASSERT_OK_OR_GOTO(status,
+            ctxBufPoolInit(pGpu, pHeap, &pKernelFifo->pRunlistBufPool[rmEngineType]),
+            cleanup);
+
+        NV_ASSERT_TRUE_OR_GOTO(status,
+            pKernelFifo->pRunlistBufPool[rmEngineType] != NULL,
+            NV_ERR_INVALID_STATE, cleanup);
 
         //
         // Skip scrubber for runlist buffer alloctions since gpu instance scrubber is not setup yet
         // and it will be destroyed before deleting the runlist buffer pool.
         //
         ctxBufPoolSetScrubSkip(pKernelFifo->pRunlistBufPool[rmEngineType], NV_TRUE);
-        NV_ASSERT_OK_OR_RETURN(ctxBufPoolReserve(pGpu, pKernelFifo->pRunlistBufPool[rmEngineType], &runlistBufInfo[0], NUM_BUFFERS_PER_RUNLIST));
+
+        NV_ASSERT_OK_OR_GOTO(status,
+            ctxBufPoolReserve(pGpu, pKernelFifo->pRunlistBufPool[rmEngineType],
+                              &runlistBufInfo[0], rlCount),
+            cleanup);
+
+cleanup:
+        portMemFree(runlistBufInfo);
+        runlistBufInfo = NULL;
+        if (status != NV_OK)
+            break;
     }
 
-    return NV_OK;
+    return status;
 }
 
 /*
@@ -7056,6 +7396,18 @@ kmigmgrInitGPUInstanceGrBufPools_IMPL
             {
                 globalCtxBufInfo[bufCount].bContig = gpuIsClientRmAllocatedCtxBufferEnabled(pGpu);
             }
+            else if (bufId == GR_GLOBALCTX_BUFFER_RTV_CB)
+            {
+                //
+                // RTV_CB contiguity is determined at allocation time based upon a check of if FB is broken.
+                // It is expected that the reservation contiguity and allocation contiguity remain the same.
+                // Should one want to change this buffer to non-contiguous, both this and the kgraphicsAllocGrGlobalCtxBuffers
+                // function must be modified to stay in sync
+                //
+                globalCtxBufInfo[bufCount].bContig = !(pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_ALL_INST_IN_SYSMEM) || 
+                                                      pGpu->getProperty(pGpu, PDB_PROP_GPU_BROKEN_FB));
+            }
+
             kgrmgrSetGlobalCtxBufInfo(pGpu, pKernelGraphicsManager, bufId,
                                       globalCtxBufInfo[bufCount].size,
                                       globalCtxBufInfo[bufCount].align,
@@ -7487,6 +7839,9 @@ subdeviceCtrlCmdGpuSetPartitioningMode_IMPL
 
     NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
         kmigmgrSetPartitioningMode(pGpu, pKernelMIGManager));
+
+    NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
+        kmigmgrConfigurePMSettings_HAL(pGpu, pKernelMIGManager));
 
     return NV_OK;
 }
@@ -8150,18 +8505,26 @@ subdeviceCtrlCmdGpuGetComputeProfiles_IMPL
     NvU32 i;
     NV2080_CTRL_INTERNAL_MIGMGR_PROFILE_INFO giProfile;
 
+    NV_CHECK_OR_RETURN(LEVEL_ERROR, pStaticInfo != NULL, NV_ERR_INVALID_STATE);
+    NV_CHECK_OR_RETURN(LEVEL_ERROR, pStaticInfo->pCIProfiles != NULL, NV_ERR_INVALID_STATE);
+
     if (!IS_MIG_ENABLED(pGpu))
         return NV_ERR_INVALID_STATE;
 
     //
-    // Grab MIG partition reference if available. The profile's SM count is used
-    // to filter out compute profiles which wouldn't fit on the GI anyway. This
-    // is not fatal as we still want to allow compute profiles for entire GPU view
-    // to be queried without a specific GPU instance.
-    // If GPU partition is not avaiable, fall back to control provided partitionFlag
-    // to determine host GPU instance properties.
+    // Determine GPU instance properties for filtering compute profiles.
+    // Priority: explicit partitionFlag (if non-zero), then device's MIG partition
+    // reference, then fall back to partitionFlag lookup (handles FULL/0 case).
     //
-    if (kmigmgrGetInstanceRefFromDevice(pGpu, pKernelMIGManager, pDevice, &ref) == NV_OK)
+    if (pParams->partitionFlag != 0)
+    {
+        NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
+            kmigmgrGetGpuProfileFromFlag(pGpu, pKernelMIGManager, pParams->partitionFlag, &giProfile));
+
+        maxSmCount = giProfile.smCount;
+        maxPhysicalSlotCount = giProfile.virtualGpcCount;
+    }
+    else if (kmigmgrGetInstanceRefFromDevice(pGpu, pKernelMIGManager, pDevice, &ref) == NV_OK)
     {
         maxSmCount = ref.pKernelMIGGpuInstance->pProfile->smCount;
         maxPhysicalSlotCount = ref.pKernelMIGGpuInstance->pProfile->virtualGpcCount;
@@ -8177,9 +8540,8 @@ subdeviceCtrlCmdGpuGetComputeProfiles_IMPL
         maxPhysicalSlotCount = giProfile.virtualGpcCount;
     }
 
-    NV_CHECK_OR_RETURN(LEVEL_ERROR, pStaticInfo != NULL, NV_ERR_INVALID_STATE);
-    NV_CHECK_OR_RETURN(LEVEL_ERROR, pStaticInfo->pCIProfiles != NULL, NV_ERR_INVALID_STATE);
-    NV_ASSERT(pStaticInfo->pCIProfiles->profileCount <= NV_ARRAY_ELEMENTS(pParams->profiles));
+    NV_ASSERT_OR_RETURN(pStaticInfo->pCIProfiles->profileCount <= NV_ARRAY_ELEMENTS(pParams->profiles),
+                        NV_ERR_INVALID_DATA);
 
     entryCount = 0;
     for (i = 0; i < pStaticInfo->pCIProfiles->profileCount; i++)
@@ -8192,9 +8554,12 @@ subdeviceCtrlCmdGpuGetComputeProfiles_IMPL
             continue;
         }
 
+        //
         // If there are any duplicate compute profiles (i.e. same GPC and SM counts), skip broadcasting the
-        // profile out.
+        // profile out. Except for FULL partition, since FULL is always expected to be available.
+        //
         if ((entryCount > 0) &&
+            (pStaticInfo->pCIProfiles->profiles[i].computeSize != NV2080_CTRL_GPU_PARTITION_FLAG_COMPUTE_SIZE_FULL) &&
             (pParams->profiles[entryCount - 1].gfxGpcCount == pStaticInfo->pCIProfiles->profiles[i].gfxGpcCount) &&
             (pParams->profiles[entryCount - 1].gpcCount == pStaticInfo->pCIProfiles->profiles[i].gpcCount) &&
             (pParams->profiles[entryCount - 1].smCount == pStaticInfo->pCIProfiles->profiles[i].smCount))
@@ -8204,13 +8569,14 @@ subdeviceCtrlCmdGpuGetComputeProfiles_IMPL
 
         params.computeSize = pStaticInfo->pCIProfiles->profiles[i].computeSize;
         NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
-            kmigmgrComputeProfileGetCapacity(pGpu, pKernelMIGManager, &giProfile, NULL, &params));
+            kmigmgrComputeProfileGetCapacity(pGpu, pKernelMIGManager, &giProfile, NULL, RES_GET_CLIENT_HANDLE(pSubdevice), RES_GET_HANDLE(pSubdevice), &params));
         if (params.totalProfileCount == 0)
         {
             continue;
         }
 
         pParams->profiles[entryCount].computeSize = pStaticInfo->pCIProfiles->profiles[i].computeSize;
+        pParams->profiles[entryCount].flags       = pStaticInfo->pCIProfiles->profiles[i].flags;
         pParams->profiles[entryCount].gfxGpcCount = pStaticInfo->pCIProfiles->profiles[i].gfxGpcCount;
         pParams->profiles[entryCount].gpcCount    = pStaticInfo->pCIProfiles->profiles[i].physicalSlots;
         pParams->profiles[entryCount].smCount     = pStaticInfo->pCIProfiles->profiles[i].smCount;
@@ -8243,7 +8609,7 @@ subdeviceCtrlCmdGpuGetComputeProfileCapacity_IMPL
     params.computeSize = pParams->computeSize;
 
     NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
-        kmigmgrComputeProfileGetCapacity(pGpu, pKernelMIGManager, &profile, NULL, &params));
+        kmigmgrComputeProfileGetCapacity(pGpu, pKernelMIGManager, &profile, NULL, RES_GET_CLIENT_HANDLE(pSubdevice), RES_GET_HANDLE(pSubdevice), &params));
 
     pParams->totalProfileCount = params.totalProfileCount;
     pParams->totalSpansCount = params.totalSpansCount;
@@ -8409,8 +8775,9 @@ kmigmgrGetComputeProfileFromSmCount_IMPL
     NV_CHECK_OR_RETURN(LEVEL_ERROR, pStaticInfo != NULL, NV_ERR_OBJECT_NOT_FOUND);
     NV_CHECK_OR_RETURN(LEVEL_WARNING, pStaticInfo->pCIProfiles != NULL, NV_ERR_OBJECT_NOT_FOUND);
 
-    // Assertion for catching overflow of bitmask early
-    NV_ASSERT_OR_RETURN(pStaticInfo->pCIProfiles->profileCount < 32, NV_ERR_INVALID_STATE);
+    NV_ASSERT_OR_RETURN(
+        pStaticInfo->pCIProfiles->profileCount <= NV_ARRAY_ELEMENTS(pStaticInfo->pCIProfiles->profiles),
+        NV_ERR_INVALID_STATE);
 
     indexMask = 0x0;
     for (i = 0; i < pStaticInfo->pCIProfiles->profileCount; i++)
@@ -8657,6 +9024,8 @@ kmigmgrCtsIdToSpan_IMPL
 {
     KernelGraphicsManager *pKernelGraphicsManager = GPU_GET_KERNEL_GRAPHICS_MANAGER(pGpu);
     NvU32 spanLen;
+    NvU32 halfLen;
+    NvU32 quarterLen;
     NV_RANGE ret;
 
     NV_ASSERT_OR_RETURN(kgrmgrGetLegacyKGraphicsStaticInfo(pGpu, pKernelGraphicsManager)->bInitialized, NV_RANGE_EMPTY);
@@ -8667,6 +9036,17 @@ kmigmgrCtsIdToSpan_IMPL
     if (kmigmgrIsA100ReducedConfig(pGpu, pKernelMIGManager))
         spanLen /= 2;
 
+    if (pGpu->getProperty(pGpu, PDB_PROP_GPU_MIG_MAXIMIZE_GPC_USAGE_ON_UNEVEN_CHIPS))
+    {
+        halfLen = NV_CEIL(spanLen, 2);
+        quarterLen = NV_CEIL(spanLen, 4);
+    }
+    else
+    {
+        halfLen = spanLen / 2;
+        quarterLen = spanLen / 4;
+    }
+
     switch (ctsId)
     {
         case 0:
@@ -8674,51 +9054,75 @@ kmigmgrCtsIdToSpan_IMPL
             break;
         case 1:
         case 3:
-            ret = rangeMake(0, (spanLen/2) - 1);
+            ret = rangeMake(0, halfLen - 1);
             break;
         case 2:
         case 4:
-            ret = rangeMake(spanLen/2, spanLen - 1);
+            ret = rangeMake(halfLen, spanLen - 1);
             break;
         case 5:
         case 9:
-            ret = rangeMake(0, (spanLen/4) - 1);
+            ret = rangeMake(0, quarterLen - 1);
             break;
         case 6:
         case 10:
-            ret = rangeMake((spanLen/4), (spanLen/2) - 1);
+            ret = rangeMake(quarterLen, halfLen - 1);
             break;
         case 7:
         case 11:
-            ret = rangeMake((spanLen/2), (3*(spanLen/4)) - 1);
+            ret = rangeMake(halfLen, halfLen + quarterLen - 1);
             break;
         case 8:
         case 12:
-            ret = rangeMake((3*(spanLen/4)), spanLen - 1);
+            ret = rangeMake(halfLen + quarterLen, spanLen - 1);
             break;
         case 13:
-            ret = rangeMake(0, 0);
+            if (spanLen >= 8)
+                ret = rangeMake(0, (spanLen/8) - 1);
+            else
+                ret = rangeMake(0, 0);
             break;
         case 14:
-            ret = rangeMake(1, 1);
+            if (spanLen >= 8)
+                ret = rangeMake((spanLen/8), 2*(spanLen/8) - 1);
+            else
+                ret = rangeMake(1, 1);
             break;
         case 15:
-            ret = rangeMake(2, 2);
+            if (spanLen >= 8)
+                ret = rangeMake(2*(spanLen/8), 3*(spanLen/8) - 1);
+            else
+                ret = rangeMake(2, 2);
             break;
         case 16:
-            ret = rangeMake(3, 3);
+            if (spanLen >= 8)
+                ret = rangeMake(3*(spanLen/8), 4*(spanLen/8) - 1);
+            else
+                ret = rangeMake(3, 3);
             break;
         case 17:
-            ret = rangeMake(4, 4);
+            if (spanLen >= 8)
+                ret = rangeMake(4*(spanLen/8), 5*(spanLen/8) - 1);
+            else
+                ret = rangeMake(4, 4);
             break;
         case 18:
-            ret = rangeMake(5, 5);
+            if (spanLen >= 8)
+                ret = rangeMake(5*(spanLen/8), 6*(spanLen/8) - 1);
+            else
+                ret = rangeMake(5, 5);
             break;
         case 19:
-            ret = rangeMake(6, 6);
+            if (spanLen >= 8)
+                ret = rangeMake(6*(spanLen/8), 7*(spanLen/8) - 1);
+            else
+                ret = rangeMake(6, 6);
             break;
         case 20:
-            ret = rangeMake(7, 7);
+            if (spanLen >= 8)
+                ret = rangeMake(7*(spanLen/8), spanLen - 1);
+            else
+                ret = rangeMake(7, 7);
             break;
         default:
             NV_PRINTF(LEVEL_ERROR, "Unsupported CTS ID 0x%x\n", ctsId);
@@ -8743,6 +9147,7 @@ kmigmgrCtsIdToSpan_IMPL
  * @param[IN]   profileSize            Profile size to get a CTS ID for
  * @param[IN]   bRestrictWithGfx       Whether to restrict the CTS ID chosen with Gfx info
  * @param[IN]   bGfxRequested          Whether Gfx info is requested. Unused if bRestrictWithGfx is NV_FALSE
+ * @param[IN]   bInitProfile           Whether this is called during initial profile generation
  *
  * @return  Returns NV_STATUS
  *          NV_OK
@@ -8761,7 +9166,8 @@ kmigmgrGetFreeCTSId_IMPL
     NvU64  ctsIdsInUseMask,
     NvU32  profileSize,
     NvBool bRestrictWithGfx,
-    NvBool bGfxRequested
+    NvBool bGfxRequested,
+    NvBool bInitProfile
 )
 {
     NV_RANGE ctsRange = kmigmgrComputeProfileSizeToCTSIdRange(profileSize);
@@ -8835,15 +9241,23 @@ kmigmgrGetFreeCTSId_IMPL
     }
     else
     {
-        // Determine which available CTS ids will reduce the remaining capacity the least
         maxRemainingCapacity = 0;
         idealCTSId = portUtilCountTrailingZeros64(validMask);
         FOR_EACH_INDEX_IN_MASK(64, ctsId, validMask)
         {
             NvU64 invalidMask;
+            NvU32 remainingCapacity;
             NV_ASSERT_OK(kmigmgrGetInvalidCTSIdMask(pGpu, pKernelMIGManager, ctsId, &invalidMask));
 
-            NvU32 remainingCapacity = nvPopCount64(shadowValidCTSIdMask & ~invalidMask);
+            //
+            // If called during profile generation, select the CTS ID with the most capacity,
+            // since it represents the actual capacity and will be used to compute subsequent profiles
+            // Otherwise, select the CTS ID that will reduce the remaining capacity the least
+            //
+            if (bInitProfile)
+                remainingCapacity = nvPopCount64(shadowValidCTSIdMask & invalidMask);
+            else
+                remainingCapacity = nvPopCount64(shadowValidCTSIdMask & ~invalidMask);
 
             if (remainingCapacity > maxRemainingCapacity)
             {
@@ -8904,14 +9318,20 @@ kmigmgrGetComputeSizeFromCTSId_IMPL
 )
 {
     KernelMIGManager *pKernelMIGManager = GPU_GET_KERNEL_MIG_MANAGER(pGpu);
-    NvU32 computeSize = kmigmgrGetNextComputeSize_HAL(pGpu, pKernelMIGManager, NV_TRUE, KMIGMGR_COMPUTE_SIZE_INVALID);
+    NvU32 computeSize = kmigmgrGetNextComputeSize(pGpu, pKernelMIGManager, NV_TRUE, KMIGMGR_COMPUTE_SIZE_INVALID);
 
     while (computeSize != KMIGMGR_COMPUTE_SIZE_INVALID)
     {
+        NV2080_CTRL_INTERNAL_MIGMGR_COMPUTE_PROFILE unused;
         NV_RANGE range = kmigmgrComputeProfileSizeToCTSIdRange(computeSize);
-        if ((range.lo <= ctsId) && (ctsId <= range.hi))
-            break;
-        computeSize = kmigmgrGetNextComputeSize_HAL(pGpu, pKernelMIGManager, NV_TRUE, computeSize);
+
+        if (kmigmgrGetComputeProfileFromSize(pGpu, pKernelMIGManager, computeSize, &unused) == NV_OK)
+        {
+            if ((range.lo <= ctsId) && (ctsId <= range.hi))
+                break;
+        }
+
+        computeSize = kmigmgrGetNextComputeSize(pGpu, pKernelMIGManager, NV_TRUE, computeSize);
     }
 
     return computeSize;
@@ -8927,14 +9347,14 @@ kmigmgrSmallestComputeProfileSize_IMPL
     KernelMIGManager *pKernelMIGManager
 )
 {
-    NvU32 computeSize = kmigmgrGetNextComputeSize_HAL(pGpu, pKernelMIGManager, NV_FALSE, KMIGMGR_COMPUTE_SIZE_INVALID);
+    NvU32 computeSize = kmigmgrGetNextComputeSize(pGpu, pKernelMIGManager, NV_FALSE, KMIGMGR_COMPUTE_SIZE_INVALID);
 
     while (computeSize != KMIGMGR_COMPUTE_SIZE_INVALID)
     {
         NV2080_CTRL_INTERNAL_MIGMGR_COMPUTE_PROFILE unused;
         if (kmigmgrGetComputeProfileFromSize(pGpu, pKernelMIGManager, computeSize, &unused) == NV_OK)
             break;
-        computeSize = kmigmgrGetNextComputeSize_HAL(pGpu, pKernelMIGManager, NV_FALSE, computeSize);
+        computeSize = kmigmgrGetNextComputeSize(pGpu, pKernelMIGManager, NV_FALSE, computeSize);
     }
 
     return computeSize;
@@ -9194,6 +9614,23 @@ _kmigmgrReadBootConfig
         pBootConfig->GIs[i].placement.lo    = DRF_VAL(_REG_STR_RM, _MIG_BOOT_CONFIGURATION_GI, _PLACEMENT_LO, data32);
         pBootConfig->GIs[i].placement.hi    = DRF_VAL(_REG_STR_RM, _MIG_BOOT_CONFIGURATION_GI, _PLACEMENT_HI, data32);
 
+        switch (DRF_VAL(_REG_STR_RM, _MIG_BOOT_CONFIGURATION_GI, _REQ_ALL_MEDIA, data32))
+        {
+            case NV2080_CTRL_GPU_PARTITION_FLAG_REQ_ALL_MEDIA_DEFAULT:
+                pBootConfig->GIs[i].flags |= DRF_DEF(2080, _CTRL_GPU_PARTITION_FLAG, _REQ_ALL_MEDIA, _DEFAULT);
+                break;
+           case NV2080_CTRL_GPU_PARTITION_FLAG_REQ_ALL_MEDIA_DISABLE:
+                pBootConfig->GIs[i].flags |= DRF_DEF(2080, _CTRL_GPU_PARTITION_FLAG, _REQ_ALL_MEDIA, _DISABLE);
+                break;
+           case NV2080_CTRL_GPU_PARTITION_FLAG_REQ_ALL_MEDIA_ENABLE:
+                pBootConfig->GIs[i].flags |= DRF_DEF(2080, _CTRL_GPU_PARTITION_FLAG, _REQ_ALL_MEDIA, _ENABLE);
+                break;
+            default:
+                NV_PRINTF(LEVEL_ERROR, "Invalid Media Engine Control value from registry: %x\n",
+                          DRF_VAL(_REG_STR_RM, _MIG_BOOT_CONFIGURATION_GI, _REQ_ALL_MEDIA, data32));
+        }
+                NV_PRINTF(LEVEL_ERROR, "Final GI flag state Index(%x) -> 0x%x\n",i, pBootConfig->GIs[i].flags);
+
         if (DRF_VAL(_REG_STR_RM, _MIG_BOOT_CONFIGURATION_GI, _REQ_DEC_JPG_OFA, data32))
         {
             pBootConfig->GIs[i].flags |= DRF_DEF(2080, _CTRL_GPU_PARTITION_FLAG, _REQ_DEC_JPG_OFA, _ENABLE);
@@ -9381,6 +9818,7 @@ kmigmgrRestoreFromBootConfig_PF
         createParams.execPartInfo[0].nvJpgCount     = bootConfig.CIs[CIIdx].nvJpgCount;
         createParams.execPartInfo[0].ofaCount       = bootConfig.CIs[CIIdx].ofaCount;
         createParams.execPartInfo[0].spanStart      = bootConfig.CIs[CIIdx].spanStart;
+        createParams.execPartInfo[0].execPartFlags  = 0x0U;
         createParams.execPartInfo[0].sharedEngFlag  = NVC637_CTRL_EXEC_PARTITIONS_SHARED_FLAG_CE    |
                                                       NVC637_CTRL_EXEC_PARTITIONS_SHARED_FLAG_NVDEC |
                                                       NVC637_CTRL_EXEC_PARTITIONS_SHARED_FLAG_NVENC |
@@ -9498,7 +9936,8 @@ kmigmgrGetSmallestGpuInstanceSize_IMPL
  * @brief   Function to lookup a compute profile for a sm or gpc count. This function
  *          has the caller provide a KERNEL_MIG_GPU_INSTANCE object, to catch requests
  *          which lie outside the normal bounds of the GPU instance.
- *          If the request is not at (or above) the GPU instances limit, then the CI
+ *          If a non-zero computeSize is provided, it will be used to look up the associated compute profile.
+ *          Else, if the request is not at (or above) the GPU instances limit, then the CI
  *          profile will be selected by using the smCountRequest first, and only use
  *          gpcCount if the SM count look-up fails.
  *
@@ -9507,6 +9946,7 @@ kmigmgrGetSmallestGpuInstanceSize_IMPL
  * @param[in]   pKernelMIGGpuInstance   GPU instance for which the request was made
  * @param[in]   smCountRequest          SM Count to look up the associated compute profile
  * @param[in]   gpcCountRequest         GPC Count to look up the associated compute profile if SM lookup fails
+ * @param[in]   computeSize             Compute size to look up the associated compute profile
  * @param[out]  pProfile                Pointer to  NV2080_CTRL_INTERNAL_MIGMGR_COMPUTE_PROFILE struct filled with
  *                                      a copy of the compute profile info associated with the requested SM or GPC count.
  */
@@ -9518,20 +9958,33 @@ kmigmgrGetComputeProfileForRequest_IMPL
     KERNEL_MIG_GPU_INSTANCE *pKernelMIGGpuInstance,
     NvU32 smCountRequest,
     NvU32 gpcCountRequest,
+    NvU32 computeSize,
     NV2080_CTRL_INTERNAL_MIGMGR_COMPUTE_PROFILE *pProfile
 )
 {
-    NvU32 computeSize;
+    NvU32 giComputeSize;
     NV_ASSERT_OR_RETURN(pProfile != NULL, NV_ERR_INVALID_ARGUMENT);
     NV_ASSERT_OR_RETURN(pKernelMIGGpuInstance != NULL, NV_ERR_INVALID_ARGUMENT);
 
+    //
+    // When computeSize is 0, fall back to smCountRequest to find the compute profile,
+    // since we can't tell if FULL is requested or if computeSize was simply omitted
+    //
+    if (computeSize != 0)
+    {
+        if (kmigmgrGetComputeProfileFromSize(pGpu, pKernelMIGManager, computeSize, pProfile) == NV_OK)
+        {
+            return NV_OK;
+        }
+    }
+
     // If SM Count is >= the GI's total size, use GI's computeSize as CI profile
-    computeSize = DRF_VAL(2080_CTRL_GPU, _PARTITION_FLAG, _COMPUTE_SIZE, pKernelMIGGpuInstance->partitionFlag);
+    giComputeSize = DRF_VAL(2080_CTRL_GPU, _PARTITION_FLAG, _COMPUTE_SIZE, pKernelMIGGpuInstance->partitionFlag);
     if (!IS_SILICON(pGpu) &&
         (pKernelMIGGpuInstance->resourceAllocation.smCount <= smCountRequest))
     {
-        NV_PRINTF(LEVEL_INFO, "CI request is at GPU instance's limit. Using GPU instance's size: %d\n", computeSize);
-        if (kmigmgrGetComputeProfileFromSize(pGpu, pKernelMIGManager, computeSize, pProfile) == NV_OK)
+        NV_PRINTF(LEVEL_INFO, "CI request is at GPU instance's limit. Using GPU instance's size: %d\n", giComputeSize);
+        if (kmigmgrGetComputeProfileFromSize(pGpu, pKernelMIGManager, giComputeSize, pProfile) == NV_OK)
             return NV_OK;
     }
 
@@ -9543,8 +9996,8 @@ kmigmgrGetComputeProfileForRequest_IMPL
 
     if (!IS_SILICON(pGpu) && (pKernelMIGGpuInstance->resourceAllocation.gpcCount == gpcCountRequest))
     {
-        NV_PRINTF(LEVEL_INFO, "CI request is at GPU instance's limit. Using GPU instance's size: %d\n", computeSize);
-        if (kmigmgrGetComputeProfileFromSize(pGpu, pKernelMIGManager, computeSize, pProfile) == NV_OK)
+        NV_PRINTF(LEVEL_INFO, "CI request is at GPU instance's limit. Using GPU instance's size: %d\n", giComputeSize);
+        if (kmigmgrGetComputeProfileFromSize(pGpu, pKernelMIGManager, giComputeSize, pProfile) == NV_OK)
             return NV_OK;
     }
 
@@ -9613,6 +10066,8 @@ kmigmgrComputeProfileGetCapacity_IMPL
     KernelMIGManager *pKernelMIGManager,
     const NV2080_CTRL_INTERNAL_MIGMGR_PROFILE_INFO *pProfile,
     KERNEL_MIG_GPU_INSTANCE *pKernelMIGGpuInstance,
+    NvHandle hClient,
+    NvHandle hSubdevice,
     NVC637_CTRL_EXEC_PARTITIONS_GET_PROFILE_CAPACITY_PARAMS *pParams
 )
 {
@@ -9668,7 +10123,25 @@ kmigmgrComputeProfileGetCapacity_IMPL
 
         FOR_EACH_INDEX_IN_MASK(64, ctsId, validQueryMask)
         {
+            RM_API *pRmApi = GPU_GET_PHYSICAL_RMAPI(pGpu);
+            NV2080_CTRL_INTERNAL_GPU_CHECK_CTS_ID_VALID_PARAMS params;
             NvU64 invalidMask;
+
+            params.bCheckClientGI = ((pKernelMIGGpuInstance != NULL) ? NV_TRUE : NV_FALSE);
+            params.giComputeSize = DRF_VAL(2080_CTRL_GPU, _PARTITION_FLAG, _COMPUTE_SIZE, pProfile->partitionFlag);
+            params.ctsId = ctsId;
+
+            NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
+                pRmApi->Control(pRmApi,
+                                hClient,
+                                hSubdevice,
+                                NV2080_CTRL_CMD_INTERNAL_GPU_CHECK_CTS_ID_VALID,
+                                &params,
+                                sizeof(params)));
+            if (!params.bCtsIdValid)
+            {
+                continue;
+            }
 
             NV_ASSERT_OK(kmigmgrGetInvalidCTSIdMask(pGpu, pKernelMIGManager, ctsId, &invalidMask));
 
@@ -9764,11 +10237,97 @@ kmigmgrComputeProfileGetCapacity_IMPL
         }
         pParams->totalProfileCount = NV_MIN(pProfile->virtualGpcCount / profile.gpcCount,
                                             pProfile->veidCount / profile.veidCount);
+        pParams->totalProfileCount = NV_MIN(pParams->totalProfileCount, pProfile->grCount);
         pParams->totalSpansCount     = totalSpanCount;
         pParams->profileCount        = veidSlotCount;
+        pParams->profileCount        = NV_MIN(pParams->profileCount, pProfile->grCount);
         pParams->availableSpansCount = availableSpanCount;
+
+        NV_ASSERT_OK_OR_RETURN(kmigmgrPatchCICapacity_HAL(pGpu,
+                                                           pKernelMIGManager,
+                                                           pProfile,
+                                                           pParams,
+                                                           veidSlotCount));
     }
 
     return NV_OK;
 }
 
+/*!
+ * @brief   Verifies that none of gpuInstanceFlag fields have unknown values.
+ */
+NvBool
+kmigmgrIsGPUInstanceFlagLegal_IMPL
+(
+    OBJGPU *pGpu,
+    KernelMIGManager *pKernelMIGManager,
+    NvU32 gpuInstanceFlag
+)
+{
+    NvU32 memSizeFlag = DRF_VAL(2080_CTRL_GPU, _PARTITION_FLAG, _MEMORY_SIZE, gpuInstanceFlag);
+    NvU32 computeSizeFlag = DRF_VAL(2080_CTRL_GPU, _PARTITION_FLAG, _COMPUTE_SIZE, gpuInstanceFlag);
+    NvU32 gfxSizeFlag = DRF_VAL(2080_CTRL_GPU, _PARTITION_FLAG, _GFX_SIZE, gpuInstanceFlag);
+    NvU32 allMediaFlag = DRF_VAL(2080_CTRL_GPU, _PARTITION_FLAG, _REQ_ALL_MEDIA, gpuInstanceFlag);
+
+    switch (memSizeFlag)
+    {
+        case NV2080_CTRL_GPU_PARTITION_FLAG_MEMORY_SIZE_FULL:
+        case NV2080_CTRL_GPU_PARTITION_FLAG_MEMORY_SIZE_HALF:
+        case NV2080_CTRL_GPU_PARTITION_FLAG_MEMORY_SIZE_QUARTER:
+        case NV2080_CTRL_GPU_PARTITION_FLAG_MEMORY_SIZE_EIGHTH:
+            break;
+        default:
+            NV_PRINTF(LEVEL_ERROR, "Unrecognized GPU mem partitioning flag 0x%x\n",
+                      memSizeFlag);
+            return NV_FALSE;
+    }
+
+    switch (computeSizeFlag)
+    {
+        case NV2080_CTRL_GPU_PARTITION_FLAG_COMPUTE_SIZE_FULL:
+        case NV2080_CTRL_GPU_PARTITION_FLAG_COMPUTE_SIZE_HALF:
+        case NV2080_CTRL_GPU_PARTITION_FLAG_COMPUTE_SIZE_MINI_HALF:
+        case NV2080_CTRL_GPU_PARTITION_FLAG_COMPUTE_SIZE_QUARTER:
+        case NV2080_CTRL_GPU_PARTITION_FLAG_COMPUTE_SIZE_MINI_QUARTER:
+        case NV2080_CTRL_GPU_PARTITION_FLAG_COMPUTE_SIZE_EIGHTH:
+        case NV2080_CTRL_GPU_PARTITION_FLAG_COMPUTE_SIZE_RESERVED_INTERNAL_06:
+        case NV2080_CTRL_GPU_PARTITION_FLAG_COMPUTE_SIZE_RESERVED_INTERNAL_07:
+            break;
+        default:
+            NV_PRINTF(LEVEL_ERROR, "Unrecognized GPU compute partitioning flag 0x%x\n",
+                      computeSizeFlag);
+            return NV_FALSE;
+    }
+
+    switch (gfxSizeFlag)
+    {
+        case NV2080_CTRL_GPU_PARTITION_FLAG_GFX_SIZE_NONE:
+        case NV2080_CTRL_GPU_PARTITION_FLAG_GFX_SIZE_FULL:
+        case NV2080_CTRL_GPU_PARTITION_FLAG_GFX_SIZE_HALF:
+        case NV2080_CTRL_GPU_PARTITION_FLAG_GFX_SIZE_MINI_HALF:
+        case NV2080_CTRL_GPU_PARTITION_FLAG_GFX_SIZE_QUARTER:
+        case NV2080_CTRL_GPU_PARTITION_FLAG_GFX_SIZE_EIGHTH:
+        case NV2080_CTRL_GPU_PARTITION_FLAG_GFX_SIZE_RESERVED_INTERNAL_06:
+        case NV2080_CTRL_GPU_PARTITION_FLAG_GFX_SIZE_RESERVED_INTERNAL_07:
+        case NV2080_CTRL_GPU_PARTITION_FLAG_GFX_SIZE_RESERVED_INTERNAL_08:
+            break;
+        default:
+            NV_PRINTF(LEVEL_ERROR, "Unrecognized GPU GFX partitioning flag 0x%x\n",
+                      gfxSizeFlag);
+            return NV_FALSE;
+    }
+
+    switch (allMediaFlag)
+    {
+        case NV2080_CTRL_GPU_PARTITION_FLAG_REQ_ALL_MEDIA_DEFAULT:
+        case NV2080_CTRL_GPU_PARTITION_FLAG_REQ_ALL_MEDIA_DISABLE:
+        case NV2080_CTRL_GPU_PARTITION_FLAG_REQ_ALL_MEDIA_ENABLE:
+            break;
+        default:
+            NV_PRINTF(LEVEL_ERROR, "Unrecognized GPU all media partitioning flag 0x%x\n",
+                      allMediaFlag);
+            return NV_FALSE;
+    }
+
+    return NV_TRUE;
+}

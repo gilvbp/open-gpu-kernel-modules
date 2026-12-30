@@ -16,7 +16,7 @@
 
 
 #ifdef DEBUG
-char __nvoc_class_id_uniqueness_check__0x21d236 = 1;
+char __nvoc_class_id_uniqueness_check__21d236 = 1;
 #endif
 
 extern const struct NVOC_CLASS_DEF __nvoc_class_def_UserInfo;
@@ -29,7 +29,7 @@ void __nvoc_init__UserInfo(UserInfo*);
 void __nvoc_init_funcTable_UserInfo(UserInfo*);
 NV_STATUS __nvoc_ctor_UserInfo(UserInfo*);
 void __nvoc_init_dataField_UserInfo(UserInfo*);
-void __nvoc_dtor_UserInfo(UserInfo*);
+void __nvoc_dtor_UserInfo(Dynamic*);
 
 // Structures used within RTTI (run-time type information)
 extern const struct NVOC_CASTINFO __nvoc_castinfo__UserInfo;
@@ -39,26 +39,26 @@ extern const struct NVOC_EXPORT_INFO __nvoc_export_info__UserInfo;
 
 // Up-thunk(s) to bridge UserInfo methods to ancestors (if any)
 
+// Class-specific details for UserInfo
 const struct NVOC_CLASS_DEF __nvoc_class_def_UserInfo = 
 {
-    /*classInfo=*/ {
-        /*size=*/               sizeof(UserInfo),
-        /*classId=*/            classId(UserInfo),
-        /*providerId=*/         &__nvoc_rtti_provider,
+    .classInfo.size =               sizeof(UserInfo),
+    .classInfo.classId =            classId(UserInfo),
+    .classInfo.visibility =         NVOC_EVENT_VISIBILITY_NONEVENT,
+    .classInfo.providerId =         &__nvoc_rtti_provider,
 #if NV_PRINTF_STRINGS_ALLOWED
-        /*name=*/               "UserInfo",
+    .classInfo.name =               "UserInfo",
 #endif
-    },
-    /*objCreatefn=*/        (NVOC_DYNAMIC_OBJ_CREATE) &__nvoc_objCreateDynamic_UserInfo,
-    /*pCastInfo=*/          &__nvoc_castinfo__UserInfo,
-    /*pExportInfo=*/        &__nvoc_export_info__UserInfo
+    .objCreatefn =        &__nvoc_objCreateDynamic_UserInfo,
+    .pCastInfo =          &__nvoc_castinfo__UserInfo,
+    .pExportInfo =        &__nvoc_export_info__UserInfo
 };
 
 
 // Metadata with per-class RTTI with ancestor(s)
 static const struct NVOC_METADATA__UserInfo __nvoc_metadata__UserInfo = {
     .rtti.pClassDef = &__nvoc_class_def_UserInfo,    // (userinfo) this
-    .rtti.dtor      = (NVOC_DYNAMIC_DTOR) &__nvoc_dtor_UserInfo,
+    .rtti.dtor      = &__nvoc_dtor_UserInfo,
     .rtti.offset    = 0,
     .metadata__RsShared.rtti.pClassDef = &__nvoc_class_def_RsShared,    // (shr) super
     .metadata__RsShared.rtti.dtor      = &__nvoc_destructFromBase,
@@ -81,37 +81,53 @@ const struct NVOC_CASTINFO __nvoc_castinfo__UserInfo = {
 
 const struct NVOC_EXPORT_INFO __nvoc_export_info__UserInfo = 
 {
-    /*numEntries=*/     0,
-    /*pExportEntries=*/  0
+    .numEntries=     0,
+    .pExportEntries= 0
 };
 
-void __nvoc_dtor_RsShared(RsShared*);
-void __nvoc_dtor_UserInfo(UserInfo *pThis) {
-    __nvoc_userinfoDestruct(pThis);
-    __nvoc_dtor_RsShared(&pThis->__nvoc_base_RsShared);
-    PORT_UNREFERENCED_VARIABLE(pThis);
-}
 
+// Destruct UserInfo object.
+void __nvoc_userinfoDestruct(UserInfo*);
+void __nvoc_dtor_RsShared(Dynamic*);
+void __nvoc_dtor_UserInfo(Dynamic* pThis) {
+
+    UserInfo *__nvoc_this = (UserInfo *) pThis;
+
+// Call destructor.
+    __nvoc_userinfoDestruct(__nvoc_this);
+
+// Recurse to superclass destructors.
+    __nvoc_dtor_RsShared((Dynamic *) &__nvoc_this->__nvoc_base_RsShared);
+
+    PORT_UNREFERENCED_VARIABLE(__nvoc_this);
+}
 void __nvoc_init_dataField_UserInfo(UserInfo *pThis) {
     PORT_UNREFERENCED_VARIABLE(pThis);
 }
 
-NV_STATUS __nvoc_ctor_RsShared(RsShared* );
-NV_STATUS __nvoc_ctor_UserInfo(UserInfo *pThis) {
-    NV_STATUS status = NV_OK;
-    status = __nvoc_ctor_RsShared(&pThis->__nvoc_base_RsShared);
-    if (status != NV_OK) goto __nvoc_ctor_UserInfo_fail_RsShared;
-    __nvoc_init_dataField_UserInfo(pThis);
 
-    status = __nvoc_userinfoConstruct(pThis);
+// Construct UserInfo object.
+NV_STATUS __nvoc_ctor_RsShared(RsShared *pShared);
+NV_STATUS __nvoc_ctor_UserInfo(UserInfo *pUserInfo) {
+    NV_STATUS status = NV_OK;
+
+    // Recurse to ancestor constructor(s).
+    status = __nvoc_ctor_RsShared(&pUserInfo->__nvoc_base_RsShared);
+    if (status != NV_OK) goto __nvoc_ctor_UserInfo_fail_RsShared;
+
+    // Initialize data fields.
+    __nvoc_init_dataField_UserInfo(pUserInfo);
+
+    // Call the constructor for this class.
+    status = __nvoc_userinfoConstruct(pUserInfo);
     if (status != NV_OK) goto __nvoc_ctor_UserInfo_fail__init;
     goto __nvoc_ctor_UserInfo_exit; // Success
 
+    // Unwind on error.
 __nvoc_ctor_UserInfo_fail__init:
-    __nvoc_dtor_RsShared(&pThis->__nvoc_base_RsShared);
+    __nvoc_dtor_RsShared((Dynamic *)&pUserInfo->__nvoc_base_RsShared);
 __nvoc_ctor_UserInfo_fail_RsShared:
 __nvoc_ctor_UserInfo_exit:
-
     return status;
 }
 
@@ -146,72 +162,83 @@ void __nvoc_init__UserInfo(UserInfo *pThis) {
     __nvoc_init_funcTable_UserInfo(pThis);
 }
 
-NV_STATUS __nvoc_objCreate_UserInfo(UserInfo **ppThis, Dynamic *pParent, NvU32 createFlags)
+NV_STATUS __nvoc_objCreate_UserInfo(UserInfo **__nvoc_ppThis, Dynamic *__nvoc_pParent, NvU32 __nvoc_createFlags)
 {
-    NV_STATUS status;
-    Object *pParentObj = NULL;
-    UserInfo *pThis;
+    NV_STATUS __nvoc_status;
+    Object *__nvoc_pParentObj = NULL;
+    UserInfo *__nvoc_pThis;
 
-    // Assign `pThis`, allocating memory unless suppressed by flag.
-    status = __nvoc_handleObjCreateMemAlloc(createFlags, sizeof(UserInfo), (void**)&pThis, (void**)ppThis);
-    if (status != NV_OK)
-        return status;
+    // Don't allocate memory if the caller has already done so.
+    if (__nvoc_createFlags & NVOC_OBJ_CREATE_FLAGS_IN_PLACE_CONSTRUCT)
+    {
+        NV_CHECK_OR_RETURN(LEVEL_ERROR, __nvoc_ppThis != NULL && *__nvoc_ppThis != NULL, NV_ERR_INVALID_PARAMETER);
+        __nvoc_pThis = *__nvoc_ppThis;
+    }
+
+    // Allocate memory
+    else
+    {
+        __nvoc_pThis = portMemAllocNonPaged(sizeof(UserInfo));
+        NV_CHECK_OR_RETURN(LEVEL_ERROR, __nvoc_pThis != NULL, NV_ERR_NO_MEMORY);
+    }
 
     // Zero is the initial value for everything.
-    portMemSet(pThis, 0, sizeof(UserInfo));
+    portMemSet(__nvoc_pThis, 0, sizeof(UserInfo));
 
-    pThis->__nvoc_base_RsShared.__nvoc_base_Object.createFlags = createFlags;
+    __nvoc_pThis->__nvoc_base_RsShared.__nvoc_base_Object.createFlags = __nvoc_createFlags;
 
     // Link the child into the parent if there is one unless flagged not to do so.
-    if (pParent != NULL && !(createFlags & NVOC_OBJ_CREATE_FLAGS_PARENT_HALSPEC_ONLY))
+    if (__nvoc_pParent != NULL && !(__nvoc_createFlags & NVOC_OBJ_CREATE_FLAGS_PARENT_HALSPEC_ONLY))
     {
-        pParentObj = dynamicCast(pParent, Object);
-        objAddChild(pParentObj, &pThis->__nvoc_base_RsShared.__nvoc_base_Object);
+        __nvoc_pParentObj = dynamicCast(__nvoc_pParent, Object);
+        objAddChild(__nvoc_pParentObj, &__nvoc_pThis->__nvoc_base_RsShared.__nvoc_base_Object);
     }
     else
     {
-        pThis->__nvoc_base_RsShared.__nvoc_base_Object.pParent = NULL;
+        __nvoc_pThis->__nvoc_base_RsShared.__nvoc_base_Object.pParent = NULL;
     }
 
-    __nvoc_init__UserInfo(pThis);
-    status = __nvoc_ctor_UserInfo(pThis);
-    if (status != NV_OK) goto __nvoc_objCreate_UserInfo_cleanup;
+    // Initialize vtable, RTTI, etc., then call constructor.
+    __nvoc_init__UserInfo(__nvoc_pThis);
+    __nvoc_status = __nvoc_ctor_UserInfo(__nvoc_pThis);
+    if (__nvoc_status != NV_OK) goto __nvoc_objCreate_UserInfo_cleanup;
 
     // Assignment has no effect if NVOC_OBJ_CREATE_FLAGS_IN_PLACE_CONSTRUCT is set.
-    *ppThis = pThis;
+    *__nvoc_ppThis = __nvoc_pThis;
 
+    // Success
     return NV_OK;
 
+    // Do not call destructors here since the constructor already called them.
 __nvoc_objCreate_UserInfo_cleanup:
 
     // Unlink the child from the parent if it was linked above.
-    if (pParentObj != NULL)
-        objRemoveChild(pParentObj, &pThis->__nvoc_base_RsShared.__nvoc_base_Object);
+    if (__nvoc_pParentObj != NULL)
+        objRemoveChild(__nvoc_pParentObj, &__nvoc_pThis->__nvoc_base_RsShared.__nvoc_base_Object);
 
-    // Do not call destructors here since the constructor already called them.
-    if (createFlags & NVOC_OBJ_CREATE_FLAGS_IN_PLACE_CONSTRUCT)
-        portMemSet(pThis, 0, sizeof(UserInfo));
+    // Zero out memory that was allocated by caller.
+    if (__nvoc_createFlags & NVOC_OBJ_CREATE_FLAGS_IN_PLACE_CONSTRUCT)
+        portMemSet(__nvoc_pThis, 0, sizeof(UserInfo));
+
+    // Free memory allocated by `__nvoc_handleObjCreateMemAlloc`.
     else
     {
-        portMemFree(pThis);
-        *ppThis = NULL;
+        portMemFree(__nvoc_pThis);
+        *__nvoc_ppThis = NULL;
     }
 
-    // coverity[leaked_storage:FALSE]
-    return status;
+    // Failure
+    return __nvoc_status;
 }
 
-NV_STATUS __nvoc_objCreateDynamic_UserInfo(UserInfo **ppThis, Dynamic *pParent, NvU32 createFlags, va_list args) {
-    NV_STATUS status;
+NV_STATUS __nvoc_objCreateDynamic_UserInfo(Dynamic **__nvoc_ppThis, Dynamic *__nvoc_pParent, NvU32 __nvoc_createFlags, va_list __nvoc_args) {
 
-    status = __nvoc_objCreate_UserInfo(ppThis, pParent, createFlags);
-
-    return status;
+    return __nvoc_objCreate_UserInfo((UserInfo **) __nvoc_ppThis, __nvoc_pParent, __nvoc_createFlags);
 }
 
 
 #ifdef DEBUG
-char __nvoc_class_id_uniqueness_check__0xb23d83 = 1;
+char __nvoc_class_id_uniqueness_check__b23d83 = 1;
 #endif
 
 extern const struct NVOC_CLASS_DEF __nvoc_class_def_RmClient;
@@ -222,9 +249,9 @@ extern const struct NVOC_CLASS_DEF __nvoc_class_def_RsClient;
 void __nvoc_init__RsClient(RsClient*);
 void __nvoc_init__RmClient(RmClient*);
 void __nvoc_init_funcTable_RmClient(RmClient*);
-NV_STATUS __nvoc_ctor_RmClient(RmClient*, struct PORT_MEM_ALLOCATOR *arg_pAllocator, struct RS_RES_ALLOC_PARAMS_INTERNAL *arg_pParams);
+NV_STATUS __nvoc_ctor_RmClient(RmClient*, struct PORT_MEM_ALLOCATOR *pAllocator, struct RS_RES_ALLOC_PARAMS_INTERNAL *pParams);
 void __nvoc_init_dataField_RmClient(RmClient*);
-void __nvoc_dtor_RmClient(RmClient*);
+void __nvoc_dtor_RmClient(Dynamic*);
 
 // Structures used within RTTI (run-time type information)
 extern const struct NVOC_CASTINFO __nvoc_castinfo__RmClient;
@@ -241,31 +268,27 @@ RS_PRIV_LEVEL __nvoc_down_thunk_RmClient_clientGetCachedPrivilege(struct RsClien
 NvBool __nvoc_down_thunk_RmClient_clientIsAdmin(struct RsClient *pClient, RS_PRIV_LEVEL privLevel);    // this
 
 // Up-thunk(s) to bridge RmClient methods to ancestors (if any)
-NV_STATUS __nvoc_up_thunk_RsClient_rmclientDestructResourceRef(struct RmClient *pClient, RsServer *pServer, struct RsResourceRef *pResourceRef, struct RS_LOCK_INFO *pLockInfo, API_SECURITY_INFO *pSecInfo);    // this
-NV_STATUS __nvoc_up_thunk_RsClient_rmclientUnmapMemory(struct RmClient *pClient, struct RsResourceRef *pResourceRef, struct RS_LOCK_INFO *pLockInfo, struct RsCpuMapping **ppCpuMapping, API_SECURITY_INFO *pSecInfo);    // this
-NV_STATUS __nvoc_up_thunk_RsClient_rmclientValidateNewResourceHandle(struct RmClient *pClient, NvHandle hResource, NvBool bRestrict);    // this
-NV_STATUS __nvoc_up_thunk_RsClient_rmclientShareResource(struct RmClient *pClient, struct RsResourceRef *pResourceRef, RS_SHARE_POLICY *pSharePolicy, struct CALL_CONTEXT *pCallContext);    // this
 
+// Class-specific details for RmClient
 const struct NVOC_CLASS_DEF __nvoc_class_def_RmClient = 
 {
-    /*classInfo=*/ {
-        /*size=*/               sizeof(RmClient),
-        /*classId=*/            classId(RmClient),
-        /*providerId=*/         &__nvoc_rtti_provider,
+    .classInfo.size =               sizeof(RmClient),
+    .classInfo.classId =            classId(RmClient),
+    .classInfo.visibility =         NVOC_EVENT_VISIBILITY_NONEVENT,
+    .classInfo.providerId =         &__nvoc_rtti_provider,
 #if NV_PRINTF_STRINGS_ALLOWED
-        /*name=*/               "RmClient",
+    .classInfo.name =               "RmClient",
 #endif
-    },
-    /*objCreatefn=*/        (NVOC_DYNAMIC_OBJ_CREATE) &__nvoc_objCreateDynamic_RmClient,
-    /*pCastInfo=*/          &__nvoc_castinfo__RmClient,
-    /*pExportInfo=*/        &__nvoc_export_info__RmClient
+    .objCreatefn =        &__nvoc_objCreateDynamic_RmClient,
+    .pCastInfo =          &__nvoc_castinfo__RmClient,
+    .pExportInfo =        &__nvoc_export_info__RmClient
 };
 
 
-// Metadata with per-class RTTI and vtable with ancestor(s)
+// Metadata with per-class RTTI with ancestor(s)
 static const struct NVOC_METADATA__RmClient __nvoc_metadata__RmClient = {
     .rtti.pClassDef = &__nvoc_class_def_RmClient,    // (rmclient) this
-    .rtti.dtor      = (NVOC_DYNAMIC_DTOR) &__nvoc_dtor_RmClient,
+    .rtti.dtor      = &__nvoc_dtor_RmClient,
     .rtti.offset    = 0,
     .metadata__RsClient.rtti.pClassDef = &__nvoc_class_def_RsClient,    // (client) super
     .metadata__RsClient.rtti.dtor      = &__nvoc_destructFromBase,
@@ -274,29 +297,17 @@ static const struct NVOC_METADATA__RmClient __nvoc_metadata__RmClient = {
     .metadata__RsClient.metadata__Object.rtti.dtor      = &__nvoc_destructFromBase,
     .metadata__RsClient.metadata__Object.rtti.offset    = NV_OFFSETOF(RmClient, __nvoc_base_RsClient.__nvoc_base_Object),
 
-    .vtable.__rmclientValidate__ = &rmclientValidate_IMPL,    // virtual override (client) base (client)
     .metadata__RsClient.vtable.__clientValidate__ = &__nvoc_down_thunk_RmClient_clientValidate,    // virtual
-    .vtable.__rmclientValidateLocks__ = &rmclientValidateLocks_IMPL,    // virtual override (client) base (client)
     .metadata__RsClient.vtable.__clientValidateLocks__ = &__nvoc_down_thunk_RmClient_clientValidateLocks,    // virtual
-    .vtable.__rmclientFreeResource__ = &rmclientFreeResource_IMPL,    // virtual override (client) base (client)
     .metadata__RsClient.vtable.__clientFreeResource__ = &__nvoc_down_thunk_RmClient_clientFreeResource,    // virtual
-    .vtable.__rmclientInterMap__ = &rmclientInterMap_IMPL,    // virtual override (client) base (client)
     .metadata__RsClient.vtable.__clientInterMap__ = &__nvoc_down_thunk_RmClient_clientInterMap,    // virtual
-    .vtable.__rmclientInterUnmap__ = &rmclientInterUnmap_IMPL,    // virtual override (client) base (client)
     .metadata__RsClient.vtable.__clientInterUnmap__ = &__nvoc_down_thunk_RmClient_clientInterUnmap,    // virtual
-    .vtable.__rmclientPostProcessPendingFreeList__ = &rmclientPostProcessPendingFreeList_IMPL,    // virtual override (client) base (client)
     .metadata__RsClient.vtable.__clientPostProcessPendingFreeList__ = &__nvoc_down_thunk_RmClient_clientPostProcessPendingFreeList,    // virtual
-    .vtable.__rmclientGetCachedPrivilege__ = &rmclientGetCachedPrivilege_IMPL,    // virtual override (client) base (client)
     .metadata__RsClient.vtable.__clientGetCachedPrivilege__ = &__nvoc_down_thunk_RmClient_clientGetCachedPrivilege,    // virtual
-    .vtable.__rmclientIsAdmin__ = &rmclientIsAdmin_IMPL,    // virtual override (client) base (client)
     .metadata__RsClient.vtable.__clientIsAdmin__ = &__nvoc_down_thunk_RmClient_clientIsAdmin,    // virtual
-    .vtable.__rmclientDestructResourceRef__ = &__nvoc_up_thunk_RsClient_rmclientDestructResourceRef,    // virtual inherited (client) base (client)
     .metadata__RsClient.vtable.__clientDestructResourceRef__ = &clientDestructResourceRef_IMPL,    // virtual
-    .vtable.__rmclientUnmapMemory__ = &__nvoc_up_thunk_RsClient_rmclientUnmapMemory,    // virtual inherited (client) base (client)
     .metadata__RsClient.vtable.__clientUnmapMemory__ = &clientUnmapMemory_IMPL,    // virtual
-    .vtable.__rmclientValidateNewResourceHandle__ = &__nvoc_up_thunk_RsClient_rmclientValidateNewResourceHandle,    // virtual inherited (client) base (client)
     .metadata__RsClient.vtable.__clientValidateNewResourceHandle__ = &clientValidateNewResourceHandle_IMPL,    // virtual
-    .vtable.__rmclientShareResource__ = &__nvoc_up_thunk_RsClient_rmclientShareResource,    // virtual inherited (client) base (client)
     .metadata__RsClient.vtable.__clientShareResource__ = &clientShareResource_IMPL,    // virtual
 };
 
@@ -315,101 +326,94 @@ const struct NVOC_CASTINFO __nvoc_castinfo__RmClient = {
 
 // rmclientValidate: virtual override (client) base (client)
 NV_STATUS __nvoc_down_thunk_RmClient_clientValidate(struct RsClient *pClient, const API_SECURITY_INFO *pSecInfo) {
-    return rmclientValidate((struct RmClient *)(((unsigned char *) pClient) - NV_OFFSETOF(RmClient, __nvoc_base_RsClient)), pSecInfo);
+    return rmclientValidate_IMPL((struct RmClient *)(((unsigned char *) pClient) - NV_OFFSETOF(RmClient, __nvoc_base_RsClient)), pSecInfo);
 }
 
 // rmclientValidateLocks: virtual override (client) base (client)
 NV_STATUS __nvoc_down_thunk_RmClient_clientValidateLocks(struct RsClient *pClient, struct RsServer *pServer, const struct CLIENT_ENTRY *pClientEntry) {
-    return rmclientValidateLocks((struct RmClient *)(((unsigned char *) pClient) - NV_OFFSETOF(RmClient, __nvoc_base_RsClient)), pServer, pClientEntry);
+    return rmclientValidateLocks_IMPL((struct RmClient *)(((unsigned char *) pClient) - NV_OFFSETOF(RmClient, __nvoc_base_RsClient)), pServer, pClientEntry);
 }
 
 // rmclientFreeResource: virtual override (client) base (client)
 NV_STATUS __nvoc_down_thunk_RmClient_clientFreeResource(struct RsClient *pClient, struct RsServer *pServer, struct RS_RES_FREE_PARAMS_INTERNAL *pParams) {
-    return rmclientFreeResource((struct RmClient *)(((unsigned char *) pClient) - NV_OFFSETOF(RmClient, __nvoc_base_RsClient)), pServer, pParams);
+    return rmclientFreeResource_IMPL((struct RmClient *)(((unsigned char *) pClient) - NV_OFFSETOF(RmClient, __nvoc_base_RsClient)), pServer, pParams);
 }
 
 // rmclientInterMap: virtual override (client) base (client)
 NV_STATUS __nvoc_down_thunk_RmClient_clientInterMap(struct RsClient *pClient, struct RsResourceRef *pMapperRef, struct RsResourceRef *pMappableRef, struct RS_INTER_MAP_PARAMS *pParams) {
-    return rmclientInterMap((struct RmClient *)(((unsigned char *) pClient) - NV_OFFSETOF(RmClient, __nvoc_base_RsClient)), pMapperRef, pMappableRef, pParams);
+    return rmclientInterMap_IMPL((struct RmClient *)(((unsigned char *) pClient) - NV_OFFSETOF(RmClient, __nvoc_base_RsClient)), pMapperRef, pMappableRef, pParams);
 }
 
 // rmclientInterUnmap: virtual override (client) base (client)
 NV_STATUS __nvoc_down_thunk_RmClient_clientInterUnmap(struct RsClient *pClient, struct RsResourceRef *pMapperRef, struct RS_INTER_UNMAP_PARAMS *pParams) {
-    return rmclientInterUnmap((struct RmClient *)(((unsigned char *) pClient) - NV_OFFSETOF(RmClient, __nvoc_base_RsClient)), pMapperRef, pParams);
+    return rmclientInterUnmap_IMPL((struct RmClient *)(((unsigned char *) pClient) - NV_OFFSETOF(RmClient, __nvoc_base_RsClient)), pMapperRef, pParams);
 }
 
 // rmclientPostProcessPendingFreeList: virtual override (client) base (client)
 NV_STATUS __nvoc_down_thunk_RmClient_clientPostProcessPendingFreeList(struct RsClient *pClient, struct RsResourceRef **ppFirstLowPriRef) {
-    return rmclientPostProcessPendingFreeList((struct RmClient *)(((unsigned char *) pClient) - NV_OFFSETOF(RmClient, __nvoc_base_RsClient)), ppFirstLowPriRef);
+    return rmclientPostProcessPendingFreeList_IMPL((struct RmClient *)(((unsigned char *) pClient) - NV_OFFSETOF(RmClient, __nvoc_base_RsClient)), ppFirstLowPriRef);
 }
 
 // rmclientGetCachedPrivilege: virtual override (client) base (client)
 RS_PRIV_LEVEL __nvoc_down_thunk_RmClient_clientGetCachedPrivilege(struct RsClient *pClient) {
-    return rmclientGetCachedPrivilege((struct RmClient *)(((unsigned char *) pClient) - NV_OFFSETOF(RmClient, __nvoc_base_RsClient)));
+    return rmclientGetCachedPrivilege_IMPL((struct RmClient *)(((unsigned char *) pClient) - NV_OFFSETOF(RmClient, __nvoc_base_RsClient)));
 }
 
 // rmclientIsAdmin: virtual override (client) base (client)
 NvBool __nvoc_down_thunk_RmClient_clientIsAdmin(struct RsClient *pClient, RS_PRIV_LEVEL privLevel) {
-    return rmclientIsAdmin((struct RmClient *)(((unsigned char *) pClient) - NV_OFFSETOF(RmClient, __nvoc_base_RsClient)), privLevel);
-}
-
-
-// 4 up-thunk(s) defined to bridge methods in RmClient to superclasses
-
-// rmclientDestructResourceRef: virtual inherited (client) base (client)
-NV_STATUS __nvoc_up_thunk_RsClient_rmclientDestructResourceRef(struct RmClient *pClient, RsServer *pServer, struct RsResourceRef *pResourceRef, struct RS_LOCK_INFO *pLockInfo, API_SECURITY_INFO *pSecInfo) {
-    return clientDestructResourceRef((struct RsClient *)(((unsigned char *) pClient) + NV_OFFSETOF(RmClient, __nvoc_base_RsClient)), pServer, pResourceRef, pLockInfo, pSecInfo);
-}
-
-// rmclientUnmapMemory: virtual inherited (client) base (client)
-NV_STATUS __nvoc_up_thunk_RsClient_rmclientUnmapMemory(struct RmClient *pClient, struct RsResourceRef *pResourceRef, struct RS_LOCK_INFO *pLockInfo, struct RsCpuMapping **ppCpuMapping, API_SECURITY_INFO *pSecInfo) {
-    return clientUnmapMemory((struct RsClient *)(((unsigned char *) pClient) + NV_OFFSETOF(RmClient, __nvoc_base_RsClient)), pResourceRef, pLockInfo, ppCpuMapping, pSecInfo);
-}
-
-// rmclientValidateNewResourceHandle: virtual inherited (client) base (client)
-NV_STATUS __nvoc_up_thunk_RsClient_rmclientValidateNewResourceHandle(struct RmClient *pClient, NvHandle hResource, NvBool bRestrict) {
-    return clientValidateNewResourceHandle((struct RsClient *)(((unsigned char *) pClient) + NV_OFFSETOF(RmClient, __nvoc_base_RsClient)), hResource, bRestrict);
-}
-
-// rmclientShareResource: virtual inherited (client) base (client)
-NV_STATUS __nvoc_up_thunk_RsClient_rmclientShareResource(struct RmClient *pClient, struct RsResourceRef *pResourceRef, RS_SHARE_POLICY *pSharePolicy, struct CALL_CONTEXT *pCallContext) {
-    return clientShareResource((struct RsClient *)(((unsigned char *) pClient) + NV_OFFSETOF(RmClient, __nvoc_base_RsClient)), pResourceRef, pSharePolicy, pCallContext);
+    return rmclientIsAdmin_IMPL((struct RmClient *)(((unsigned char *) pClient) - NV_OFFSETOF(RmClient, __nvoc_base_RsClient)), privLevel);
 }
 
 
 const struct NVOC_EXPORT_INFO __nvoc_export_info__RmClient = 
 {
-    /*numEntries=*/     0,
-    /*pExportEntries=*/  0
+    .numEntries=     0,
+    .pExportEntries= 0
 };
 
-void __nvoc_dtor_RsClient(RsClient*);
-void __nvoc_dtor_RmClient(RmClient *pThis) {
-    __nvoc_rmclientDestruct(pThis);
-    __nvoc_dtor_RsClient(&pThis->__nvoc_base_RsClient);
-    PORT_UNREFERENCED_VARIABLE(pThis);
-}
 
+// Destruct RmClient object.
+void __nvoc_rmclientDestruct(RmClient*);
+void __nvoc_dtor_RsClient(Dynamic*);
+void __nvoc_dtor_RmClient(Dynamic* pThis) {
+
+    RmClient *__nvoc_this = (RmClient *) pThis;
+
+// Call destructor.
+    __nvoc_rmclientDestruct(__nvoc_this);
+
+// Recurse to superclass destructors.
+    __nvoc_dtor_RsClient((Dynamic *) &__nvoc_this->__nvoc_base_RsClient);
+
+    PORT_UNREFERENCED_VARIABLE(__nvoc_this);
+}
 void __nvoc_init_dataField_RmClient(RmClient *pThis) {
     PORT_UNREFERENCED_VARIABLE(pThis);
 }
 
-NV_STATUS __nvoc_ctor_RsClient(RsClient* , struct PORT_MEM_ALLOCATOR *, struct RS_RES_ALLOC_PARAMS_INTERNAL *);
-NV_STATUS __nvoc_ctor_RmClient(RmClient *pThis, struct PORT_MEM_ALLOCATOR * arg_pAllocator, struct RS_RES_ALLOC_PARAMS_INTERNAL * arg_pParams) {
-    NV_STATUS status = NV_OK;
-    status = __nvoc_ctor_RsClient(&pThis->__nvoc_base_RsClient, arg_pAllocator, arg_pParams);
-    if (status != NV_OK) goto __nvoc_ctor_RmClient_fail_RsClient;
-    __nvoc_init_dataField_RmClient(pThis);
 
-    status = __nvoc_rmclientConstruct(pThis, arg_pAllocator, arg_pParams);
+// Construct RmClient object.
+NV_STATUS __nvoc_ctor_RsClient(RsClient *pClient, struct PORT_MEM_ALLOCATOR *pAllocator, struct RS_RES_ALLOC_PARAMS_INTERNAL *pParams);
+NV_STATUS __nvoc_ctor_RmClient(RmClient *pClient, struct PORT_MEM_ALLOCATOR *pAllocator, struct RS_RES_ALLOC_PARAMS_INTERNAL *pParams) {    // inline
+    NV_STATUS status = NV_OK;
+
+    // Recurse to ancestor constructor(s).
+    status = __nvoc_ctor_RsClient(&pClient->__nvoc_base_RsClient, pAllocator, pParams);
+    if (status != NV_OK) goto __nvoc_ctor_RmClient_fail_RsClient;
+
+    // Initialize data fields.
+    __nvoc_init_dataField_RmClient(pClient);
+
+    // Call the constructor for this class.
+    status = __nvoc_rmclientConstruct(pClient, pAllocator, pParams);
     if (status != NV_OK) goto __nvoc_ctor_RmClient_fail__init;
     goto __nvoc_ctor_RmClient_exit; // Success
 
+    // Unwind on error.
 __nvoc_ctor_RmClient_fail__init:
-    __nvoc_dtor_RsClient(&pThis->__nvoc_base_RsClient);
+    __nvoc_dtor_RsClient((Dynamic *)&pClient->__nvoc_base_RsClient);
 __nvoc_ctor_RmClient_fail_RsClient:
 __nvoc_ctor_RmClient_exit:
-
     return status;
 }
 
@@ -419,7 +423,7 @@ static void __nvoc_init_funcTable_RmClient_1(RmClient *pThis) {
 } // End __nvoc_init_funcTable_RmClient_1
 
 
-// Initialize vtable(s) for 12 virtual method(s).
+// Initialize vtable(s): Nothing to do for empty vtables
 void __nvoc_init_funcTable_RmClient(RmClient *pThis) {
     __nvoc_init_funcTable_RmClient_1(pThis);
 }
@@ -444,68 +448,79 @@ void __nvoc_init__RmClient(RmClient *pThis) {
     __nvoc_init_funcTable_RmClient(pThis);
 }
 
-NV_STATUS __nvoc_objCreate_RmClient(RmClient **ppThis, Dynamic *pParent, NvU32 createFlags, struct PORT_MEM_ALLOCATOR * arg_pAllocator, struct RS_RES_ALLOC_PARAMS_INTERNAL * arg_pParams)
+NV_STATUS __nvoc_objCreate_RmClient(RmClient **__nvoc_ppThis, Dynamic *__nvoc_pParent, NvU32 __nvoc_createFlags, struct PORT_MEM_ALLOCATOR *pAllocator, struct RS_RES_ALLOC_PARAMS_INTERNAL *pParams)
 {
-    NV_STATUS status;
-    Object *pParentObj = NULL;
-    RmClient *pThis;
+    NV_STATUS __nvoc_status;
+    Object *__nvoc_pParentObj = NULL;
+    RmClient *__nvoc_pThis;
 
-    // Assign `pThis`, allocating memory unless suppressed by flag.
-    status = __nvoc_handleObjCreateMemAlloc(createFlags, sizeof(RmClient), (void**)&pThis, (void**)ppThis);
-    if (status != NV_OK)
-        return status;
+    // Don't allocate memory if the caller has already done so.
+    if (__nvoc_createFlags & NVOC_OBJ_CREATE_FLAGS_IN_PLACE_CONSTRUCT)
+    {
+        NV_CHECK_OR_RETURN(LEVEL_ERROR, __nvoc_ppThis != NULL && *__nvoc_ppThis != NULL, NV_ERR_INVALID_PARAMETER);
+        __nvoc_pThis = *__nvoc_ppThis;
+    }
+
+    // Allocate memory
+    else
+    {
+        __nvoc_pThis = portMemAllocNonPaged(sizeof(RmClient));
+        NV_CHECK_OR_RETURN(LEVEL_ERROR, __nvoc_pThis != NULL, NV_ERR_NO_MEMORY);
+    }
 
     // Zero is the initial value for everything.
-    portMemSet(pThis, 0, sizeof(RmClient));
+    portMemSet(__nvoc_pThis, 0, sizeof(RmClient));
 
-    pThis->__nvoc_base_RsClient.__nvoc_base_Object.createFlags = createFlags;
+    __nvoc_pThis->__nvoc_base_RsClient.__nvoc_base_Object.createFlags = __nvoc_createFlags;
 
     // Link the child into the parent if there is one unless flagged not to do so.
-    if (pParent != NULL && !(createFlags & NVOC_OBJ_CREATE_FLAGS_PARENT_HALSPEC_ONLY))
+    if (__nvoc_pParent != NULL && !(__nvoc_createFlags & NVOC_OBJ_CREATE_FLAGS_PARENT_HALSPEC_ONLY))
     {
-        pParentObj = dynamicCast(pParent, Object);
-        objAddChild(pParentObj, &pThis->__nvoc_base_RsClient.__nvoc_base_Object);
+        __nvoc_pParentObj = dynamicCast(__nvoc_pParent, Object);
+        objAddChild(__nvoc_pParentObj, &__nvoc_pThis->__nvoc_base_RsClient.__nvoc_base_Object);
     }
     else
     {
-        pThis->__nvoc_base_RsClient.__nvoc_base_Object.pParent = NULL;
+        __nvoc_pThis->__nvoc_base_RsClient.__nvoc_base_Object.pParent = NULL;
     }
 
-    __nvoc_init__RmClient(pThis);
-    status = __nvoc_ctor_RmClient(pThis, arg_pAllocator, arg_pParams);
-    if (status != NV_OK) goto __nvoc_objCreate_RmClient_cleanup;
+    // Initialize vtable, RTTI, etc., then call constructor.
+    __nvoc_init__RmClient(__nvoc_pThis);
+    __nvoc_status = __nvoc_ctor_RmClient(__nvoc_pThis, pAllocator, pParams);
+    if (__nvoc_status != NV_OK) goto __nvoc_objCreate_RmClient_cleanup;
 
     // Assignment has no effect if NVOC_OBJ_CREATE_FLAGS_IN_PLACE_CONSTRUCT is set.
-    *ppThis = pThis;
+    *__nvoc_ppThis = __nvoc_pThis;
 
+    // Success
     return NV_OK;
 
+    // Do not call destructors here since the constructor already called them.
 __nvoc_objCreate_RmClient_cleanup:
 
     // Unlink the child from the parent if it was linked above.
-    if (pParentObj != NULL)
-        objRemoveChild(pParentObj, &pThis->__nvoc_base_RsClient.__nvoc_base_Object);
+    if (__nvoc_pParentObj != NULL)
+        objRemoveChild(__nvoc_pParentObj, &__nvoc_pThis->__nvoc_base_RsClient.__nvoc_base_Object);
 
-    // Do not call destructors here since the constructor already called them.
-    if (createFlags & NVOC_OBJ_CREATE_FLAGS_IN_PLACE_CONSTRUCT)
-        portMemSet(pThis, 0, sizeof(RmClient));
+    // Zero out memory that was allocated by caller.
+    if (__nvoc_createFlags & NVOC_OBJ_CREATE_FLAGS_IN_PLACE_CONSTRUCT)
+        portMemSet(__nvoc_pThis, 0, sizeof(RmClient));
+
+    // Free memory allocated by `__nvoc_handleObjCreateMemAlloc`.
     else
     {
-        portMemFree(pThis);
-        *ppThis = NULL;
+        portMemFree(__nvoc_pThis);
+        *__nvoc_ppThis = NULL;
     }
 
-    // coverity[leaked_storage:FALSE]
-    return status;
+    // Failure
+    return __nvoc_status;
 }
 
-NV_STATUS __nvoc_objCreateDynamic_RmClient(RmClient **ppThis, Dynamic *pParent, NvU32 createFlags, va_list args) {
-    NV_STATUS status;
-    struct PORT_MEM_ALLOCATOR * arg_pAllocator = va_arg(args, struct PORT_MEM_ALLOCATOR *);
-    struct RS_RES_ALLOC_PARAMS_INTERNAL * arg_pParams = va_arg(args, struct RS_RES_ALLOC_PARAMS_INTERNAL *);
+NV_STATUS __nvoc_objCreateDynamic_RmClient(Dynamic **__nvoc_ppThis, Dynamic *__nvoc_pParent, NvU32 __nvoc_createFlags, va_list __nvoc_args) {
+    struct PORT_MEM_ALLOCATOR *pAllocator = va_arg(__nvoc_args, struct PORT_MEM_ALLOCATOR *);
+    struct RS_RES_ALLOC_PARAMS_INTERNAL *pParams = va_arg(__nvoc_args, struct RS_RES_ALLOC_PARAMS_INTERNAL *);
 
-    status = __nvoc_objCreate_RmClient(ppThis, pParent, createFlags, arg_pAllocator, arg_pParams);
-
-    return status;
+    return __nvoc_objCreate_RmClient((RmClient **) __nvoc_ppThis, __nvoc_pParent, __nvoc_createFlags, pAllocator, pParams);
 }
 

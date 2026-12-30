@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1999-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1999-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -26,6 +26,20 @@
 #include "os-interface.h"
 #include "nv-linux.h"
 #include "nv-reg.h"
+#include <linux/iommu.h>
+
+#if IS_ENABLED(CONFIG_DRM)
+#include <drm/drm_device.h>
+#include <drm/drm_drv.h>
+
+#if defined(NV_DRM_DRMP_H_PRESENT)
+#include <drm/drmP.h>
+#endif
+
+#include <drm/drm_gem.h>
+#endif /* IS_ENABLED(CONFIG_DRM) */
+
+#include <linux/mem_encrypt.h>
 
 #define NV_DMA_DEV_PRINTF(debuglevel, dma_dev, format, ... )                \
     nv_printf(debuglevel, "NVRM: %s: " format,                              \
@@ -41,6 +55,14 @@ NV_STATUS   nv_map_dma_map_scatterlist    (nv_dma_map_t *dma_map);
 void        nv_unmap_dma_map_scatterlist  (nv_dma_map_t *dma_map);
 static void nv_dma_unmap_contig           (nv_dma_map_t *dma_map);
 static void nv_dma_unmap_scatterlist      (nv_dma_map_t *dma_map);
+
+static enum dma_data_direction nv_dma_get_direction
+(
+    nv_dma_map_t *dma_map
+)
+{
+    return dma_map->bReadOnlyDeviceMap ? DMA_TO_DEVICE : DMA_BIDIRECTIONAL;
+}
 
 static inline NvBool nv_dma_is_addressable(
     nv_dma_device_t *dma_dev,
@@ -61,16 +83,14 @@ static NV_STATUS nv_dma_map_contig(
     NvU64 *va
 )
 {
-#if defined(NV_DMA_MAP_PAGE_ATTRS_PRESENT) && defined(NV_DMA_ATTR_SKIP_CPU_SYNC_PRESENT)
+    enum dma_data_direction direction = nv_dma_get_direction(dma_map);
+
     *va = dma_map_page_attrs(dma_map->dev, dma_map->pages[0], 0,
                              dma_map->page_count * PAGE_SIZE,
-                             DMA_BIDIRECTIONAL,
-                             (dma_map->cache_type == NV_MEMORY_UNCACHED) ?
-                              DMA_ATTR_SKIP_CPU_SYNC : 0);
-#else
-    *va = dma_map_page(dma_map->dev, dma_map->pages[0], 0,
-            dma_map->page_count * PAGE_SIZE, DMA_BIDIRECTIONAL);
-#endif
+                             direction,
+                             dma_map->dma_attrs |
+                             ((dma_map->cache_type == NV_MEMORY_UNCACHED) ?
+                               DMA_ATTR_SKIP_CPU_SYNC : 0));
     if (dma_mapping_error(dma_map->dev, *va))
     {
         return NV_ERR_OPERATING_SYSTEM;
@@ -95,16 +115,14 @@ static NV_STATUS nv_dma_map_contig(
 
 static void nv_dma_unmap_contig(nv_dma_map_t *dma_map)
 {
-#if defined(NV_DMA_MAP_PAGE_ATTRS_PRESENT) && defined(NV_DMA_ATTR_SKIP_CPU_SYNC_PRESENT)
+    enum dma_data_direction direction = nv_dma_get_direction(dma_map);
+
     dma_unmap_page_attrs(dma_map->dev, dma_map->mapping.contig.dma_addr,
                          dma_map->page_count * PAGE_SIZE,
-                         DMA_BIDIRECTIONAL,
-                         (dma_map->cache_type == NV_MEMORY_UNCACHED) ?
-                          DMA_ATTR_SKIP_CPU_SYNC : 0);
-#else
-    dma_unmap_page(dma_map->dev, dma_map->mapping.contig.dma_addr,
-            dma_map->page_count * PAGE_SIZE, DMA_BIDIRECTIONAL);
-#endif
+                         direction,
+                         dma_map->dma_attrs |
+                         ((dma_map->cache_type == NV_MEMORY_UNCACHED) ?
+                           DMA_ATTR_SKIP_CPU_SYNC : 0));
 }
 
 static void nv_fill_scatterlist
@@ -143,6 +161,10 @@ NV_STATUS nv_create_dma_map_scatterlist(nv_dma_map_t *dma_map)
     NV_STATUS status;
     nv_dma_submap_t *submap;
     NvU32 i;
+
+#if defined(NV_SG_ALLOC_TABLE_FROM_PAGES_SEGMENT_PRESENT)
+    dma_map->mapping.discontig.submap_count = 1;
+#else
     NvU64 allocated_size = 0;
     NvU64 num_submaps = dma_map->page_count + NV_DMA_SUBMAP_MAX_PAGES - 1;
     NvU64 total_size = dma_map->page_count << PAGE_SHIFT;
@@ -162,6 +184,7 @@ NV_STATUS nv_create_dma_map_scatterlist(nv_dma_map_t *dma_map)
     }
 
     dma_map->mapping.discontig.submap_count = NvU64_LO32(num_submaps);
+#endif
 
     status = os_alloc_mem((void **)&dma_map->mapping.discontig.submaps,
         sizeof(nv_dma_submap_t) * dma_map->mapping.discontig.submap_count);
@@ -185,10 +208,14 @@ NV_STATUS nv_create_dma_map_scatterlist(nv_dma_map_t *dma_map)
 
     NV_FOR_EACH_DMA_SUBMAP(dma_map, submap, i)
     {
+#if defined(NV_SG_ALLOC_TABLE_FROM_PAGES_SEGMENT_PRESENT)
+        submap->page_count = (NvU32)dma_map->page_count;
+#else
         NvU64 submap_size = NV_MIN(NV_DMA_SUBMAP_MAX_PAGES << PAGE_SHIFT,
                                    total_size - allocated_size);
 
         submap->page_count = (NvU32)(submap_size >> PAGE_SHIFT);
+#endif
 
         status = NV_ALLOC_DMA_SUBMAP_SCATTERLIST(dma_map, submap, i);
         if (status != NV_OK)
@@ -205,10 +232,14 @@ NV_STATUS nv_create_dma_map_scatterlist(nv_dma_map_t *dma_map)
         }
 #endif
 
+#if !(defined(NV_SG_ALLOC_TABLE_FROM_PAGES_SEGMENT_PRESENT))
         allocated_size += submap_size;
+#endif
     }
 
+#if !(defined(NV_SG_ALLOC_TABLE_FROM_PAGES_SEGMENT_PRESENT))
     WARN_ON(allocated_size != total_size);
+#endif
 
     if (status != NV_OK)
     {
@@ -223,16 +254,18 @@ NV_STATUS nv_map_dma_map_scatterlist(nv_dma_map_t *dma_map)
     NV_STATUS status = NV_OK;
     nv_dma_submap_t *submap;
     NvU64 i;
+    enum dma_data_direction direction = nv_dma_get_direction(dma_map);
 
     NV_FOR_EACH_DMA_SUBMAP(dma_map, submap, i)
     {
         /* Imported SGTs will have already been mapped by the exporter. */
         submap->sg_map_count = submap->imported ?
             submap->sgt.orig_nents :
-            dma_map_sg(dma_map->dev,
-                       submap->sgt.sgl,
-                       submap->sgt.orig_nents,
-                       DMA_BIDIRECTIONAL);
+            dma_map_sg_attrs(dma_map->dev,
+                             submap->sgt.sgl,
+                             submap->sgt.orig_nents,
+                             direction,
+                             dma_map->dma_attrs);
         if (submap->sg_map_count == 0)
         {
             status = NV_ERR_OPERATING_SYSTEM;
@@ -252,6 +285,7 @@ void nv_unmap_dma_map_scatterlist(nv_dma_map_t *dma_map)
 {
     nv_dma_submap_t *submap;
     NvU64 i;
+    enum dma_data_direction direction = nv_dma_get_direction(dma_map);
 
     NV_FOR_EACH_DMA_SUBMAP(dma_map, submap, i)
     {
@@ -266,9 +300,9 @@ void nv_unmap_dma_map_scatterlist(nv_dma_map_t *dma_map)
             continue;
         }
 
-        dma_unmap_sg(dma_map->dev, submap->sgt.sgl,
-                submap->sgt.orig_nents,
-                DMA_BIDIRECTIONAL);
+        dma_unmap_sg_attrs(dma_map->dev, submap->sgt.sgl,
+                           submap->sgt.orig_nents,
+                           direction, dma_map->dma_attrs);
     }
 }
 
@@ -290,7 +324,7 @@ void nv_destroy_dma_map_scatterlist(nv_dma_map_t *dma_map)
     os_free_mem(dma_map->mapping.discontig.submaps);
 }
 
-static void nv_load_dma_map_scatterlist(
+static NV_STATUS nv_load_dma_map_scatterlist(
     nv_dma_map_t *dma_map,
     NvU64 *va_array
 )
@@ -317,6 +351,8 @@ static void nv_load_dma_map_scatterlist(
             }
         }
     }
+
+    return NV_OK;
 }
 
 static NV_STATUS nv_dma_map_scatterlist(
@@ -345,7 +381,12 @@ static NV_STATUS nv_dma_map_scatterlist(
         return status;
     }
 
-    nv_load_dma_map_scatterlist(dma_map, va_array);
+    status = nv_load_dma_map_scatterlist(dma_map, va_array);
+    if (status != NV_OK)
+    {
+        nv_dma_unmap_scatterlist(dma_map);
+        return status;
+    }
 
     for (i = 0; i < dma_map->page_count; i++)
     {
@@ -375,6 +416,7 @@ NV_STATUS NV_API_CALL nv_dma_map_sgt(
     NvU64            page_count,
     NvU64           *va_array,
     NvU32            cache_type,
+    NvBool           bReadOnlyDeviceMap,
     void           **priv
 )
 {
@@ -386,7 +428,7 @@ NV_STATUS NV_API_CALL nv_dma_map_sgt(
         return NV_ERR_NOT_SUPPORTED;
     }
 
-    if (page_count > NV_NUM_PHYSPAGES)
+    if (page_count > get_num_physpages())
     {
         NV_DMA_DEV_PRINTF(NV_DBG_ERRORS, dma_dev,
                 "DMA mapping request too large!\n");
@@ -407,6 +449,8 @@ NV_STATUS NV_API_CALL nv_dma_map_sgt(
     dma_map->page_count = page_count;
     dma_map->contiguous = NV_FALSE;
     dma_map->cache_type = cache_type;
+    dma_map->bReadOnlyDeviceMap = bReadOnlyDeviceMap;
+    dma_map->dma_attrs = 0;
 
     dma_map->mapping.discontig.submap_count = 0;
     status = nv_dma_map_scatterlist(dma_dev, dma_map, va_array);
@@ -452,6 +496,8 @@ static NV_STATUS NV_API_CALL nv_dma_map_pages(
     NvU64           *va_array,
     NvBool           contig,
     NvU32            cache_type,
+    NvBool           bReadOnlyDeviceMap,
+    unsigned long    dma_attrs,
     void           **priv
 )
 {
@@ -467,7 +513,7 @@ static NV_STATUS NV_API_CALL nv_dma_map_pages(
         return NV_ERR_NOT_SUPPORTED;
     }
 
-    if (page_count > NV_NUM_PHYSPAGES)
+    if (page_count > get_num_physpages())
     {
         NV_DMA_DEV_PRINTF(NV_DBG_ERRORS, dma_dev,
                 "DMA mapping request too large!\n");
@@ -488,6 +534,8 @@ static NV_STATUS NV_API_CALL nv_dma_map_pages(
     dma_map->page_count = page_count;
     dma_map->contiguous = contig;
     dma_map->cache_type = cache_type;
+    dma_map->bReadOnlyDeviceMap = bReadOnlyDeviceMap;
+    dma_map->dma_attrs = dma_attrs;
 
     if (dma_map->page_count > 1 && !dma_map->contiguous)
     {
@@ -537,7 +585,7 @@ static NV_STATUS NV_API_CALL nv_dma_unmap_pages(
 
     dma_map = *priv;
 
-    if (page_count > NV_NUM_PHYSPAGES)
+    if (page_count > get_num_physpages())
     {
         NV_DMA_DEV_PRINTF(NV_DBG_ERRORS, dma_dev,
                 "DMA unmapping request too large!\n");
@@ -578,22 +626,64 @@ NV_STATUS NV_API_CALL nv_dma_map_alloc
     NvU64            page_count,
     NvU64           *va_array,
     NvBool           contig,
+    NvBool           bReadOnlyDeviceMap,
     void           **priv
 )
 {
     NV_STATUS status;
     NvU64 i;
     nv_alloc_t *at = *priv;
+    struct device *dev = (dma_dev != NULL) ? dma_dev->dev : NULL;
+    nv_linux_state_t *nvl = NULL;
     struct page **pages = NULL;
     NvU32 cache_type = NV_MEMORY_CACHED;
     NvU64 pages_size = sizeof(struct page *) * (contig ? 1 : page_count);
+    unsigned long dma_attrs = 0;
+
+    if ((dev != NULL) && dev_is_pci(dev))
+    {
+        nvl = pci_get_drvdata(to_pci_dev(dev));
+    }
+
+    if ((at != NULL) && (nvl != NULL) &&
+        nv_tdisp_is_tdi_not_in_run_state(nvl))
+    {
+        if (at->flags.unencrypted)
+        {
+#if defined(NV_DMA_ADDR_UNENCRYPTED_PRESENT)
+            for (i = 0; i < (contig ? 1 : page_count); i++)
+            {
+                va_array[i] = dma_addr_unencrypted(at->page_table[i].phys_addr);
+            }
+#else
+            return NV_ERR_NOT_SUPPORTED;
+#endif
+            *priv = NULL;
+            return NV_OK;
+        }
+    }
+
+    /*
+     * DMA_ATTR_REQUIRE_COHERENT is restricted to protected pinned-user
+     * mappings that require continuous CPU/device coherence.
+     */
+    if ((at != NULL) && (nvl != NULL) &&
+        os_tdisp_enabled &&
+        at->flags.user && !at->flags.unencrypted)
+    {
+#if defined(NV_DMA_ATTR_REQUIRE_COHERENT_PRESENT)
+        dma_attrs |= DMA_ATTR_REQUIRE_COHERENT;
+#else
+        return NV_ERR_NOT_SUPPORTED;
+#endif
+    }
 
     /* If we have an imported SGT, just use that directly. */
     if (at && at->import_sgt)
     {
         *priv = at->import_sgt;
         status = nv_dma_map_sgt(dma_dev, page_count, va_array, at->cache_type,
-                                priv);
+                                bReadOnlyDeviceMap, priv);
         if (status != NV_OK)
         {
             *priv = at;
@@ -652,7 +742,7 @@ NV_STATUS NV_API_CALL nv_dma_map_alloc
 
     *priv = pages;
     status = nv_dma_map_pages(dma_dev, page_count, va_array, contig, cache_type,
-                              priv);
+                              bReadOnlyDeviceMap, dma_attrs, priv);
     if (status != NV_OK)
     {
         *priv = at;
@@ -708,33 +798,52 @@ static NvBool nv_dma_use_map_resource
     nv_dma_device_t *dma_dev
 )
 {
-#if defined(NV_DMA_MAP_RESOURCE_PRESENT)
-    const struct dma_map_ops *ops = get_dma_ops(dma_dev->dev);
-#endif
+    struct device *dev = dma_dev->dev;
+    nv_linux_state_t *nvl = NULL;
+    const struct dma_map_ops *ops = get_dma_ops(dev);
+
+    if ((dev != NULL) && dev_is_pci(dev))
+    {
+        nvl = pci_get_drvdata(to_pci_dev(dev));
+    }
+
+    if ((nvl != NULL) && nv_tdisp_is_tdi_not_in_run_state(nvl))
+    {
+        return NV_FALSE;
+    }
 
     if (nv_dma_remap_peer_mmio == NV_DMA_REMAP_PEER_MMIO_DISABLE)
     {
         return NV_FALSE;
     }
 
-#if defined(NV_DMA_MAP_RESOURCE_PRESENT)
     if (ops == NULL)
     {
-        /* On pre-5.0 kernels, if dma_map_resource() is present, then we
-         * assume that ops != NULL.  With direct_dma handling swiotlb on 5.0+
-         * kernels, ops == NULL.
-         */
-#if defined(NV_DMA_IS_DIRECT_PRESENT)
+        //
+        // ops can be NULL on 5.0+ kernels, meaning we can utilize direct dma.
+        // On pre-5.0 kernels, ops is assumed to never be NULL.
+        //
         return NV_TRUE;
-#else
-        return NV_FALSE;
-#endif
     }
 
-    return (ops->map_resource != NULL);
+#if defined(NV_DMA_MAP_OPS_HAS_MAP_PHYS)
+    return (ops->map_phys != NULL);
 #else
-    return NV_FALSE;
+    return (ops->map_resource != NULL);
 #endif
+}
+
+NvBool NV_API_CALL nv_dma_is_map_resource_usable
+(
+    nv_dma_device_t *dma_dev
+)
+{
+    if ((dma_dev == NULL) || (dma_dev->dev == NULL))
+    {
+        return NV_FALSE;
+    }
+
+    return nv_dma_use_map_resource(dma_dev);
 }
 
 /* DMA-map a peer PCI device's BAR for peer access. */
@@ -817,7 +926,6 @@ NV_STATUS NV_API_CALL nv_dma_map_mmio
     NvU64           *va
 )
 {
-#if defined(NV_DMA_MAP_RESOURCE_PRESENT)
     BUG_ON(!va);
 
     if (nv_dma_use_map_resource(dma_dev))
@@ -844,9 +952,6 @@ NV_STATUS NV_API_CALL nv_dma_map_mmio
     }
 
     return NV_OK;
-#else
-    return NV_ERR_NOT_SUPPORTED;
-#endif
 }
 
 void NV_API_CALL nv_dma_unmap_mmio
@@ -856,13 +961,11 @@ void NV_API_CALL nv_dma_unmap_mmio
     NvU64            va
 )
 {
-#if defined(NV_DMA_MAP_RESOURCE_PRESENT)
     if (nv_dma_use_map_resource(dma_dev))
     {
         dma_unmap_resource(dma_dev->dev, va, page_count * PAGE_SIZE,
                            DMA_BIDIRECTIONAL, 0);
     }
-#endif
 }
 
 /*
@@ -905,39 +1008,54 @@ void NV_API_CALL nv_dma_cache_invalidate
 #endif
 }
 
-#if defined(NV_LINUX_DMA_BUF_H_PRESENT) && \
-    defined(NV_DRM_AVAILABLE) && defined(NV_DRM_DRM_GEM_H_PRESENT)
+//
+// Note: For mapping GPU memory on third-party devices using dma-buf/nv-p2p in CDMM,
+// there isn't a kernel API that can be used for page-less coherent memory
+// on pre-6.18 kernels. Kernel 6.18 introduces dma_map_phys which doesn't require
+// struct page and uses physical addresses directly.
+// So this is only a WAR on CDMM for kernels older than 6.18. UVM creates
+// ZONE_DEVICE coherent pages for GPU memory in CDMM. RM uses these for DMA mapping.
+//
+// nv_dma_get_dev_pagemap adds a reference on the ZONE_DEVICE pagemap so the pages
+// don't go away when the DMA mapping is in progress.
+//
+void* NV_API_CALL nv_dma_get_dev_pagemap
+(
+    NvU64 phys_addr
+)
+{
+#if defined(NV_MEMORY_DEVICE_COHERENT_PRESENT)
+    return NV_GET_DEV_PAGEMAP(PHYS_PFN(phys_addr));
+#else
+    return NULL;
+#endif
+}
 
-/*
- * drm_gem_object_{get/put}() added by commit
- * e6b62714e87c8811d5564b6a0738dcde63a51774 (2017-02-28) and
- * drm_gem_object_{reference/unreference}() removed by commit
- * 3e70fd160cf0b1945225eaa08dd2cb8544f21cb8 (2018-11-15).
- */
+//
+// nv_dma_put_dev_pagemap removes the reference on the ZONE_DEVICE pagemap.
+//
+void NV_API_CALL nv_dma_put_dev_pagemap
+(
+    void *pgmap
+)
+{
+#if defined(NV_MEMORY_DEVICE_COHERENT_PRESENT)
+    if (pgmap != NULL)
+    {
+        put_dev_pagemap((struct dev_pagemap*) pgmap);
+    }
+#endif
+}
+
+#if IS_ENABLED(CONFIG_DRM)
 
 static inline void
-nv_dma_gem_object_unreference_unlocked(struct drm_gem_object *gem)
+nv_dma_gem_object_put_unlocked(struct drm_gem_object *gem)
 {
-#if defined(NV_DRM_GEM_OBJECT_GET_PRESENT)
-
 #if defined(NV_DRM_GEM_OBJECT_PUT_UNLOCK_PRESENT)
     drm_gem_object_put_unlocked(gem);
 #else
     drm_gem_object_put(gem);
-#endif
-
-#else
-    drm_gem_object_unreference_unlocked(gem);
-#endif
-}
-
-static inline void
-nv_dma_gem_object_reference(struct drm_gem_object *gem)
-{
-#if defined(NV_DRM_GEM_OBJECT_GET_PRESENT)
-    drm_gem_object_get(gem);
-#else
-    drm_gem_object_reference(gem);
 #endif
 }
 
@@ -967,7 +1085,7 @@ NV_STATUS NV_API_CALL nv_dma_import_sgt
 
     // Do nothing with SGT, it is already mapped and pinned by the exporter
 
-    nv_dma_gem_object_reference(gem);
+    drm_gem_object_get(gem);
 
     return NV_OK;
 }
@@ -986,7 +1104,7 @@ void NV_API_CALL nv_dma_release_sgt
     // Do nothing with SGT, it will be unmapped and unpinned by the exporter
     WARN_ON(sgt == NULL);
 
-    nv_dma_gem_object_unreference_unlocked(gem);
+    nv_dma_gem_object_put_unlocked(gem);
 
     module_put(gem->dev->driver->fops->owner);
 }
@@ -1010,4 +1128,229 @@ void NV_API_CALL nv_dma_release_sgt
 )
 {
 }
-#endif /* NV_LINUX_DMA_BUF_H_PRESENT && NV_DRM_AVAILABLE && NV_DRM_DRM_GEM_H_PRESENT */
+#endif /* IS_ENABLED(CONFIG_DRM) */
+
+static NvBool nv_is_dma_domain
+(
+    nv_state_t *nv
+)
+{
+    nv_linux_state_t *nvl = NV_GET_NVL_FROM_NV_STATE(nv);
+    struct iommu_domain *domain = iommu_get_domain_for_dev(nvl->dev);
+
+    if (domain == NULL)
+    {
+        return NV_FALSE;
+    }
+
+#if defined(NV_IOMMU_IS_DMA_DOMAIN_PRESENT)
+    return iommu_is_dma_domain(domain);
+#else
+    return (domain->type & __IOMMU_DOMAIN_DMA_API) != 0;
+#endif
+}
+
+static NV_STATUS _nv_dma_get_sysmem_range
+(
+    nv_state_t *nv,
+    NvU64      *phys_base,
+    NvU64      *size
+)
+{
+    NvS32 node_id = nv->cpu_numa_node_id;
+    NvU64 start_pfn = NV_U64_MAX;
+    NvU64 end_pfn = 0ULL;
+    struct zone *zone;
+    struct pglist_data *pgdat;
+    NvU32 zone_id;
+
+    if (node_id < 0 || !node_online(node_id))
+    {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+
+    //
+    // UVM uses ZONE_DEVICE for coherent device pages which adds into the
+    // available sysmem and the inflated size is included in sysmem accounting
+    // if node_start_pfn/node_end_pfn are used directly.
+    // Instead, compute the sysmem range from managed, non-ZONE_DEVICE zones
+    // so device PFNs don't inflate the result.
+    //
+    pgdat = NODE_DATA(node_id);
+    for (zone_id = 0; zone_id < MAX_NR_ZONES; zone_id++)
+    {
+#ifdef CONFIG_ZONE_DEVICE
+        if (zone_id == ZONE_DEVICE)
+            continue;
+#endif
+        zone = &(pgdat->node_zones[zone_id]);
+        if (!managed_zone(zone))
+            continue;
+
+        start_pfn = min(start_pfn, (NvU64)zone->zone_start_pfn);
+        end_pfn   = max(end_pfn,   (NvU64)zone_end_pfn(zone));
+    }
+
+    if (start_pfn >= end_pfn)
+    {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+
+    *phys_base = start_pfn << PAGE_SHIFT;
+    *size      = (end_pfn - start_pfn) << PAGE_SHIFT;
+
+    return NV_OK;
+}
+
+static NV_STATUS nv_dma_map_sysmem_dynamic
+(
+    nv_state_t *nv,
+    NvU64       phys_size,
+    NvU64      *dma_addr,
+    NvU64      *dma_size
+)
+{
+#if NV_IS_EXPORT_SYMBOL_GPL_dma_iova_try_alloc
+    nv_linux_state_t *nvl = NV_GET_NVL_FROM_NV_STATE(nv);
+    struct dma_iova_state state;
+
+    if (!dma_iova_try_alloc(nvl->dev, &state, 0, phys_size))
+    {
+        NV_DEV_PRINTF(NV_DBG_ERRORS, nv,
+                      "Failed to allocate IOVA region for sysmem size 0x%llx\n",
+                      phys_size);
+
+        return NV_ERR_OPERATING_SYSTEM;
+    }
+
+    *dma_addr     = (NvU64)state.addr;
+    *dma_size     = (NvU64)dma_iova_size(&state);
+
+    NV_DEV_PRINTF(NV_DBG_INFO, nv,
+                  "Sysmem mapped in DMA domain, IOVA base: 0x%llx size: 0x%llx\n",
+                  *dma_addr, *dma_size);
+
+    return NV_OK;
+#else
+    return NV_ERR_NOT_SUPPORTED;
+#endif // NV_IS_EXPORT_SYMBOL_GPL_dma_iova_try_alloc
+}
+
+static NV_STATUS nv_dma_map_sysmem_identity
+(
+    nv_state_t *nv,
+    NvU64       phys_base,
+    NvU64       phys_size,
+    NvU64      *dma_addr,
+    NvU64      *dma_size
+)
+{
+    nv_linux_state_t *nvl = NV_GET_NVL_FROM_NV_STATE(nv);
+    dma_addr_t addr;
+
+    addr = dma_map_single(nvl->dev, phys_to_virt(phys_base),
+                          phys_size, DMA_BIDIRECTIONAL);
+    if (dma_mapping_error(nvl->dev, addr))
+    {
+        NV_DEV_PRINTF(NV_DBG_ERRORS, nv,
+                      "Local CPU NUMA sysmem mapping failed for phys: 0x%llx size: 0x%llx\n",
+                      phys_base, phys_size);
+
+        return NV_ERR_OPERATING_SYSTEM;
+    }
+
+    *dma_addr     = (NvU64)addr;
+    *dma_size     = phys_size;
+
+    NV_DEV_PRINTF(NV_DBG_INFO, nv,
+                  "Local CPU NUMA sysmem mapped in identity/off mode, addr: 0x%llx size: 0x%llx\n",
+                  *dma_addr, *dma_size);
+
+    return NV_OK;
+}
+
+NV_STATUS NV_API_CALL nv_dma_init_sysmem_window_for_fabric_access
+(
+    nv_state_t *nv,
+    NvU64       alignment,
+    NvU64      *dma_addr,
+    NvU64      *dma_size,
+    NvBool     *dma_identity
+)
+{
+    NvU64 sysmem_base, sysmem_size;
+    NV_STATUS status;
+
+    if ((dma_addr == NULL) ||
+        (dma_size == NULL) ||
+        (dma_identity == NULL) ||
+        (alignment == 0))
+    {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+
+    status = _nv_dma_get_sysmem_range(nv, &sysmem_base, &sysmem_size);
+    if (status != NV_OK)
+    {
+        return status;
+    }
+    else if (sysmem_size == 0)
+    {
+        return NV_ERR_INVALID_STATE;
+    }
+
+    NV_DEV_PRINTF(NV_DBG_INFO, nv,
+                  "Local CPU NUMA sysmem phys base: 0x%llx size: 0x%llx\n",
+                  sysmem_base, sysmem_size);
+
+    if (nv_is_dma_domain(nv))
+    {
+        status = nv_dma_map_sysmem_dynamic(nv, NV_ALIGN_UP64(sysmem_size, alignment),
+                                           dma_addr, dma_size);
+        *dma_identity = NV_FALSE;
+    }
+    else
+    {
+        status = nv_dma_map_sysmem_identity(nv, sysmem_base, sysmem_size,
+                                            dma_addr, dma_size);
+        *dma_identity = NV_TRUE;
+    }
+
+    return status;
+}
+
+void NV_API_CALL nv_dma_destroy_sysmem_window_for_fabric_access
+(
+    nv_state_t *nv,
+    NvU64       dma_addr,
+    NvU64       dma_size
+)
+{
+    nv_linux_state_t *nvl = NV_GET_NVL_FROM_NV_STATE(nv);
+    struct device *dev = nvl->dev;
+
+    if (!nv_is_dma_domain(nv))
+    {
+        NV_DEV_PRINTF(NV_DBG_INFO, nv,
+                      "Unmapping local CPU NUMA sysmem DMA addr: 0x%llx size: 0x%llx\n",
+                      dma_addr, dma_size);
+
+        dma_unmap_single(dev, (dma_addr_t)dma_addr,
+                         (size_t)dma_size, DMA_BIDIRECTIONAL);
+    }
+    else
+    {
+#if NV_IS_EXPORT_SYMBOL_GPL_dma_iova_try_alloc
+        struct dma_iova_state state;
+
+        state.addr   = (dma_addr_t)dma_addr;
+        state.__size = (u64)dma_size;
+
+        NV_DEV_PRINTF(NV_DBG_INFO, nv,
+                      "Freeing local NUMA sysmem IOVA range addr: 0x%llx size: 0x%llx\n",
+                      dma_addr, dma_size);
+
+        dma_iova_free(dev, &state);
+#endif
+    }
+}
