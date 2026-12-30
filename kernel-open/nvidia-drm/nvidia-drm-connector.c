@@ -1207,6 +1207,9 @@ __nv_drm_connector_atomic_check(struct drm_connector *connector,
     }
     req_config->modeSetConfig.colorBpc = nvkms_bpc;
 
+    req_config->modeSetConfig.isDisplayPort =
+        (nv_connector->type == NVKMS_CONNECTOR_TYPE_DP);
+
     /*
      * Handle Broadcast RGB changes. The output color range is only applied by
      * a modeset, like on the drivers using the DRM HDMI state helpers.

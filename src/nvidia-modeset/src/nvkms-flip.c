@@ -402,6 +402,11 @@ static void FlipEvoOneApiHead(NVDispEvoRec *pDispEvo,
         &pInfo->hdr_static_metadata_info;
     NvBool flipSynchronized = pDevEvo->supportsFlipSynchronizedInfoframes;
     NvBool updateInfoFrames = FALSE;
+    const NvBool dpColorimetryChanged =
+        pProposedApiHead->dirty.hdr &&
+        nvConnectorUsesDPLib(pDpyEvo->pConnectorEvo) &&
+        (pProposedApiHead->hdr.dpyColor.colorimetry !=
+         pApiHeadState->attributes.color.colorimetry);
 
     nvAssert(nvApiHeadIsActive(pDispEvo, apiHead));
 
@@ -427,6 +432,15 @@ static void FlipEvoOneApiHead(NVDispEvoRec *pDispEvo,
                 head,
                 &pProposedApiHead->hdr.dpyColor,
                 pUpdateState);
+        }
+
+        /* The sink only reads the VSC SDP colorimetry if the MSA says so */
+        if (dpColorimetryChanged) {
+            nvEvoSetDpVscSdp(pDispEvo, head, &pApiHeadState->infoFrame,
+                             &pProposedApiHead->hdr.dpyColor, pUpdateState);
+            nvEvoHeadSetControlOR(pDispEvo, head,
+                                  &pProposedApiHead->hdr.dpyColor,
+                                  pUpdateState);
         }
     }
 

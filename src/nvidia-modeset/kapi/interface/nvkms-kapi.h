@@ -483,6 +483,8 @@ struct NvKmsKapiHeadModeSetConfig {
      * preference" -- NVKMS chooses based on its own heuristics.
      */
     NvU32 colorBpc;
+
+    NvBool isDisplayPort;
 };
 
 struct NvKmsKapiHeadRequestedConfig {

@@ -4435,9 +4435,17 @@ static NvBool HeadRequiresModeset(
         headRequestedConfig->flags.colorBpcChanged;
 
     if (!device->caps.supportsFlipSynchronizedInfoframes) {
+        /*
+         * A modeset retrains the DP link, which blanks the display. Flip
+         * instead, even though the SDPs may land a frame off.
+         */
+        if (!headModeSetConfig->isDisplayPort) {
+            bRequiredModeset |=
+                headRequestedConfig->flags.hdrInfoFrameChanged ||
+                headRequestedConfig->flags.colorimetryChanged;
+        }
+
         bRequiredModeset |=
-            headRequestedConfig->flags.hdrInfoFrameChanged ||
-            headRequestedConfig->flags.colorimetryChanged  ||
             headRequestedConfig->flags.hdmiVsifMetadataChanged ||
             headRequestedConfig->flags.allmModeChanged ||
             ((headModeSetConfig->allmMode ==
