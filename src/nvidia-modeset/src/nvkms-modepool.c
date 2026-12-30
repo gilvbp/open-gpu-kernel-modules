@@ -1303,6 +1303,22 @@ static NvBool ValidateModeTimings(
                 pModeTimings->vTotal);
             return FALSE;
         }
+
+        /*
+         * The hardware takes the sync width minus one, so a width of 0 would
+         * wrap around. Leave EDID modes alone: they have always been allowed.
+         */
+        if ((flags->source != NvKmsModeSourceEdid) &&
+            ((pModeTimings->hSyncStart == pModeTimings->hSyncEnd) ||
+             (pModeTimings->vSyncStart == pModeTimings->vSyncEnd))) {
+            LogModeValidationEnd(pDispEvo, pInfoString,
+                "This mode has no horizontal or vertical sync pulse (%d-%d, %d-%d)",
+                pModeTimings->hSyncStart,
+                pModeTimings->hSyncEnd,
+                pModeTimings->vSyncStart,
+                pModeTimings->vSyncEnd);
+            return FALSE;
+        }
     }
 
     /* check against the EDID's max pclk */
