@@ -2789,12 +2789,13 @@ static void InitNvKmsModeValidationParams(
     /*
      * Accept custom modes from KAPI clients, even if the display only
      * supports the modes in its EDID or they are outside of the EDID's
-     * horizontal sync range. Don't set this when enumerating modes: it would
-     * add NVKMS's built-in VESA modes to the list.
+     * horizontal sync and vertical refresh ranges. Don't set this when
+     * enumerating modes: it would add NVKMS's built-in VESA modes to the list.
      */
     if (allowNonEdidModes) {
         params->overrides |= NVKMS_MODE_VALIDATION_ALLOW_NON_EDID_MODES |
-                             NVKMS_MODE_VALIDATION_NO_HORIZ_SYNC_CHECK;
+                             NVKMS_MODE_VALIDATION_NO_HORIZ_SYNC_CHECK |
+                             NVKMS_MODE_VALIDATION_NO_VERT_REFRESH_CHECK;
     }
 }
 
