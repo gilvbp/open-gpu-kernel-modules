@@ -2767,7 +2767,8 @@ static void NvKmsModeToKapi
 
 static void InitNvKmsModeValidationParams(
     const struct NvKmsKapiDevice *device,
-    struct NvKmsModeValidationParams *params)
+    struct NvKmsModeValidationParams *params,
+    NvBool allowNonEdidModes)
 {
     /*
      * Mode timings structures of KAPI clients may not have field like
@@ -2784,6 +2785,17 @@ static void InitNvKmsModeValidationParams(
      * if possible.
      */
     params->overrides = NVKMS_MODE_VALIDATION_NO_RRX1K_CHECK;
+
+    /*
+     * Accept custom modes from KAPI clients, even if the display only
+     * supports the modes in its EDID or they are outside of the EDID's
+     * horizontal sync range. Don't set this when enumerating modes: it would
+     * add NVKMS's built-in VESA modes to the list.
+     */
+    if (allowNonEdidModes) {
+        params->overrides |= NVKMS_MODE_VALIDATION_ALLOW_NON_EDID_MODES |
+                             NVKMS_MODE_VALIDATION_NO_HORIZ_SYNC_CHECK;
+    }
 }
 
 static int GetDisplayMode
@@ -2807,7 +2819,8 @@ static int GetDisplayMode
     paramsValidate.request.dpyId = nvNvU32ToDpyId(display);
 
     InitNvKmsModeValidationParams(device,
-                                  &paramsValidate.request.modeValidation);
+                                  &paramsValidate.request.modeValidation,
+                                  NV_FALSE /* allowNonEdidModes */);
 
     paramsValidate.request.modeIndex = modeIndex;
 
@@ -2898,7 +2911,8 @@ static NvBool ValidateDisplayMode
     paramsValidate.request.dpyId = nvNvU32ToDpyId(display);
 
     InitNvKmsModeValidationParams(device,
-                                  &paramsValidate.request.modeValidation);
+                                  &paramsValidate.request.modeValidation,
+                                  NV_TRUE /* allowNonEdidModes */);
 
 
     NvKmsKapiDisplayModeToKapi(mode, &paramsValidate.request.mode);
@@ -3648,7 +3662,8 @@ static NvBool NvKmsKapiRequestedModeSetConfigToKms(
         paramsHead = &params->request.disp[dispIdx].head[head];
 
         InitNvKmsModeValidationParams(device,
-                                      &paramsHead->modeValidationParams);
+                                      &paramsHead->modeValidationParams,
+                                      NV_TRUE /* allowNonEdidModes */);
 
         for (i = 0; i < headModeSetConfig->numDisplays; i++) {
             paramsHead->dpyIdList = nvAddDpyIdToDpyIdList(
@@ -4420,9 +4435,17 @@ static NvBool HeadRequiresModeset(
         headRequestedConfig->flags.colorBpcChanged;
 
     if (!device->caps.supportsFlipSynchronizedInfoframes) {
+        /*
+         * A modeset retrains the DP link, which blanks the display. Flip
+         * instead, even though the SDPs may land a frame off.
+         */
+        if (!headModeSetConfig->isDisplayPort) {
+            bRequiredModeset |=
+                headRequestedConfig->flags.hdrInfoFrameChanged ||
+                headRequestedConfig->flags.colorimetryChanged;
+        }
+
         bRequiredModeset |=
-            headRequestedConfig->flags.hdrInfoFrameChanged ||
-            headRequestedConfig->flags.colorimetryChanged  ||
             headRequestedConfig->flags.hdmiVsifMetadataChanged ||
             headRequestedConfig->flags.allmModeChanged ||
             ((headModeSetConfig->allmMode ==

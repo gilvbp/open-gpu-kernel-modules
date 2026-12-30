@@ -382,6 +382,15 @@ typedef struct {
     struct {
         NVEvoChannelMask channelMask;
         NVEvoChannelMask noCoreInterlockMask;
+
+        /*
+         * Heads whose cursor image was programmed in the core channel, and
+         * whether anything else was. Used to only release ELV on the VRR heads
+         * which show the cursor.
+         */
+        NvU32 coreCursorHeadMask;
+        NvBool coreNonCursorMethods;
+
         /* Each channel in this mask was programmed with a "flip lock
          * qualifying" flip. */
         NVEvoChannelMask flipLockQualifyingMask;
@@ -2175,6 +2184,8 @@ typedef struct _NVVrrLfcState {
     // The last two intervals between submits.
     NvU32 lastIntervalUs;
     NvU32 prevIntervalUs;
+    // How long flips take from their submit to take effect, on average.
+    NvU32 latchDelayUs;
     NvU32 frameUs;
     NvU32 multiplier;
     // Refreshes of the current frame, and the interval between them.
@@ -2182,6 +2193,13 @@ typedef struct _NVVrrLfcState {
     NvU32 repeatIntervalUs;
     NvU32 repeatsLeft;
     NvU32 collisionScore;
+    /*
+     * With vrr_lfc_hw_timer: the interval at which the hardware repeats the
+     * frame, or 0 if it only does at the display's minimum refresh rate, and
+     * whether repeatTimer runs LfcHwTimer().
+     */
+    NvU32 hwIntervalUs;
+    NvBool hwTimer;
     /*
      * Flips that will call nvVrrLfcNotifyFlipLatched() when they take
      * effect, oldest first: when each was submitted, and whether it tears.
@@ -2478,6 +2496,13 @@ typedef struct _NVDpyEvoRec {
     NvU32       maxSingleLinkPixelClockKHz;
 
     NVEdidRec edid;
+
+    /*
+     * The EDID override that nvidia-drm last passed in, if any; also used for
+     * queries by clients that don't know about it.
+     */
+    NVEdidRec drmEdidOverride;
+
     NVParsedEdidEvoRec parsedEdid;
 
     NVDpyAttributeRequestedDitheringConfig requestedDithering;

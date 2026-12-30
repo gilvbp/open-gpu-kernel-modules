@@ -3140,9 +3140,11 @@ static NvU32 GetVrrOneShotHeadMaskC3(const NVDevEvoRec *pDevEvo, NvU32 sd)
 static NVEvoChannelMask ComputeVrrReleaseElvMaskC3(
     const NVDevEvoRec *pDevEvo,
     NvU32 vrrOneShotHeadMask,
+    NvU32 cursorOnlyHeadMask,
     NVEvoChannelMask updateChannelMask,
     NVEvoChannelMask coreInterlockMask,
-    NVEvoChannelMask *pVrrWinMask)
+    NVEvoChannelMask *pVrrWinMask,
+    NvU32 *pCursorElvHeadMask)
 {
     NVEvoChannelMask releaseElvMask = updateChannelMask;
     NVEvoChannelMask vrrWinMask = 0;
@@ -3197,6 +3199,19 @@ static NVEvoChannelMask ComputeVrrReleaseElvMaskC3(
         releaseElvMask &= ~DRF_DEF64(_EVO, _CHANNEL_MASK, _CORE, _ENABLE);
     }
 
+    /*
+     * RELEASE_ELV on the Core channel reaches every head. If Core only has
+     * cursor images, that would add a refresh on the VRR heads not showing
+     * them, so release ELV through the cursor channels of the heads that do.
+     */
+    if (hasInterlockedCore && (cursorOnlyHeadMask != 0) &&
+        ((vrrOneShotHeadMask & ~interlockedVrrHeadMask &
+          ~cursorOnlyHeadMask) != 0)) {
+        releaseElvMask &= ~DRF_DEF64(_EVO, _CHANNEL_MASK, _CORE, _ENABLE);
+        *pCursorElvHeadMask = vrrOneShotHeadMask & ~interlockedVrrHeadMask &
+                              cursorOnlyHeadMask;
+    }
+
     *pVrrWinMask = vrrWinMask;
     return releaseElvMask;
 }
@@ -3217,6 +3232,7 @@ static void EvoUpdateC3(NVDevEvoPtr pDevEvo,
             updateChannelMask & ~noCoreInterlockMask;
         NVEvoChannelMask releaseElvMask;
         NVEvoChannelMask vrrWinMask = 0;
+        NvU32 cursorElvHeadMask = 0;
         NvU32 flipLockPin = NVC37E_UPDATE_FLIP_LOCK_PIN_LOCK_PIN_NONE;
 
         if (updateState->subdev[sd].flipLockQualifyingMask) {
@@ -3241,12 +3257,18 @@ static void EvoUpdateC3(NVDevEvoPtr pDevEvo,
                 GetVrrOneShotHeadMaskC3(pDevEvo, sd);
 
             if (vrrOneShotHeadMask != 0) {
+                const NvU32 cursorOnlyHeadMask =
+                    updateState->subdev[sd].coreNonCursorMethods ?
+                        0 : updateState->subdev[sd].coreCursorHeadMask;
+
                 releaseElvMask = ComputeVrrReleaseElvMaskC3(
                     pDevEvo,
                     vrrOneShotHeadMask,
+                    cursorOnlyHeadMask,
                     updateChannelMask,
                     coreInterlockMask,
-                    &vrrWinMask);
+                    &vrrWinMask,
+                    &cursorElvHeadMask);
             }
         }
 
@@ -3291,6 +3313,24 @@ static void EvoUpdateC3(NVDevEvoPtr pDevEvo,
             } else {
                 UpdateWindowIMM(pDevEvo->window[window], winImmChannelMask,
                                 winImmInterlockMask, releaseElv);
+            }
+        }
+
+        if (cursorElvHeadMask != 0) {
+            NvU64 startTime = 0;
+            NvU32 head;
+
+            /*
+             * Give the core channel a moment to fetch the new image, so the
+             * refresh shows it. If it doesn't, the next refresh will.
+             */
+            nvEvoPollForEmptyChannel(pDevEvo->core, sd, &startTime,
+                                     200 /* usec */);
+
+            for (head = 0; head < pDevEvo->numHeads; head++) {
+                if ((cursorElvHeadMask & NVBIT(head)) != 0) {
+                    pDevEvo->cursorHal->ReleaseElv(pDevEvo, head);
+                }
             }
         }
     }
@@ -6384,7 +6424,7 @@ static void EvoSetCursorImageC3(NVDevEvoPtr pDevEvo, const int head,
         nvAssert(pSurfaceEvo == NULL);
     }
 
-    nvUpdateUpdateState(pDevEvo, updateState, pChannel);
+    nvCursorImageUpdateState(pDevEvo, updateState, head);
     nvAssert(pCursorCompParams->colorKeySelect ==
                 NVKMS_COMPOSITION_COLOR_KEY_SELECT_DISABLE);
     nvAssert(NVBIT(pCursorCompParams->blendingMode[1]) &

@@ -1303,6 +1303,22 @@ static NvBool ValidateModeTimings(
                 pModeTimings->vTotal);
             return FALSE;
         }
+
+        /*
+         * The hardware takes the sync width minus one, so a width of 0 would
+         * wrap around. Leave EDID modes alone: they have always been allowed.
+         */
+        if ((flags->source != NvKmsModeSourceEdid) &&
+            ((pModeTimings->hSyncStart == pModeTimings->hSyncEnd) ||
+             (pModeTimings->vSyncStart == pModeTimings->vSyncEnd))) {
+            LogModeValidationEnd(pDispEvo, pInfoString,
+                "This mode has no horizontal or vertical sync pulse (%d-%d, %d-%d)",
+                pModeTimings->hSyncStart,
+                pModeTimings->hSyncEnd,
+                pModeTimings->vSyncStart,
+                pModeTimings->vSyncEnd);
+            return FALSE;
+        }
     }
 
     /* check against the EDID's max pclk */
@@ -2098,13 +2114,14 @@ found:
 }
 
 static void ConstructEmpInfoFrameCtrl(
-    const NVT_TIMING *pTiming,
+    const NvU32 baseRefreshRate,
+    const NvU32 baseVFP,
     NVT_EXTENDED_METADATA_PACKET_INFOFRAME_CTRL *pEmpCtrl)
 {
     pEmpCtrl->version = NVT_EXTENDED_METADATA_PACKET_INFOFRAME_VER_HDMI21A;
     pEmpCtrl->ITTiming = 1;
-    pEmpCtrl->BaseRefreshRate = pTiming->etc.rr;
-    pEmpCtrl->BaseVFP = pTiming->VFrontPorch; 
+    pEmpCtrl->BaseRefreshRate = baseRefreshRate;
+    pEmpCtrl->BaseVFP = baseVFP;
 }
 
 static void ConstructVSInfoFrameCtrl(
@@ -2266,10 +2283,25 @@ static NvBool ConstructModeTimingsMetaData(
         if (nvDpyIsHdmiEvo(pDpyEvo)) {
             NvTiming_ConstructVideoInfoframeCtrl(&timing, &infoFrameCtrl);
             ConstructVSInfoFrameCtrl(&timing, hdmi3D, &vsInfoFrameCtrl);
-            ConstructEmpInfoFrameCtrl(&timing, &empInfoFrameCtrl);
+            ConstructEmpInfoFrameCtrl(timing.etc.rr, timing.VFrontPorch,
+                                      &empInfoFrameCtrl);
         }
 
         goto done;
+    }
+
+    /*
+     * VRR can be used with modes that are not in the EDID, too, so describe
+     * the base timings to the display. The front porch field has 8 bits; use
+     * its maximum for a longer one, rather than a truncated value.
+     */
+    if (nvDpyIsHdmiEvo(pDpyEvo) &&
+        (modeTimings.vSyncStart >= modeTimings.vVisible)) {
+        ConstructEmpInfoFrameCtrl((modeTimings.RRx1k + 500) / 1000,
+                                  NV_MIN(modeTimings.vSyncStart -
+                                         modeTimings.vVisible,
+                                         NVT_HDMI_EMP_BYTE8_MD1_BASE_VFRONT_MASK),
+                                  &empInfoFrameCtrl);
     }
 
     /* Otherwise, is this a VESA mode? */

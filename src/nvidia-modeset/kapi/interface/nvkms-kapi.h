@@ -483,6 +483,12 @@ struct NvKmsKapiHeadModeSetConfig {
      * preference" -- NVKMS chooses based on its own heuristics.
      */
     NvU32 colorBpc;
+
+    /*!
+     * Whether the head drives a DisplayPort connector. HDR metadata and
+     * colorimetry changes are flipped rather than modeset there.
+     */
+    NvBool isDisplayPort;
 };
 
 struct NvKmsKapiHeadRequestedConfig {

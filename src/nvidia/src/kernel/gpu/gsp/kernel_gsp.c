@@ -4030,6 +4030,16 @@ kgspRecvPoll_IMPL
                     _kgspCheckSlowRpc(pGpu, pRpc);
                 }
                 rpcStatus = NV_OK;
+
+                //
+                // GSP replied, so any earlier timeouts were not back to back
+                // with later ones. A wait on a condition callback also ends
+                // here, but without a reply, and says nothing about RPCs.
+                //
+                if (pConditionFunc == NULL)
+                {
+                    pRpc->timeoutCount = 0;
+                }
                 goto done;
             case NV_OK:
                 // Check timeout and continue outer loop.
@@ -4106,8 +4116,6 @@ kgspRecvPoll_IMPL
             osSpinLoop();
         }
     }
-
-    pRpc->timeoutCount = 0;
 
 done:
     pKernelGsp->bPollingForRpcResponse = NV_FALSE;

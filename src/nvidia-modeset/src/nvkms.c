@@ -1846,6 +1846,10 @@ static NvBool QueryDpyDynamicData(struct NvKmsPerOpen *pOpen,
         return FALSE;
     }
 
+    if (pOpen->clientType == NVKMS_CLIENT_KERNEL_SPACE) {
+        nvDpySetDrmEdidOverride(pDpyEvo, &pParams->request);
+    }
+
     return nvDpyGetDynamicData(pDpyEvo, pParams);
 }
 
