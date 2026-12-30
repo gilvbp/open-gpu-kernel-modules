@@ -245,6 +245,15 @@ static NvBool UpdateProposedFlipStateOneApiHead(
             }
         }
 
+        /* A later modeset would refuse these, leaving the display off */
+        if ((pProposedApiHead->hdr.dpyColor.colorimetry ==
+                NVKMS_OUTPUT_COLORIMETRY_BT2100) &&
+            ((pApiHeadState->timings.yuv420Mode != NV_YUV420_MODE_NONE) ||
+             (pProposedApiHead->hdr.dpyColor.bpc <
+                NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8))) {
+            return FALSE;
+        }
+
         nvChooseColorRangeEvo(pDpyEvo->requestedColorRange,
                               pProposedApiHead->hdr.dpyColor.format,
                               pProposedApiHead->hdr.dpyColor.bpc,
