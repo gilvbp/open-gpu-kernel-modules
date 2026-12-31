@@ -1421,6 +1421,7 @@ void parseCta861VsdbBlocks(NVT_EDID_CEA861_INFO *pExt861,
     NVT_HDMI_FORUM_INFO     *pHfvs         = NULL;
     NVDA_VSDB_PARSED_INFO   *pNvVsdb       = NULL;
     MSFT_VSDB_PARSED_INFO   *pMsftVsdb     = NULL;
+    AMD_VSDB_PARSED_INFO    *pAmdVsdb      = NULL;
 
     if (pExt861 == NULL || pRawInfo == NULL)
     {
@@ -1434,6 +1435,7 @@ void parseCta861VsdbBlocks(NVT_EDID_CEA861_INFO *pExt861,
         pHfvs     = &pInfo->hdmiForumInfo;
         pNvVsdb   = &pInfo->nvdaVsdbInfo;
         pMsftVsdb = &pInfo->msftVsdbInfo;
+        pAmdVsdb  = &pInfo->amdVsdbInfo;
     }
     else if (flag == FROM_DISPLAYID_20_DATA_BLOCK)
     {
@@ -1442,13 +1444,14 @@ void parseCta861VsdbBlocks(NVT_EDID_CEA861_INFO *pExt861,
         pHfvs     = &pDisplayID20->vendor_specific.hfvs;
         pNvVsdb   = &pDisplayID20->vendor_specific.nvVsdb;
         pMsftVsdb = &pDisplayID20->vendor_specific.msftVsdb;
+        pAmdVsdb  = &pDisplayID20->vendor_specific.amdVsdb;
     }
     else
     {
         return;
     }
 
-    if (pHdmiLlc == NULL || pHfvs == NULL || pNvVsdb == NULL || pMsftVsdb == NULL || (pExt861->total_vsdb == 0))
+    if (pHdmiLlc == NULL || pHfvs == NULL || pNvVsdb == NULL || pMsftVsdb == NULL || pAmdVsdb == NULL || (pExt861->total_vsdb == 0))
     {
         return;
     }
@@ -1477,6 +1480,14 @@ void parseCta861VsdbBlocks(NVT_EDID_CEA861_INFO *pExt861,
             case NVT_CEA861_MSFT_IEEE_ID:
                 parseEdidMsftVsdbBlock((VSDB_DATA *)(&pExt861->vsdb[i]), pMsftVsdb);
                 pExt861->valid.msft_vsdb = 1;
+                break;
+
+            case NVT_CEA861_AMD_IEEE_ID:
+                parseEdidAmdVSDBBlock((VSDB_DATA *)(&pExt861->vsdb[i]), pAmdVsdb);
+                if (pAmdVsdb->valid)
+                {
+                    pExt861->valid.amd_vsdb = 1;
+                }
                 break;
 
         }
@@ -3810,6 +3821,77 @@ void parseEdidMsftVsdbBlock(VSDB_DATA *pVsdb, MSFT_VSDB_PARSED_INFO *pVsdbInfo)
             // Primary Use case is valid from Version 3 and is ignored on previous versions.
             pVsdbInfo->primaryUseCase = pMsftVsdbPayload->primaryUseCase;
         }
+    }
+}
+
+// Minimum vendor_data sizes (excluding the 3-byte IEEE OUI).
+#define NVT_AMD_VSDB_V1_DATA_SIZE           5
+#define NVT_AMD_VSDB_V2_DATA_SIZE           10
+#define NVT_AMD_VSDB_V3_DATA_MIN_SIZE       12
+#define NVT_AMD_VSDB_V3_MAX_VFREQ_EXT2_SIZE 18
+
+CODE_SEGMENT(PAGE_DD_CODE)
+void parseEdidAmdVSDBBlock(VSDB_DATA *pVsdb, AMD_VSDB_PARSED_INFO *pVsdbInfo)
+{
+    NvU8 version;
+
+    if ((pVsdb == NULL) || (pVsdbInfo == NULL))
+    {
+        return;
+    }
+
+    NVMISC_MEMSET(pVsdbInfo, 0, sizeof(AMD_VSDB_PARSED_INFO));
+
+    if ((pVsdb->ieee_id != NVT_CEA861_AMD_IEEE_ID) || (pVsdb->vendor_data_size < 1))
+    {
+        return;
+    }
+
+    version = pVsdb->vendor_data[0];
+    if (version < 1)
+    {
+        return;
+    }
+
+    if ((version == 1 && pVsdb->vendor_data_size < NVT_AMD_VSDB_V1_DATA_SIZE) ||
+        (version == 2 && pVsdb->vendor_data_size < NVT_AMD_VSDB_V2_DATA_SIZE) ||
+        (version >= 3 && pVsdb->vendor_data_size < NVT_AMD_VSDB_V3_DATA_MIN_SIZE))
+    {
+        return;
+    }
+
+    pVsdbInfo->valid             = NV_TRUE;
+    pVsdbInfo->version           = version;
+    pVsdbInfo->freesyncSupported = (pVsdb->vendor_data[1] & 0x01) ? NV_TRUE : NV_FALSE;
+    pVsdbInfo->minRefreshRate    = pVsdb->vendor_data[2];
+    pVsdbInfo->maxRefreshRate    = pVsdb->vendor_data[3];
+    pVsdbInfo->freesyncVcpCode   = pVsdb->vendor_data[4];
+
+    if (version >= 2)
+    {
+        pVsdbInfo->csEotfSupport = pVsdb->vendor_data[5];
+        pVsdbInfo->lum1Max       = pVsdb->vendor_data[6];
+        pVsdbInfo->lum1Min       = pVsdb->vendor_data[7];
+        pVsdbInfo->lum2Max       = pVsdb->vendor_data[8];
+        pVsdbInfo->lum2Min       = pVsdb->vendor_data[9];
+    }
+
+    // Versions > 3 are parsed as v3, matching Linux drm_parse_amd_vsdb().
+    if (version >= 3)
+    {
+        NvU16 maxRefreshRate;
+
+        pVsdbInfo->replayMode = (pVsdb->vendor_data[1] & 0x40) ? NV_TRUE : NV_FALSE;
+        pVsdbInfo->panelType  = (pVsdb->vendor_data[5] & 0xC0) >> 6;
+
+        maxRefreshRate = (NvU16)pVsdb->vendor_data[10] |
+                         ((NvU16)(pVsdb->vendor_data[11] & 0x03) << 8);
+        if (pVsdb->vendor_data_size >= NVT_AMD_VSDB_V3_MAX_VFREQ_EXT2_SIZE)
+        {
+            maxRefreshRate |= (NvU16)(pVsdb->vendor_data[17] & 0x03) << 10;
+        }
+
+        pVsdbInfo->maxRefreshRate = maxRefreshRate;
     }
 }
 
