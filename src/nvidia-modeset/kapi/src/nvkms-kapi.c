@@ -4437,15 +4437,10 @@ static NvBool HeadRequiresModeset(
 
     if (!device->caps.supportsFlipSynchronizedInfoframes) {
         /*
-         * A modeset retrains the DP link, which blanks the display. Flip
-         * instead, even though the SDPs may land a frame off.
+         * HDR metadata and colorimetry changes are flipped regardless: a
+         * modeset blanks the display, while the InfoFrames or SDPs only may
+         * land a frame off.
          */
-        if (!headModeSetConfig->isDisplayPort) {
-            bRequiredModeset |=
-                headRequestedConfig->flags.hdrInfoFrameChanged ||
-                headRequestedConfig->flags.colorimetryChanged;
-        }
-
         bRequiredModeset |=
             headRequestedConfig->flags.hdmiVsifMetadataChanged ||
             headRequestedConfig->flags.allmModeChanged ||
