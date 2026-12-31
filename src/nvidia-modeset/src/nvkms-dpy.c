@@ -484,6 +484,7 @@ static void ApplyNewEdid(
     if (!nvConnectorUsesDPLib(pDpyEvo->pConnectorEvo)) {
         pDpyEvo->vrr.type = NVKMS_DPY_VRR_TYPE_NONE;
         pDpyEvo->hdmi.useAmdFreeSync = NV_FALSE;
+        nvHdmiCancelFreeSyncRetry(pDpyEvo);
     }
 
     if (pDpyEvo->parsedEdid.valid) {
@@ -793,6 +794,8 @@ static void ReadAndApplyEdidEvo(
              */
             pDpyEvo->hdmi.frlRestoredAssessments = 0;
             nvDpyProbeMaxPixelClock(pDpyEvo);
+            /* The display may answer the FreeSync handshake now. */
+            nvHdmiScheduleFreeSyncRetry(pDpyEvo);
         } else if (nvDpyIsHdmiEvo(pDpyEvo) &&
             nvHdmiDpySupportsFrl(pDpyEvo) &&
             pDpyEvo->hdmi.frlCapsRestored &&
@@ -2768,6 +2771,7 @@ NVDpyEvoPtr nvAllocDpyEvo(NVDispEvoPtr pDispEvo,
 void nvFreeDpyEvo(NVDispEvoPtr pDispEvo, NVDpyEvoPtr pDpyEvo)
 {
     nvCancelSDRTransitionTimer(pDpyEvo);
+    nvHdmiCancelFreeSyncRetry(pDpyEvo);
 
     DpyDisconnectEvo(pDpyEvo, FALSE /* bSendHdmiCapsToRm */);
 

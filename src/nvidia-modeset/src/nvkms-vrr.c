@@ -493,6 +493,19 @@ void nvDisableVrr(NVDispEvoRec *pDispEvo,
         vrrEnabled = (pHeadState->timings.vrr.type != NVKMS_VRR_TYPE_NONE);
         pDpyEvo = nvGetOneArbitraryDpyEvo(pApiHeadState->activeDpys, pDispEvo);
 
+        /*
+         * A new EDID may have changed vrr.type or useAmdFreeSync since VTEM
+         * was enabled, and then nvHdmiSetVRR() below doesn't disable it.  Do
+         * this before the SPD InfoFrame: pre-C8 GPUs send both through the
+         * same generic packet.
+         */
+        if (!nvConnectorUsesDPLib(pHeadState->pConnectorEvo) &&
+            pApiHeadState->infoFrame.empCtrl.EnableVRR &&
+            (pDpyEvo->hdmi.useAmdFreeSync ||
+             !nvIsAdaptiveSyncDpyVrrType(pDpyEvo->vrr.type))) {
+            nvHdmiDisableVtem(pDispEvo, head, pApiHeadState, updateState);
+        }
+
         if (vrrEnabled && nvIsAdaptiveSyncDpyVrrType(pDpyEvo->vrr.type)) {
             if (nvConnectorUsesDPLib(pHeadState->pConnectorEvo)) {
                 nvDPLibSetAdaptiveSync(pDispEvo, head, FALSE);

@@ -2557,6 +2557,12 @@ typedef struct _NVDpyEvoRec {
         NvBool frlCapsRestored                 : 1;
         /* Use AMD FreeSync (AMD VSDB + SPD InfoFrame 0x83) instead of HF-VSDB/VTEM. */
         NvBool useAmdFreeSync                  : 1;
+        /*
+         * Retries of a FreeSync DDC/CI handshake that got no answer, see
+         * nvHdmiScheduleFreeSyncRetry().
+         */
+        NvU8 freeSyncRetriesLeft;
+        nvkms_timer_handle_t *freeSyncRetryTimer;
         NvU8 frlLinkFailures;
         /*
          * Link assessments of a display that is off while its caps are

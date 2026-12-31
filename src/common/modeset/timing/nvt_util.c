@@ -561,22 +561,12 @@ NvU32 NvTiming_GetVrrFmin(
         }
     }
 
-    // HDMI FreeSync (AMD VSDB) or HDMI 2.1 VRR (HF-VSDB)
+    // HDMI 2.1 VRR
     else if (sinkProtocol == NVT_PROTOCOL_HDMI)
     {
         if (pEdidInfo)
         {
-            if (pEdidInfo->amdVsdbInfo.valid &&
-                pEdidInfo->amdVsdbInfo.freesyncSupported &&
-                pEdidInfo->amdVsdbInfo.minRefreshRate > 0 &&
-                pEdidInfo->amdVsdbInfo.maxRefreshRate > pEdidInfo->amdVsdbInfo.minRefreshRate)
-            {
-                fmin = pEdidInfo->amdVsdbInfo.minRefreshRate;
-            }
-            else
-            {
-                fmin = pEdidInfo->hdmiForumInfo.vrr_min;
-            }
+            fmin = pEdidInfo->hdmiForumInfo.vrr_min;
         }
     }
 
@@ -664,22 +654,12 @@ NvU32 NvTiming_GetVrrFmax(
         }
     }
 
-    // HDMI FreeSync (AMD VSDB) or HDMI 2.1 VRR (HF-VSDB: VRRmax 0 means up to Base Refresh Rate)
+    // HDMI 2.1 VRR: VRRmax 0 means up to the mode's Base Refresh Rate.
     else if (sinkProtocol == NVT_PROTOCOL_HDMI)
     {
         if (pEdidInfo)
         {
-            if (pEdidInfo->amdVsdbInfo.valid &&
-                pEdidInfo->amdVsdbInfo.freesyncSupported &&
-                pEdidInfo->amdVsdbInfo.minRefreshRate > 0 &&
-                pEdidInfo->amdVsdbInfo.maxRefreshRate > pEdidInfo->amdVsdbInfo.minRefreshRate)
-            {
-                fmax = pEdidInfo->amdVsdbInfo.maxRefreshRate;
-            }
-            else
-            {
-                fmax = pEdidInfo->hdmiForumInfo.vrr_max;
-            }
+            fmax = pEdidInfo->hdmiForumInfo.vrr_max;
         }
     }
 

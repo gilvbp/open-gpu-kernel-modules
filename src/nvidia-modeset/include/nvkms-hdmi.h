@@ -40,6 +40,8 @@ void nvUpdateHdmiInfoFrames(const NVDispEvoRec *pDispEvo,
 
 void nvDpyUpdateHdmiPreModesetEvo(NVDpyEvoPtr pDpyEvo);
 void nvDpyUpdateHdmiVRRCaps(NVDpyEvoPtr pDpyEvo);
+void nvHdmiScheduleFreeSyncRetry(NVDpyEvoPtr pDpyEvo);
+void nvHdmiCancelFreeSyncRetry(NVDpyEvoPtr pDpyEvo);
 void nvDpyUpdateHdmiAllmCaps(NVDpyEvoPtr pDpyEvo);
 void nvSendHdmiCapsToRm(NVDpyEvoPtr pDpyEvo);
 void nvHdmiReportExtconVideoState(NVConnectorEvoPtr pConnectorEvo, NvBool connected);
@@ -71,6 +73,10 @@ void nvHdmiSetVRR(const NVDispEvoPtr pDispEvo,
 void nvHdmiDisableAmdFreeSync(const NVDispEvoPtr pDispEvo,
                               NvU32 head,
                               NVDispApiHeadStateEvoRec *pApiHeadState);
+void nvHdmiDisableVtem(const NVDispEvoPtr pDispEvo,
+                       NvU32 head,
+                       NVDispApiHeadStateEvoRec *pApiHeadState,
+                       NVEvoUpdateState *updateState);
 
 NvBool nvInitHdmiLibrary(NVDevEvoRec *pDevEvo);
 void nvTeardownHdmiLibrary(NVDevEvoRec *pDevEvo);
