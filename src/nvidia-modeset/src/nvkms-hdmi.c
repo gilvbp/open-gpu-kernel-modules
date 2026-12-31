@@ -718,7 +718,8 @@ SendVendorSpecificInfoFrame(const NVDispEvoRec *pDispEvo,
                             NvEvoInfoFrameTransmitControl *currentTransmitCtrl,
                             NvEvoInfoFrameTransmitControl *newTransmitCtrl,
                             NVT_EDID_INFO *pEdidInfo,
-                            NvBool allmActive)
+                            NvBool allmActive,
+                            NvBool hdrReplacesVsif)
 {
     const NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
     NVT_VENDOR_SPECIFIC_INFOFRAME_CTRL vendorCtrl = pInfoFrameState->vendorSpecificCtrl;
@@ -757,6 +758,14 @@ SendVendorSpecificInfoFrame(const NVDispEvoRec *pDispEvo,
     if (!vendorCtrl.Enable ||
         ((vendorCtrl.HDMIFormat == NVT_HDMI_VS_BYTE4_HDMI_VID_FMT_3D) &&
          !pEdidInfo->HDMI3DSupported)) {
+
+        /*
+         * The HDR InfoFrame is about to overwrite the slot. Disabling it
+         * first could leave a frame without HDR metadata.
+         */
+        if (hdrReplacesVsif) {
+            return;
+        }
 
         UpdateVendorSpecificInfoFrame(pDispEvo,
                                       head,
@@ -871,6 +880,7 @@ void nvUpdateHdmiInfoFrames(const NVDispEvoRec *pDispEvo,
                             NVDpyEvoRec *pDpyEvo)
 {
     NvBool allmActive;
+    NvBool hdrReplacesVsif;
 
     if (!nvDpyIsHdmiEvo(pDpyEvo)) {
         return;
@@ -898,13 +908,19 @@ void nvUpdateHdmiInfoFrames(const NVDispEvoRec *pDispEvo,
 
     allmActive = GetAllmActive(pDispEvo, pDpyEvo, pDpyEvo->apiHead);
 
+    /* SendHDRInfoFrame() uses the vendor-specific slot on these GPUs */
+    hdrReplacesVsif =
+        !pDispEvo->pDevEvo->caps.supportsGenericSharedInfoFrames &&
+        nvDpyIsHDRCapable(pDpyEvo);
+
     SendVendorSpecificInfoFrame(pDispEvo,
                                 head,
                                 pInfoFrameState,
                                 &flipState->vendorSpecificInfoframeTransmitCtrl,
                                 newTransmitCtrl,
                                 &pDpyEvo->parsedEdid.info,
-                                allmActive);
+                                allmActive,
+                                hdrReplacesVsif);
 
     SendHDRInfoFrame(pDpyEvo,
                      head,
