@@ -869,6 +869,119 @@ SendHDRInfoFrame(const NVDpyEvoRec *pDpyEvo, const NvU32 head,
 
 
 /*
+ * Build and send an AMD FreeSync SPD InfoFrame (type 0x83, AMD OUI 0x00001A)
+ * matching Linux 7.4 drivers/gpu/drm/amd/display/modules/freesync/freesync.c.
+ *
+ * Uses v1 by default and upgrades to v3 when the sink's AMD VSDB v3+ advertises
+ * a max refresh rate above 255 Hz (since v1 saturates at 255 Hz).
+ */
+static void SendAmdFreeSyncSpdInfoFrame(
+    const NVDispEvoRec *pDispEvo,
+    const NvU32 head,
+    const NVDpyEvoRec *pDpyEvo,
+    NvEvoInfoFrameTransmitControl *currentTransmitCtrl,
+    NvEvoInfoFrameTransmitControl *newTransmitCtrl,
+    NvBool enabled,
+    NvBool active)
+{
+    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
+    const NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
+    const AMD_VSDB_PARSED_INFO *pAmdVsdb = &pDpyEvo->parsedEdid.info.amdVsdbInfo;
+    const NvBool useV3 = (pAmdVsdb->version >= 3) &&
+                         (pAmdVsdb->maxRefreshRate > 255);
+    const NvU32 modeMaxHz = (NvU32)((nvGetRefreshRatex10K(&pHeadState->timings) + 5000) / 10000);
+    NvU32 maxHz = pAmdVsdb->maxRefreshRate;
+    NvU32 minHz = pHeadState->timings.vrr.minRefreshRate;
+    NvU32 minProgrammed;
+    NVT_SPD_INFOFRAME spdInfoFrame = { };
+    NvU8 *pPayload = (NvU8 *)&spdInfoFrame.Data;
+    const NvEvoInfoFrameTransmitFrequency frequency = enabled ?
+        NV_EVO_INFOFRAME_TRANSMIT_FREQUENCY_EVERY_FRAME :
+        NV_EVO_INFOFRAME_TRANSMIT_FREQUENCY_SINGLE_FRAME;
+
+    nvAssert(currentTransmitCtrl != NULL);
+
+    if (!pAmdVsdb->valid || !pAmdVsdb->freesyncSupported) {
+        return;
+    }
+
+    if ((modeMaxHz > 0) && (maxHz > modeMaxHz)) {
+        maxHz = modeMaxHz;
+    }
+    if (minHz == 0) {
+        minHz = pAmdVsdb->minRefreshRate;
+    }
+    if (minHz > maxHz) {
+        minHz = maxHz;
+    }
+
+    /*
+     * Matches Linux freesync.c:
+     * - v1: program min_hz only while active; otherwise program max_hz.
+     * - v3: program min_hz whenever enabled (active or inactive); max_hz when disabled.
+     */
+    if (!enabled) {
+        minProgrammed = maxHz;
+    } else if (active || useV3) {
+        minProgrammed = minHz;
+    } else {
+        minProgrammed = maxHz;
+    }
+
+    spdInfoFrame.Header.type = NVT_INFOFRAME_TYPE_SOURCE_PRODUCT_DESCRIPTION;
+    spdInfoFrame.Header.version = useV3 ? 0x03 : 0x01;
+    spdInfoFrame.Header.length = useV3 ? 0x10 : 0x08;
+
+    /* PB1..PB3: 24-bit AMD IEEE OUI (0x00001A, little-endian). */
+    pPayload[0] = 0x1A;
+    pPayload[1] = 0x00;
+    pPayload[2] = 0x00;
+
+    /* PB6: bit 0 = Supported, bit 1 = Enabled, bit 2 = Active. */
+    pPayload[5] = 0x01;
+    if (enabled) {
+        pPayload[5] |= 0x02;
+        if (active || nvkms_hdmi_freesync_desktop_mode()) {
+            pPayload[5] |= 0x04;
+        }
+    }
+
+    if (useV3) {
+        /* PB7/PB8: LSB of min/max Hz; PB11/PB12: bits 11:8; PB16: FixedRate=0. */
+        pPayload[6]  = (NvU8)(minProgrammed & 0xFF);
+        pPayload[7]  = (NvU8)(maxHz & 0xFF);
+        pPayload[10] = (NvU8)((minProgrammed >> 8) & 0x0F);
+        pPayload[11] = (NvU8)((maxHz >> 8) & 0x0F);
+        pPayload[15] = 0x00;
+    } else {
+        /* v1 holds each refresh rate in a single byte; saturate at 255 Hz. */
+        pPayload[6] = (NvU8)NV_MIN(minProgrammed, 255U);
+        pPayload[7] = (NvU8)NV_MIN(maxHz, 255U);
+    }
+
+    if (newTransmitCtrl != NULL) {
+        UpdateInfoFrameFlipStatePre(currentTransmitCtrl,
+                                    newTransmitCtrl,
+                                    frequency,
+                                    NV_TRUE);
+    } else {
+        currentTransmitCtrl->newEnabled = NV_TRUE;
+        currentTransmitCtrl->newFlipSynchronized = NV_FALSE;
+        currentTransmitCtrl->frequency = frequency;
+    }
+
+    pDevEvo->hal->SendHdmiInfoFrame(
+        pDispEvo,
+        head,
+        currentTransmitCtrl,
+        (NVT_INFOFRAME_HEADER *)&spdInfoFrame.Header,
+        sizeof(spdInfoFrame),
+        TRUE /* needChecksum */);
+
+    UpdateInfoFrameFlipStatePost(currentTransmitCtrl);
+}
+
+/*
  * Send video and 3D InfoFrames for HDMI.
  */
 void nvUpdateHdmiInfoFrames(const NVDispEvoRec *pDispEvo,
@@ -927,6 +1040,23 @@ void nvUpdateHdmiInfoFrames(const NVDispEvoRec *pDispEvo,
                      pInfoFrameState,
                      &flipState->hdrStaticMetadataTransmitCtrl,
                      newTransmitCtrl);
+
+    if (pDpyEvo->hdmi.useAmdFreeSync &&
+        (pDpyEvo->apiHead < pDispEvo->pDevEvo->numApiHeads)) {
+        const NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
+        const NVDispApiHeadStateEvoRec *pApiHeadState =
+            &pDispEvo->apiHeadState[pDpyEvo->apiHead];
+        const NvBool vrrEnabled =
+            (pHeadState->timings.vrr.type != NVKMS_VRR_TYPE_NONE);
+
+        SendAmdFreeSyncSpdInfoFrame(pDispEvo,
+                                    head,
+                                    pDpyEvo,
+                                    &flipState->spdInfoframeTransmitCtrl,
+                                    newTransmitCtrl,
+                                    vrrEnabled,
+                                    vrrEnabled && pApiHeadState->vrr.active);
+    }
 }
 
 static void SetDpAudioMute(const NVDispEvoRec *pDispEvo,
@@ -1721,16 +1851,33 @@ void nvDpyUpdateHdmiAllmCaps(NVDpyEvoPtr pDpyEvo)
 }
 
 /*
- * Parse HDMI 2.1 VRR capabilities from the EDID and GPU.
+ * Parse HDMI VRR capabilities from the EDID and GPU.
+ *
+ * When hdmi_freesync is enabled (default), prefer AMD FreeSync (AMD VSDB) so
+ * adaptive sync works via SPD InfoFrame (0x83) without emitting VTEM (0x7F).
+ * Otherwise fall back to HDMI Forum VRR (HF-VSDB) when hdmi_forum_vrr is
+ * enabled (default).
  */
 void nvDpyUpdateHdmiVRRCaps(NVDpyEvoPtr pDpyEvo)
 {
-
     const NVParsedEdidEvoRec *pParsedEdid = &pDpyEvo->parsedEdid;
     const NVDispEvoRec *pDispEvo = pDpyEvo->pDispEvo;
+    const AMD_VSDB_PARSED_INFO *pAmdVsdb = &pParsedEdid->info.amdVsdbInfo;
 
-    const NvBool dispSupportsVrr = nvDispSupportsVrr(pDispEvo) && 
-                                       !nvkms_conceal_vrr_caps();
+    const NvBool dispSupportsVrr = nvDispSupportsVrr(pDispEvo) &&
+                                   !nvkms_conceal_vrr_caps();
+
+    /*
+     * Matches Linux 7.4 amdgpu_dm_update_freesync_caps(): require
+     * freesyncSupported and a range wider than 10 Hz, without requiring
+     * freesyncVcpCode != 0 (which breaks several HDMI FreeSync v2/v3 sinks).
+     */
+    const NvBool amdFreeSyncValid =
+        nvDpyIsHdmiEvo(pDpyEvo) &&
+        pAmdVsdb->valid &&
+        pAmdVsdb->freesyncSupported &&
+        (pAmdVsdb->minRefreshRate >= 1) &&
+        (pAmdVsdb->maxRefreshRate > pAmdVsdb->minRefreshRate + 10);
 
     const NvU32 edidVrrMin = pParsedEdid->info.hdmiForumInfo.vrr_min;
     const NvU32 edidVrrMax = pParsedEdid->info.hdmiForumInfo.vrr_max;
@@ -1745,7 +1892,12 @@ void nvDpyUpdateHdmiVRRCaps(NVDpyEvoPtr pDpyEvo)
 
     nvAssert(pParsedEdid->valid);
 
-    if (dispSupportsVrr && edidVrrValid) {
+    if (!dispSupportsVrr) {
+        return;
+    }
+
+    if (nvkms_hdmi_freesync() && amdFreeSyncValid) {
+        pDpyEvo->hdmi.useAmdFreeSync = NV_TRUE;
         if (nvDpyIsAdaptiveSyncDefaultlisted(pDpyEvo)) {
             pDpyEvo->vrr.type =
                 NVKMS_DPY_VRR_TYPE_ADAPTIVE_SYNC_DEFAULTLISTED;
@@ -1753,6 +1905,25 @@ void nvDpyUpdateHdmiVRRCaps(NVDpyEvoPtr pDpyEvo)
             pDpyEvo->vrr.type =
                 NVKMS_DPY_VRR_TYPE_ADAPTIVE_SYNC_NON_DEFAULTLISTED;
         }
+        nvEvoLogDispDebug(pDispEvo, EVO_LOG_INFO,
+                          "HDMI VRR: selected AMD FreeSync (VSDB v%u, %u-%u Hz, SPD v%u)",
+                          pAmdVsdb->version,
+                          pAmdVsdb->minRefreshRate,
+                          pAmdVsdb->maxRefreshRate,
+                          ((pAmdVsdb->version >= 3) &&
+                           (pAmdVsdb->maxRefreshRate > 255)) ? 3 : 1);
+    } else if (nvkms_hdmi_forum_vrr() && edidVrrValid) {
+        pDpyEvo->hdmi.useAmdFreeSync = NV_FALSE;
+        if (nvDpyIsAdaptiveSyncDefaultlisted(pDpyEvo)) {
+            pDpyEvo->vrr.type =
+                NVKMS_DPY_VRR_TYPE_ADAPTIVE_SYNC_DEFAULTLISTED;
+        } else {
+            pDpyEvo->vrr.type =
+                NVKMS_DPY_VRR_TYPE_ADAPTIVE_SYNC_NON_DEFAULTLISTED;
+        }
+        nvEvoLogDispDebug(pDispEvo, EVO_LOG_INFO,
+                          "HDMI VRR: selected HDMI Forum VRR (%u-%u Hz)",
+                          edidVrrMin, edidVrrMax);
     }
 }
 
@@ -2165,21 +2336,45 @@ NvBool nvHdmi204k60HzRGB444Allowed(const NVDpyEvoRec *pDpyEvo,
 }
 
 /*
- * Enable or disable HDMI 2.1 VRR infoframes.  The HDMI 2.1 VRR infoframe must
- * be enabled before the first extended vblank after enabling VRR, or the
- * display will blank.
+ * Enable/disable HDMI adaptive sync infoframes.
+ *
+ * When the display uses AMD FreeSync (AMD VSDB), emit the AMD SPD InfoFrame
+ * (0x83) and never transmit HDMI Forum VTEM (0x7F).  Otherwise, emit HDMI 2.1
+ * VRR VTEM when hdmi_forum_vrr is enabled (default).
  */
 void nvHdmiSetVRR(const NVDispEvoPtr pDispEvo,
                   NvU32 head,
+                  const NVDpyEvoRec *pDpyEvo,
+                  NVDispApiHeadStateEvoRec *pApiHeadState,
                   NvBool enable,
-                  NVT_EXTENDED_METADATA_PACKET_INFOFRAME_CTRL *empCtrl,
+                  NvBool active,
                   NVEvoUpdateState *updateState)
 {
     NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
     NVT_EXTENDED_METADATA_PACKET_INFOFRAME empInfoFrame = { 0 };
     NvEvoInfoFrameTransmitControl transmitCtrl = { 0 };
+    NVT_EXTENDED_METADATA_PACKET_INFOFRAME_CTRL *empCtrl;
 
-    nvAssert(empCtrl != NULL);
+    nvAssert(pDpyEvo != NULL);
+    nvAssert(pApiHeadState != NULL);
+
+    if (pDpyEvo->hdmi.useAmdFreeSync) {
+        SendAmdFreeSyncSpdInfoFrame(
+            pDispEvo,
+            head,
+            pDpyEvo,
+            &pApiHeadState->infoFrame.flipState.spdInfoframeTransmitCtrl,
+            NULL,
+            enable,
+            active);
+        return;
+    }
+
+    if (!nvkms_hdmi_forum_vrr()) {
+        return;
+    }
+
+    empCtrl = &pApiHeadState->infoFrame.empCtrl;
     empCtrl->EnableVRR = enable;
 
     if (pDevEvo->hal->SendHdmiVrrVtem != NULL) {

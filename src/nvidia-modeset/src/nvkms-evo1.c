@@ -95,6 +95,9 @@ NvBool nvEvo1NvtToHdmiInfoFramePacketType(const NvU32 srcType, NvU8 *pDstType)
         case NVT_INFOFRAME_TYPE_DYNAMIC_RANGE_MASTERING:
             hdmiPacketType = hdmi_pktType_DynamicRangeMasteringInfoFrame;
             break;
+        case NVT_INFOFRAME_TYPE_SOURCE_PRODUCT_DESCRIPTION:
+            hdmiPacketType = hdmi_pktType_SrcProdDescInfoFrame;
+            break;
     }
 
     *pDstType = hdmiPacketType;
@@ -165,6 +168,9 @@ void nvEvo1SendHdmiInfoFrame(const NVDispEvoRec *pDispEvo,
             break;
         case NVT_INFOFRAME_TYPE_DYNAMIC_RANGE_MASTERING:
             hdmiLibType = NVHDMIPKT_TYPE_VENDOR_SPECIFIC_INFOFRAME;
+            break;
+        case NVT_INFOFRAME_TYPE_SOURCE_PRODUCT_DESCRIPTION:
+            hdmiLibType = NVHDMIPKT_TYPE_GENERIC;
             break;
     }
 

@@ -133,6 +133,9 @@ NvBool nvkms_modeset_changed_heads_only(void);
 NvBool nvkms_vrr_lfc(void);
 NvBool nvkms_vrr_lfc_lowest_multiplier(void);
 NvBool nvkms_vrr_lfc_hw_timer(void);
+NvBool nvkms_hdmi_freesync(void);
+NvBool nvkms_hdmi_forum_vrr(void);
+NvBool nvkms_hdmi_freesync_desktop_mode(void);
 
 /*
  * What LFC did, for kprobes: functions in the NVKMS core can't be probed.

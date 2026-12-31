@@ -1913,6 +1913,7 @@ typedef struct {
     NvEvoInfoFrameTransmitControl videoInfoframeTransmitCtrl;
     NvEvoInfoFrameTransmitControl vendorSpecificInfoframeTransmitCtrl;
     NvEvoInfoFrameTransmitControl hdrStaticMetadataTransmitCtrl;
+    NvEvoInfoFrameTransmitControl spdInfoframeTransmitCtrl;
 } NvEvoInfoframeFlipState;
 
 typedef struct _NVDispHeadInfoFrameStateEvoRec {
@@ -2554,6 +2555,8 @@ typedef struct _NVDpyEvoRec {
         NvU8 scdcSrcTestConfig;
         /* srcCaps and sinkCaps came from lastTrainedFrl, not an assessment. */
         NvBool frlCapsRestored                 : 1;
+        /* Use AMD FreeSync (AMD VSDB + SPD InfoFrame 0x83) instead of HF-VSDB/VTEM. */
+        NvBool useAmdFreeSync                  : 1;
         NvU8 frlLinkFailures;
         /*
          * Link assessments of a display that is off while its caps are

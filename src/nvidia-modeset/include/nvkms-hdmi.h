@@ -63,8 +63,10 @@ void nvRemoveUnusedHdmiDpAudioDevice(const NVDispEvoRec *pDispEvo);
 
 void nvHdmiSetVRR(const NVDispEvoPtr pDispEvo,
                   NvU32 head,
+                  const NVDpyEvoRec *pDpyEvo,
+                  NVDispApiHeadStateEvoRec *pApiHeadState,
                   NvBool enable,
-                  NVT_EXTENDED_METADATA_PACKET_INFOFRAME_CTRL *empCtrl,
+                  NvBool active,
                   NVEvoUpdateState *updateState);
 
 NvBool nvInitHdmiLibrary(NVDevEvoRec *pDevEvo);
