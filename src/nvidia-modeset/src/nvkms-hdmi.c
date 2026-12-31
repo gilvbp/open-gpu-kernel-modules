@@ -48,10 +48,12 @@
 #include "nvtypes.h"
 #include "timing/nvtiming.h"
 
+#include <class/cl402c.h> // NV40_I2C
 #include <ctrl/ctrl0073/ctrl0073dfp.h> // NV0073_CTRL_CMD_DFP_SET_ELD_AUDIO_CAPS
 #include <ctrl/ctrl0073/ctrl0073dp.h> // NV0073_CTRL_CMD_DP_SET_AUDIO_MUTESTREAM
 #include <ctrl/ctrl0073/ctrl0073specific.h> // NV0073_CTRL_CMD_SPECIFIC_SET_HDMI_SINK_CAPS
 #include <ctrl/ctrl2080/ctrl2080unix.h> // NV2080_CTRL_OS_UNIX_AUDIO_DYNAMIC_POWER
+#include <ctrl/ctrl402c.h> // NV402C_CTRL_CMD_I2C_TRANSACTION
 
 #include <hdmipacket/nvhdmipkt.h>
 
@@ -981,6 +983,37 @@ static void SendAmdFreeSyncSpdInfoFrame(
     UpdateInfoFrameFlipStatePost(currentTransmitCtrl);
 }
 
+static void DisableAmdFreeSyncSpdInfoFrame(
+    const NVDispEvoRec *pDispEvo,
+    const NvU32 head,
+    NvEvoInfoFrameTransmitControl *currentTransmitCtrl,
+    NvEvoInfoFrameTransmitControl *newTransmitCtrl)
+{
+    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
+
+    nvAssert(currentTransmitCtrl != NULL);
+
+    if (newTransmitCtrl != NULL) {
+        UpdateInfoFrameFlipStatePre(currentTransmitCtrl,
+                                    newTransmitCtrl,
+                                    NV_EVO_INFOFRAME_TRANSMIT_FREQUENCY_SINGLE_FRAME,
+                                    NV_FALSE);
+    } else {
+        currentTransmitCtrl->newEnabled = NV_FALSE;
+        currentTransmitCtrl->newFlipSynchronized = NV_FALSE;
+        currentTransmitCtrl->frequency =
+            NV_EVO_INFOFRAME_TRANSMIT_FREQUENCY_SINGLE_FRAME;
+    }
+
+    pDevEvo->hal->DisableHdmiInfoFrame(
+        pDispEvo,
+        head,
+        currentTransmitCtrl,
+        NVT_INFOFRAME_TYPE_SOURCE_PRODUCT_DESCRIPTION);
+
+    UpdateInfoFrameFlipStatePost(currentTransmitCtrl);
+}
+
 /*
  * Send video and 3D InfoFrames for HDMI.
  */
@@ -1056,6 +1089,11 @@ void nvUpdateHdmiInfoFrames(const NVDispEvoRec *pDispEvo,
                                     newTransmitCtrl,
                                     vrrEnabled,
                                     vrrEnabled && pApiHeadState->vrr.active);
+    } else if (flipState->spdInfoframeTransmitCtrl.curEnabled) {
+        DisableAmdFreeSyncSpdInfoFrame(pDispEvo,
+                                       head,
+                                       &flipState->spdInfoframeTransmitCtrl,
+                                       newTransmitCtrl);
     }
 }
 
@@ -1850,13 +1888,181 @@ void nvDpyUpdateHdmiAllmCaps(NVDpyEvoPtr pDpyEvo)
                       pParsedEdid->info.hdmiForumInfo.allm);
 }
 
+#define MCCS_DEST_ADDR_8BIT        0x6E
+#define MCCS_SRC_ADDR              0x51
+#define MCCS_LENGTH_OFFSET         0x80
+#define MCCS_OP_CODE_VCP_REQUEST   0x01
+#define MCCS_OP_CODE_VCP_REPLY     0x02
+#define MCCS_OP_CODE_VCP_SET       0x03
+#define MCCS_VCP_FREESYNC_SUPPORT  0x0001
+#define MCCS_VCP_FREESYNC_ENABLE   0x0101
+#define MCCS_RETRY_COUNT           5
+#define MCCS_RETRY_INTERVAL_USEC   40000
+
+static NvU32 MccsI2cBlockTransfer(NVDevEvoPtr pDevEvo,
+                                  NvU32 hI2c,
+                                  NvU8 portId,
+                                  NvBool bWrite,
+                                  NvU8 *pData,
+                                  NvU32 len)
+{
+    NV402C_CTRL_I2C_TRANSACTION_PARAMS params = { };
+
+    params.portId = portId;
+    params.deviceAddress = MCCS_DEST_ADDR_8BIT;
+    params.transType = NV402C_CTRL_I2C_TRANSACTION_TYPE_I2C_BLOCK_RW;
+    params.transData.i2cBlockData.bWrite = bWrite;
+    params.transData.i2cBlockData.messageLength = len;
+    params.transData.i2cBlockData.pMessage = NV_PTR_TO_NvP64(pData);
+
+    return nvRmApiControl(nvEvoGlobal.clientHandle,
+                          hI2c,
+                          NV402C_CTRL_CMD_I2C_TRANSACTION,
+                          &params,
+                          sizeof(params));
+}
+
+/*
+ * Perform the Linux 7.4 amdgpu MCCS/DDC FreeSync handshake when the AMD VSDB
+ * specifies a nonzero freesyncVcpCode: query the VCP code for bit 0
+ * (FreeSync supported), then write 0x0101 to enable it.
+ *
+ * Returns NV_TRUE if FreeSync is confirmed supported over DDC/CI.
+ */
+static NvBool AmdFreeSyncMccsHandshake(const NVDpyEvoRec *pDpyEvo,
+                                       const NvU8 vcpCode)
+{
+    const NVDispEvoRec *pDispEvo = pDpyEvo->pDispEvo;
+    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
+    const NvU32 sd = pDispEvo->displayOwner;
+    const NvU32 subDeviceHandle = pDevEvo->pSubDevices[sd]->handle;
+    NV0073_CTRL_SPECIFIC_GET_I2C_PORTID_PARAMS portParams = { };
+    NvU32 hI2c = 0;
+    NvU8 portId;
+    NvU8 getReq[5];
+    NvU8 getReply[11];
+    NvU8 setReq[7];
+    NvBool supported = NV_FALSE;
+    NvU32 ret;
+    int i;
+
+    portParams.subDeviceInstance = sd;
+    portParams.displayId = nvDpyIdToNvU32(pDpyEvo->pConnectorEvo->displayId);
+
+    ret = nvRmApiControl(nvEvoGlobal.clientHandle,
+                         pDevEvo->displayCommonHandle,
+                         NV0073_CTRL_CMD_SPECIFIC_GET_I2C_PORTID,
+                         &portParams,
+                         sizeof(portParams));
+    if ((ret != NVOS_STATUS_SUCCESS) ||
+        (portParams.ddcPortId == NV0073_CTRL_SPECIFIC_I2C_PORT_NONE)) {
+        nvEvoLogDispDebug(pDispEvo, EVO_LOG_WARN,
+                          "HDMI FreeSync: failed to get DDC I2C port (ret=0x%x, port=%u)",
+                          ret, portParams.ddcPortId);
+        return NV_FALSE;
+    }
+
+    /* GET_I2C_PORTID returns a 1-indexed port; ctrl402c expects 0-indexed. */
+    portId = (NvU8)(portParams.ddcPortId - 1);
+
+    hI2c = nvGenerateUnixRmHandle(&pDevEvo->handleAllocator);
+    if (hI2c == 0) {
+        return NV_FALSE;
+    }
+
+    ret = nvRmApiAlloc(nvEvoGlobal.clientHandle,
+                       subDeviceHandle,
+                       hI2c,
+                       NV40_I2C,
+                       NULL);
+    if (ret != NVOS_STATUS_SUCCESS) {
+        nvEvoLogDispDebug(pDispEvo, EVO_LOG_WARN,
+                          "HDMI FreeSync: failed to allocate NV40_I2C (ret=0x%x)",
+                          ret);
+        nvFreeUnixRmHandle(&pDevEvo->handleAllocator, hI2c);
+        return NV_FALSE;
+    }
+
+    getReq[0] = MCCS_SRC_ADDR;
+    getReq[1] = MCCS_LENGTH_OFFSET + 2;
+    getReq[2] = MCCS_OP_CODE_VCP_REQUEST;
+    getReq[3] = vcpCode;
+    getReq[4] = MCCS_DEST_ADDR_8BIT ^ getReq[0] ^ getReq[1] ^ getReq[2] ^ getReq[3];
+
+    for (i = 0; i < MCCS_RETRY_COUNT; i++) {
+        nvkms_memset(getReply, 0, sizeof(getReply));
+
+        ret = MccsI2cBlockTransfer(pDevEvo, hI2c, portId, NV_TRUE,
+                                   getReq, sizeof(getReq));
+        if (ret == NVOS_STATUS_SUCCESS) {
+            nvkms_usleep(MCCS_RETRY_INTERVAL_USEC);
+            ret = MccsI2cBlockTransfer(pDevEvo, hI2c, portId, NV_FALSE,
+                                       getReply, sizeof(getReply));
+            if ((ret == NVOS_STATUS_SUCCESS) &&
+                (getReply[1] > MCCS_LENGTH_OFFSET) &&
+                (getReply[2] == MCCS_OP_CODE_VCP_REPLY) &&
+                (getReply[3] == 0x00) &&
+                (getReply[4] == vcpCode)) {
+                const NvU16 val = ((NvU16)getReply[8] << 8) | getReply[9];
+                supported = (val & MCCS_VCP_FREESYNC_SUPPORT) != 0;
+                break;
+            }
+        }
+
+        nvkms_usleep(MCCS_RETRY_INTERVAL_USEC);
+    }
+
+    if (!supported) {
+        nvEvoLogDispDebug(pDispEvo, EVO_LOG_INFO,
+                          "HDMI FreeSync: MCCS VCP 0x%02x query did not report support",
+                          vcpCode);
+        goto done;
+    }
+
+    setReq[0] = MCCS_SRC_ADDR;
+    setReq[1] = MCCS_LENGTH_OFFSET + 4;
+    setReq[2] = MCCS_OP_CODE_VCP_SET;
+    setReq[3] = vcpCode;
+    setReq[4] = (NvU8)(MCCS_VCP_FREESYNC_ENABLE >> 8);
+    setReq[5] = (NvU8)(MCCS_VCP_FREESYNC_ENABLE & 0xFF);
+    setReq[6] = MCCS_DEST_ADDR_8BIT ^ setReq[0] ^ setReq[1] ^ setReq[2] ^
+                setReq[3] ^ setReq[4] ^ setReq[5];
+
+    for (i = 0; i < MCCS_RETRY_COUNT; i++) {
+        ret = MccsI2cBlockTransfer(pDevEvo, hI2c, portId, NV_TRUE,
+                                   setReq, sizeof(setReq));
+        if (ret == NVOS_STATUS_SUCCESS) {
+            break;
+        }
+        nvkms_usleep(MCCS_RETRY_INTERVAL_USEC);
+    }
+
+    if (ret != NVOS_STATUS_SUCCESS) {
+        /* Matches Linux 7.4 dm_helpers_mccs_vcp_set(): warn but keep supported. */
+        nvEvoLogDispDebug(pDispEvo, EVO_LOG_WARN,
+                          "HDMI FreeSync: failed to set MCCS VCP 0x%02x enable (ret=0x%x)",
+                          vcpCode, ret);
+    } else {
+        nvEvoLogDispDebug(pDispEvo, EVO_LOG_INFO,
+                          "HDMI FreeSync: enabled via MCCS VCP 0x%02x",
+                          vcpCode);
+    }
+
+done:
+    nvRmApiFree(nvEvoGlobal.clientHandle, subDeviceHandle, hI2c);
+    nvFreeUnixRmHandle(&pDevEvo->handleAllocator, hI2c);
+
+    return supported;
+}
+
 /*
  * Parse HDMI VRR capabilities from the EDID and GPU.
  *
- * When hdmi_freesync is enabled (default), prefer AMD FreeSync (AMD VSDB) so
- * adaptive sync works via SPD InfoFrame (0x83) without emitting VTEM (0x7F).
- * Otherwise fall back to HDMI Forum VRR (HF-VSDB) when hdmi_forum_vrr is
- * enabled (default).
+ * Prefer HDMI Forum VRR (HF-VSDB) when enabled and valid unless AMD FreeSync
+ * advertises a strictly higher maximum refresh rate (for example, 500 Hz vs
+ * 360 Hz).  When HF-VSDB is missing, disabled via hdmi_forum_vrr=0, or has a
+ * lower max, use AMD FreeSync (with MCCS/DDC handshake if the EDID lists a
+ * nonzero freesyncVcpCode).
  */
 void nvDpyUpdateHdmiVRRCaps(NVDpyEvoPtr pDpyEvo)
 {
@@ -1890,13 +2096,26 @@ void nvDpyUpdateHdmiVRRCaps(NVDpyEvoPtr pDpyEvo)
         (edidVrrMin >= 1) && (edidVrrMin <= 48) &&
         ((edidVrrMax == 0) || (edidVrrMax >= 100));
 
+    const NvBool hfVrrAvailable = nvkms_hdmi_forum_vrr() && edidVrrValid;
+    const NvBool freeSyncHasHigherMax =
+        (edidVrrMax != 0) && (pAmdVsdb->maxRefreshRate > edidVrrMax);
+    NvBool useFreeSync = NV_FALSE;
+
     nvAssert(pParsedEdid->valid);
 
     if (!dispSupportsVrr) {
         return;
     }
 
-    if (nvkms_hdmi_freesync() && amdFreeSyncValid) {
+    if (nvkms_hdmi_freesync() && amdFreeSyncValid &&
+        (!hfVrrAvailable || freeSyncHasHigherMax)) {
+        if ((pAmdVsdb->freesyncVcpCode == 0) ||
+            AmdFreeSyncMccsHandshake(pDpyEvo, pAmdVsdb->freesyncVcpCode)) {
+            useFreeSync = NV_TRUE;
+        }
+    }
+
+    if (useFreeSync) {
         pDpyEvo->hdmi.useAmdFreeSync = NV_TRUE;
         if (nvDpyIsAdaptiveSyncDefaultlisted(pDpyEvo)) {
             pDpyEvo->vrr.type =
@@ -1906,13 +2125,14 @@ void nvDpyUpdateHdmiVRRCaps(NVDpyEvoPtr pDpyEvo)
                 NVKMS_DPY_VRR_TYPE_ADAPTIVE_SYNC_NON_DEFAULTLISTED;
         }
         nvEvoLogDispDebug(pDispEvo, EVO_LOG_INFO,
-                          "HDMI VRR: selected AMD FreeSync (VSDB v%u, %u-%u Hz, SPD v%u)",
+                          "HDMI VRR: selected AMD FreeSync (VSDB v%u, %u-%u Hz, VCP 0x%02x, SPD v%u)",
                           pAmdVsdb->version,
                           pAmdVsdb->minRefreshRate,
                           pAmdVsdb->maxRefreshRate,
+                          pAmdVsdb->freesyncVcpCode,
                           ((pAmdVsdb->version >= 3) &&
                            (pAmdVsdb->maxRefreshRate > 255)) ? 3 : 1);
-    } else if (nvkms_hdmi_forum_vrr() && edidVrrValid) {
+    } else if (hfVrrAvailable) {
         pDpyEvo->hdmi.useAmdFreeSync = NV_FALSE;
         if (nvDpyIsAdaptiveSyncDefaultlisted(pDpyEvo)) {
             pDpyEvo->vrr.type =
@@ -2398,6 +2618,19 @@ void nvHdmiSetVRR(const NVDispEvoPtr pDispEvo,
         (NVT_INFOFRAME_HEADER *) &empInfoFrame,
         sizeof(empInfoFrame),
         FALSE /* needChecksum */);
+}
+
+void nvHdmiDisableAmdFreeSync(const NVDispEvoPtr pDispEvo,
+                              NvU32 head,
+                              NVDispApiHeadStateEvoRec *pApiHeadState)
+{
+    nvAssert(pApiHeadState != NULL);
+
+    DisableAmdFreeSyncSpdInfoFrame(
+        pDispEvo,
+        head,
+        &pApiHeadState->infoFrame.flipState.spdInfoframeTransmitCtrl,
+        NULL);
 }
 
 /*

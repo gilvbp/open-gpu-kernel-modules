@@ -501,6 +501,14 @@ void nvDisableVrr(NVDispEvoRec *pDispEvo,
                 nvHdmiSetVRR(pDispEvo, head, pDpyEvo, pApiHeadState,
                              FALSE, FALSE, updateState);
             }
+        } else if (!nvConnectorUsesDPLib(pHeadState->pConnectorEvo) &&
+                   pApiHeadState->infoFrame.flipState.spdInfoframeTransmitCtrl.curEnabled) {
+            /*
+             * ApplyNewEdid() resets vrr.type and useAmdFreeSync on a monitor
+             * swap; explicitly disable any lingering FreeSync SPD packet so
+             * the next display does not inherit it.
+             */
+            nvHdmiDisableAmdFreeSync(pDispEvo, head, pApiHeadState);
         }
     }
 

@@ -68,6 +68,9 @@ void nvHdmiSetVRR(const NVDispEvoPtr pDispEvo,
                   NvBool enable,
                   NvBool active,
                   NVEvoUpdateState *updateState);
+void nvHdmiDisableAmdFreeSync(const NVDispEvoPtr pDispEvo,
+                              NvU32 head,
+                              NVDispApiHeadStateEvoRec *pApiHeadState);
 
 NvBool nvInitHdmiLibrary(NVDevEvoRec *pDevEvo);
 void nvTeardownHdmiLibrary(NVDevEvoRec *pDevEvo);

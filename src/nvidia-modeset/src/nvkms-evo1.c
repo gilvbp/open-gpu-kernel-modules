@@ -259,6 +259,20 @@ void nvEvo1DisableHdmiInfoFrame(const NVDispEvoRec *pDispEvo,
     NvU8 hdmiPacketType;
     NvU32 ret;
 
+    if (nvtInfoFrameType == NVT_INFOFRAME_TYPE_SOURCE_PRODUCT_DESCRIPTION) {
+        NVHDMIPKT_RESULT pktRet =
+            NvHdmiPkt_PacketCtrl(pDevEvo->hdmiLib.handle,
+                                 pDispEvo->displayOwner,
+                                 pHeadState->activeRmId,
+                                 head,
+                                 NVHDMIPKT_TYPE_GENERIC,
+                                 NVHDMIPKT_TRANSMIT_CONTROL_DISABLE);
+        if (pktRet != NVHDMIPKT_SUCCESS) {
+            nvAssert(!"Failed to disable FreeSync SPD InfoFrame");
+        }
+        return;
+    }
+
     if (!nvEvo1NvtToHdmiInfoFramePacketType(nvtInfoFrameType,
                                             &hdmiPacketType)) {
         return;

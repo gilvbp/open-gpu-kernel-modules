@@ -137,14 +137,15 @@ MODULE_PARM_DESC(vrr_lfc_hw_timer,
 static bool hdmi_freesync = true;
 module_param_named(hdmi_freesync, hdmi_freesync, bool, 0444);
 MODULE_PARM_DESC(hdmi_freesync,
-                 "Enable AMD FreeSync over HDMI using AMD VSDB EDID parsing and "
-                 "SPD InfoFrame (0x83) signaling");
+                 "Enable AMD FreeSync over HDMI (AMD VSDB + SPD InfoFrame 0x83) "
+                 "when HDMI Forum VRR is absent, disabled, or reports a lower "
+                 "maximum refresh rate");
 
 static bool hdmi_forum_vrr = true;
 module_param_named(hdmi_forum_vrr, hdmi_forum_vrr, bool, 0444);
 MODULE_PARM_DESC(hdmi_forum_vrr,
-                 "Allow HDMI Forum VRR (HF-VSDB and VTEM 0x7F) on HDMI displays "
-                 "that do not use AMD FreeSync");
+                 "Allow HDMI Forum VRR (HF-VSDB and VTEM 0x7F); preferred when "
+                 "it covers at least the same maximum refresh rate as FreeSync");
 
 static bool hdmi_freesync_desktop_mode = true;
 module_param_named(hdmi_freesync_desktop_mode, hdmi_freesync_desktop_mode, bool, 0644);
