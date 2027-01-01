@@ -2050,6 +2050,12 @@ typedef struct _NVDispFlipOccurredEventDataEvoRec {
     NVDispEvoPtr pDispEvo;
     NvU32 apiHead;
     NvU32 layer;
+    /*
+     * With 2Heads1OR, which of the two hardware heads (NVBIT(0): primary,
+     * NVBIT(1): secondary) have reported the flip which is in progress; see
+     * CompletionNotifierEventDeferredWork().
+     */
+    NvU32 reported2Heads1OrMask;
 } NVDispFlipOccurredEventDataEvoRec;
 
 typedef struct _NVDispApiHeadStateEvoRec {

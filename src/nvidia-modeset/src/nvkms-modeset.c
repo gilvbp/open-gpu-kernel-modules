@@ -3376,25 +3376,31 @@ ApplyProposedModeSetStateOneApiHeadPreUpdate(
     /*
      * pDevEvo->apiHead[apiHead].numLayers is the number of layers which are
      * visible to nvkms clients, and that number should be less than or equal
-     * to pDevEvo->head[proposedPrimaryHead].numLayers.
+     * to pDevEvo->head[head].numLayers of each hardware head.
      *
-     * If (pDevEvo->head[proposedPrimaryHead].numLayers >
+     * If (pDevEvo->head[head].numLayers >
      * pDevEvo->apiHead[apiHead].numLayers) then the extra per hardware-head
      * layers remain unused and there is no need to register the completion
      * notifier callback for those extra per hardware-head layers.
+     *
+     * Register the callback on every hardware head, not only on the primary
+     * one: with 2Heads1OR the flip occurred event must wait for both of them,
+     * see CompletionNotifierEventDeferredWork().
      */
 
-    nvAssert(pDevEvo->head[proposedPrimaryHead].numLayers >=
-                 pDevEvo->apiHead[apiHead].numLayers);
+    FOR_EACH_EVO_HW_HEAD_IN_MASK(pProposedApiHead->hwHeadsMask, head) {
+        nvAssert(pDevEvo->head[head].numLayers >=
+                     pDevEvo->apiHead[apiHead].numLayers);
 
-    for (NvU32 layer = 0; layer <
-            pDevEvo->apiHead[apiHead].numLayers; layer++) {
-        nvEvoSetFlipOccurredEvent(pDispEvo,
-                                  proposedPrimaryHead,
-                                  layer,
-                                  pApiHeadState->flipOccurredEvent[layer].
-                                    ref_ptr,
-                                  &pWorkArea->modesetUpdateState);
+        for (NvU32 layer = 0; layer <
+                pDevEvo->apiHead[apiHead].numLayers; layer++) {
+            nvEvoSetFlipOccurredEvent(pDispEvo,
+                                      head,
+                                      layer,
+                                      pApiHeadState->flipOccurredEvent[layer].
+                                        ref_ptr,
+                                      &pWorkArea->modesetUpdateState);
+        }
     }
     pApiHeadState->hwHeadsMask = pProposedApiHead->hwHeadsMask;
     pDpyEvo->apiHead = apiHead;
