@@ -2789,12 +2789,13 @@ static void InitNvKmsModeValidationParams(
     /*
      * Accept custom modes from KAPI clients, even if the display only
      * supports the modes in its EDID or they are outside of the EDID's
-     * horizontal sync range. Don't set this when enumerating modes: it would
-     * add NVKMS's built-in VESA modes to the list.
+     * horizontal sync and vertical refresh ranges. Don't set this when
+     * enumerating modes: it would add NVKMS's built-in VESA modes to the list.
      */
     if (allowNonEdidModes) {
         params->overrides |= NVKMS_MODE_VALIDATION_ALLOW_NON_EDID_MODES |
-                             NVKMS_MODE_VALIDATION_NO_HORIZ_SYNC_CHECK;
+                             NVKMS_MODE_VALIDATION_NO_HORIZ_SYNC_CHECK |
+                             NVKMS_MODE_VALIDATION_NO_VERT_REFRESH_CHECK;
     }
 }
 
@@ -4436,16 +4437,18 @@ static NvBool HeadRequiresModeset(
 
     if (!device->caps.supportsFlipSynchronizedInfoframes) {
         /*
-         * A modeset retrains the DP link, which blanks the display. Flip
-         * instead, even though the SDPs may land a frame off.
+         * Entering or leaving HDR only needs a modeset if the hdr_modeset
+         * parameter is set: a modeset blanks the display, while the
+         * InfoFrames or SDPs only may land a frame off. Other HDR metadata
+         * changes are always flipped.
          */
-        if (!headModeSetConfig->isDisplayPort) {
+        if (nvkms_hdr_modeset()) {
             bRequiredModeset |=
-                headRequestedConfig->flags.hdrInfoFrameChanged ||
-                headRequestedConfig->flags.colorimetryChanged;
+                headRequestedConfig->flags.hdrInfoFrameEnabledChanged;
         }
 
         bRequiredModeset |=
+            headRequestedConfig->flags.colorimetryChanged ||
             headRequestedConfig->flags.hdmiVsifMetadataChanged ||
             headRequestedConfig->flags.allmModeChanged ||
             ((headModeSetConfig->allmMode ==

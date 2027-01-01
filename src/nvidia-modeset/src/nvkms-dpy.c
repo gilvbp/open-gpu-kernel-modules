@@ -483,6 +483,8 @@ static void ApplyNewEdid(
      */
     if (!nvConnectorUsesDPLib(pDpyEvo->pConnectorEvo)) {
         pDpyEvo->vrr.type = NVKMS_DPY_VRR_TYPE_NONE;
+        pDpyEvo->hdmi.useAmdFreeSync = NV_FALSE;
+        nvHdmiCancelFreeSyncRetry(pDpyEvo);
     }
 
     if (pDpyEvo->parsedEdid.valid) {
@@ -792,6 +794,8 @@ static void ReadAndApplyEdidEvo(
              */
             pDpyEvo->hdmi.frlRestoredAssessments = 0;
             nvDpyProbeMaxPixelClock(pDpyEvo);
+            /* The display may answer the FreeSync handshake now. */
+            nvHdmiScheduleFreeSyncRetry(pDpyEvo);
         } else if (nvDpyIsHdmiEvo(pDpyEvo) &&
             nvHdmiDpySupportsFrl(pDpyEvo) &&
             pDpyEvo->hdmi.frlCapsRestored &&
@@ -1966,6 +1970,16 @@ static void LogEdid(NVDpyEvoPtr pDpyEvo, NVEvoInfoStringPtr pInfoString)
                            pParsedEdid->info.hdmiForumInfo.vrr_min);
     }
 
+    if (pParsedEdid->info.amdVsdbInfo.valid) {
+        nvEvoLogInfoString(pInfoString,
+                           "AMD VSDB v%u FreeSync         : %s, %u-%u Hz, VCP 0x%02x",
+                           pParsedEdid->info.amdVsdbInfo.version,
+                           pParsedEdid->info.amdVsdbInfo.freesyncSupported ? "supported" : "unsupported",
+                           pParsedEdid->info.amdVsdbInfo.minRefreshRate,
+                           pParsedEdid->info.amdVsdbInfo.maxRefreshRate,
+                           pParsedEdid->info.amdVsdbInfo.freesyncVcpCode);
+    }
+
     nvLogEdidCea861InfoEvo(pDpyEvo, pInfoString);
 
     if (pParsedEdid->info.input.isDigital &&
@@ -2757,6 +2771,7 @@ NVDpyEvoPtr nvAllocDpyEvo(NVDispEvoPtr pDispEvo,
 void nvFreeDpyEvo(NVDispEvoPtr pDispEvo, NVDpyEvoPtr pDpyEvo)
 {
     nvCancelSDRTransitionTimer(pDpyEvo);
+    nvHdmiCancelFreeSyncRetry(pDpyEvo);
 
     DpyDisconnectEvo(pDpyEvo, FALSE /* bSendHdmiCapsToRm */);
 

@@ -235,10 +235,20 @@ static NvBool GetEdidMinRefreshRate(
         sinkProtocol = NVT_PROTOCOL_HDMI;
     }
 
-    fmin = NvTiming_GetVrrFmin(&pParsedEdid->info,
-                               pDisplayIdInfo,
-                               nominalRefreshRateHz,
-                               sinkProtocol);
+    if (sinkProtocol == NVT_PROTOCOL_HDMI) {
+        if (pDpyEvo->hdmi.useAmdFreeSync) {
+            fmin = pParsedEdid->info.amdVsdbInfo.minRefreshRate;
+        } else if (nvkms_hdmi_forum_vrr()) {
+            fmin = pParsedEdid->info.hdmiForumInfo.vrr_min;
+        } else {
+            fmin = 0;
+        }
+    } else {
+        fmin = NvTiming_GetVrrFmin(&pParsedEdid->info,
+                                   pDisplayIdInfo,
+                                   nominalRefreshRateHz,
+                                   sinkProtocol);
+    }
     *pEdidMinRefreshRate = fmin;
 
     if (fmin == 0) {
@@ -286,6 +296,16 @@ static NvU32 GetEdidMaxRefreshRate(
     } else if (nvDpyIsHdmiEvo(pDpyEvo)) {
         sinkProtocol = NVT_PROTOCOL_HDMI;
     } else {
+        return 0;
+    }
+
+    if (sinkProtocol == NVT_PROTOCOL_HDMI) {
+        if (pDpyEvo->hdmi.useAmdFreeSync) {
+            return pParsedEdid->info.amdVsdbInfo.maxRefreshRate;
+        }
+        if (nvkms_hdmi_forum_vrr()) {
+            return pParsedEdid->info.hdmiForumInfo.vrr_max;
+        }
         return 0;
     }
 
@@ -473,14 +493,35 @@ void nvDisableVrr(NVDispEvoRec *pDispEvo,
         vrrEnabled = (pHeadState->timings.vrr.type != NVKMS_VRR_TYPE_NONE);
         pDpyEvo = nvGetOneArbitraryDpyEvo(pApiHeadState->activeDpys, pDispEvo);
 
+        /*
+         * A new EDID may have changed vrr.type or useAmdFreeSync since VTEM
+         * was enabled, and then nvHdmiSetVRR() below doesn't disable it.  Do
+         * this before the SPD InfoFrame: pre-C8 GPUs send both through the
+         * same generic packet.
+         */
+        if (!nvConnectorUsesDPLib(pHeadState->pConnectorEvo) &&
+            pApiHeadState->infoFrame.empCtrl.EnableVRR &&
+            (pDpyEvo->hdmi.useAmdFreeSync ||
+             !nvIsAdaptiveSyncDpyVrrType(pDpyEvo->vrr.type))) {
+            nvHdmiDisableVtem(pDispEvo, head, pApiHeadState, updateState);
+        }
+
         if (vrrEnabled && nvIsAdaptiveSyncDpyVrrType(pDpyEvo->vrr.type)) {
             if (nvConnectorUsesDPLib(pHeadState->pConnectorEvo)) {
                 nvDPLibSetAdaptiveSync(pDispEvo, head, FALSE);
                 nvDpyUpdateAdaptiveSyncSdp(pDpyEvo, &pApiHeadState->timings, NV_FALSE);
             } else {
-                nvHdmiSetVRR(pDispEvo, head,
-                             FALSE, &pApiHeadState->infoFrame.empCtrl, updateState);
+                nvHdmiSetVRR(pDispEvo, head, pDpyEvo, pApiHeadState,
+                             FALSE, FALSE, updateState);
             }
+        } else if (!nvConnectorUsesDPLib(pHeadState->pConnectorEvo) &&
+                   pApiHeadState->infoFrame.flipState.spdInfoframeTransmitCtrl.curEnabled) {
+            /*
+             * ApplyNewEdid() resets vrr.type and useAmdFreeSync on a monitor
+             * swap; explicitly disable any lingering FreeSync SPD packet so
+             * the next display does not inherit it.
+             */
+            nvHdmiDisableAmdFreeSync(pDispEvo, head, pApiHeadState);
         }
     }
 
@@ -585,8 +626,8 @@ void nvEnableVrr(NVDispEvoRec *pDispEvo, NVEvoUpdateState *updateState)
                 }
                 nvDPLibSetAdaptiveSync(pDispEvo, head, TRUE);
             } else {
-                nvHdmiSetVRR(pDispEvo, head,
-                             TRUE, &pApiHeadState->infoFrame.empCtrl, updateState);
+                nvHdmiSetVRR(pDispEvo, head, pDpyEvo, pApiHeadState,
+                             TRUE, FALSE, updateState);
             }
         }
 
@@ -912,6 +953,22 @@ static void SetVrrHwStateOneDisp(NVDispEvoPtr pDispEvo,
 
                 pDevEvo->hal->SetVTotalAndFraction(pDevEvo, head, &pHeadState->timings,
                                                    targetVTotal, targetFraction, &updateState);
+            }
+
+            if ((pWorkArea != NULL) &&
+                (pHeadState->timings.vrr.type != NVKMS_VRR_TYPE_NONE) &&
+                !nvConnectorUsesDPLib(pHeadState->pConnectorEvo) &&
+                (head == nvGetPrimaryHwHeadFromMask(pDispEvo->apiHeadState[apiHead].hwHeadsMask))) {
+                NVDispApiHeadStateEvoRec *pApiHeadState = &pDispEvo->apiHeadState[apiHead];
+                const NVDpyEvoRec *pDpyEvo =
+                    nvGetOneArbitraryDpyEvo(pApiHeadState->activeDpys, pDispEvo);
+
+                if ((pDpyEvo != NULL) &&
+                    pDpyEvo->hdmi.useAmdFreeSync &&
+                    (pApiHeadState->vrr.active != enableVrrOnHead[head])) {
+                    nvHdmiSetVRR(pDispEvo, head, pDpyEvo, pApiHeadState,
+                                 TRUE, enableVrrOnHead[head], &updateState);
+                }
             }
         }
     }

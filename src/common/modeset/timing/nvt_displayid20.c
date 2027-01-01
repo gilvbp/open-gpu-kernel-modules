@@ -2347,6 +2347,10 @@ NvTiming_DisplayId20MapToEdidInfo(
     {
         pEdidInfo->msftVsdbInfo = pDisplayId2Info->vendor_specific.msftVsdb;
     }
+    if (pDisplayId2Info->cta.cta861_info.valid.amd_vsdb)
+    {
+        pEdidInfo->amdVsdbInfo = pDisplayId2Info->vendor_specific.amdVsdb;
+    }
     if (pDisplayId2Info->cta.cta861_info.valid.hdr_static_metadata &&
         !pEdidInfo->hdr_static_metadata_info.supported_eotf.smpte_st_2084_eotf)
     {

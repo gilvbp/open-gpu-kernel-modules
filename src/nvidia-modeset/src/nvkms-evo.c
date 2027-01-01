@@ -4959,15 +4959,53 @@ failed:
     return FALSE;
 }
 
+/*
+ * The dataU32 of CompletionNotifierEventDeferredWork() holds the low 32 bits of
+ * when the event arrived, in us, with the two lowest bits replaced by the
+ * hardware head which reported it.
+ */
+#define FLIP_OCCURRED_EVENT_2HEADS1OR_PRIMARY   NVBIT(0)
+#define FLIP_OCCURRED_EVENT_2HEADS1OR_SECONDARY NVBIT(1)
+#define FLIP_OCCURRED_EVENT_2HEADS1OR_MASK \
+    (FLIP_OCCURRED_EVENT_2HEADS1OR_PRIMARY | \
+     FLIP_OCCURRED_EVENT_2HEADS1OR_SECONDARY)
+
 static void
 CompletionNotifierEventDeferredWork(void *dataPtr, NvU32 dataU32)
 {
     NVDispFlipOccurredEventDataEvoRec *pEventData = dataPtr;
+    const NvU32 reportedMask = dataU32 & FLIP_OCCURRED_EVENT_2HEADS1OR_MASK;
+
+    /*
+     * With 2Heads1OR, the completion notifier callback is registered on both
+     * hardware heads of the api-head, and each of them reports the flip
+     * separately.  The flip is complete, and the client may reuse the previous
+     * surface, only once both of them have reported.
+     *
+     * reportedMask was chosen when the callback was registered, so that a
+     * report which is still queued while a modeset changes the hardware heads
+     * of the api-head is handled the way the configuration which it came from
+     * requires.  For the same reason, a modeset must not reset
+     * reported2Heads1OrMask.
+     *
+     * reportedMask is 0 if the api-head is driven by a single hardware head.
+     */
+    if (reportedMask != 0x0) {
+        pEventData->reported2Heads1OrMask |= reportedMask;
+
+        if (pEventData->reported2Heads1OrMask !=
+                FLIP_OCCURRED_EVENT_2HEADS1OR_MASK) {
+            return;
+        }
+
+        pEventData->reported2Heads1OrMask = 0x0;
+    }
 
     if (pEventData->layer == NVKMS_MAIN_LAYER) {
-        // dataU32 holds the low 32 bits of when the event arrived, in us.
+        /* With 2Heads1OR, this is when the last of the two heads reported. */
+        const NvU32 eventUsLo = dataU32 & ~FLIP_OCCURRED_EVENT_2HEADS1OR_MASK;
         const NvU64 nowUs = nvkms_get_usec();
-        const NvU64 eventUs = nowUs - (NvU32)((NvU32)nowUs - dataU32);
+        const NvU64 eventUs = nowUs - (NvU32)((NvU32)nowUs - eventUsLo);
 
         nvVrrLfcNotifyFlipLatched(pEventData->pDispEvo, pEventData->apiHead,
                                   eventUs);
@@ -4977,18 +5015,78 @@ CompletionNotifierEventDeferredWork(void *dataPtr, NvU32 dataU32)
                                pEventData->layer);
 }
 
+static void QueueCompletionNotifierEvent(void *arg, const NvU32 reportedMask)
+{
+    /*
+     * Record when the flip took effect here, in the interrupt bottom half: the
+     * deferred work can run much later, once it gets the nvkms_lock.
+     */
+    const NvU32 eventUsLo =
+        (NvU32)nvkms_get_usec() & ~FLIP_OCCURRED_EVENT_2HEADS1OR_MASK;
+
+    (void) nvkms_alloc_timer_with_ref_ptr(
+        CompletionNotifierEventDeferredWork, /* callback */
+        arg, /* argument (this is a ref_ptr to NVDispFlipOccurredEventDataEvoRec) */
+        eventUsLo | reportedMask, /* dataU32 */
+        0);  /* timeout: schedule the work immediately */
+}
+
 static void CompletionNotifierEvent(void *arg, void *pEventDataVoid,
                                     NvU32 hEvent, NvU32 Data, NV_STATUS Status)
 {
-  /*
-   * Record when the flip took effect here, in the interrupt bottom half: the
-   * deferred work can run much later, once it gets the nvkms_lock.
-   */
-  (void) nvkms_alloc_timer_with_ref_ptr(
-        CompletionNotifierEventDeferredWork, /* callback */
-        arg, /* argument (this is a ref_ptr to NVDispFlipOccurredEventDataEvoRec) */
-        (NvU32)nvkms_get_usec(), /* dataU32: when the flip took effect */
-        0);  /* timeout: schedule the work immediately */
+    QueueCompletionNotifierEvent(arg, 0x0);
+}
+
+static void CompletionNotifierEvent2Heads1OrPrimary(void *arg,
+                                                    void *pEventDataVoid,
+                                                    NvU32 hEvent, NvU32 Data,
+                                                    NV_STATUS Status)
+{
+    QueueCompletionNotifierEvent(arg, FLIP_OCCURRED_EVENT_2HEADS1OR_PRIMARY);
+}
+
+static void CompletionNotifierEvent2Heads1OrSecondary(void *arg,
+                                                      void *pEventDataVoid,
+                                                      NvU32 hEvent, NvU32 Data,
+                                                      NV_STATUS Status)
+{
+    QueueCompletionNotifierEvent(arg, FLIP_OCCURRED_EVENT_2HEADS1OR_SECONDARY);
+}
+
+/*
+ * Return the completion notifier callback to register on the given layer of
+ * the given hardware head.
+ *
+ * If the modeset is also registering the same event data on another hardware
+ * head then these are the two hardware heads of a 2Heads1OR api-head (such an
+ * api-head is always shut down by the modeset before it is set up again, so
+ * both registrations are part of the same update); the primary hardware head
+ * is the one with the lowest index, see nvGetPrimaryHwHeadFromMask().
+ */
+static Callback5ArgVoidReturn
+GetCompletionNotifierEventCallback(const NVDevEvoRec *pDevEvo,
+                                   const NvU32 head,
+                                   const NvU32 layer,
+                                   const NVEvoModesetUpdateState
+                                       *pModesetUpdate)
+{
+    const struct _NVEvoModesetUpdateStateOneLayer *pLayer =
+        &pModesetUpdate->flipOccurredEvent[head].layer[layer];
+
+    for (NvU32 otherHead = 0; otherHead < pDevEvo->numHeads; otherHead++) {
+        const struct _NVEvoModesetUpdateStateOneLayer *pOtherLayer =
+            &pModesetUpdate->flipOccurredEvent[otherHead].layer[layer];
+
+        if ((otherHead == head) || !pOtherLayer->changed ||
+                (pOtherLayer->ref_ptr != pLayer->ref_ptr)) {
+            continue;
+        }
+
+        return (head < otherHead) ? CompletionNotifierEvent2Heads1OrPrimary :
+                                    CompletionNotifierEvent2Heads1OrSecondary;
+    }
+
+    return CompletionNotifierEvent;
 }
 
 void nvEvoPreModesetRegisterFlipOccurredEvent(NVDispEvoRec *pDispEvo,
@@ -5026,7 +5124,8 @@ void nvEvoPreModesetRegisterFlipOccurredEvent(NVDispEvoRec *pDispEvo,
                                   pLayer->ref_ptr,
                                   pChannel->pb.channel_handle,
                                   pChannel->completionNotifierEventHandle,
-                                  CompletionNotifierEvent,
+                                  GetCompletionNotifierEventCallback(
+                                      pDevEvo, head, layer, pModesetUpdate),
                                   0)) {
             nvFreeUnixRmHandle(&pDevEvo->handleAllocator,
                                pChannel->completionNotifierEventHandle);

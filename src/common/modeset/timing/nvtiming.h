@@ -884,11 +884,13 @@ typedef enum NVT_TV_FORMAT
 #define NVT_CEA861_NVDA_IEEE_ID              0x44B
 #define NVT_CEA861_HDMI_FORUM_IEEE_ID        0xC45DD8
 #define NVT_CEA861_MSFT_IEEE_ID              0xCA125C
+#define NVT_CEA861_AMD_IEEE_ID               0x00001A
 
-#define NVT_CEA861_VSDB_MAX_BLOCKS           4    // NOTE: The maximum number of VSDB blocks should be:
+#define NVT_CEA861_VSDB_MAX_BLOCKS           8    // NOTE: The maximum number of VSDB blocks should be:
                                                   // (NVT_CEA861_MAX_PAYLOAD / (NVT_CEA861_VSDB_HEADER_SIZE + 1)) (assume at least 1 byte of payload)
                                                   // As of Sept 2013, there are 3 different VSDBs defined in the spec. Hence allocating space for all 24
-                                                  // is overkill. As a tradeoff, we define this limit as 4 for now. If required, this should be increased later.
+                                                  // is overkill. Modern sinks often include HDMI LLC, HF-VSDB, NVDA/MSFT, and AMD FreeSync VSDBs, so
+                                                  // increase this limit from 4 to 8.
 
 typedef struct VSDB_DATA
 {
@@ -1364,6 +1366,7 @@ typedef struct tagNVT_VALID_EXTENDED_BLOCKS
     NvU32   HF_EEODB            :  1;
     NvU32   nvda_vsdb           :  1;
     NvU32   msft_vsdb           :  1;
+    NvU32   amd_vsdb            :  1;
     NvU32   NVRDB               :  1;
 } NVT_VALID_EXTENDED_BLOCKS;
 
@@ -2323,6 +2326,23 @@ typedef struct _MSFT_VSDB_PARSED_INFO
 
 } MSFT_VSDB_PARSED_INFO;
 
+typedef struct _AMD_VSDB_PARSED_INFO
+{
+    NvBool valid;
+    NvU8   version;
+    NvBool freesyncSupported;
+    NvBool replayMode;
+    NvU8   panelType;
+    NvU8   freesyncVcpCode;
+    NvU8   minRefreshRate;
+    NvU16  maxRefreshRate;
+    NvU8   csEotfSupport;
+    NvU8   lum1Max;
+    NvU8   lum1Min;
+    NvU8   lum2Max;
+    NvU8   lum2Min;
+} AMD_VSDB_PARSED_INFO;
+
 typedef struct tagNVT_HDMI_LLC_INFO
 {
     // A.B.C.D address
@@ -2726,6 +2746,7 @@ typedef struct _tagNVT_DISPLAYID_VENDOR_SPECIFIC
     NVT_HDMI_FORUM_INFO            hfvs;
     NVDA_VSDB_PARSED_INFO          nvVsdb;
     MSFT_VSDB_PARSED_INFO          msftVsdb;
+    AMD_VSDB_PARSED_INFO           amdVsdb;
     VESA_VSDB_PARSED_INFO          vesaVsdb;
 } NVT_DISPLAYID_VENDOR_SPECIFIC;
 
@@ -2956,6 +2977,9 @@ typedef struct tagNVT_EDID_INFO
 
     // Data parsed from MSFT VSDB - HMD and Specialized (Direct display) Monitor capabilities
     MSFT_VSDB_PARSED_INFO   msftVsdbInfo;
+
+    // Data parsed from AMD VSDB - FreeSync capabilities over HDMI
+    AMD_VSDB_PARSED_INFO    amdVsdbInfo;
 
     // HDR capability information from the HDR Metadata Data Block
     NVT_HDR_STATIC_METADATA hdr_static_metadata_info;
