@@ -1324,6 +1324,9 @@ __nv_drm_connector_atomic_check(struct drm_connector *connector,
     req_config->flags.hdrInfoFrameChanged =
         !drm_connector_atomic_hdr_metadata_equal(old_connector_state,
                                                  new_connector_state);
+    req_config->flags.hdrInfoFrameEnabledChanged =
+        (old_connector_state->hdr_output_metadata == NULL) !=
+        (new_connector_state->hdr_output_metadata == NULL);
     if (new_connector_state->hdr_output_metadata &&
         new_connector_state->hdr_output_metadata->data) {
 

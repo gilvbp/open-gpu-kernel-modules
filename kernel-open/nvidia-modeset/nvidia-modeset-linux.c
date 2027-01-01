@@ -114,6 +114,14 @@ MODULE_PARM_DESC(modeset_changed_heads_only,
                  "When a DRM commit needs a modeset, only modeset the CRTCs that "
                  "need one and flip the others, instead of modesetting all of them");
 
+static bool hdr_modeset = true;
+module_param_named(hdr_modeset, hdr_modeset, bool, 0644);
+MODULE_PARM_DESC(hdr_modeset,
+                 "Use a modeset to enter or leave HDR when the HDR metadata can't "
+                 "be synchronized to a flip, instead of flipping without blanking "
+                 "the display. Colorimetry (e.g. BT.2020) changes always use a "
+                 "modeset then");
+
 static bool vrr_lfc = true;
 module_param_named(vrr_lfc, vrr_lfc, bool, 0644);
 MODULE_PARM_DESC(vrr_lfc,
@@ -336,6 +344,11 @@ NvBool nvkms_enable_overlay_layers(void)
 NvBool nvkms_opportunistic_flip_sync(void)
 {
     return opportunistic_flip_sync;
+}
+
+NvBool nvkms_hdr_modeset(void)
+{
+    return READ_ONCE(hdr_modeset);
 }
 
 NvBool nvkms_modeset_changed_heads_only(void)

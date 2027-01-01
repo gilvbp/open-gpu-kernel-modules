@@ -492,6 +492,7 @@ struct NvKmsKapiHeadRequestedConfig {
         NvBool displaysChanged                 : 1;
         NvBool modeChanged                     : 1;
         NvBool hdrInfoFrameChanged             : 1;
+        NvBool hdrInfoFrameEnabledChanged      : 1;
         NvBool colorimetryChanged              : 1;
         NvBool olutChanged                     : 1;
         NvBool olutFpNormScaleChanged          : 1;

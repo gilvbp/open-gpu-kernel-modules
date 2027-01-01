@@ -4437,11 +4437,18 @@ static NvBool HeadRequiresModeset(
 
     if (!device->caps.supportsFlipSynchronizedInfoframes) {
         /*
-         * HDR metadata and colorimetry changes are flipped regardless: a
-         * modeset blanks the display, while the InfoFrames or SDPs only may
-         * land a frame off.
+         * Entering or leaving HDR only needs a modeset if the hdr_modeset
+         * parameter is set: a modeset blanks the display, while the
+         * InfoFrames or SDPs only may land a frame off. Other HDR metadata
+         * changes are always flipped.
          */
+        if (nvkms_hdr_modeset()) {
+            bRequiredModeset |=
+                headRequestedConfig->flags.hdrInfoFrameEnabledChanged;
+        }
+
         bRequiredModeset |=
+            headRequestedConfig->flags.colorimetryChanged ||
             headRequestedConfig->flags.hdmiVsifMetadataChanged ||
             headRequestedConfig->flags.allmModeChanged ||
             ((headModeSetConfig->allmMode ==
