@@ -9,7 +9,7 @@ on:
       driver:
         description: Driver branch, tag or SHA in this fork
         required: true
-        default: '621.73.07-6-clankerpatches-pr1707-pr1050-pr1633'
+        default: '621.73.07-7-clankerpatches-pr1707-pr1050-pr1633'
 
 permissions:
   contents: read
@@ -83,7 +83,7 @@ jobs:
           git clone -q --depth 1 --branch "$tag" "$repo" /tmp/linux-rc
           cd /tmp/linux-rc
           make ARCH=x86_64 allnoconfig
-          scripts/config -e 64BIT -e MODULES -e MODULE_UNLOAD -e SMP -e PCI -e PCI_MSI -e ACPI -e NET -e INET -e NETDEVICES -e ETHERNET -e INFINIBAND -e INFINIBAND_USER_ACCESS -e I2C -e DRM -e DRM_KMS_HELPER -e DRM_SIMPLEDRM -e DRM_VIRTIO_GPU -e VIRTIO_MENU -e VIRTIO_PCI -e SYSFS -e PROC_FS -e PRINTK -e TTY -e HIGH_RES_TIMERS -e EVENTFD -e EPOLL -e SHMEM -e TMPFS -e POSIX_TIMERS -e MULTIUSER -e EXPERT -e KALLSYMS -e PCI_IOV -e DMI -e X86_MSR -e X86_PAT -e MTRR -e ZONE_DEVICE -e MEMORY_HOTPLUG -e MEMORY_HOTREMOVE -e SPARSEMEM_MANUAL -e SPARSEMEM_VMEMMAP -e SYSVIPC -e FTRACE -e DEBUG_FS -e BPF_SYSCALL -e PERF_EVENTS -e NUMA -e PM -e PM_SLEEP -e SUSPEND -e SYNC_FILE -e DMABUF_MOVE_NOTIFY -e HMM_MIRROR -e MIGRATION -e BINFMT_ELF -e BLOCK -e FILE_LOCKING -e FUTEX -e SYSCTL
+          scripts/config -e CPU_MITIGATIONS -e MITIGATION_RETPOLINE -e MITIGATION_RETHUNK -e RETPOLINE -e RETHUNK -e 64BIT -e MODULES -e MODULE_UNLOAD -e SMP -e PCI -e PCI_MSI -e ACPI -e NET -e INET -e NETDEVICES -e ETHERNET -e INFINIBAND -e INFINIBAND_USER_ACCESS -e I2C -e DRM -e DRM_KMS_HELPER -e DRM_SIMPLEDRM -e DRM_VIRTIO_GPU -e VIRTIO_MENU -e VIRTIO_PCI -e SYSFS -e PROC_FS -e PRINTK -e TTY -e HIGH_RES_TIMERS -e EVENTFD -e EPOLL -e SHMEM -e TMPFS -e POSIX_TIMERS -e MULTIUSER -e EXPERT -e KALLSYMS -e PCI_IOV -e DMI -e X86_MSR -e X86_PAT -e MTRR -e ZONE_DEVICE -e MEMORY_HOTPLUG -e MEMORY_HOTREMOVE -e SPARSEMEM_MANUAL -e SPARSEMEM_VMEMMAP -e SYSVIPC -e FTRACE -e DEBUG_FS -e BPF_SYSCALL -e PERF_EVENTS -e NUMA -e PM -e PM_SLEEP -e SUSPEND -e SYNC_FILE -e DMABUF_MOVE_NOTIFY -e HMM_MIRROR -e MIGRATION -e BINFMT_ELF -e BLOCK -e FILE_LOCKING -e FUTEX -e SYSCTL
           make olddefconfig
           make -j"$(nproc)" vmlinux modules > /tmp/kernel-build.log || { tail -80 /tmp/kernel-build.log; exit 1; }
           test -s Module.symvers
