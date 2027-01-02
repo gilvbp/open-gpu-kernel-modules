@@ -985,6 +985,7 @@ typedef struct nv_alloc_s {
         NvBool carveout    : 1;
         NvBool pool        : 1;
         NvBool fail_fast   : 1;
+        NvBool uc_failed   : 1;
     } flags;
     unsigned int   cache_type;
     unsigned int   num_pages;

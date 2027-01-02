@@ -215,6 +215,7 @@ static void getSubsystemFromPCIECapabilities
     NvU32 PCIECapPtr;
     NvU32 PCIECap;
     NvU32 PCIECapNext;
+    NvU32 ttl = PCI_CAP_LIST_MAX_ENTRIES;
 
     handle = osPciInitHandle(domain, bus, device, func, NULL, NULL);
 
@@ -228,7 +229,8 @@ static void getSubsystemFromPCIECapabilities
             PCIECap = osPciReadDword(handle, CL_PCIE_CAP - CL_PCIE_BEGIN + PCIECapPtr);
             PCIECapNext = (NvU8)((PCIECap >> 8) & 0xFF);
         } while ((PCIECapNext != 0) &&
-                 ((PCIECap & CAP_ID_MASK) != CAP_ID_SUBSYSTEM_ID));
+                 ((PCIECap & CAP_ID_MASK) != CAP_ID_SUBSYSTEM_ID) &&
+                 (--ttl > 0));
 
         if ((PCIECap & CAP_ID_MASK) == CAP_ID_SUBSYSTEM_ID)
         {

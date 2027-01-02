@@ -2237,7 +2237,14 @@ dmaUpdateVASpace_GF100
 
     if (bUnmap)
     {
-         gvaspaceUnmap(pGVAS, pGpu, vaLo, vaHi);
+        //
+        // This releases page level instances that have no mappings left and are
+        // not reserved, e.g. in a lazy VA block. Keep their memory
+        // until the TLB invalidate below, see _gvaspaceInternalFree().
+        //
+        pGpuState->bDeferLevelFree = NV_TRUE;
+        gvaspaceUnmap(pGVAS, pGpu, vaLo, vaHi);
+        pGpuState->bDeferLevelFree = NV_FALSE;
     }
     else
     {
@@ -2483,8 +2490,12 @@ dmaUpdateVASpace_GF100
     }
 
 done:
-    // Invalidate VAS TLB entries.
-    if ((NULL == pTgtPteMem) && DMA_TLB_INVALIDATE == deferInvalidate)
+    //
+    // Invalidate VAS TLB entries. If page level instances were released, this
+    // can't be left to the caller, their memory is given back below.
+    //
+    if (((NULL == pTgtPteMem) && DMA_TLB_INVALIDATE == deferInvalidate) ||
+        (listCount(&pGpuState->deferredFreeList) != 0))
     {
         NV_STATUS tlbStatus;
 
@@ -2494,6 +2505,8 @@ done:
         if (status == NV_OK)
             status = tlbStatus;
     }
+
+    gmmuFreeDeferredLevels(pGpuState, pGVAS->flags);
 
 #if NV_PRINTF_LEVEL_ENABLED(LEVEL_INFO)
     if (DBG_RMMSG_CHECK(LEVEL_INFO))

@@ -1980,11 +1980,16 @@ clSetPortPcieCapOffset_IMPL
 {
     NvU8   cap_next;
     NvU32  pcie_caps;
+    NvU64  visited = 0;
 
     if (handle == 0)
         return NV_ERR_GENERIC;    // handle hasn't been initialized
 
-    if (((osPciReadDword(handle, 0x4)) & 0x00100000) == 0)
+    pcie_caps = osPciReadDword(handle, 0x4);
+    if (pcie_caps == 0xFFFFFFFF)
+        return NV_ERR_GENERIC;
+
+    if ((pcie_caps & 0x00100000) == 0)
     {
         NV_PRINTF(LEVEL_ERROR,
                   "NVPCIE: Upstream port doesn't support PCI Express Capability structure. This is a violation of PCIE spec\n");
@@ -1997,7 +2002,16 @@ clSetPortPcieCapOffset_IMPL
     cap_next = osPciReadByte(handle, PCI_CAPABILITY_LIST);
     while (cap_next)
     {
+        // One bit per DWORD in the 256-byte conventional config space.
+        if ((cap_next < 0x40) || (cap_next & 3) ||
+            (visited & NVBIT64(cap_next >> 2)))
+            return NV_ERR_GENERIC;
+
+        visited |= NVBIT64(cap_next >> 2);
         pcie_caps = osPciReadDword(handle, cap_next);
+        if (pcie_caps == 0xFFFFFFFF)
+            return NV_ERR_GENERIC;
+
         if ((pcie_caps & CAP_ID_MASK) == CAP_ID_PCI_EXPRESS)
             break;      // found the PCI Express Cap ID
         cap_next = (NvU8)((pcie_caps >> 8) & 0xFF);
@@ -2021,6 +2035,7 @@ objClSetPortPcieEnhancedCapsOffsets
 )
 {
     NvU32  cap_next, cap_type, value;
+    NvU32  visited[0x1000 / (4 * 32)] = {0};
 
     // make sure we can access the enhanced configuration space
     if (!pCl->getProperty(pCl, PDB_PROP_CL_PCIE_CONFIG_ACCESSIBLE) ||
@@ -2033,12 +2048,23 @@ objClSetPortPcieEnhancedCapsOffsets
     cap_next = 0x100;
     while (cap_next)
     {
+        // Extended capability links need not be in ascending order.
+        NvU32 index = cap_next >> 2;
+
+        if ((cap_next < 0x100) || (cap_next > 0xFFC) || (cap_next & 3) ||
+            (visited[index / 32] & NVBIT(index % 32)))
+            return NV_ERR_GENERIC;
+
+        visited[index / 32] |= NVBIT(index % 32);
         value = clPcieReadDword(pCl,
                                 pPort->addr.domain,
                                 pPort->addr.bus,
                                 pPort->addr.device,
                                 pPort->addr.func,
                                 cap_next);
+        if (value == 0xFFFFFFFF)
+            return NV_ERR_GENERIC;
+
         cap_type = REF_VAL(PCIE_CAP_HEADER_ID, value);
         switch (cap_type)
         {
@@ -4839,6 +4865,7 @@ objClLoadPcieVirtualP2PApproval(OBJGPU *pGpu)
     NvU32 domain = gpuGetDomain(pGpu);
     NvU32 offset = NV_PCI_VIRTUAL_P2P_APPROVAL_CAP_0;
     NvU32 sig    = 0;
+    NvU32 ttl    = PCI_CAP_LIST_MAX_ENTRIES;
 
     if (!IS_PASSTHRU(pGpu))
     {
@@ -4856,7 +4883,8 @@ objClLoadPcieVirtualP2PApproval(OBJGPU *pGpu)
     // to link it in the capability list.
     //
     cap = osPciReadByte(handle, PCI_CAPABILITY_LIST);
-    while ((cap != 0) && (sig != NV_PCI_VIRTUAL_P2P_APPROVAL_SIGNATURE))
+    while ((cap != 0) && (sig != NV_PCI_VIRTUAL_P2P_APPROVAL_SIGNATURE) &&
+           (ttl-- > 0))
     {
         offset = cap;
         data32 = osPciReadDword(handle, offset);
@@ -4909,6 +4937,7 @@ objClLoadPcieVirtualConfigBits(OBJGPU *pGpu)
     NvU32 domain = gpuGetDomain(pGpu);
     NvU32 offset = 0;
     NvU32 sig    = 0;
+    NvU32 ttl    = PCI_CAP_LIST_MAX_ENTRIES;
 
     if (!IS_PASSTHRU(pGpu))
     {
@@ -4923,7 +4952,8 @@ objClLoadPcieVirtualConfigBits(OBJGPU *pGpu)
     // Walk the list and find enable bits
     //
     cap = osPciReadByte(handle, PCI_CAPABILITY_LIST);
-    while ((cap != 0) && (sig != NV_PCI_VIRTUAL_CONFIG_BITS_SIGNATURE))
+    while ((cap != 0) && (sig != NV_PCI_VIRTUAL_CONFIG_BITS_SIGNATURE) &&
+           (ttl-- > 0))
     {
         offset = cap;
         data32 = osPciReadDword(handle, offset);

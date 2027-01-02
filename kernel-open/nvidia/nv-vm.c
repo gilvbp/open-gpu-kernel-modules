@@ -48,7 +48,8 @@ MODULE_PARM_DESC(uncached_pool_max_mb,
 
 static atomic_long_t nv_uncached_pool_pages = ATOMIC_LONG_INIT(0);
 
-static inline void nv_set_contig_memory_type(
+// Returns 0 or the error of the kernel; some pages may have changed type even then
+static inline int nv_set_contig_memory_type(
     nvidia_pte_t *page_ptr,
     NvU32 num_pages,
     NvBool bCached
@@ -59,26 +60,29 @@ static inline void nv_set_contig_memory_type(
     unsigned long addr = (unsigned long)page_address(page);
     if (bCached)
     {
-        set_memory_wb(addr, num_pages);
+        return set_memory_wb(addr, num_pages);
     }
     else
     {
-        set_memory_uc(addr, num_pages);
+        return set_memory_uc(addr, num_pages);
     }
 #elif defined(NV_SET_PAGES_UC_PRESENT)
     struct page *page = NV_GET_PAGE_STRUCT(page_ptr->phys_addr);
     if (bCached)
     {
-        set_pages_wb(page, num_pages);
+        return set_pages_wb(page, num_pages);
     }
     else
     {
-        set_pages_uc(page, num_pages);
+        return set_pages_uc(page, num_pages);
     }
+#else
+    return 0;
 #endif
 }
 
-static inline void nv_set_memory_type(
+// Returns 0 or the first error of the kernel; pages may then have either type
+static inline int nv_set_memory_type(
     nv_alloc_t *at,
     NvU32 first,
     NvU32 num_pages,
@@ -97,15 +101,13 @@ static inline void nv_set_memory_type(
 
     nvidia_pte_t *page_ptr;
     struct page *page;
+    int ret = 0;
 
     if (num_pages == 0)
-        return;
+        return 0;
 
     if (at->flags.contig)
-    {
-        nv_set_contig_memory_type(&at->page_table[first], num_pages, bCached);
-        return;
-    }
+        return nv_set_contig_memory_type(&at->page_table[first], num_pages, bCached);
 
     status = os_alloc_mem((void **)&pages,
                 num_pages * sizeof(pages[0]));
@@ -133,20 +135,20 @@ static inline void nv_set_memory_type(
 #if defined(NV_SET_MEMORY_ARRAY_UC_PRESENT)
         if (bCached)
         {
-            set_memory_array_wb(pages, num_pages);
+            ret = set_memory_array_wb(pages, num_pages);
         }
         else
         {
-            set_memory_array_uc(pages, num_pages);
+            ret = set_memory_array_uc(pages, num_pages);
         }
 #elif defined(NV_SET_PAGES_ARRAY_UC_PRESENT)
         if (bCached)
         {
-            set_pages_array_wb(pages, num_pages);
+            ret = set_pages_array_wb(pages, num_pages);
         }
         else
         {
-            set_pages_array_uc(pages, num_pages);
+            ret = set_pages_array_uc(pages, num_pages);
         }
 #endif
         os_free_mem(pages);
@@ -160,8 +162,15 @@ static inline void nv_set_memory_type(
     else
     {
         for (i = 0; i < num_pages; i++)
-            nv_set_contig_memory_type(&at->page_table[first + i], 1, bCached);
+        {
+            int err = nv_set_contig_memory_type(&at->page_table[first + i], 1, bCached);
+
+            if (ret == 0)
+                ret = err;
+        }
     }
+
+    return ret;
 }
 
 static NvU64 nv_max_sysmem_address;
@@ -459,10 +468,10 @@ static void nv_mem_pool_mod_misc_reclaimable(nv_page_pool_t *mem_pool, long delt
     if (delta_compound_pages != 0)
         mod_node_page_state(NODE_DATA(mem_pool->node_id),
                             NR_KERNEL_MISC_RECLAIMABLE,
-                            delta_compound_pages << mem_pool->order);
+                            delta_compound_pages * (1L << mem_pool->order));
 #endif
     if (mem_pool->uncached)
-        atomic_long_add(delta_compound_pages << mem_pool->order, &nv_uncached_pool_pages);
+        atomic_long_add(delta_compound_pages * (1L << mem_pool->order), &nv_uncached_pool_pages);
 }
 
 static unsigned long
@@ -1183,7 +1192,13 @@ nv_free_system_pages
 
     if (at->cache_type != NV_MEMORY_CACHED)
     {
-        if (uncached_pool != NULL &&
+        //
+        // Pages whose change to uncached failed are still write-back: they
+        // must not go into the uncached pool, whose pages are handed out as
+        // uncached already. Set the whole allocation back to write-back,
+        // also the pages it took from the pool.
+        //
+        if (uncached_pool != NULL && !at->flags.uc_failed &&
             nv_mem_pool_free_uncached_pages(uncached_pool, at) == NV_OK)
         {
             nv_printf(NV_DBG_MEMINFO,
@@ -1321,7 +1336,8 @@ nv_alloc_system_pages
     {
         NvU32 first = num_uncached_pool_pages * os_pages_in_page;
 
-        nv_set_memory_type(at, first, at->num_pages - first, NV_FALSE);
+        if (nv_set_memory_type(at, first, at->num_pages - first, NV_FALSE) != 0)
+            at->flags.uc_failed = NV_TRUE;
     }
 
     return NV_OK;

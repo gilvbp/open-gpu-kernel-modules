@@ -824,6 +824,17 @@ SendHDRInfoFrame(const NVDpyEvoRec *pDpyEvo, const NvU32 head,
         return;
     }
 
+    /*
+     * Without HDR there is only an SDR InfoFrame to send, once. Don't let it
+     * replace the vendor-specific InfoFrame that carries the HDMI VIC of a 4K
+     * 24/25/30 Hz mode. Leaving HDR still sends it in the TRANSITIONING state.
+     */
+    if (!pDevEvo->caps.supportsGenericSharedInfoFrames &&
+        pInfoFrameState->vendorSpecificCtrl.Enable &&
+        pHeadState->hdrInfoFrame.state == NVKMS_HDR_INFOFRAME_STATE_DISABLED) {
+        return;
+    }
+
     hdrInfoFrame.header.type = NVT_INFOFRAME_TYPE_DYNAMIC_RANGE_MASTERING;
     hdrInfoFrame.header.version = NVT_VIDEO_INFOFRAME_VERSION_1;
     hdrInfoFrame.header.length = sizeof(NVT_HDR_INFOFRAME) -

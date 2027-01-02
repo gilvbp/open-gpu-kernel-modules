@@ -39,6 +39,7 @@
 // devices that use the static offset.
 //
 #define PCI_CAPABILITY_LIST_BASE        0x34       // base of the PCI capability list
+#define PCI_CAPABILITY_LIST_MAX         48         // most entries that fit in the PCI capability list
 #define PCI_PBI_STATIC_CAP_BASE         0xb4       // Base of static PBI capability
 #define PCI_PBI_CAP_ADDR(base, offset) ((base == 0 ? PCI_PBI_STATIC_CAP_BASE : base) + offset)
 
@@ -83,10 +84,17 @@ static NvU32 pciPbiFindCapability(void *handle)
 {
     // Start at the beginning of the PCI capability list
     NvU32 cap_base = osPciReadByte(handle, PCI_CAPABILITY_LIST_BASE);
+    NvU32 ttl = PCI_CAPABILITY_LIST_MAX;
 
     // Walk the PCI capability list looking for a match for PBI
     while (cap_base != 0 && pciPbiCheck(handle, cap_base) != NV_OK)
+    {
+        // The list loops if config space reads fail
+        if (--ttl == 0)
+            return 0;
+
         cap_base = osPciReadByte(handle, cap_base + 1);
+    }
 
     return cap_base;
 }

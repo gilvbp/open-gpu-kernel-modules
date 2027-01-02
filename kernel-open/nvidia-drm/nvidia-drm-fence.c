@@ -1127,7 +1127,7 @@ int nv_drm_gem_prime_fence_attach_ioctl(struct drm_device *dev,
         goto fence_context_create_fence_failed;
     }
 
-    ret = __nv_drm_gem_attach_fence(nv_gem, fence, true /* exclusive */);
+    ret = __nv_drm_gem_attach_fence(nv_gem, fence, false /* shared */);
 
     dma_fence_put(fence);
 

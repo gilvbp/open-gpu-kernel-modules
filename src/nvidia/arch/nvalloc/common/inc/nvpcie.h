@@ -93,6 +93,8 @@ typedef struct PORTDATA
 
 
 #define CAP_ID_MASK                                 0xFF
+// DWORD aligned entries between 0x40 and 0xFF, same as PCI_FIND_CAP_TTL in Linux
+#define PCI_CAP_LIST_MAX_ENTRIES                    48
 
 #define CAP_ID_NULL                                 0x00        // 7.9.28.1
 #define CAP_ID_PMI                                  0x01        // 7.5.2.1
